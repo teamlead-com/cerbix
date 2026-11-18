@@ -36,15 +36,22 @@ func cadenceLimit(budget time.Duration) time.Duration {
 // is logged next to the contract so a failure can be read (was that the code or a loaded
 // pool?), and it is never added to a pass threshold. The floor is one scheduler quantum, so
 // a suspiciously quiet sample still reads as a real number.
+//
+// A probe the bound REFUSED is a sample too, and the most telling one: it says this environment
+// could not do one round trip inside lifecycleWriteBound. It is logged and counted, never fatal —
+// a diagnostic that fails the test it was meant to explain turns a slow machine into a red test
+// whose assertions never ran (iter-0217: 2 of 60 runs against a CPU-starved database died here).
 func measuredOverhead(t *testing.T, ctx context.Context, st *Store) time.Duration {
 	t.Helper()
 	worst := 5 * time.Millisecond
 	for i := 0; i < 5; i++ {
 		started := time.Now()
-		if _, err := boundedLifecycleExec(ctx, st.pool, time.Now().Add(lifecycleWriteBound), `SELECT 1`); err != nil {
-			t.Fatalf("overhead probe: %v", err)
+		_, err := boundedLifecycleExec(ctx, st.pool, time.Now().Add(lifecycleWriteBound), `SELECT 1`)
+		d := time.Since(started)
+		if err != nil {
+			t.Logf("overhead probe %d refused after %s (bound %s): %v", i, d, lifecycleWriteBound, err)
 		}
-		if d := time.Since(started); d > worst {
+		if d > worst {
 			worst = d
 		}
 	}
@@ -878,8 +885,19 @@ func TestAPreviewBlockedOnTheMembershipLockIsBounded(t *testing.T) {
 func TestPreviewPersistsItsTokenInsideTheReserve(t *testing.T) {
 	st, ctx := declStore(t)
 	f, base := sealedService(t, st, ctx)
-	// A budget small enough that the projection exhausts it, leaving ONLY the reserve.
-	st.previewBudget = previewPersistReserve + 50*time.Millisecond
+	// The PRODUCTION budget (previewWallBudget's default: 2 s, of which the work phases get
+	// everything but the 300 ms reserve). The projection exhausts its work window whatever the
+	// window's length: the heartbeats lock below blocks it until the window's own statement bound
+	// fires, and that bound is derived from the work deadline — so ONLY the reserve is left for
+	// the persistence, which is what this test is about.
+	//
+	// It used to be reserve + 50 ms. That also demanded that every statement BEFORE the
+	// projection — BEGIN, the bound pair, the membership lock, the raw floor, the affected set,
+	// the generation — finish inside 50 ms, or the product refuses the next one and returns the
+	// bounded error it is designed to return when the budget runs out before the projection
+	// (iter-0217: 58 of 60 runs against a CPU-starved database failed that way, at every one of
+	// those statements). That requirement was the machine's speed, not the code under test.
+	st.previewBudget = st.previewWallBudget()
 	overhead := measuredOverhead(t, ctx, st)
 
 	blocker, err := st.pool.Begin(ctx)
@@ -901,6 +919,12 @@ func TestPreviewPersistsItsTokenInsideTheReserve(t *testing.T) {
 	}
 	if p.Coverage != "approximate" {
 		t.Fatalf("coverage = %q, want approximate", p.Coverage)
+	}
+	// PRECONDITION: it is the PROJECTION that ran out of budget — the one service was cut by the
+	// wall budget — so the token was written after the work deadline, inside the reserve alone.
+	// An approximate token for any other reason would have had the work window left to persist in.
+	if len(p.Services) != 1 || p.Services[0].Reason != ReasonWallBudget {
+		t.Fatalf("services = %+v, want the one service cut by %s", p.Services, ReasonWallBudget)
 	}
 	// The whole operation — lock, resolve, blocked projection, persist, commit — inside the
 	// normative contract.

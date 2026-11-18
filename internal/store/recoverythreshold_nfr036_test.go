@@ -81,10 +81,20 @@ var (
 )
 
 // nfr036Dispatch is one job as the leader handed it to the transport.
+//
+// issuedAt is the identity instant the DATABASE minted for the job (`statement_timestamp()` in
+// `LoadDueExpectations`), the value the window's `reserved_at` holds. hostStart and hostReturned
+// bracket the PublishJob call on THIS process's clock — the clock the scheduler reads the
+// window's `issued_at` from (`publishedAt` in `Scheduler.publishPending`) and the scripted
+// executor stamps `claimed_at` with. The two clocks are different machines' clocks (the database
+// runs in a container) and are never compared with each other: see nfr036ScriptedWindows.
 type nfr036Dispatch struct {
-	issuedAt, dueAt time.Time
-	carrier         int
-	interval        int
+	issuedAt, dueAt         time.Time
+	carrier                 int
+	interval                int
+	hostStart, hostReturned time.Time
+	// seq is this publish's position among ALL the leader's publishes, both monitors together.
+	seq int
 }
 
 // nfr036Observed is what the result path said about one scripted result.
@@ -95,21 +105,35 @@ type nfr036Observed struct {
 }
 
 // nfr036Recorder is the transport as the leader sees it: it records every job before handing it
-// to the in-process queue the scripted executor reads.
+// to the in-process queue the scripted executor reads, and the instant the hand-off returned.
 type nfr036Recorder struct {
 	dispatch.Dispatcher
 	mu  sync.Mutex
 	log map[string][]nfr036Dispatch
+	// starts is every publish's hostStart in the order the leader made them. The leader publishes
+	// one job at a time (`publishPending` is a sequential loop), so starts[seq+1] is the first
+	// instant after publish seq returned at which the leader was doing something else.
+	starts []time.Time
 }
 
 func (r *nfr036Recorder) PublishJob(ctx context.Context, job dispatch.CheckJob) error {
+	start := time.Now()
 	r.mu.Lock()
+	seq := len(r.starts)
+	r.starts = append(r.starts, start)
+	k := len(r.log[job.Monitor.ID])
 	r.log[job.Monitor.ID] = append(r.log[job.Monitor.ID], nfr036Dispatch{
 		issuedAt: job.IssuedAt, dueAt: job.DueAt,
 		carrier: job.ProtocolVersion, interval: job.Monitor.IntervalSeconds,
+		hostStart: start, seq: seq,
 	})
 	r.mu.Unlock()
-	return r.Dispatcher.PublishJob(ctx, job)
+	err := r.Dispatcher.PublishJob(ctx, job)
+	returned := time.Now()
+	r.mu.Lock()
+	r.log[job.Monitor.ID][k].hostReturned = returned
+	r.mu.Unlock()
+	return err
 }
 
 // nfr036Side is one of the two otherwise identical setups.
@@ -128,6 +152,8 @@ type nfr036Run struct {
 	// dispatched and observed are keyed by monitor id.
 	dispatched map[string][]nfr036Dispatch
 	observed   map[string][]nfr036Observed
+	// publishStarts is nfr036Recorder.starts: every publish's start, in the leader's order.
+	publishStarts []time.Time
 }
 
 // nfr036Backfill is how far back both service declarations reach. The gate's budget clauses read
@@ -354,6 +380,7 @@ func nfr036RunTimeline(t *testing.T) *nfr036Run {
 	for id, l := range rec.log {
 		run.dispatched[id] = append([]nfr036Dispatch(nil), l...)
 	}
+	run.publishStarts = append([]time.Time(nil), rec.starts...)
 	rec.mu.Unlock()
 	return run
 }
@@ -452,8 +479,8 @@ func TestRecoveryThresholdChangesNoMeasurement(t *testing.T) {
 	first, last := hbA[0].ts, hbA[len(hbA)-1].ts
 
 	// ── the expected-run ledger: the scripted windows ───────────────────────────────────────
-	erA := nfr036ScriptedWindows(t, a, nfr036ExpectedRuns(t, ctx, conn, a.monitorID))
-	erB := nfr036ScriptedWindows(t, b, nfr036ExpectedRuns(t, ctx, conn, b.monitorID))
+	erA := nfr036ScriptedWindows(t, run, a, nfr036ExpectedRuns(t, ctx, conn, a.monitorID))
+	erB := nfr036ScriptedWindows(t, run, b, nfr036ExpectedRuns(t, ctx, conn, b.monitorID))
 	if len(erA) != len(erB) {
 		t.Errorf("expected-run ledger: threshold 1 holds %d windows up to its last scripted run, threshold 3 holds %d", len(erA), len(erB))
 	}
@@ -766,9 +793,12 @@ func nfr036DailyRollup(t *testing.T, ctx context.Context, conn *pgx.Conn, monito
 //     (`LoadDueExpectations`), so it is compared exactly, unnormalized.
 //   - `claimed_at` (the executor's instant, `ClaimHeartbeat`) and `terminal_at` (the moment the
 //     result was recorded) are taken one monitor after the other within the same tick. Both are
-//     compared by presence and must fall within a few seconds after the tick's reservation; on a
-//     window a scripted result filled `claimed_at` must be present, because the scripted
-//     executor claims every job it answers.
+//     compared by presence. `terminal_at` is the database's clock and must fall within a few
+//     seconds after the tick's reservation; `claimed_at` is this process's clock and must fall
+//     within a few seconds after the publish that carried the window's identity began — on the
+//     same clock, because the two clocks are not one (see hostBounded). On a window a scripted
+//     result filled `claimed_at` must be present, because the scripted executor claims every
+//     job it answers.
 //   - `issued_at` is the moment each job's publish returned. `Scheduler.publishPending` reads it
 //     after every `PublishJob` of the tick and hands the batch to `Store.ConfirmExpectations`,
 //     the ONE writer of the column (`confirmExpectationsSQL`), once all of the tick's publishes
@@ -779,17 +809,20 @@ func nfr036DailyRollup(t *testing.T, ctx context.Context, conn *pgx.Conn, monito
 //     lands. It must therefore be NON-NULL on every window a scripted result filled, on both
 //     sides: a NULL there would mean the harness (or the scheduler) skipped the confirm, and a
 //     presence comparison alone would let NULL on both sides pass. It is bounded as tightly as
-//     the two sides allow: at or after its own reservation and strictly before the side's next
-//     reservation — the leader loop is sequential, so a job of tick N is published and confirmed
-//     before tick N+1 mints anything. The reservations are compared exactly across the sides, so
-//     both sides' issue instants fall in the same half-open tick interval. Within it they differ
-//     by the microseconds between two publishes, so the value itself is then normalized to a
-//     presence marker. (A failure dump prints that marker, `time.Unix(0, 0)`, as
+//     the leader allows, on the clock it is read from (this process's, never the database's):
+//     at or after the return of the publish that carried the window's identity — the job whose
+//     database-minted instant is the window's `reserved_at` — and no later than the start of the
+//     leader's next publish of either monitor. The leader loop is sequential, so nothing else is
+//     published in between, and a job of tick N is published and confirmed before tick N+1
+//     mints anything. The reservations are compared exactly across the sides, so both sides'
+//     issue instants belong to the same tick. Within it they differ by the microseconds between
+//     two publishes, so the value itself is then normalized to a presence marker. (A failure
+//     dump prints that marker, `time.Unix(0, 0)`, as
 //     `{0 62135596800 <nil>}` because the fields are unexported; it is NOT a NULL — a NULL prints
 //     as `nil`.)
 //
 // Windows after the last scripted one exist only because the leader is stopped asynchronously.
-func nfr036ScriptedWindows(t *testing.T, side nfr036Side, rows []nfr036ExpectedRun) []nfr036ExpectedRun {
+func nfr036ScriptedWindows(t *testing.T, run *nfr036Run, side nfr036Side, rows []nfr036ExpectedRun) []nfr036ExpectedRun {
 	t.Helper()
 	var firstReserved *time.Time
 	for _, r := range rows {
@@ -801,6 +834,8 @@ func nfr036ScriptedWindows(t *testing.T, side nfr036Side, rows []nfr036ExpectedR
 	if firstReserved == nil {
 		t.Fatalf("%s: no window was reserved by the leader", side.label)
 	}
+	// terminal_at is the database's clock (`statement_timestamp()` in RecordScheduledResult), the
+	// clock reserved_at is minted on, so it is bounded by the reservation directly.
 	bounded := func(k int, what string, at *time.Time, reserved *time.Time) {
 		if at == nil {
 			return
@@ -809,15 +844,39 @@ func nfr036ScriptedWindows(t *testing.T, side nfr036Side, rows []nfr036ExpectedR
 			t.Errorf("%s window %d: %s %v is not within the tick that reserved it (%v)", side.label, k, what, at, reserved)
 		}
 	}
-	// nextReserved is the side's first reservation after row k's: the start of the next tick that
-	// reserved anything for this monitor. nil when the leader stopped before one.
-	nextReserved := func(k int) *time.Time {
-		for _, r := range rows[k+1:] {
-			if r.reservedAt != nil && r.reservedAt.After(*rows[k].reservedAt) {
-				return r.reservedAt
+	// published is the publish that carried row k's identity: the job whose database-minted
+	// instant IS the window's reserved_at. One statement mints it per tick, so within one
+	// monitor's log it names exactly one publish.
+	published := func(k int) (nfr036Dispatch, bool) {
+		if rows[k].reservedAt == nil {
+			return nfr036Dispatch{}, false
+		}
+		for _, d := range run.dispatched[side.monitorID] {
+			if d.issuedAt.Equal(*rows[k].reservedAt) {
+				return d, true
 			}
 		}
-		return nil
+		return nfr036Dispatch{}, false
+	}
+	// The host instants are compared at the database's precision: pgx sends a timestamptz as whole
+	// microseconds, dropping the rest, so a stored instant is its Go value truncated, and truncation
+	// keeps order. Truncate also drops the monotonic reading, so both sides are wall-clock values.
+	stored := func(at time.Time) time.Time { return at.Truncate(time.Microsecond) }
+	// hostBounded is `bounded` for the instants this process's clock produced. The database clock
+	// and this one belong to different machines — the database runs in a container, on macOS in a
+	// virtual machine with a clock of its own — and nothing keeps them within a few milliseconds of
+	// each other. A full -race run of this package once saw them ~93 ms apart for three ticks, and
+	// every issued_at and claimed_at of those ticks then "preceded" its own reservation, although
+	// the reservation precedes the publish in the leader's code. So the reservation is not the
+	// lower bound here: the publish that carried this window's identity is, on the same clock.
+	hostBounded := func(k int, what string, at *time.Time, from time.Time) {
+		if at == nil {
+			return
+		}
+		if at.Before(stored(from)) || at.Sub(stored(from)) > 5*time.Second {
+			t.Errorf("%s window %d: %s %v is not within 5s from the publish that carried its identity (%v)",
+				side.label, k, what, at, from)
+		}
 	}
 	present := time.Unix(0, 0).UTC()
 	var out []nfr036ExpectedRun
@@ -836,23 +895,32 @@ func nfr036ScriptedWindows(t *testing.T, side nfr036Side, rows []nfr036ExpectedR
 			t.Errorf("%s window %d (due %s): claimed_at is NULL on a window a scripted result filled — "+
 				"the claim (Store.RecordRunClaim) never landed", side.label, k, r.dueAt.Format(time.RFC3339Nano))
 		}
-		if r.outcome == "result" && r.reservedAt != nil {
-			switch next := nextReserved(k); {
-			case r.issuedAt == nil:
-				t.Errorf("%s window %d (due %s): issued_at is NULL on a window a scripted result filled — "+
-					"the confirm after the publish (Store.ConfirmExpectations) never landed",
-					side.label, k, r.dueAt.Format(time.RFC3339Nano))
-			case r.issuedAt.Before(*r.reservedAt):
-				t.Errorf("%s window %d: issued_at %s precedes its own reservation %s",
-					side.label, k, r.issuedAt.Format(time.RFC3339Nano), r.reservedAt.Format(time.RFC3339Nano))
-			case next != nil && !r.issuedAt.Before(*next):
-				t.Errorf("%s window %d: issued_at %s is not before the next tick's reservation %s — "+
-					"the job was not published within the tick that reserved it",
-					side.label, k, r.issuedAt.Format(time.RFC3339Nano), next.Format(time.RFC3339Nano))
+		if r.outcome == "result" && r.reservedAt != nil && r.issuedAt == nil {
+			t.Errorf("%s window %d (due %s): issued_at is NULL on a window a scripted result filled — "+
+				"the confirm after the publish (Store.ConfirmExpectations) never landed",
+				side.label, k, r.dueAt.Format(time.RFC3339Nano))
+		}
+		d, ok := published(k)
+		if !ok && (r.issuedAt != nil || r.claimedAt != nil) {
+			t.Errorf("%s window %d: issued_at %v / claimed_at %v, but no publish carried the identity reserved at %v",
+				side.label, k, r.issuedAt, r.claimedAt, r.reservedAt)
+		}
+		if ok && r.issuedAt != nil {
+			// issued_at is read right after THIS publish returned and before the leader's next
+			// publish began — `publishPending` is one sequential loop, and the next tick's publishes
+			// come after this tick's confirm. Both bounds are on the clock issued_at is read from.
+			switch {
+			case r.issuedAt.Before(stored(d.hostReturned)):
+				t.Errorf("%s window %d: issued_at %s precedes the return of the publish that carried its identity (%s)",
+					side.label, k, r.issuedAt.Format(time.RFC3339Nano), d.hostReturned.Format(time.RFC3339Nano))
+			case d.seq+1 < len(run.publishStarts) && r.issuedAt.After(stored(run.publishStarts[d.seq+1])):
+				t.Errorf("%s window %d: issued_at %s is after the leader's next publish began (%s) — "+
+					"it is not the instant this job's publish returned",
+					side.label, k, r.issuedAt.Format(time.RFC3339Nano), run.publishStarts[d.seq+1].Format(time.RFC3339Nano))
 			}
 		}
-		bounded(k, "issued_at", r.issuedAt, r.reservedAt)
-		bounded(k, "claimed_at", r.claimedAt, r.reservedAt)
+		// The executor claims after it took the job off the queue, which is after the publish began.
+		hostBounded(k, "claimed_at", r.claimedAt, d.hostStart)
 		bounded(k, "terminal_at", r.terminalAt, r.reservedAt)
 		if r.issuedAt != nil {
 			r.issuedAt = &present

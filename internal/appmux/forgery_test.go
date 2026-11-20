@@ -275,3 +275,34 @@ func TestForgeryGuardAsksTheMuxWhichRoutesAreAPI(t *testing.T) {
 		}
 	}
 }
+
+// R35, FR-041b §5.1: the telephony router is called by the provider, never by a browser, and holds no
+// ambient credential — it authenticates by the provider's signature. It is in the forgery guard's
+// bypass: a cross-site POST reaches the router (which, unwired in this harness, refuses every request
+// with its own TwiML 403) and never the guard's JSON refusal, nor RequireAuth's 401. A session cookie
+// on such a request authenticates nothing and survives.
+func TestTelephonyRouterBypassesForgeryGuard(t *testing.T) {
+	w := newWorld(t)
+	_, sess := w.user("telephony-bypass@fixture.test", false)
+	path := "/api/v1/telephony/" + "Rk" + strings.Repeat("a1B2", 5) + "/sms"
+	form := withHeader("Content-Type", "application/x-www-form-urlencoded")
+	for name, opts := range map[string][]reqOpt{
+		"cross-site":                    {form, withHeader("Sec-Fetch-Site", "cross-site"), withHeader("Origin", foreign)},
+		"cross-site with a session":     {form, withCookie(sess), withHeader("Sec-Fetch-Site", "cross-site"), withHeader("Origin", foreign)},
+		"foreign Origin, no Fetch-Site": {form, withHeader("Origin", foreign)},
+		"sibling host":                  {form, withHeader("Sec-Fetch-Site", "same-site"), withHeader("Origin", sibling)},
+		"neither header":                {form},
+	} {
+		rec := w.do(http.MethodPost, path, strings.NewReader("From=%2B14155550101&Body=ACK"), opts...)
+		body := rec.Body.String()
+		if strings.Contains(body, "cross-origin request refused") {
+			t.Errorf("%s: refused by the forgery guard", name)
+		}
+		if rec.Code != http.StatusForbidden || body != "<Response/>" || rec.Header().Get("Content-Type") != "text/xml; charset=utf-8" {
+			t.Errorf("%s: %d %q %s, want the telephony router's own 403", name, rec.Code, rec.Header().Get("Content-Type"), body)
+		}
+	}
+	if !w.sessionAlive(sess) {
+		t.Error("the session did not survive")
+	}
+}

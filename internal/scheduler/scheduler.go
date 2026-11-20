@@ -167,6 +167,8 @@ type Store interface {
 	CloseStalePhoneDeliveries(ctx context.Context) ([]store.ClosedPhoneDelivery, error)
 	PurgePhoneVerifications(ctx context.Context, olderThan time.Duration) (int, error)
 	PurgePhoneDeliveries(ctx context.Context, olderThan time.Duration) (int, error)
+	// FR-041b §5.2, R16: ACK codes open past their 24 hours are closed (the lookups already refuse them).
+	ClosePhoneAckCodes(ctx context.Context, olderThan time.Duration) (int, error)
 	PurgeStaleAgentHeartbeats(ctx context.Context, olderThan time.Duration) (int, error)
 	PurgeDeliveredOutbox(ctx context.Context, olderThan time.Duration) (int, error)
 	DeleteExpiredSessions(ctx context.Context) (int64, error)
@@ -382,6 +384,13 @@ const (
 	// purged daily.
 	phoneDeliveryPurgeEvery = 24 * time.Hour
 	phoneDeliveryRetention  = 90 * 24 * time.Hour
+	// phoneRetryEvery is the cadence of the voice-retry pass (FR-041b §5.4, R25): a retry is due 120 s
+	// after its first call and is placed within 5 s of that. The pass runs in its own goroutine for the
+	// leadership's lifetime (phoneRetryLoop), never inside the tick: it calls a provider.
+	phoneRetryEvery = 5 * time.Second
+	// phoneAckCloseEvery is the cadence of the pass that closes ACK codes past 24 hours (§5.2, R16): the
+	// lookups refuse them at once, so the column catches up within 5 minutes.
+	phoneAckCloseEvery = 5 * time.Minute
 	// phoneProviderNone is the provider label of a phone delivery under no provider at all, the
 	// label the delivery path gives it (internal/metrics/phone.go).
 	phoneProviderNone = "none"
@@ -718,6 +727,29 @@ type Scheduler struct {
 	// phoneMetrics counts the phone deliveries the leader's stale sweep closes (FR-041a P7).
 	// Optional and nil-safe.
 	phoneMetrics PhoneDeliverySink
+	// phoneRetry places the voice retries that fall due (FR-041b §5.4). Optional and nil-safe: a leader
+	// without it leaves the retries scheduled, which is the only thing a project without phone
+	// delivery ever sees.
+	phoneRetry PhoneRetrier
+	// phoneRetryTick overrides phoneRetryEvery (tests).
+	phoneRetryTick time.Duration
+	// phoneRetryTicks, when set, is the loop's tick source instead of a ticker (tests drive the
+	// cadence by hand; production leaves it nil).
+	phoneRetryTicks <-chan time.Time
+}
+
+// PhoneRetrier runs one pass of the voice retry: it claims the first calls whose retry is due, places
+// the second call and records its answer, and returns how many retry ROWS it wrote — calls placed and
+// retries closed without a call. Implemented by *notify.Dispatcher.
+type PhoneRetrier interface {
+	RetryDuePhoneCalls(ctx context.Context) (int, error)
+}
+
+// WithPhoneRetry wires the voice-retry pass the leader runs every phoneRetryEvery. Without it nothing
+// claims a due retry (P8: a retry is claimed by the leader, once).
+func (s *Scheduler) WithPhoneRetry(r PhoneRetrier) *Scheduler {
+	s.phoneRetry = r
+	return s
 }
 
 // PhoneDeliverySink counts finished phone deliveries in cerbix_phone_deliveries_total. Implemented
@@ -1342,6 +1374,15 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 		go func() { defer close(auditDone); s.auditRetentionLoop(auditCtx) }()
 		defer func() { stopAudit(); <-auditDone }()
 	}
+	// The voice retry calls a provider over HTTP, so it runs off the tick like the loops above, with
+	// the same caller-owned lifecycle: cancelled AND joined before lead returns, so a deposed leader
+	// never places a call after a successor may have taken over.
+	if s.phoneRetry != nil {
+		retryCtx, stopRetry := context.WithCancel(ctx)
+		retryDone := make(chan struct{})
+		go func() { defer close(retryDone); s.phoneRetryLoop(retryCtx) }()
+		defer func() { stopRetry(); <-retryDone }()
+	}
 	nextRun := map[string]time.Time{}
 	credentialFailures := map[string]int{}
 	// Consecutive publish/enqueue failures per monitor, kept apart from credential
@@ -1635,8 +1676,9 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 					}
 				})
 			}
-			// FR-041a: stale phone deliveries closed (D33), verification codes and old delivery rows
-			// purged, each at its own cadence.
+			// FR-041a/b: stale phone deliveries closed (D33), ACK codes past 24 h closed, verification
+			// codes and old delivery rows purged, each at its own cadence (database only; the voice
+			// retry runs in phoneRetryLoop).
 			s.runPhonePasses(ctx, now, &lastPhone)
 			// Publish due active checks. Non-credentialed monitors keep the snapshot path;
 			// credentialed monitors are nominated by the snapshot then authorized/materialized
@@ -2413,13 +2455,27 @@ func (s *Scheduler) maintainPartitions(ctx context.Context, now time.Time) {
 	}
 }
 
-// phonePasses is when each of FR-041a's three leader passes last ran.
-type phonePasses struct{ stale, verifications, deliveries time.Time }
+// phonePasses is when each of the leader's database-only phone passes last ran: FR-041a's three and
+// FR-041b's 24 h code close. The voice retry is not among them (phoneRetryLoop).
+type phonePasses struct{ stale, verifications, deliveries, ackCodes time.Time }
 
-// runPhonePasses runs the phone passes that are due: the D33 sweep that closes `sending` rows no retry
-// will come back to (a dead-lettered event's), and the two retention purges. Each is bounded like the
-// other periodic leader tasks, and a failure is logged and leaves the others to run.
+// runPhonePasses runs the database-only phone passes that are due: the D33 sweep that closes `sending`
+// rows no retry will come back to (a dead-lettered event's), the close of ACK codes past 24 hours or of
+// a resolved or acknowledged incident (the catch-up of the closes those make: an incident's codes, and
+// a monitor's unattached DOWN codes of its acknowledged or resolved auto-incident's outage or an
+// earlier one, by the monitor's sequence — never a later outage's), and the two retention purges. Each is bounded like the other periodic leader tasks,
+// and a failure is logged and leaves the others to run.
 func (s *Scheduler) runPhonePasses(ctx context.Context, now time.Time, last *phonePasses) {
+	if last.ackCodes.IsZero() || now.Sub(last.ackCodes) >= phoneAckCloseEvery {
+		last.ackCodes = now
+		withTimeout(ctx, subCadenceTimeout, func(c context.Context) {
+			if n, err := s.store.ClosePhoneAckCodes(c, domain.PhoneAckCodeTTL); err != nil {
+				s.logger.Warn("close_phone_ack_codes_failed", "error", err.Error())
+			} else if n > 0 {
+				s.logger.Info("phone_ack_codes_closed", "count", n)
+			}
+		})
+	}
 	if last.stale.IsZero() || now.Sub(last.stale) >= phoneStaleEvery {
 		last.stale = now
 		withTimeout(ctx, subCadenceTimeout, s.closeStalePhoneDeliveries)
@@ -2443,6 +2499,46 @@ func (s *Scheduler) runPhonePasses(ctx context.Context, now time.Time, last *pho
 				s.logger.Info("phone_deliveries_purged", "count", n)
 			}
 		})
+	}
+}
+
+// phoneRetryLoop runs the voice-retry pass every phoneRetryEvery for one leadership, first at once. It
+// is ONE goroutine with a ticker, so passes never overlap, and each is bounded by subCadenceTimeout. It
+// makes third-party HTTP calls, which is why it lives off the tick (§10.10's dispatch cadence,
+// escalations and the watchdog must not wait for a provider); lead cancels and joins it on step-down.
+func (s *Scheduler) phoneRetryLoop(ctx context.Context) {
+	every := s.phoneRetryTick
+	if every <= 0 {
+		every = phoneRetryEvery
+	}
+	ticks := s.phoneRetryTicks
+	if ticks == nil {
+		ticker := time.NewTicker(every)
+		defer ticker.Stop()
+		ticks = ticker.C
+	}
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		withTimeout(ctx, subCadenceTimeout, s.retryPhoneCalls)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks:
+		}
+	}
+}
+
+// retryPhoneCalls is one pass of the voice retry. The count is the retry rows the pass wrote, not the
+// calls it placed; the error joins what failed per parent and never carries a number (P3).
+func (s *Scheduler) retryPhoneCalls(ctx context.Context) {
+	n, err := s.phoneRetry.RetryDuePhoneCalls(ctx)
+	if err != nil {
+		s.logger.Warn("retry_phone_calls_failed", "error", err.Error())
+	}
+	if n > 0 {
+		s.logger.Info("phone_retry_rows_written", "count", n)
 	}
 }
 

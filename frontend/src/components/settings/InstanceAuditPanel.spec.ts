@@ -85,3 +85,23 @@ describe("InstanceAuditPanel", () => {
     expect(apiMock.GET.mock.calls[1][1].params.query.limit).toBe(100);
   });
 });
+
+// FR-041b, mock §7b: Regenerate URLs is a global admin's row in the instance trail, with the approved
+// words; its target names the instance, never a key. Beside it, part (a)'s telephony settings change.
+describe("InstanceAuditPanel · telephony (FR-041b)", () => {
+  it("words telephony.routes.regenerate and settings.telephony.update", async () => {
+    apiMock.GET.mockResolvedValue({
+      data: [
+        entry({ id: "t1", action: "telephony.routes.regenerate", target: "telephony routes · instance", actor_name: "Root Admin" }),
+        entry({ id: "t2", action: "settings.telephony.update", target: "", actor_name: "Root Admin" }),
+      ],
+    });
+    const w = mount(InstanceAuditPanel);
+    await flushPromises();
+
+    const rows = w.findAll('[data-testid="audit-row"]').map((r) => r.text().replace(/\s+/g, " "));
+    expect(rows[0]).toContain("Root Admin regenerated the inbound phone URLs · telephony routes · instance");
+    expect(rows[1]).toContain("Root Admin changed the telephony settings");
+    for (const r of w.findAll('[data-testid="audit-row"]')) expect(r.html()).toContain("bg-accent");
+  });
+});

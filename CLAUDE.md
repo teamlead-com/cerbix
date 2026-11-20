@@ -64,9 +64,11 @@ build output).
 
 ```bash
 # Canonical single-stack gate starts the required SSO and mail dependencies, plus the provider stub
-# `phonestub` (compose profile `phone`, :8026) that e2e/tests/phone-alerts.spec.ts sends through:
+# `phonestub` (compose profile `phone`, :8026): the generic SMS gateway of e2e/tests/phone-alerts.spec.ts,
+# and Twilio for phone-alerts-b.spec.ts (cerbix gets CERBIX_TELEPHONY_TWILIO_API_BASE=http://phonestub:8026;
+# the stub signs replies, keypresses and status callbacks back). The two files share it: never in parallel.
 make dev-up                           # also runs e2e/seed/e2e-phone-reset.sql: deletes the dev admin's phone number
-make dev-test                         # 101 pass + 1 skip (no file-managed monitor in this stack) as of iter-0216.
+make dev-test                         # 106 pass + 1 skip (no file-managed monitor in this stack) as of iter-0218.
                                       # The dev stack runs with `ledger.carrier_enabled: true` (D-0244) and the
                                       # target DERIVES CERBIX_LEDGER_CARRIER from docker/config.dev.yaml, so the
                                       # generation-4 path is exercised by the ordinary gate rather than by hand.

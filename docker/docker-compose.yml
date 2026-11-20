@@ -101,6 +101,11 @@ services:
     <<: [*cerbixBuild, *netCaps, *logging]
     profiles: ["single"]
     command: ["serve", "--config", "/etc/cerbix/config.yaml", "--role", "all"]
+    environment:
+      # The dev stack's Twilio API root is the provider stub (FR-041b §11, E2E (b)): a telephony
+      # configuration with provider twilio sends here, never to the real API. Read once at start;
+      # the process logs one WARN naming it. Never set in production.
+      CERBIX_TELEPHONY_TWILIO_API_BASE: "http://phonestub:8026"
     depends_on:
       postgres:
         condition: service_healthy
@@ -123,6 +128,11 @@ services:
     <<: [*cerbixBuild, *netCaps, *logging]
     profiles: ["distributed"]
     command: ["serve", "--config", "/etc/cerbix/config.yaml", "--role", "scheduler"]
+    environment:
+      # The dev stack's Twilio API root is the provider stub (FR-041b §11, E2E (b)): a telephony
+      # configuration with provider twilio sends here, never to the real API. Read once at start;
+      # the process logs one WARN naming it. Never set in production.
+      CERBIX_TELEPHONY_TWILIO_API_BASE: "http://phonestub:8026"
     depends_on:
       postgres:
         condition: service_healthy
@@ -138,6 +148,11 @@ services:
     <<: [*cerbixBuild, *netCaps, *logging]
     profiles: ["distributed"]
     command: ["serve", "--config", "/etc/cerbix/config.yaml", "--role", "api"]
+    environment:
+      # The dev stack's Twilio API root is the provider stub (FR-041b §11, E2E (b)): a telephony
+      # configuration with provider twilio sends here, never to the real API. Read once at start;
+      # the process logs one WARN naming it. Never set in production.
+      CERBIX_TELEPHONY_TWILIO_API_BASE: "http://phonestub:8026"
     depends_on:
       postgres:
         condition: service_healthy
@@ -189,22 +204,31 @@ services:
 
   # ---- profile: phone (the telephony provider stub for phone-alert E2E) ------
   # Records every SMS cerbix's generic_http provider sends and answers 201; forwards nothing, so no
-  # real provider is ever called from the dev stack (FR-041a, e2e/tests/phone-alerts.spec.ts). The
-  # stock node image runs the one dependency-free script; :8026 is published for the host-network
-  # Playwright container.
+  # real provider is ever called from the dev stack (FR-041a, e2e/tests/phone-alerts.spec.ts). It
+  # also stands for Twilio (FR-041b): the cerbix services above send their Twilio requests here
+  # (CERBIX_TELEPHONY_TWILIO_API_BASE), and on an E2E command it posts SIGNED inbound requests back
+  # to cerbix — to the URL cerbix built from public_base_url, with a loopback origin
+  # (http://localhost:<port>, the only http form public_base_url accepts) sent to
+  # PHONESTUB_FORWARD_TO instead. The stock node image runs the one dependency-free script; :8026 is
+  # published on loopback only, for the host-network Playwright container.
   phonestub:
     image: node:22-alpine
     <<: [*netCaps, *logging]
     profiles: ["phone"]
     user: "node"
     command: ["node", "/srv/server.mjs"]
+    environment:
+      # Where a signed inbound request for a loopback public_base_url goes inside the network: the
+      # single-process service. The distributed stack's E2E sets http://api:8080 through
+      # POST /_stub/twilio/config.
+      PHONESTUB_FORWARD_TO: "http://cerbix:8080"
     volumes:
       - ./phone-stub/server.mjs:/srv/server.mjs:ro
     networks:
       default:
         ipv4_address: 10.5.0.16
     ports:
-      - "8026:8026"
+      - "127.0.0.1:8026:8026"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8026/_stub/health"]
       interval: 5s

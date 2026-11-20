@@ -44,6 +44,7 @@ tags:
   - name: notifications
   - name: search
   - name: admin
+  - name: telephony
 
 # Endpoints accept either an interactive session cookie or a service-account
 # bearer token; authorization is role-driven regardless of which was presented.
@@ -2773,11 +2774,13 @@ paths:
     parameters: [ { $ref: '#/components/parameters/IncidentID' } ]
     get:
       tags: [incidents]
-      summary: List an incident's phone deliveries (project:read)
+      summary: An incident's phone activity — deliveries, actions and snooze (project:read)
       description: >-
-        FR-041a §4.5, §5.5. Every sms and voice attempt made for the incident, oldest first (the order
-        of the incident's timeline), with its reason. The number is its mask only (P3). The body carries `deliveries` only; the actions of
-        part (b) join it later.
+        FR-041a §4.5, §5.5; FR-041b §4.5, §5.5. `deliveries`: every sms and voice attempt made for the
+        incident, oldest first (the order of the incident's timeline), with its reason, the provider's
+        later report, the retry and the state of its ACK code. The number is its mask only and the code
+        is never returned (P3). `actions`: the acknowledgements and snoozes made from a phone, oldest
+        first. `snooze`: the incident's current or last snooze, or null when it was never snoozed.
       responses:
         '200':
           description: OK
@@ -3979,13 +3982,14 @@ paths:
       description: >-
         FR-041a §4.5. Newest first, each with the incident it concerned (`incident_id`,
         `incident_ref`; absent for a delivery with no incident). A channel of one of the four other
-        types answers an empty list. Reasons and masked numbers only (P3, D34).
+        types answers an empty list. Reasons and masked numbers only (P3, D34). The body carries
+        `deliveries` only (R27).
       responses:
         '200':
           description: OK
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/PhoneActivity' }
+              schema: { $ref: '#/components/schemas/PhoneDeliveryList' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -4336,6 +4340,116 @@ paths:
         '501': { description: Phone alerts are not available on this server. }
         '503': { description: The telephony provider's secret cannot be decrypted with the configured keys. }
 
+  /api/v1/settings/telephony/regenerate-routes:
+    post:
+      tags: [admin]
+      summary: Regenerate the inbound URLs (global admin only)
+      description: >-
+        FR-041b §5.1. Replaces the instance's route key in one step: the URLs that carried the old key
+        select nothing from that moment, and the answer is the new `inbound` object. No body. Allowed
+        in every inbound state, `telephony_disabled` and `unsupported_by_provider` included. Refused
+        with 409 `telephony_not_configured` only before the group was ever saved, when there is no
+        key to replace. Writes the instance-level audit row `telephony.routes.regenerate` (target
+        `telephony routes · instance`); a key is never an audit target.
+      responses:
+        '200': { description: The new inbound object., content: { application/json: { schema: { $ref: '#/components/schemas/TelephonyInbound' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: '`telephony_not_configured`: the telephony group has never been saved, so there is no key yet.'
+          content: { application/json: { schema: { $ref: '#/components/schemas/ReasonError' } } }
+        '501': { description: Instance settings are not configurable in this deployment. }
+
+  /api/v1/telephony/{routeKey}/sms:
+    parameters: [ { $ref: '#/components/parameters/TelephonyRouteKey' } ]
+    post:
+      tags: [telephony]
+      summary: An inbound SMS from the provider (provider signature, no session)
+      security: []
+      description: >-
+        FR-041b §5.1, §5.2. Called by the provider, never by a browser: authenticated by the provider's
+        signature over the URL and the form, and by the route key in the path. The body is at most
+        64 KiB. A reply is `ACK`, `ACK <code>`, `SNOOZE [<code>] [<minutes>]` or anything else, which
+        answers help. Every answer is 200 `text/xml` TwiML. An unknown key, an inactive configuration
+        and a bad signature are the same 403, with no row touched; a verified request past the per-key
+        limit is 429.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema: { $ref: '#/components/schemas/TelephonyInboundForm' }
+      responses:
+        '200': { $ref: '#/components/responses/TwiML' }
+        '403': { $ref: '#/components/responses/TwiML' }
+        '429': { $ref: '#/components/responses/TwiML' }
+        '500':
+          description: >-
+            A verified request the server could not serve (a database failure): TwiML, an empty
+            `<Response/>`, as `text/xml; charset=utf-8`.
+          content:
+            text/xml:
+              schema: { type: string }
+
+  /api/v1/telephony/{routeKey}/voice/gather:
+    parameters:
+      - { $ref: '#/components/parameters/TelephonyRouteKey' }
+      - { $ref: '#/components/parameters/TelephonyDeliveryID' }
+    post:
+      tags: [telephony]
+      summary: A keypress during an alert call (provider signature, no session)
+      security: []
+      description: >-
+        FR-041b §5.1, §5.2. The `<Gather>` action of an alert call; `d` is the delivery row the call was
+        placed for. 1 acknowledges, 2 snoozes 30 minutes (when the incident has an escalation ladder).
+        Answers 200 `text/xml` TwiML. An unknown key, an inactive configuration and a bad signature are
+        the same 403, with no row touched; a verified request past the per-key limit is 429.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema: { $ref: '#/components/schemas/TelephonyInboundForm' }
+      responses:
+        '200': { $ref: '#/components/responses/TwiML' }
+        '403': { $ref: '#/components/responses/TwiML' }
+        '429': { $ref: '#/components/responses/TwiML' }
+        '500':
+          description: >-
+            A verified request the server could not serve (a database failure): TwiML, an empty
+            `<Response/>`, as `text/xml; charset=utf-8`.
+          content:
+            text/xml:
+              schema: { type: string }
+
+  /api/v1/telephony/{routeKey}/status:
+    parameters:
+      - { $ref: '#/components/parameters/TelephonyRouteKey' }
+      - { $ref: '#/components/parameters/TelephonyDeliveryID' }
+    post:
+      tags: [telephony]
+      summary: A message or call status from the provider (provider signature, no session)
+      security: []
+      description: >-
+        FR-041b §5.1, §5.4. The provider's status callback for the delivery `d`: it stores the status
+        as the provider spelled it, a call's duration, and may schedule the one voice retry. Answers
+        200 `text/xml` with an empty `<Response/>`. An unknown key, an inactive configuration and a bad
+        signature are the same 403, with no row touched; a verified request past the per-key limit is
+        429.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema: { $ref: '#/components/schemas/TelephonyInboundForm' }
+      responses:
+        '200': { $ref: '#/components/responses/TwiML' }
+        '403': { $ref: '#/components/responses/TwiML' }
+        '429': { $ref: '#/components/responses/TwiML' }
+        '500':
+          description: >-
+            A verified request the server could not serve (a database failure): TwiML, an empty
+            `<Response/>`, as `text/xml; charset=utf-8`.
+          content:
+            text/xml:
+              schema: { type: string }
+
   /api/v1/public/branding:
     get:
       tags: [public]
@@ -4561,6 +4675,19 @@ components:
       name: incidentID
       required: true
       schema: { type: string, format: uuid }
+    TelephonyRouteKey:
+      in: path
+      name: routeKey
+      required: true
+      description: >-
+        The 22-character key of the inbound URLs (FR-041b §5.1). It selects a configuration; it is never logged.
+      schema: { type: string, pattern: '^[A-Za-z0-9]{22}$' }
+    TelephonyDeliveryID:
+      in: query
+      name: d
+      required: true
+      description: The id of the delivery row the call or message was placed for.
+      schema: { type: string, format: uuid }
     PageID:
       in: path
       name: pageID
@@ -4608,6 +4735,13 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
+    TwiML:
+      description: >-
+        TwiML as `text/xml; charset=utf-8`: a `<Response>` that says or does something, or an empty
+        `<Response/>` (a refusal, a status callback). Every refusal of one route is the same answer.
+      content:
+        text/xml:
+          schema: { type: string }
     Forbidden:
       description: Authenticated but insufficient role.
       content:
@@ -4865,13 +4999,66 @@ components:
     PhoneActivity:
       type: object
       additionalProperties: false
+      required: [deliveries, actions, snooze]
+      properties:
+        deliveries: { type: array, items: { $ref: '#/components/schemas/PhoneDelivery' } }
+        actions: { type: array, items: { $ref: '#/components/schemas/PhoneAction' } }
+        snooze:
+          allOf: [{ $ref: '#/components/schemas/IncidentSnooze' }]
+          nullable: true
+          description: The incident's current or last snooze; null when it was never snoozed.
+    PhoneDeliveryList:
+      type: object
+      additionalProperties: false
       required: [deliveries]
       properties:
         deliveries: { type: array, items: { $ref: '#/components/schemas/PhoneDelivery' } }
+    PhoneAction:
+      type: object
+      additionalProperties: false
+      description: An acknowledgement or a snooze made from a phone (FR-041b §5.5).
+      required: [id, action, via, minutes, created_at, user_display_name, delivery_id]
+      properties:
+        id: { type: string, format: uuid }
+        action: { type: string, enum: [ack, snooze] }
+        via: { type: string, enum: [sms, voice] }
+        minutes: { type: integer, nullable: true, minimum: 1, maximum: 120, description: 'A snooze''s minutes as granted (what was asked is not stored); null for an acknowledgement.' }
+        created_at: { type: string, format: date-time }
+        user_display_name: { type: string, nullable: true, description: 'Resolved at read, never an email; null for a deleted or nameless person.' }
+        delivery_id: { type: string, format: uuid, nullable: true, description: 'The delivery the person answered; null once that row was purged.' }
+    IncidentSnooze:
+      type: object
+      additionalProperties: false
+      description: An incident's current or last escalation snooze (FR-041b §5.3, §5.5).
+      required: [snoozed_at, snoozed_until, active, paused_seconds, granted_seconds, cap_seconds]
+      properties:
+        snoozed_at: { type: string, format: date-time }
+        snoozed_until: { type: string, format: date-time }
+        active: { type: boolean, description: 'The snooze is in force now.' }
+        paused_seconds: { type: integer, format: int64, description: 'The total time the ladder has been paused at the read, settled snoozes included.' }
+        granted_seconds: { type: integer, format: int64, description: 'The pause granted in all — the settled snoozes and the whole current window, run or not — rounded up to a whole second. What the SPA says about the limit is computed from this, cap_seconds and the two instants alone, never from the reader''s clock.' }
+        cap_seconds: { type: integer, format: int64, description: 'The most the ladder may be paused in total (14400).' }
+    TelephonyInbound:
+      type: object
+      additionalProperties: false
+      description: >-
+        The reply path of the telephony group (FR-041b §5.1). The URLs are null in `no_public_url` and
+        `unsupported_by_provider` (nothing to build or paste), and while no route key exists; in
+        `telephony_disabled` they are returned, so the console can be set up before the switch is on.
+      required: [state, sms_url, gather_url, status_url]
+      properties:
+        state: { type: string, enum: [active, unsupported_by_provider, no_public_url, telephony_disabled] }
+        sms_url: { type: string, nullable: true, description: 'The inbound-SMS URL, route key included.' }
+        gather_url: { type: string, nullable: true, description: 'The keypress URL, route key included.' }
+        status_url: { type: string, nullable: true, description: 'The status-callback URL, route key included.' }
+    TelephonyInboundForm:
+      type: object
+      description: The provider's form fields; which are read depends on the route and the provider. At most 64 KiB.
+      additionalProperties: { type: string }
     PhoneDelivery:
       type: object
       additionalProperties: false
-      required: [id, channel_id, channel_name, kind, alert_kind, number_masked, reason, notes, provider_status, provider_code, provider_ref, segments, attempts, created_at, updated_at, subject, service_state, escalation_step, recipient_display_name]
+      required: [id, channel_id, channel_name, kind, alert_kind, number_masked, reason, notes, provider_status, provider_code, provider_ref, segments, attempts, created_at, updated_at, callback_status, duration_s, retry_at, retry_of, ack, subject, service_state, escalation_step, recipient_display_name, recipient_kind]
       properties:
         id: { type: string, format: uuid }
         channel_id: { type: string, format: uuid }
@@ -4881,7 +5068,7 @@ components:
         kind: { type: string, enum: [sms, voice] }
         alert_kind: { type: string }
         number_masked: { type: string, nullable: true, description: 'The mask; null for a delivery that had no number (`not_deliverable`). Never the number.' }
-        reason: { type: string, enum: [sending, sent, provider_unreachable, provider_rejected, outcome_unknown, not_deliverable, voice_unsupported_by_provider, telephony_disabled, storm_limited] }
+        reason: { type: string, enum: [sending, sent, provider_unreachable, provider_rejected, outcome_unknown, not_deliverable, voice_unsupported_by_provider, telephony_disabled, storm_limited, incident_settled] }
         notes:
           type: array
           items: { type: string }
@@ -4898,6 +5085,16 @@ components:
         attempts: { type: integer }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+        callback_status: { type: string, nullable: true, description: 'The provider''s later report as it spelled it (`delivered`, `no-answer`, …); null until one arrives.' }
+        duration_s: { type: integer, nullable: true, description: 'The seconds of a call whose callback_status is completed; null otherwise.' }
+        retry_at: { type: string, format: date-time, nullable: true, description: 'When the one voice retry is due; null once it was placed or closed, and for a delivery with none due.' }
+        retry_of: { type: string, format: uuid, nullable: true, description: 'The first call this delivery repeats; null on every other row.' }
+        ack:
+          type: string
+          enum: [none, open, closed]
+          description: >-
+            The state of the delivery's ACK code: `none` (no code was issued; always for a call), `open`
+            (it can be used now, 24 hours at most) or `closed`. The code itself is never returned.
         subject:
           allOf: [{ $ref: '#/components/schemas/PhoneDeliverySubject' }]
           nullable: true
@@ -4919,6 +5116,15 @@ components:
             The recipient's display name, resolved at read — never an email: a name holding an '@' is
             cut to the part before the first '@'. Null for a `number` channel, a deleted user, an empty
             name, or a name with nothing before its '@'.
+        recipient_kind:
+          type: string
+          enum: [user, number]
+          readOnly: true
+          description: >-
+            Who the delivery was addressed to at the send: `user` — a person's own verified number —
+            or `number` — a fixed number, such as a shared duty phone, which names nobody and so never
+            carries a reply code (D13). It is the channel's recipient mode, fixed when the channel was
+            created, so it stays the same after the person is deleted.
     PhoneDeliverySubject:
       type: object
       additionalProperties: false
@@ -6988,6 +7194,7 @@ components:
             - number_already_verified
             - recipient_not_eligible
             - recipient_fixed
+            - telephony_not_configured
             - headers_conflict
             - template_invalid
             - no_verified_number
@@ -7122,6 +7329,7 @@ components:
         sms_encoding: { type: string, enum: [transliterate, unicode] }
         sms_max_segments: { type: integer, minimum: 1, maximum: 4 }
         storm: { $ref: '#/components/schemas/TelephonyStorm' }
+        inbound: { $ref: '#/components/schemas/TelephonyInbound' }
     SetTelephonyTwilio:
       type: object
       additionalProperties: false

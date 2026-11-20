@@ -242,14 +242,22 @@ func validHeaderName(s string) bool {
 func (g *GenericHTTP) Name() string        { return "generic_http" }
 func (g *GenericHTTP) SupportsVoice() bool { return false }
 
+// SupportsInbound is false: there is no inbound protocol to a generic gateway (§5.1).
+func (g *GenericHTTP) SupportsInbound() bool { return false }
+
+// VerifyInbound verifies nothing.
+func (g *GenericHTTP) VerifyInbound(string, url.Values, http.Header) bool { return false }
+
 // PlaceCall is refused without a request: generic_http is SMS only (D3).
-func (g *GenericHTTP) PlaceCall(context.Context, string, string) Result {
+func (g *GenericHTTP) PlaceCall(context.Context, string, string, SendOptions) Result {
 	return Result{Outcome: Rejected, Code: CodeVoiceUnsupported}
 }
 
 // SendSMS renders the body — each placeholder substituted as a VALUE in the content type, in one
 // pass — and sends it. 2xx is success (§4.5); a failure reported inside a 2xx is not supported.
-func (g *GenericHTTP) SendSMS(ctx context.Context, to, text string) Result {
+//
+// The options are ignored: a gateway has no callbacks (§5.1).
+func (g *GenericHTTP) SendSMS(ctx context.Context, to, text string, _ SendOptions) Result {
 	req, err := http.NewRequestWithContext(ctx, g.cfg.Method, g.cfg.URL,
 		strings.NewReader(g.render(to, text)))
 	if err != nil {

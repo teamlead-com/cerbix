@@ -249,6 +249,12 @@ func (s *Store) reencryptSecrets(ctx context.Context) (webhooks, channels, phone
 	if err := s.reencryptChannelNumbers(ctx); err != nil {
 		return webhooks, channels, phonesReleased, phonesSkipped, err
 	}
+	// Every open ACK code (FR-041b, D35): a delivery row keeps only its number's hash, which cannot be
+	// recomputed, so a code issued under the old key could no longer be matched once that key is
+	// removed. Closing it is the honest end; the incident link in the message still works.
+	if _, err := s.closeAllPhoneAckCodes(ctx); err != nil {
+		return webhooks, channels, phonesReleased, phonesSkipped, err
+	}
 
 	// Monitors: only the values in the encrypted-at-rest classification are ciphertext
 	// (everything else in config is plaintext), so re-encrypt ONLY those. Skipping this left

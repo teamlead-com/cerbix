@@ -247,6 +247,9 @@ func (s *Store) SaveTelephonySettings(ctx context.Context, ts domain.TelephonySe
 		 WHERE id = true`, doc, ts.Enabled, provider); err != nil {
 		return fmt.Errorf("store: write telephony settings: %w", err)
 	}
+	if err := ensureInstanceRouteKeyTx(ctx, tx); err != nil {
+		return err
+	}
 	after, err := ownsPagingRoutableTx(ctx, tx)
 	if err != nil {
 		return err

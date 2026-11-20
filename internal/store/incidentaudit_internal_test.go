@@ -446,7 +446,7 @@ func TestNoMachineWriterAudits(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
-		did, err := resolveServiceIncidentTx(ctx, tx, f.serviceID, "the service recovered")
+		did, err := resolveServiceIncidentTx(ctx, tx, nil, f.serviceID, "the service recovered")
 		if err != nil || !did {
 			t.Fatalf("resolve = %v %v", did, err)
 		}
@@ -945,5 +945,74 @@ func TestAnAuditInsertThatWroteNothingFails(t *testing.T) {
 	}
 	if rows := auditRows(t, st2, ctx2, orgID2); len(rows) != 1 {
 		t.Fatalf("the ordinary path wrote %d audit rows, want 1", len(rows))
+	}
+}
+
+// FR-041b §5.2: the API's acknowledgement is audited exactly as before — no `· via=`, no
+// phone_actions row — and keeps its answer: the acknowledged incident, and ErrNotFound for a
+// resolved one (P14).
+func TestAcknowledgeByAPIHasNoVia(t *testing.T) {
+	st, ctx, orgID, projID := auditIncidentFixture(t)
+	user, err := st.CreateLocalUser(ctx, "ops@example.com", "Ops", "x", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := AuditActor{ActorUserID: user.ID, Label: "ops@example.com"}
+	inc, err := st.CreateIncidentByPrincipal(ctx, domain.Incident{
+		ProjectID: projID, Title: "manual", Status: domain.IncidentInvestigating,
+		Impact: domain.ImpactMajor, Source: domain.SourceManual,
+	}, domain.ImpactBasisManual, "opened", "ops@example.com", actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acked, err := st.AcknowledgeIncidentByPrincipal(ctx, inc.ID, user.ID, actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acked.ID != inc.ID || acked.AcknowledgedAt == nil || acked.AcknowledgedBy != user.ID ||
+		!acked.UpdatedAt.Equal(*acked.AcknowledgedAt) {
+		t.Fatalf("answer %+v; want the acknowledged incident", acked)
+	}
+	var target string
+	for _, r := range auditRows(t, st, ctx, orgID) {
+		if r.Action == string(IncidentAuditAcknowledge) {
+			target = r.Target
+		}
+	}
+	if target != IncidentAcknowledgeTarget(actor, inc.ID) || target != "incident "+inc.ID+" · acknowledged" ||
+		target == IncidentAcknowledgeViaTarget(actor, inc.ID, domain.PhoneViaSMS) {
+		t.Fatalf("API acknowledge target %q; want %q", target, "incident "+inc.ID+" · acknowledged")
+	}
+	if n := countSQL(t, st, ctx, `SELECT count(*) FROM phone_actions WHERE incident_id = $1`, inc.ID); n != 0 {
+		t.Fatalf("the API acknowledgement wrote %d phone_actions rows", n)
+	}
+	if _, err := st.AddIncidentUpdateByPrincipal(ctx, domain.IncidentUpdate{IncidentID: inc.ID,
+		Status: domain.IncidentResolved, Body: "fixed", Author: "ops"}, actor); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AcknowledgeIncidentByPrincipal(ctx, inc.ID, user.ID, actor); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("acknowledging a resolved incident: %v; want ErrNotFound (unchanged answer)", err)
+	}
+}
+
+// The two targets of FR-041b's audit (mock §7): the channel is appended to the target the action
+// already writes, after the body and before a token principal's label.
+func TestSnoozeTargetShape(t *testing.T) {
+	user := AuditActor{ActorUserID: "8d1f0c1e-0000-4000-8000-000000000001", Label: "ada@example.com"}
+	token := AuditActor{ViaToken: true, Label: "token:bot"}
+	const id = "0b6a3c52-0000-4000-8000-0000000000aa"
+	if IncidentAuditSnooze != "incident.snooze" {
+		t.Fatalf("snooze action %q", IncidentAuditSnooze)
+	}
+	for _, c := range []struct{ got, want string }{
+		{IncidentSnoozeTarget(user, id, 12, domain.PhoneViaSMS), "incident " + id + " · snoozed 12m · via=sms"},
+		{IncidentSnoozeTarget(user, id, 1, domain.PhoneViaVoice), "incident " + id + " · snoozed 1m · via=voice"},
+		{IncidentAcknowledgeViaTarget(user, id, domain.PhoneViaSMS), "incident " + id + " · acknowledged · via=sms"},
+		{IncidentAcknowledgeViaTarget(user, id, domain.PhoneViaVoice), "incident " + id + " · acknowledged · via=voice"},
+		{IncidentSnoozeTarget(token, id, 30, domain.PhoneViaSMS), "incident " + id + " · snoozed 30m · via=sms · actor=token:bot"},
+	} {
+		if c.got != c.want {
+			t.Fatalf("target %q; want %q", c.got, c.want)
+		}
 	}
 }

@@ -1,7 +1,8 @@
 import { flushPromises, mount } from "@vue/test-utils";
 import { reactive } from "vue";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { instantClockDayLabel } from "@/lib/wallclock";
 import IncidentDetailView from "@/views/IncidentDetailView.vue";
 
 // FR-021 phase 3 ([301] P1-1): the impact enrichment must SURVIVE an acknowledge. The
@@ -524,6 +525,12 @@ describe("IncidentDetailView Phone panel", () => {
     service_state: null,
     escalation_step: null,
     recipient_display_name: "Ada Park",
+    callback_status: null,
+    duration_s: null,
+    retry_at: null,
+    retry_of: null,
+    ack: "none",
+    recipient_kind: "user",
   };
   type Answer = { data?: unknown; error?: unknown; response?: { status: number } } | Error;
 
@@ -619,6 +626,136 @@ describe("IncidentDetailView Phone panel", () => {
       expect(w.text()).toContain("Post an update");
       w.unmount();
     }
+  });
+
+  // FR-041b mock 4h, 4j–4m: the snooze chip in the header, next to the escalation chip. It is drawn
+  // only from the phone-activity answer this page already reads (the incident's JSON does not change,
+  // P14), only while the snooze runs and the incident is open and unacknowledged.
+  describe("the snooze (part b)", () => {
+    const AT = (hms: string) => `2026-08-17T${hms}Z`;
+    const ESCALATED = { ...BASE_INCIDENT, impacts: [], escalation_step: 1, last_escalated_at: AT("10:48:00") };
+    const SNOOZE = {
+      snoozed_at: AT("10:50:31"),
+      snoozed_until: AT("11:20:31"),
+      active: true,
+      paused_seconds: 35 * 60 + 329,
+      granted_seconds: 65 * 60,
+      cap_seconds: 14400,
+    };
+    const ACTIONS = [
+      { id: "x1", action: "snooze", via: "sms", minutes: 35, created_at: AT("10:08:12"), user_display_name: "Chen Li", delivery_id: "pd1" },
+      { id: "x2", action: "snooze", via: "voice", minutes: 30, created_at: AT("10:50:31"), user_display_name: "Ada Park", delivery_id: null },
+    ];
+    const chip = (w: ReturnType<typeof mountPhone>) => w.find('[data-testid="incident-snooze-chip"]');
+    const until = instantClockDayLabel(AT("11:20:31")).clock.slice(0, 5);
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+      vi.setSystemTime(new Date(AT("10:56:00")));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("4h, 4j: “⏸ escalation snoozed until HH:MM · 24m left”, in the pause hue, right after the escalation chip", async () => {
+      sessionMock.telephonyEnabled = true;
+      const w = mountPhone({ data: { deliveries: [SENT], actions: ACTIONS, snooze: SNOOZE } }, ESCALATED);
+      await flushPromises();
+      expect(chip(w).text()).toBe(`⏸ escalation snoozed until ${until} · 24m left`);
+      expect(chip(w).classes()).toEqual(expect.arrayContaining(["bg-maint-weak", "text-maint"]));
+      const html = w.html();
+      expect(html.indexOf("escalated to step 1")).toBeGreaterThan(-1);
+      expect(html.indexOf("escalated to step 1")).toBeLessThan(html.indexOf('data-testid="incident-snooze-chip"'));
+      expect(html.indexOf('data-testid="incident-snooze-chip"')).toBeLessThan(html.indexOf("started"));
+      // The panel draws the strip and the two actions from the same answer.
+      expect(w.get('[data-testid="incident-snooze-strip"]').attributes("data-state")).toBe("running");
+      expect(w.findAll('[data-testid="action-row"]')).toHaveLength(2);
+      w.unmount();
+    });
+
+    it("counts down with the page's clock, and goes when the snooze ends — the strip then reads 4l", async () => {
+      const w = mountPhone({ data: { deliveries: [SENT], actions: ACTIONS, snooze: SNOOZE } }, ESCALATED);
+      await flushPromises();
+      vi.advanceTimersByTime(60_000);
+      await flushPromises();
+      expect(chip(w).text()).toMatch(/· 23m left$/);
+      vi.advanceTimersByTime(24 * 60_000);
+      await flushPromises();
+      expect(chip(w).exists()).toBe(false);
+      expect(w.get('[data-testid="incident-snooze-strip"]').attributes("data-state")).toBe("ended");
+      w.unmount();
+    });
+
+    // §5.5 revision 14 (the external review's P2): the page's clock at the read is not the server's.
+    // A first 30-minute snooze read with the browser 200 ms behind used to say "31 min … (1 ended, 30
+    // running) · 3 h 29 min left"; the limit now comes from the answer's granted_seconds alone.
+    it("a first snooze read on a browser clock 200 ms behind: 30 min granted, 3 h 30 min left", async () => {
+      vi.setSystemTime(new Date(new Date(AT("10:50:31")).getTime() - 200));
+      const first = { ...SNOOZE, paused_seconds: 0, granted_seconds: 30 * 60 };
+      const w = mountPhone({ data: { deliveries: [SENT], actions: [ACTIONS[1]], snooze: first } }, ESCALATED);
+      await flushPromises();
+      expect(w.get('[data-testid="snooze-cap-text"]').text().replace(/\s+/g, " ").trim()).toBe(
+        "30 min of the 4 h limit granted · 3 h 30 min left",
+      );
+      expect(chip(w).text()).toBe(`⏸ escalation snoozed until ${until} · 30m left`);
+      w.unmount();
+    });
+
+    it("4l: an ended snooze has no chip", async () => {
+      const w = mountPhone({ data: { deliveries: [SENT], actions: ACTIONS, snooze: { ...SNOOZE, active: false, snoozed_until: AT("10:55:00") } } }, ESCALATED);
+      await flushPromises();
+      expect(chip(w).exists()).toBe(false);
+      w.unmount();
+    });
+
+    it("4m: acknowledged or resolved — no chip and no strip; the action rows stay", async () => {
+      for (const detail of [
+        { ...ESCALATED, acknowledged_at: AT("10:55:00"), acknowledged_by: "u1" },
+        { ...ESCALATED, status: "resolved", resolved_at: AT("10:55:00") },
+      ]) {
+        const w = mountPhone({ data: { deliveries: [SENT], actions: ACTIONS, snooze: SNOOZE } }, detail);
+        await flushPromises();
+        expect(chip(w).exists()).toBe(false);
+        expect(w.find('[data-testid="incident-snooze-strip"]').exists()).toBe(false);
+        expect(w.findAll('[data-testid="action-row"]')).toHaveLength(2);
+        w.unmount();
+      }
+    });
+
+    it("acknowledging on the page takes the chip and the strip away", async () => {
+      const w = mountPhone({ data: { deliveries: [SENT], actions: ACTIONS, snooze: SNOOZE } }, ESCALATED);
+      await flushPromises();
+      expect(chip(w).exists()).toBe(true);
+      await w.findAll("button").find((b) => b.text() === "Acknowledge")!.trigger("click");
+      await flushPromises();
+      expect(chip(w).exists()).toBe(false);
+      expect(w.find('[data-testid="incident-snooze-strip"]').exists()).toBe(false);
+      w.unmount();
+    });
+
+    it("a failed read shows no chip rather than a guessed one", async () => {
+      const w = mountPhone({ error: { error: "boom" }, response: { status: 500 } }, ESCALATED);
+      await flushPromises();
+      expect(chip(w).exists()).toBe(false);
+      expect(w.find('[data-testid="incident-phone-unavailable"]').exists()).toBe(true);
+      w.unmount();
+    });
+
+    it("P14: telephony off and nothing by phone — no panel, no chip, no clock, and no request the page did not make before", async () => {
+      sessionMock.telephonyEnabled = false;
+      for (const answer of [{ data: { deliveries: [], actions: [], snooze: null } }, { data: { deliveries: [] } }]) {
+        const w = mountPhone(answer, ESCALATED);
+        await flushPromises();
+        expect(w.find('[data-testid="incident-phone-panel"]').exists()).toBe(false);
+        expect(chip(w).exists()).toBe(false);
+        expect(w.text()).not.toMatch(/snooze/i);
+        expect(vi.getTimerCount(), "no ticking clock for a page with no snooze").toBe(0);
+        const paths = apiMock.GET.mock.calls.map(([path]) => path as string);
+        expect(paths.filter((p) => p.includes("phone"))).toEqual(["/api/v1/incidents/{incidentID}/phone-activity"]);
+        expect(paths.filter((p) => /snooze|action/i.test(p))).toEqual([]);
+        w.unmount();
+      }
+    });
   });
 
   it("acknowledge() carries the incident's ref over — the base response lacks it (D21)", async () => {

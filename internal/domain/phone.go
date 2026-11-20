@@ -23,7 +23,7 @@ const (
 	PhoneRecipientNumber = "number"
 )
 
-// Closed set of phone delivery statuses/reasons (§4.5, part a).
+// Closed set of phone delivery statuses/reasons (§4.5): part (a)'s, and part (b)'s incident_settled.
 const (
 	PhoneReasonSending                    = "sending"
 	PhoneReasonSent                       = "sent"
@@ -34,12 +34,16 @@ const (
 	PhoneReasonVoiceUnsupportedByProvider = "voice_unsupported_by_provider"
 	PhoneReasonTelephonyDisabled          = "telephony_disabled"
 	PhoneReasonStormLimited               = "storm_limited"
+	// PhoneReasonIncidentSettled (part b, §5.4): a voice retry whose incident was acknowledged or
+	// resolved before it was due. The row is closed with it and no call is placed.
+	PhoneReasonIncidentSettled = "incident_settled"
 )
 
 var phoneReasons = map[string]bool{
 	PhoneReasonSending: true, PhoneReasonSent: true, PhoneReasonProviderUnreachable: true,
 	PhoneReasonProviderRejected: true, PhoneReasonOutcomeUnknown: true, PhoneReasonNotDeliverable: true,
 	PhoneReasonVoiceUnsupportedByProvider: true, PhoneReasonTelephonyDisabled: true, PhoneReasonStormLimited: true,
+	PhoneReasonIncidentSettled: true,
 }
 
 // ValidPhoneReason reports whether r is in the closed reason set.

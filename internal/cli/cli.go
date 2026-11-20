@@ -452,6 +452,14 @@ func serveRuntime(opts serveOptions, stdout, stderr io.Writer) int {
 		return runAgent(ctx, cfg, opts.Region, credentialRings, registry, logger)
 	}
 	owned := servicesForRole(opts.Role)
+	// The roles that build telephony providers read the dev stack's Twilio API root override once,
+	// here, before any provider exists (FR-041b §11 E2E; never a YAML key or a setting).
+	if owned.coreDelivery {
+		if err := applyTwilioAPIBaseOverride(os.Getenv, logger); err != nil {
+			logging.Critical(logger, "telephony_twilio_api_base_invalid", "error", err.Error())
+			return 1
+		}
+	}
 
 	// Database wiring. Configured DB → migrate + connect (fail-fast, no
 	// self-healing); readiness then tracks live connectivity. No DB → scaffold
@@ -553,6 +561,9 @@ func serveRuntime(opts serveOptions, stdout, stderr io.Writer) int {
 	// telSvc is the telephony in force (FR-041a): the outbox phones through it and the API sends the
 	// verification codes and the test SMS through it. Every role that delivers builds it.
 	var telSvc *telephony.Service
+	// phoneRetrier is the notifier that carries the phone wiring: the leader places the voice retries
+	// through it (FR-041b §5.4). Nil where nothing delivers, which the leader treats as "no retry pass".
+	var phoneRetrier scheduler.PhoneRetrier
 	if st != nil && owned.coreDelivery {
 		settingsSvc = settings.New(st, settings.Bootstrap{
 			MinPasswordLen:    cfg.Local.MinPasswordLength,
@@ -589,6 +600,7 @@ func serveRuntime(opts serveOptions, stdout, stderr io.Writer) int {
 		deliverer := incidentFanout{hooks: webhook.New(st, egress.HTTPClient(10*time.Second)), subs: subs, logger: logger}
 		telSvc = newTelephonyService(settingsSvc, egress)
 		notifier := notify.New(st, egress.HTTPClient(10*time.Second)).WithPhone(st, telSvc, registry, logger)
+		phoneRetrier = notifier
 		ob := outbox.New(st, deliverer, notifier, registry, logger).
 			WithMailer(mail).
 			// FR-041a §4.1: a phone message links its incident under the telephony public_base_url,
@@ -865,6 +877,7 @@ func serveRuntime(opts serveOptions, stdout, stderr io.Writer) int {
 				// a third construction site cannot ship without them.
 				WithLedgerMetrics(registry).
 				WithPhoneMetrics(registry).                    // FR-041a P7: every stale phone delivery the leader closes is counted as outcome_unknown
+				WithPhoneRetry(phoneRetrier).                  // FR-041b §5.4: the leader places the voice retry
 				WithLocalCanaryRegions(localCanaryRegions...). // FR-029: the in-proc worker IS the announcement in role=all
 				WithLocalCanaryAnyRegionIf(canaryToken != ""). // B5: and it runs one for EVERY non-pull region, exactly as it does for every other type
 				WithPullRegions(cfg.Pull.Regions).             // pull-region jobs → pull_jobs (agent claims), NOT the in-proc worker
@@ -902,6 +915,7 @@ func serveRuntime(opts serveOptions, stdout, stderr io.Writer) int {
 				// FR-032 §11/§12.3, the same pair as the role=all construction above.
 				WithLedgerMetrics(registry).
 				WithPhoneMetrics(registry).        // FR-041a P7, the same as the role=all construction above
+				WithPhoneRetry(phoneRetrier).      // FR-041b §5.4, the same
 				WithPullRegions(cfg.Pull.Regions). // pull-served regions get jobs via pull_jobs, not AMQP
 				WithPullMetrics(registry).
 				WithServiceMetrics(registry).                    // service repair queue/watermark gauges + slice outcomes                                          // per-region pull-queue depth/lag gauges

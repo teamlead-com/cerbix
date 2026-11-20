@@ -112,6 +112,13 @@ func newStackWith(t *testing.T, agent bool) *stack {
 // and runs the operation from the hook.
 func newStackStore(t *testing.T, agent bool, wrap func(*store.Store) api.Store) *stack {
 	t.Helper()
+	return newStackConfigured(t, agent, wrap, nil)
+}
+
+// newStackConfigured is newStackStore with the auth configuration changed by configure first (nil:
+// unchanged) — the trusted proxies, for one.
+func newStackConfigured(t *testing.T, agent bool, wrap func(*store.Store) api.Store, configure func(*config.Config)) *stack {
+	t.Helper()
 	if probeDSN == "" {
 		t.Skip("set CERBIX_TEST_DATABASE_DSN to run the application-port PostgreSQL tests")
 	}
@@ -129,6 +136,9 @@ func newStackStore(t *testing.T, agent bool, wrap func(*store.Store) api.Store) 
 	cfg := &config.Config{
 		Session: config.SessionConfig{CookieName: cookieName, TTL: config.Duration(time.Hour)},
 		Local:   config.LocalAuthConfig{Enabled: true, MinPasswordLength: 8, LoginRateLimitPerMinute: 1000},
+	}
+	if configure != nil {
+		configure(cfg)
 	}
 	settingsSvc := settings.New(st, settings.Bootstrap{MinPasswordLen: 8, SessionTTLSeconds: 3600}, logger)
 	if err := settingsSvc.Load(ctx); err != nil {

@@ -35,6 +35,21 @@ import {
   type PhoneDeliveryReason,
   type RouteChannel,
 } from "@/lib/phone";
+import {
+  CALLBACK_TONE_CLASS,
+  type IncidentSnooze,
+  type PhoneAction,
+  callDuration,
+  callbackChip,
+  channelDeliveryEntries,
+  deliveryAck,
+  incidentActivityEntries,
+  pauseLength,
+  retryOutcome,
+  snoozeHeaderChip,
+  snoozeStrip,
+} from "@/lib/phone";
+import { instantClockDayLabel } from "@/lib/wallclock";
 
 // FR-041a SPA Task 1 — the vocabulary every phone surface shares (mock 1i, 3e–3g, 4a–4b, 5d), with
 // the owner's rulings of spec revision 7/8 §14: a delivery row never says "timeout", "5 s" or
@@ -62,13 +77,19 @@ function delivery(over: Partial<PhoneDelivery> = {}): PhoneDelivery {
     service_state: null,
     escalation_step: null,
     recipient_display_name: null,
+    callback_status: null,
+    duration_s: null,
+    retry_at: null,
+    retry_of: null,
+    ack: "none",
+    recipient_kind: "user",
     ...over,
   };
 }
 
 const FORBIDDEN = [/timeout/i, /5\s*s\b/, /retrying/i, /within/i];
 
-describe("delivery reasons — the closed set of §4.5 part (a)", () => {
+describe("delivery reasons — the closed set of §4.5, parts (a) and (b)", () => {
   const table: [PhoneDeliveryReason, string, string][] = [
     ["sending", "Sending", "pending"],
     ["sent", "Sent", "ok"],
@@ -79,6 +100,7 @@ describe("delivery reasons — the closed set of §4.5 part (a)", () => {
     ["voice_unsupported_by_provider", "Calls not supported", "config"],
     ["telephony_disabled", "Phone alerts off", "config"],
     ["storm_limited", "Storm limit", "warn"],
+    ["incident_settled", "Incident settled", "config"],
   ];
 
   // An independent copy of the closed set — Go's `phoneReasons` (internal/domain/phone.go) and the
@@ -94,9 +116,10 @@ describe("delivery reasons — the closed set of §4.5 part (a)", () => {
     "voice_unsupported_by_provider",
     "telephony_disabled",
     "storm_limited",
+    "incident_settled",
   ];
 
-  it("covers exactly the nine reasons of the closed set", () => {
+  it("covers exactly the ten reasons of the closed set (part (b) adds incident_settled)", () => {
     expect([...DELIVERY_REASONS].sort()).toEqual([...CLOSED_SET].sort());
     expect(table.map((r) => r[0]).sort()).toEqual([...CLOSED_SET].sort());
   });
@@ -619,5 +642,507 @@ describe("channelRecipientLabel — the row's “to …” line (mock 3e, 3e‴;
   it("is null for a text channel and for a number channel without a mask", () => {
     expect(channelRecipientLabel({ type: "slack" }, self)).toBeNull();
     expect(channelRecipientLabel({ type: "sms", recipient: "number" }, self)).toBeNull();
+  });
+});
+
+// ── FR-041b (part b) ────────────────────────────────────────────────────────────────────────────
+// Mock phone-alerts-b §3 (3h, 3i, "Two chips, two facts") and §4 (4h–4o); spec §4.5, §5.3–§5.5.
+
+const clock = (iso: string) => instantClockDayLabel(iso).clock;
+const T = (hms: string) => `2026-11-18T${hms}Z`;
+const ms = (hms: string) => new Date(T(hms)).getTime();
+
+describe("deliveryAck — 4h: what the incident's Phone panel says about a reply code", () => {
+  it("a code that was issued: its state, never the code", () => {
+    expect(deliveryAck(delivery({ ack: "open" }))).toEqual({ kind: "state", state: "open" });
+    expect(deliveryAck(delivery({ ack: "closed" }))).toEqual({ kind: "state", state: "closed" });
+    expect(deliveryAck(delivery({ ack: "closed", recipient_kind: "number" }))).toEqual({ kind: "state", state: "closed" });
+  });
+
+  it("an SMS to a fixed number without one says why: “no reply code: a fixed number names nobody” (4h, D13)", () => {
+    expect(deliveryAck(delivery({ recipient_kind: "number", ack: "none" }))).toEqual({
+      kind: "fixed",
+      text: "no reply code: a fixed number names nobody",
+    });
+  });
+
+  it("the phrase only where an SMS went out (reason sent, as 4h draws it) — never on a fixed number's row that sent nothing", () => {
+    for (const reason of ["sending", "provider_unreachable", "provider_rejected", "outcome_unknown", "not_deliverable", "voice_unsupported_by_provider", "telephony_disabled", "storm_limited", "incident_settled"] as const) {
+      expect(deliveryAck(delivery({ recipient_kind: "number", ack: "none", reason })), reason).toBeNull();
+    }
+    expect(deliveryAck(delivery({ recipient_kind: "number", ack: "none", reason: "sent" }))?.kind).toBe("fixed");
+  });
+
+  it("nothing about a code on a person's SMS without one, nor on any call", () => {
+    expect(deliveryAck(delivery({ recipient_kind: "user", ack: "none" }))).toBeNull();
+    expect(deliveryAck(delivery({ kind: "voice", recipient_kind: "number", ack: "none" }))).toBeNull();
+    expect(deliveryAck(delivery({ kind: "voice", recipient_kind: "user", ack: "none" }))).toBeNull();
+  });
+});
+
+describe("callbackChip — 4o: the provider's final report, outlined after the reason", () => {
+  it.each([
+    [{ kind: "voice", callback_status: "completed", duration_s: 41 }, "Answered", "0:41", "ok"],
+    [{ kind: "sms", callback_status: "delivered" }, "Delivered", null, "ok"],
+    [{ kind: "voice", callback_status: "no-answer" }, "No answer", null, "warn"],
+    [{ kind: "voice", callback_status: "busy" }, "Busy", null, "warn"],
+    [{ kind: "voice", callback_status: "failed", provider_code: "13224" }, "Failed · code 13224", null, "bad"],
+    [{ kind: "sms", callback_status: "failed", provider_code: "30006" }, "Failed · code 30006", null, "bad"],
+    [{ kind: "sms", callback_status: "undelivered", provider_code: "30003" }, "Undelivered · code 30003", null, "bad"],
+    [{ kind: "voice", callback_status: "canceled" }, "Canceled", null, "cfg"],
+  ] as [Partial<PhoneDelivery>, string, string | null, string][])("%o → %s", (over, text, duration, tone) => {
+    expect(callbackChip(delivery(over))).toEqual({ text, duration, tone });
+  });
+
+  it("a failure without a code reads its word alone", () => {
+    expect(callbackChip(delivery({ callback_status: "failed" }))?.text).toBe("Failed");
+    expect(callbackChip(delivery({ callback_status: "undelivered" }))?.text).toBe("Undelivered");
+  });
+
+  it("an answered call whose duration the read leaves null reads “Answered” alone", () => {
+    expect(callbackChip(delivery({ kind: "voice", callback_status: "completed", duration_s: null }))).toEqual({
+      text: "Answered",
+      duration: null,
+      tone: "ok",
+    });
+  });
+
+  it("nothing until a final report — none, or one on the way (queued, sent, ringing…)", () => {
+    for (const s of [null, "queued", "sending", "sent", "ringing", "in-progress", "initiated", "accepted", "scheduled"]) {
+      expect(callbackChip(delivery({ callback_status: s })), String(s)).toBeNull();
+    }
+  });
+
+  it("anything else is shown as stored, never dropped (P7)", () => {
+    expect(callbackChip(delivery({ callback_status: "partially_delivered" }))).toEqual({
+      text: "partially_delivered",
+      duration: null,
+      tone: "cfg",
+    });
+  });
+
+  it("is outlined in the reason chip's hues, never filled", () => {
+    for (const cls of Object.values(CALLBACK_TONE_CLASS)) {
+      expect(cls).toContain("border-current");
+      expect(cls).toContain("bg-transparent");
+    }
+    expect(CALLBACK_TONE_CLASS.ok).toContain("text-up");
+    expect(CALLBACK_TONE_CLASS.warn).toContain("text-degraded");
+    expect(CALLBACK_TONE_CLASS.bad).toContain("text-down");
+    expect(CALLBACK_TONE_CLASS.cfg).toContain("text-ink-3");
+  });
+
+  it("callDuration is m:ss", () => {
+    expect(callDuration(41)).toBe("0:41");
+    expect(callDuration(0)).toBe("0:00");
+    expect(callDuration(125)).toBe("2:05");
+    expect(callDuration(3700)).toBe("61:40");
+  });
+});
+
+describe("incident_settled — 4n: the retry closed because the incident settled first", () => {
+  it("has its chip, grey, and the why sentence under the line", () => {
+    const d = delivery({ kind: "voice", reason: "incident_settled", provider_status: null, attempts: 0, segments: 0 });
+    expect(deliveryReasonLabel("incident_settled")).toBe("Incident settled");
+    expect(deliveryReasonTone("incident_settled")).toBe("config");
+    expect(deliveryDetail(d)).toEqual({
+      parts: [],
+      why: "The incident was acknowledged or resolved before the call was due again.",
+    });
+  });
+});
+
+describe("retryOutcome — 4n: “Called again” when the provider was asked, else “Not called again”", () => {
+  it.each([
+    ["sending", "Called again"],
+    ["sent", "Called again"],
+    ["provider_rejected", "Called again"],
+    ["provider_unreachable", "Called again"],
+    ["outcome_unknown", "Called again"],
+    ["incident_settled", "Not called again"],
+    ["storm_limited", "Not called again"],
+    ["not_deliverable", "Not called again"],
+    ["telephony_disabled", "Not called again"],
+    ["voice_unsupported_by_provider", "Not called again"],
+  ] as [PhoneDeliveryReason, string][])("%s → %s", (reason, want) => {
+    expect(retryOutcome(reason)).toBe(want);
+  });
+});
+
+describe("channelDeliveryEntries — 3h, 3i: newest first, a retry under the call it repeats", () => {
+  const call = (id: string, hms: string, over: Partial<PhoneDelivery> = {}) =>
+    delivery({ id, kind: "voice", created_at: T(hms), ...over });
+
+  it("moves each retry under its call and names the call's time", () => {
+    const list = [
+      call("r1", "14:50:00", { retry_of: "c1" }),
+      call("c1", "14:47:58", { callback_status: "no-answer" }),
+      call("r2", "13:04:41", { retry_of: "c2", reason: "incident_settled" }),
+      call("c2", "13:02:40"),
+      call("c3", "09:12:55"),
+    ];
+    const got = channelDeliveryEntries(list);
+    expect(got.map((e) => e.delivery.id)).toEqual(["c1", "r1", "c2", "r2", "c3"]);
+    expect(got.map((e) => e.child)).toEqual([false, true, false, true, false]);
+    expect(got[1].retryOfClock).toBe(clock(T("14:47:58")));
+    expect(got[3].retryOfClock).toBe(clock(T("13:02:40")));
+    expect(got[0].retryOfClock).toBeNull();
+  });
+
+  it("3i: “calling again at …” while retry_at is set and the retry row is not there yet", () => {
+    const got = channelDeliveryEntries([call("c1", "14:47:58", { callback_status: "no-answer", retry_at: T("14:50:00") })]);
+    expect(got[0].retryAtClock).toBe(clock(T("14:50:00")));
+    // Once the retry row exists the line goes, even if a stale retry_at were left on the call.
+    const both = channelDeliveryEntries([
+      call("r1", "14:50:00", { retry_of: "c1" }),
+      call("c1", "14:47:58", { retry_at: T("14:50:00") }),
+    ]);
+    expect(both[0].retryAtClock).toBeNull();
+  });
+
+  it("a retry whose call is not in the list stays in its place, still a retry, with no time to name", () => {
+    const got = channelDeliveryEntries([call("r9", "14:50:00", { retry_of: "gone" }), call("c5", "14:00:00")]);
+    expect(got.map((e) => e.delivery.id)).toEqual(["r9", "c5"]);
+    expect(got[0].child).toBe(true);
+    expect(got[0].retryOfClock).toBeNull();
+  });
+});
+
+function action(over: Partial<PhoneAction> = {}): PhoneAction {
+  return {
+    id: "a1",
+    action: "snooze",
+    via: "sms",
+    minutes: 35,
+    created_at: T("14:08:12"),
+    user_display_name: "Chen Li",
+    delivery_id: "d-sms",
+    ...over,
+  };
+}
+
+function snooze(over: Partial<IncidentSnooze> = {}): IncidentSnooze {
+  return {
+    snoozed_at: T("14:50:31"),
+    snoozed_until: T("15:20:31"),
+    active: true,
+    paused_seconds: 35 * 60 + 329, // 35 settled + 5:29 of the running one at 14:56:00
+    granted_seconds: 65 * 60, // 35 settled + the whole 30-minute window
+    cap_seconds: 14400,
+    ...over,
+  };
+}
+
+describe("incidentActivityEntries — 4h, 4i: one list, oldest first, actions between deliveries", () => {
+  // Mock 4h: two SMS at 14:06:58, Chen's SMS snooze at 14:08:12, Ada's call at 14:47:58, its retry
+  // at 14:50:00, Ada's keypress snooze at 14:50:31.
+  const D = [
+    delivery({ id: "d-sms", created_at: T("14:06:58"), ack: "closed" }),
+    delivery({ id: "d-noc", created_at: T("14:06:58"), channel_name: "NOC duty phone" }),
+    delivery({ id: "d-call", kind: "voice", created_at: T("14:47:58"), callback_status: "no-answer" }),
+    delivery({ id: "d-retry", kind: "voice", created_at: T("14:50:00"), retry_of: "d-call", callback_status: "completed", duration_s: 41 }),
+  ];
+  const A = [
+    action(),
+    action({ id: "a2", via: "voice", minutes: 30, created_at: T("14:50:31"), user_display_name: "Ada Park", delivery_id: "d-retry" }),
+  ];
+
+  it("merges by time, keeping each list's own order", () => {
+    const got = incidentActivityEntries(D, A, snooze());
+    expect(got.map((e) => (e.type === "delivery" ? e.entry.delivery.id : e.action.action.id))).toEqual([
+      "d-sms",
+      "d-noc",
+      "a1",
+      "d-call",
+      "d-retry",
+      "a2",
+    ]);
+  });
+
+  it("4i: an action between a call and its retry stays between them — the list is by time", () => {
+    const d = [
+      delivery({ id: "s", created_at: T("13:01:12") }),
+      delivery({ id: "c", kind: "voice", created_at: T("13:02:40") }),
+      delivery({ id: "r", kind: "voice", created_at: T("13:04:41"), retry_of: "c", reason: "incident_settled" }),
+    ];
+    const a = [action({ id: "ack", action: "ack", minutes: null, created_at: T("13:03:55"), delivery_id: "s" })];
+    const got = incidentActivityEntries(d, a, null);
+    expect(got.map((e) => (e.type === "delivery" ? e.entry.delivery.id : e.action.action.id))).toEqual(["s", "c", "ack", "r"]);
+    const r = got[3];
+    expect(r.type === "delivery" && r.entry.child).toBe(true);
+    expect(r.type === "delivery" && r.entry.retryOfClock).toBe(clock(T("13:02:40")));
+    const ack = got[2];
+    expect(ack.type === "action" && ack.action).toMatchObject({
+      chip: "Acknowledged",
+      tone: "act",
+      who: "Chen Li",
+      via: "SMS reply",
+      answered: `answered the ${clock(T("13:01:12"))} SMS`,
+      after: null,
+    });
+  });
+
+  it("words each action: chip, person, how, what it answered and until when", () => {
+    const got = incidentActivityEntries(D, A, snooze()).filter((e) => e.type === "action");
+    const [chen, ada] = got.map((e) => (e.type === "action" ? e.action : null));
+    expect(chen).toMatchObject({
+      chip: "Snoozed 35 min",
+      tone: "snz",
+      who: "Chen Li",
+      via: "SMS reply",
+      viaKind: "sms",
+      answered: `answered the ${clock(T("14:06:58"))} SMS`,
+      after: `escalation paused until ${clock(T("14:43:12"))}`,
+    });
+    expect(ada).toMatchObject({
+      chip: "Snoozed 30 min",
+      who: "Ada Park",
+      via: "key 2 on a call",
+      viaKind: "voice",
+      answered: `answered the ${clock(T("14:50:00"))} call`,
+      after: `escalation paused until ${clock(T("15:20:31"))}`,
+    });
+  });
+
+  it("an acknowledgement by a key is “key 1 on a call”", () => {
+    const got = incidentActivityEntries(D, [action({ action: "ack", via: "voice", minutes: null, delivery_id: "d-retry" })], null);
+    const a = got.find((e) => e.type === "action");
+    expect(a?.type === "action" && a.action.via).toBe("key 1 on a call");
+    expect(a?.type === "action" && a.action.answered).toBe(`answered the ${clock(T("14:50:00"))} call`);
+  });
+
+  it("4k: the snooze that reached the 4 h limit says so instead of its end", () => {
+    const a = [action({ id: "k", minutes: 12, created_at: T("17:41:09") })];
+    const s = snooze({ snoozed_at: T("17:41:09"), snoozed_until: T("17:53:09"), paused_seconds: 228 * 60 + 120, granted_seconds: 240 * 60 });
+    const got = incidentActivityEntries([], a, s);
+    expect(got[0].type === "action" && got[0].action.after).toBe("the 4 h limit is now reached");
+  });
+
+  it("no answered-line when the delivery is gone (purged, or not in the read); no name when the person is", () => {
+    const got = incidentActivityEntries([], [action({ delivery_id: null, user_display_name: null })], null);
+    expect(got[0].type === "action" && got[0].action).toMatchObject({ answered: null, who: null });
+    const missing = incidentActivityEntries([], [action({ delivery_id: "elsewhere" })], null);
+    expect(missing[0].type === "action" && missing[0].action.answered).toBeNull();
+  });
+});
+
+describe("pauseLength — the snooze strip's lengths (4h, 4k, 4l, 4m)", () => {
+  it.each([
+    [65, "65 min"],
+    [175, "2 h 55 min"],
+    [240, "4 h"],
+    [228, "3 h 48 min"],
+    [12, "12 min"],
+    [0, "0 min"],
+    [60, "1 h"],
+    [125, "2 h 5 min"],
+  ])("%i → %s", (m, want) => expect(pauseLength(m)).toBe(want));
+});
+
+describe("snoozeStrip and snoozeHeaderChip — 4j–4m", () => {
+  const now = ms("14:56:00");
+
+  it("4j / 4h running: until, minutes left, by whom, and the cap bar", () => {
+    const actions = [
+      action(),
+      action({ id: "a2", via: "voice", minutes: 30, created_at: T("14:50:31"), user_display_name: "Ada Park", delivery_id: "x" }),
+    ];
+    const s = snoozeStrip(snooze(), actions, { now, settled: false });
+    expect(s).toEqual({
+      state: "running",
+      until: instantClockDayLabel(T("15:20:31")),
+      leftMin: 24,
+      by: "by Ada Park, key 2 on a call",
+      cap: { endedPct: 14.6, runningPct: 12.5, granted: "65 min", detail: "(35 ended, 30 running)", left: "2 h 55 min", cap: "4 h" },
+    });
+    expect(snoozeHeaderChip(snooze(), { now, settled: false })).toBe(
+      `⏸ escalation snoozed until ${clock(T("15:20:31")).slice(0, 5)} · 24m left`,
+    );
+  });
+
+  it("the first snooze has nothing ended, and says nothing about it", () => {
+    const s = snoozeStrip(snooze({ paused_seconds: 329, granted_seconds: 30 * 60 }), [], { now, settled: false });
+    expect(s?.state === "running" && s.cap).toEqual({ endedPct: 0, runningPct: 12.5, granted: "30 min", detail: null, left: "3 h 30 min", cap: "4 h" });
+    expect(s?.state === "running" && s.by).toBeNull();
+  });
+
+  it("“left” counts down with the clock; the granted total does not move", () => {
+    const later = ms("15:10:00");
+    const s = snoozeStrip(snooze(), [], { now: later, settled: false });
+    expect(s?.state === "running" && s.leftMin).toBe(10);
+    expect(s?.state === "running" && s.cap.granted).toBe("65 min");
+    expect(snoozeHeaderChip(snooze(), { now: later, settled: false })).toMatch(/· 10m left$/);
+  });
+
+  it("4k: shortened by the limit — granted 4 h, none left", () => {
+    const s = snooze({ snoozed_at: T("17:41:09"), snoozed_until: T("17:53:09"), paused_seconds: 228 * 60 + 120, granted_seconds: 240 * 60 });
+    const at = ms("17:43:09");
+    const got = snoozeStrip(s, [], { now: at, settled: false });
+    expect(got?.state === "running" && got.cap).toEqual({
+      endedPct: 95,
+      runningPct: 5,
+      granted: "4 h",
+      detail: "(3 h 48 min ended, 12 min running)",
+      left: null,
+      cap: "4 h",
+    });
+  });
+
+  it("less than a whole minute of the limit left is none left (the door grants whole minutes)", () => {
+    const s = snooze({ snoozed_at: T("17:41:39"), snoozed_until: T("17:53:39"), paused_seconds: 228 * 60 - 30 + 90, granted_seconds: 228 * 60 - 30 + 12 * 60 });
+    const at = ms("17:43:09");
+    const got = snoozeStrip(s, [], { now: at, settled: false });
+    expect(got?.state === "running" && got.cap.left).toBeNull();
+  });
+
+  it("4l: ended — when, and the limit used; no header chip", () => {
+    const at = ms("15:30:00");
+    const s = snooze({ active: false, paused_seconds: 65 * 60, granted_seconds: 65 * 60 });
+    expect(snoozeStrip(s, [], { now: at, settled: false })).toEqual({
+      state: "ended",
+      until: instantClockDayLabel(T("15:20:31")),
+      cap: { endedPct: 27.1, runningPct: 0, granted: "65 min", detail: null, left: "2 h 55 min", cap: "4 h" },
+    });
+    expect(snoozeHeaderChip(s, { now: at, settled: false })).toBeNull();
+  });
+
+  it("a running snooze whose end passes on the page turns into 4l without a new read", () => {
+    const after = ms("15:21:00");
+    expect(snoozeStrip(snooze(), [], { now: after, settled: false })?.state).toBe("ended");
+    expect(snoozeHeaderChip(snooze(), { now: after, settled: false })).toBeNull();
+  });
+
+  it("4m: no snooze left after the end", () => {
+    const at = ms("19:00:00");
+    const s = snooze({ active: false, snoozed_until: T("17:53:09"), paused_seconds: 14400, granted_seconds: 14400 });
+    expect(snoozeStrip(s, [], { now: at, settled: false })).toEqual({ state: "limit", granted: "4 h", cap: "4 h" });
+  });
+
+  it("4m: acknowledged or resolved — no strip and no chip; never snoozed — nothing", () => {
+    expect(snoozeStrip(snooze(), [], { now, settled: true })).toBeNull();
+    expect(snoozeHeaderChip(snooze(), { now, settled: true })).toBeNull();
+    expect(snoozeStrip(null, [], { now, settled: false })).toBeNull();
+    expect(snoozeHeaderChip(null, { now, settled: false })).toBeNull();
+  });
+
+  it("a snooze by a person whose name is gone is told by how alone", () => {
+    const s = snoozeStrip(snooze(), [action({ user_display_name: null })], { now, settled: false });
+    expect(s?.state === "running" && s.by).toBe("by SMS reply");
+  });
+});
+
+// §5.5 (revision 14), the external review of the SPA (P2): the limit — granted, left, the "(N ended, M
+// running)" split, the bar and "the 4 h limit is now reached" — comes from granted_seconds,
+// cap_seconds and the two instants alone. The reader's clock (`now`) only decides when the strip passes
+// from running to ended, and the window's own countdown. Each case is read on a browser clock behind or
+// ahead of the server's by 200 ms, 3 s and 5 min.
+describe("the snooze limit never comes from the reader's clock (§5.5, P2)", () => {
+  const SKEWS: Array<[string, number]> = [
+    ["200 ms behind", -200],
+    ["200 ms ahead", 200],
+    ["3 s behind", -3000],
+    ["3 s ahead", 3000],
+    ["5 min behind", -300_000],
+    ["5 min ahead", 300_000],
+  ];
+  const first = () => snooze({ paused_seconds: 0, granted_seconds: 30 * 60 });
+  const firstAction = [action({ id: "f", via: "voice", minutes: 30, created_at: T("14:50:31"), delivery_id: null })];
+
+  it.each(SKEWS)("(a) a first 30-minute snooze, the browser %s: 30 min granted, nothing ended, 3 h 30 min left", (_, skew) => {
+    const at = ms("14:50:31") + skew;
+    const s = snoozeStrip(first(), firstAction, { now: at, settled: false });
+    expect(s?.state).toBe("running");
+    expect(s?.state === "running" && s.cap).toEqual({
+      endedPct: 0,
+      runningPct: 12.5,
+      granted: "30 min",
+      detail: null,
+      left: "3 h 30 min",
+      cap: "4 h",
+    });
+    const line = incidentActivityEntries([], firstAction, first())[0];
+    expect(line.type === "action" && line.action.after).toBe(`escalation paused until ${clock(T("15:20:31"))}`);
+  });
+
+  it.each(SKEWS)("(b) 239 minutes granted, the browser %s: 1 min left, and the limit is not reached", (_, skew) => {
+    const s = snooze({ snoozed_at: T("17:41:09"), snoozed_until: T("18:11:09"), paused_seconds: 209 * 60, granted_seconds: 239 * 60 });
+    const acts = [action({ id: "b", via: "voice", minutes: 30, created_at: T("17:41:09"), delivery_id: null })];
+    const at = ms("17:41:09") + skew;
+    const got = snoozeStrip(s, acts, { now: at, settled: false });
+    expect(got?.state === "running" && got.cap).toEqual({
+      endedPct: 87.1,
+      runningPct: 12.5,
+      granted: "3 h 59 min",
+      detail: "(3 h 29 min ended, 30 min running)",
+      left: "1 min",
+      cap: "4 h",
+    });
+    const line = incidentActivityEntries([], acts, s)[0];
+    expect(line.type === "action" && line.action.after).toBe(`escalation paused until ${clock(T("18:11:09"))}`);
+  });
+
+  it.each(SKEWS)("(c) an ended snooze (active: false), the browser %s: the window is not added again", (_, skew) => {
+    const s = snooze({ active: false, paused_seconds: 30 * 60, granted_seconds: 30 * 60 });
+    const at = ms("15:20:32") + skew;
+    expect(snoozeStrip(s, firstAction, { now: at, settled: false })).toEqual({
+      state: "ended",
+      until: instantClockDayLabel(T("15:20:31")),
+      cap: { endedPct: 12.5, runningPct: 0, granted: "30 min", detail: null, left: "3 h 30 min", cap: "4 h" },
+    });
+    expect(snoozeHeaderChip(s, { now: at, settled: false })).toBeNull();
+    const line = incidentActivityEntries([], firstAction, s)[0];
+    expect(line.type === "action" && line.action.after).toBe(`escalation paused until ${clock(T("15:20:31"))}`);
+  });
+
+  it.each(SKEWS)("running → ended on the page, the browser %s: the label changes, the numbers do not", (_, skew) => {
+    // 35 settled and a 30-minute snooze to 15:20:31, read at 15:10:00 on the server's clock. The page's
+    // clock ticks from its own reading of that moment (15:10:00 + skew) every second for 20 minutes:
+    // whatever second it sees the end at, the strip turns from running to ended exactly once, and the
+    // limit's numbers are the same on every tick.
+    const s = snooze({ paused_seconds: 35 * 60 + 19 * 60 + 29 });
+    const ticks = Array.from({ length: 20 * 60 + 1 }, (_, i) => ms("15:10:00") + skew + i * 1000);
+    const strips = ticks.map((now) => snoozeStrip(s, [], { now, settled: false }));
+    const states = strips.map((x) => x?.state);
+    const flip = states.indexOf("ended");
+    expect(flip).toBeGreaterThan(-1);
+    expect(states.slice(0, flip).every((x) => x === "running")).toBe(true);
+    expect(states.slice(flip).every((x) => x === "ended")).toBe(true);
+    expect(ticks[flip]).toBeGreaterThanOrEqual(ms("15:20:31"));
+    expect(ticks[flip] - 1000).toBeLessThan(ms("15:20:31"));
+    for (const x of strips) {
+      expect(x?.state !== "limit" && x?.cap.granted).toBe("65 min");
+      expect(x?.state !== "limit" && x?.cap.left).toBe("2 h 55 min");
+    }
+    const before = strips[flip - 1];
+    const after = strips[flip];
+    if (before?.state !== "running" || after?.state !== "ended") throw new Error("no transition");
+    expect(before.cap).toMatchObject({ detail: "(35 ended, 30 running)", endedPct: 14.6, runningPct: 12.5 });
+    expect(after.cap).toMatchObject({ detail: null, endedPct: 27.1, runningPct: 0 });
+    // The bar's whole width does not jump at the transition.
+    expect(Math.round((before.cap.endedPct + before.cap.runningPct) * 10) / 10).toBe(after.cap.endedPct);
+    // The header chip goes with the running strip, on the same tick.
+    expect(snoozeHeaderChip(s, { now: ticks[flip - 1], settled: false })).toMatch(/· 0m left$/);
+    expect(snoozeHeaderChip(s, { now: ticks[flip], settled: false })).toBeNull();
+  });
+
+  it.each(SKEWS)("a browser past the end while the server still says active, %s: ended early, the same numbers", (_, skew) => {
+    // Read 20 s before the end on the server's clock; a browser 3 s or 5 min ahead is already past it.
+    const at = ms("15:20:11") + skew;
+    const got = snoozeStrip(snooze({ paused_seconds: 35 * 60 + 29 * 60 + 40 }), [], { now: at, settled: false });
+    expect(got?.state).toBe(skew > 20_000 ? "ended" : "running");
+    expect(got?.state !== "limit" && got?.cap.granted).toBe("65 min");
+    expect(got?.state !== "limit" && got?.cap.left).toBe("2 h 55 min");
+  });
+
+  it("4k under skew: a window shortened by the cap says “the 4 h limit is now reached” on any clock", () => {
+    const s = snooze({ snoozed_at: T("17:41:09"), snoozed_until: T("17:53:09"), paused_seconds: 228 * 60, granted_seconds: 240 * 60 });
+    const acts = [action({ id: "k", minutes: 12, created_at: T("17:41:09"), delivery_id: null })];
+    for (const [, skew] of SKEWS) {
+      const at = ms("17:41:09") + skew;
+      const line = incidentActivityEntries([], acts, s)[0];
+      expect(line.type === "action" && line.action.after).toBe("the 4 h limit is now reached");
+      const got = snoozeStrip(s, acts, { now: at, settled: false });
+      expect(got?.state === "running" && got.cap.left).toBeNull();
+    }
   });
 });

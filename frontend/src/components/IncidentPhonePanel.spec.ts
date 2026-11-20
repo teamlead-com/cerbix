@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import IncidentPhonePanel from "@/components/IncidentPhonePanel.vue";
 import { relTime } from "@/lib/incident";
-import type { PhoneDelivery } from "@/lib/phone";
+import type { IncidentSnooze, PhoneAction, PhoneDelivery } from "@/lib/phone";
 import { instantClockDayLabel } from "@/lib/wallclock";
 import IncidentDetailView from "@/views/IncidentDetailView.vue";
 
@@ -78,6 +78,12 @@ function delivery(over: Partial<PhoneDelivery>): PhoneDelivery {
     service_state: "down",
     escalation_step: null,
     recipient_display_name: null,
+    callback_status: null,
+    duration_s: null,
+    retry_at: null,
+    retry_of: null,
+    ack: "none",
+    recipient_kind: "user",
     ...over,
   };
 }
@@ -92,7 +98,7 @@ const step = (n: number): Partial<PhoneDelivery> => ({
 // one incident — oldest first, as the API returns it.
 const MOCK_4A: PhoneDelivery[] = [
   delivery({ id: "a1", provider_ref: "SM3f00000000000000a91c" }),
-  delivery({ id: "a2", channel_name: "NOC duty phone", number_masked: "+44•••••0199", provider_ref: "SM8b00000000000000004de" }),
+  delivery({ id: "a2", channel_name: "NOC duty phone", number_masked: "+44•••••0199", provider_ref: "SM8b00000000000000004de", recipient_kind: "number" }),
   delivery({
     id: "a3",
     channel_name: "SMS — Eli",
@@ -144,9 +150,25 @@ const MOCK_4A: PhoneDelivery[] = [
 ];
 
 const mounted: VueWrapper[] = [];
-function mountPanel(props: { state?: "loading" | "ready" | "failed"; deliveries?: PhoneDelivery[]; telephonyEnabled?: boolean }) {
+function mountPanel(props: {
+  state?: "loading" | "ready" | "failed";
+  deliveries?: PhoneDelivery[];
+  telephonyEnabled?: boolean;
+  actions?: PhoneAction[];
+  snooze?: IncidentSnooze | null;
+  settled?: boolean;
+  now?: number;
+}) {
   const w = mount(IncidentPhonePanel, {
-    props: { state: props.state ?? "ready", deliveries: props.deliveries ?? [], telephonyEnabled: props.telephonyEnabled ?? false },
+    props: {
+      state: props.state ?? "ready",
+      deliveries: props.deliveries ?? [],
+      telephonyEnabled: props.telephonyEnabled ?? false,
+      ...(props.actions ? { actions: props.actions } : {}),
+      ...(props.snooze !== undefined ? { snooze: props.snooze } : {}),
+      ...(props.settled !== undefined ? { settled: props.settled } : {}),
+      ...(props.now !== undefined ? { now: props.now } : {}),
+    },
   });
   mounted.push(w);
   return w;
@@ -272,7 +294,16 @@ describe("IncidentPhonePanel — mock 4a", () => {
     const w = mountPanel({ deliveries: MOCK_4A });
     const want = [
       { chip: "Sent", tone: "text-up", cn: "SMS — on-call", mask: "+1•••••0147", kind: "SMS", alert: "Service alert · down", l2: "HTTP 201 1 segment 1 attempt ref SM3f…a91c" },
-      { chip: "Sent", tone: "text-up", cn: "NOC duty phone", mask: "+44•••••0199", kind: "SMS", alert: "Service alert · down", l2: "HTTP 201 1 segment 1 attempt ref SM8b…04de" },
+      // A fixed number's SMS says why it has no reply code (4h, owner ruling 2026-11-20).
+      {
+        chip: "Sent",
+        tone: "text-up",
+        cn: "NOC duty phone",
+        mask: "+44•••••0199",
+        kind: "SMS",
+        alert: "Service alert · down",
+        l2: "HTTP 201 1 segment 1 attempt ref SM8b…04de no reply code: a fixed number names nobody",
+      },
       {
         chip: "Not deliverable",
         tone: "text-ink-3",
@@ -440,6 +471,476 @@ describe("IncidentPhonePanel — 4e: a monitor's DOWN sent before the incident o
     expect(part(row, "delivery-note")).toBe("no_incident_ref");
     expect(part(row, "delivery-note-label")).toBe("sent before the incident opened — no link");
     expect(detail(row)).toBe("HTTP 201 1 segment 1 attempt no_incident_ref sent before the incident opened — no link");
+  });
+});
+
+// ── FR-041b (part b): mock phone-alerts-b §4 (4h–4o) ────────────────────────────────────────────
+
+const clockOf = (iso: string) => instantClockDayLabel(iso).clock;
+const offsetOf = (iso: string) => instantClockDayLabel(iso).offset;
+const anyRows = (w: VueWrapper) => w.findAll('[data-testid="delivery-row"], [data-testid="action-row"]');
+const actionRows = (w: VueWrapper) => w.findAll('[data-testid="action-row"]');
+const actionDetail = (row: Row) =>
+  row
+    .findAll('[data-testid="action-detail"] > *')
+    .map((e) => norm(e.text()))
+    .join(" ");
+
+function action(over: Partial<PhoneAction> = {}): PhoneAction {
+  return {
+    id: "act",
+    action: "snooze",
+    via: "sms",
+    minutes: 35,
+    created_at: AT("14:08:12"),
+    user_display_name: "Chen Li",
+    delivery_id: "h1",
+    ...over,
+  };
+}
+
+// Mock 4h: a service incident snoozed twice — by SMS, then by a keypress on the retried call. It is
+// 14:56 now.
+const NOW_4H = new Date(AT("14:56:00")).getTime();
+const MOCK_4H_D: PhoneDelivery[] = [
+  delivery({ id: "h1", channel_name: "SMS — Chen", callback_status: "delivered", provider_ref: "SM3f00000000000000a91c", ack: "closed" }),
+  delivery({ id: "h2", channel_name: "NOC duty phone", number_masked: "+44•••••0199", callback_status: "delivered", recipient_kind: "number" }),
+  delivery({
+    id: "h3",
+    channel_name: "Call — Ada",
+    kind: "voice",
+    number_masked: "+90•••••6869",
+    segments: 0,
+    callback_status: "no-answer",
+    provider_ref: "CA3f00000000000000a91c",
+    created_at: AT("14:47:58"),
+    ...step(1),
+  }),
+  delivery({
+    id: "h4",
+    channel_name: "Call — Ada",
+    kind: "voice",
+    number_masked: "+90•••••6869",
+    segments: 0,
+    callback_status: "completed",
+    duration_s: 41,
+    provider_ref: "CA9d000000000000071e0",
+    retry_of: "h3",
+    created_at: AT("14:50:00"),
+    ...step(1),
+  }),
+];
+const MOCK_4H_A: PhoneAction[] = [
+  action({ id: "x1" }),
+  action({ id: "x2", via: "voice", minutes: 30, created_at: AT("14:50:31"), user_display_name: "Ada Park", delivery_id: "h4" }),
+];
+const SNOOZE_4H: IncidentSnooze = {
+  snoozed_at: AT("14:50:31"),
+  snoozed_until: AT("15:20:31"),
+  active: true,
+  paused_seconds: 35 * 60 + 329,
+  granted_seconds: 65 * 60,
+  cap_seconds: 14400,
+};
+
+describe("IncidentPhonePanel — 4h: one list, oldest first, actions between deliveries", () => {
+  const mount4h = () => mountPanel({ deliveries: MOCK_4H_D, actions: MOCK_4H_A, snooze: SNOOZE_4H, now: NOW_4H });
+
+  it("counts both lists: “4 deliveries · 2 actions”, “3 deliveries · 1 action”", () => {
+    expect(norm(mount4h().get('[data-testid="incident-phone-count"]').text())).toBe("4 deliveries · 2 actions");
+    const w = mountPanel({ deliveries: MOCK_4H_D.slice(0, 3), actions: [MOCK_4H_A[0]], now: NOW_4H });
+    expect(norm(w.get('[data-testid="incident-phone-count"]').text())).toBe("3 deliveries · 1 action");
+  });
+
+  it("merges deliveries and actions by time, oldest first", () => {
+    expect(anyRows(mount4h()).map((r) => r.attributes("data-id"))).toEqual(["h1", "h2", "x1", "h3", "h4", "x2"]);
+  });
+
+  it("draws each delivery with the provider's report after the reason, and the reply code's state", () => {
+    const r = rows(mount4h());
+    expect(part(r[0], "delivery-reason")).toBe("Sent");
+    expect(part(r[0], "delivery-callback")).toBe("Delivered");
+    expect(r[0].get('[data-testid="delivery-callback"]').classes()).toEqual(expect.arrayContaining(["border-current", "bg-transparent", "text-up"]));
+    expect(detail(r[0])).toBe("HTTP 201 1 segment 1 attempt ref SM3f…a91c reply code closed");
+    expect(part(r[0], "delivery-ack")).toBe("reply code");
+    expect(part(r[1], "delivery-callback")).toBe("Delivered");
+    expect(detail(r[1])).toBe("HTTP 201 1 segment 1 attempt no reply code: a fixed number names nobody");
+    expect(part(r[1], "delivery-no-code")).toBe("no reply code: a fixed number names nobody");
+    expect(r[1].find('[data-testid="delivery-ack"]').exists(), "the phrase is plain text, not the code chip").toBe(false);
+    expect(r[0].find('[data-testid="delivery-no-code"]').exists()).toBe(false);
+    expect(part(r[2], "delivery-callback")).toBe("No answer");
+    expect(r[2].get('[data-testid="delivery-callback"]').classes()).toContain("text-degraded");
+    expect(part(r[2], "delivery-alert")).toBe("Escalation step 1");
+    expect(detail(r[2])).toBe("HTTP 201 1 attempt ref CA3f…a91c");
+  });
+
+  it("a fixed number's SMS that sent nothing draws no phrase; the sent one does (4h)", () => {
+    const duty = { channel_name: "NOC duty phone", number_masked: "+44•••••0199", recipient_kind: "number" } as const;
+    const w = mountPanel({
+      deliveries: [
+        delivery({ id: "s1", ...duty }),
+        delivery({ id: "n1", ...duty, reason: "storm_limited", notes: ["storm_per_number"], provider_status: null, segments: 0, attempts: 0 }),
+        delivery({ id: "n2", ...duty, number_masked: null, reason: "not_deliverable", notes: ["no_verified_number"], provider_status: null, segments: 0, attempts: 0 }),
+        delivery({ id: "n3", ...duty, reason: "telephony_disabled", provider_status: null, segments: 0, attempts: 0 }),
+      ],
+      now: NOW_4H,
+    });
+    const r = rows(w);
+    expect(r).toHaveLength(4);
+    expect(part(r[0], "delivery-no-code")).toBe("no reply code: a fixed number names nobody");
+    for (const row of r.slice(1)) {
+      expect(row.find('[data-testid="delivery-no-code"]').exists(), row.attributes("data-id")).toBe(false);
+      expect(norm(row.text()), row.attributes("data-id")).not.toMatch(/reply code|names nobody/);
+    }
+  });
+
+  it("says nothing about a code on a person's SMS without one, nor on a call — to a person or to a fixed number", () => {
+    const w = mountPanel({
+      deliveries: [
+        delivery({ id: "u1", channel_name: "SMS — Chen", alert_kind: "service_recovered", ack: "none" }),
+        delivery({ id: "f1", channel_name: "NOC duty call", kind: "voice", segments: 0, recipient_kind: "number", ...step(1) }),
+        delivery({ id: "u2", channel_name: "Call — Ada", kind: "voice", segments: 0, ...step(1) }),
+      ],
+      now: NOW_4H,
+    });
+    const r = rows(w);
+    expect(r).toHaveLength(3);
+    for (const row of r) {
+      expect(row.find('[data-testid="delivery-no-code"]').exists(), row.attributes("data-id")).toBe(false);
+      expect(row.find('[data-testid="delivery-ack"]').exists(), row.attributes("data-id")).toBe(false);
+      expect(norm(row.text())).not.toMatch(/reply code/);
+    }
+  });
+
+  it("the retry: under its call with the joining rule, “Answered 0:41”, “Called again”, “retry of the … call”", () => {
+    const r = rows(mount4h())[3];
+    expect(r.attributes("data-child")).toBe("true");
+    expect(r.get('[data-testid="delivery-body"]').classes()).toEqual(expect.arrayContaining(["border-l-2", "border-border-strong"]));
+    expect(part(r, "delivery-callback")).toBe("Answered 0:41");
+    expect(part(r, "delivery-callback-duration")).toBe("0:41");
+    expect(part(r, "delivery-channel")).toBe("Call — Ada");
+    expect(part(r, "delivery-mask")).toBe("+90•••••6869");
+    expect(part(r, "delivery-kind")).toBe("Call");
+    expect(part(r, "delivery-alert")).toBe("Called again");
+    expect(detail(r)).toBe(`retry of the ${clockOf(AT("14:47:58"))} call HTTP 201 1 attempt ref CA9d…71e0`);
+    expect(rows(mount4h())[2].attributes("data-child")).toBeUndefined();
+  });
+
+  it("an action row: its chip leads, then the person and how; the second line what it answered and until when", () => {
+    vi.setSystemTime(NOW_4H); // "48m ago", as the mock's 14:56
+    const [chen, ada] = actionRows(mount4h());
+    expect(part(chen, "action-chip")).toBe("Snoozed 35 min");
+    expect(chen.get('[data-testid="action-chip"]').classes()).toEqual(expect.arrayContaining(["bg-maint-weak", "text-maint"]));
+    expect(part(chen, "action-who")).toBe("Chen Li");
+    expect(part(chen, "action-via")).toBe("SMS reply");
+    expect(actionDetail(chen)).toBe(`answered the ${clockOf(AT("14:06:58"))} SMS escalation paused until ${clockOf(AT("14:43:12"))}`);
+    expect(part(ada, "action-chip")).toBe("Snoozed 30 min");
+    expect(part(ada, "action-who")).toBe("Ada Park");
+    expect(part(ada, "action-via")).toBe("key 2 on a call");
+    expect(actionDetail(ada)).toBe(`answered the ${clockOf(AT("14:50:00"))} call escalation paused until ${clockOf(AT("15:20:31"))}`);
+    // The light accent ground of an action row, and the clock as the delivery rows print it.
+    expect(chen.classes()).toContain("bg-accent/[0.055]");
+    expect(part(chen, "action-clock")).toBe(clockOf(AT("14:08:12")));
+    expect(part(chen, "action-ago")).toBe("48m ago");
+    expect(part(chen, "action-offset")).toBe(offsetOf(AT("14:08:12")));
+  });
+
+  it("4j: the strip at the top of the panel — until, minutes left, by whom, and the 4 h limit as a bar", () => {
+    const w = mount4h();
+    const strip = w.get('[data-testid="incident-snooze-strip"]');
+    expect(w.html().indexOf('data-testid="incident-snooze-strip"')).toBeLessThan(w.html().indexOf('data-testid="delivery-row"'));
+    expect(part(strip as unknown as Row, "snooze-chip")).toBe("Escalation snoozed");
+    expect(strip.get('[data-testid="snooze-chip"]').classes()).toEqual(expect.arrayContaining(["bg-maint-weak", "text-maint"]));
+    expect(norm(strip.get('[data-testid="snooze-text"]').text())).toBe(`until ${clockOf(AT("15:20:31"))} (${offsetOf(AT("15:20:31"))}) · 24 min left`);
+    expect(norm(strip.get('[data-testid="snooze-by"]').text())).toBe("by Ada Park, key 2 on a call");
+    expect(norm(strip.get('[data-testid="snooze-cap-text"]').text())).toBe("65 min of the 4 h limit granted (35 ended, 30 running) · 2 h 55 min left");
+    expect(strip.get('[data-testid="snooze-bar-ended"]').attributes("style")).toContain("width: 14.6%");
+    expect(strip.get('[data-testid="snooze-bar-running"]').attributes("style")).toContain("width: 12.5%");
+  });
+
+  it("“left” counts down with the page's clock", async () => {
+    const w = mount4h();
+    await w.setProps({ now: new Date(AT("15:10:00")).getTime() });
+    expect(norm(w.get('[data-testid="snooze-text"]').text())).toMatch(/· 10 min left$/);
+  });
+});
+
+describe("IncidentPhonePanel — 4i: acknowledged by phone, and the retry then closed incident_settled", () => {
+  const D = [
+    delivery({ id: "i1", channel_name: "SMS — Chen", created_at: AT("13:01:12"), callback_status: "delivered", ack: "closed", alert_kind: "monitor_down", subject: { kind: "monitor", name: "payments-api" }, service_state: null }),
+    delivery({ id: "i2", channel_name: "Call — Ada", kind: "voice", number_masked: "+90•••••6869", segments: 0, created_at: AT("13:02:40"), callback_status: "no-answer", provider_ref: "CA5100000000000000b2e", ...step(1) }),
+    delivery({
+      id: "i3",
+      channel_name: "Call — Ada",
+      kind: "voice",
+      number_masked: "+90•••••6869",
+      reason: "incident_settled",
+      provider_status: null,
+      segments: 0,
+      attempts: 0,
+      retry_of: "i2",
+      created_at: AT("13:04:41"),
+      ...step(1),
+    }),
+  ];
+  const A = [action({ id: "ack", action: "ack", minutes: null, created_at: AT("13:03:55"), delivery_id: "i1" })];
+  const mount4i = () =>
+    mountPanel({ deliveries: D, actions: A, snooze: null, settled: true, now: new Date(AT("13:15:00")).getTime() });
+
+  it("puts the acknowledgement between the call and its retry — by time", () => {
+    const w = mount4i();
+    expect(anyRows(w).map((r) => r.attributes("data-id"))).toEqual(["i1", "i2", "ack", "i3"]);
+    expect(norm(w.get('[data-testid="incident-phone-count"]').text())).toBe("3 deliveries · 1 action");
+  });
+
+  it("the acknowledgement: the accent chip, the person, “SMS reply”, the SMS it answered", () => {
+    const a = actionRows(mount4i())[0];
+    expect(part(a, "action-chip")).toBe("Acknowledged");
+    expect(a.get('[data-testid="action-chip"]').classes()).toEqual(expect.arrayContaining(["bg-accent-weak", "text-accent"]));
+    expect(part(a, "action-who")).toBe("Chen Li");
+    expect(part(a, "action-via")).toBe("SMS reply");
+    expect(actionDetail(a)).toBe(`answered the ${clockOf(AT("13:01:12"))} SMS`);
+  });
+
+  it("the settled retry: “Incident settled”, no number, “Not called again”, the call it repeats and why", () => {
+    const r = rows(mount4i())[2];
+    expect(r.attributes("data-child")).toBe("true");
+    expect(part(r, "delivery-reason")).toBe("Incident settled");
+    expect(r.get('[data-testid="delivery-reason"]').classes()).toContain("text-ink-3");
+    expect(part(r, "delivery-channel")).toBe("Call — Ada");
+    expect(r.find('[data-testid="delivery-mask"]').exists(), "a call not placed shows no number").toBe(false);
+    expect(part(r, "delivery-kind")).toBe("Call");
+    expect(part(r, "delivery-alert")).toBe("Not called again");
+    expect(detail(r)).toBe(`retry of the ${clockOf(AT("13:02:40"))} call`);
+    expect(part(r, "delivery-why")).toBe("The incident was acknowledged or resolved before the call was due again.");
+  });
+
+  it("an acknowledged incident shows no snooze strip (the ladder has stopped)", () => {
+    const w = mountPanel({ deliveries: MOCK_4H_D, actions: MOCK_4H_A, snooze: SNOOZE_4H, settled: true, now: NOW_4H });
+    expect(w.find('[data-testid="incident-snooze-strip"]').exists()).toBe(false);
+    expect(actionRows(w)).toHaveLength(2);
+  });
+});
+
+describe("IncidentPhonePanel — 4k–4m: the snooze over its life", () => {
+  it("4k: the snooze that reached the limit says so, and the bar is full", () => {
+    const at = new Date(AT("17:43:09")).getTime();
+    const w = mountPanel({
+      deliveries: [delivery({ id: "k0", created_at: AT("17:39:50") })],
+      actions: [action({ id: "k1", minutes: 12, created_at: AT("17:41:09"), delivery_id: "k0" })],
+      snooze: { snoozed_at: AT("17:41:09"), snoozed_until: AT("17:53:09"), active: true, paused_seconds: 228 * 60 + 120, granted_seconds: 240 * 60, cap_seconds: 14400 },
+      now: at,
+    });
+    expect(actionDetail(actionRows(w)[0])).toBe(`answered the ${clockOf(AT("17:39:50"))} SMS the 4 h limit is now reached`);
+    expect(norm(w.get('[data-testid="snooze-cap-text"]').text())).toBe("4 h of the 4 h limit granted (3 h 48 min ended, 12 min running) · none left");
+    expect(w.get('[data-testid="snooze-bar-ended"]').attributes("style")).toContain("width: 95%");
+    expect(w.get('[data-testid="snooze-bar-running"]').attributes("style")).toContain("width: 5%");
+  });
+
+  it("4l: ended — “Snooze ended”, when, and what of the limit was used", () => {
+    const at = new Date(AT("15:30:00")).getTime();
+    const w = mountPanel({ deliveries: MOCK_4H_D, actions: MOCK_4H_A, snooze: { ...SNOOZE_4H, active: false, paused_seconds: 65 * 60, granted_seconds: 65 * 60 }, now: at });
+    expect(norm(w.get('[data-testid="snooze-chip"]').text())).toBe("Snooze ended");
+    expect(w.get('[data-testid="snooze-chip"]').classes()).toContain("text-ink-3");
+    expect(w.get('[data-testid="incident-snooze-strip"]').classes(), "4l alone has no ground").toContain("bg-transparent");
+    expect(norm(w.get('[data-testid="snooze-text"]').text())).toBe(
+      `at ${clockOf(AT("15:20:31"))} (${offsetOf(AT("15:20:31"))}) · escalation resumed with its steps shifted by the pause`,
+    );
+    expect(norm(w.get('[data-testid="snooze-cap-text"]').text())).toBe("65 min of the 4 h limit used · 2 h 55 min left");
+    expect(w.get('[data-testid="snooze-bar-ended"]').attributes("style")).toContain("width: 27.1%");
+    expect(w.find('[data-testid="snooze-bar-running"]').exists()).toBe(false);
+    expect(w.find('[data-testid="snooze-by"]').exists()).toBe(false);
+  });
+
+  it("a running snooze whose end passes on the page becomes 4l", async () => {
+    const w = mountPanel({ deliveries: MOCK_4H_D, actions: MOCK_4H_A, snooze: SNOOZE_4H, now: NOW_4H });
+    await w.setProps({ now: new Date(AT("15:21:00")).getTime() });
+    expect(norm(w.get('[data-testid="snooze-chip"]').text())).toBe("Snooze ended");
+  });
+
+  it("4m: no snooze left after the end", () => {
+    const at = new Date(AT("19:00:00")).getTime();
+    const w = mountPanel({
+      deliveries: MOCK_4H_D,
+      actions: MOCK_4H_A,
+      snooze: { ...SNOOZE_4H, snoozed_until: AT("17:53:09"), active: false, paused_seconds: 14400, granted_seconds: 14400 },
+      now: at,
+    });
+    expect(norm(w.get('[data-testid="snooze-chip"]').text())).toBe("Snooze limit used");
+    expect(w.get('[data-testid="incident-snooze-strip"]').classes(), "4m keeps the strip's ground").toContain("bg-surface-2");
+    expect(norm(w.get('[data-testid="snooze-text"]').text())).toBe("4 h of 4 h · replies asking for more are refused");
+    expect(w.find('[data-testid="snooze-cap-text"]').exists()).toBe(false);
+  });
+
+  it("never snoozed — no strip; nothing about snooze is drawn", () => {
+    const w = mountPanel({ deliveries: MOCK_4H_D.slice(0, 2), actions: [], snooze: null, now: NOW_4H });
+    expect(w.find('[data-testid="incident-snooze-strip"]').exists()).toBe(false);
+    expect(norm(w.text())).not.toMatch(/snooze/i);
+  });
+
+  it("a failed read draws no strip", () => {
+    const w = mountPanel({ state: "failed", snooze: SNOOZE_4H, now: NOW_4H });
+    expect(w.find('[data-testid="incident-snooze-strip"]').exists()).toBe(false);
+  });
+});
+
+// §5.5 (revision 14), the external review of the SPA (P2): what the strip and the last snooze's line
+// say about the 4 h limit comes from granted_seconds, cap_seconds and the two instants alone. The
+// reader's clock differs from the server's; the panel is mounted at the moment the answer is read on
+// that clock (`now`), behind or ahead of the server's by 200 ms, 3 s and 5 min — and every number of
+// the limit is the same.
+const SKEWS: Array<[string, number]> = [
+  ["200 ms behind", -200],
+  ["200 ms ahead", 200],
+  ["3 s behind", -3000],
+  ["3 s ahead", 3000],
+  ["5 min behind", -300_000],
+  ["5 min ahead", 300_000],
+];
+const serverAt = (hms: string) => new Date(AT(hms)).getTime();
+
+describe("IncidentPhonePanel — the limit from the server's numbers, never the reader's clock (§5.5, P2)", () => {
+  // (a) A first 30-minute snooze, read the instant it was taken.
+  const SNOOZE_A: IncidentSnooze = {
+    snoozed_at: AT("14:50:31"),
+    snoozed_until: AT("15:20:31"),
+    active: true,
+    paused_seconds: 0,
+    granted_seconds: 30 * 60,
+    cap_seconds: 14400,
+  };
+  const ACTIONS_A = [action({ id: "a1", via: "voice", minutes: 30, created_at: AT("14:50:31"), delivery_id: null })];
+
+  it.each(SKEWS)("(a) a first 30-minute snooze, the browser %s: 30 min granted, 3 h 30 min left", (_, skew) => {
+    const w = mountPanel({ actions: ACTIONS_A, snooze: SNOOZE_A, now: serverAt("14:50:31") + skew });
+    expect(norm(w.get('[data-testid="snooze-chip"]').text())).toBe("Escalation snoozed");
+    expect(norm(w.get('[data-testid="snooze-cap-text"]').text())).toBe("30 min of the 4 h limit granted · 3 h 30 min left");
+    expect(w.get('[data-testid="snooze-bar-ended"]').attributes("style")).toContain("width: 0%");
+    expect(w.get('[data-testid="snooze-bar-running"]').attributes("style")).toContain("width: 12.5%");
+    expect(actionDetail(actionRows(w)[0])).toBe(`escalation paused until ${clockOf(AT("15:20:31"))}`);
+  });
+
+  // (b) 239 minutes granted: 209 settled by two snoozes that ran out, and a 30-minute one running.
+  const SNOOZE_B: IncidentSnooze = {
+    snoozed_at: AT("17:41:09"),
+    snoozed_until: AT("18:11:09"),
+    active: true,
+    paused_seconds: 209 * 60,
+    granted_seconds: 239 * 60,
+    cap_seconds: 14400,
+  };
+  const ACTIONS_B = [
+    action({ id: "b1", minutes: 120, created_at: AT("13:12:09"), delivery_id: null }),
+    action({ id: "b2", minutes: 89, created_at: AT("15:12:09"), delivery_id: null }),
+    action({ id: "b3", via: "voice", minutes: 30, created_at: AT("17:41:09"), delivery_id: null }),
+  ];
+
+  it.each(SKEWS)("(b) 239 minutes granted, the browser %s: one minute is left, and the limit is not reached", (_, skew) => {
+    const w = mountPanel({ actions: ACTIONS_B, snooze: SNOOZE_B, now: serverAt("17:41:09") + skew });
+    expect(norm(w.get('[data-testid="snooze-cap-text"]').text())).toBe(
+      "3 h 59 min of the 4 h limit granted (3 h 29 min ended, 30 min running) · 1 min left",
+    );
+    expect(w.get('[data-testid="snooze-bar-ended"]').attributes("style")).toContain("width: 87.1%");
+    expect(w.get('[data-testid="snooze-bar-running"]').attributes("style")).toContain("width: 12.5%");
+    const lines = actionRows(w).map(actionDetail);
+    expect(lines[2]).toBe(`escalation paused until ${clockOf(AT("18:11:09"))}`);
+    expect(lines.join(" | ")).not.toContain("limit is now reached");
+  });
+
+  // (c) The snooze has ended (active: false); the answer was read a second after its end.
+  const SNOOZE_C: IncidentSnooze = { ...SNOOZE_A, active: false, paused_seconds: 30 * 60, granted_seconds: 30 * 60 };
+
+  it.each(SKEWS)("(c) an ended snooze, the browser %s: the window is not added again — 30 min used", (_, skew) => {
+    const w = mountPanel({ actions: ACTIONS_A, snooze: SNOOZE_C, now: serverAt("15:20:32") + skew });
+    expect(norm(w.get('[data-testid="snooze-chip"]').text())).toBe("Snooze ended");
+    expect(norm(w.get('[data-testid="snooze-cap-text"]').text())).toBe("30 min of the 4 h limit used · 3 h 30 min left");
+    expect(w.get('[data-testid="snooze-bar-ended"]').attributes("style")).toContain("width: 12.5%");
+    expect(w.find('[data-testid="snooze-bar-running"]').exists()).toBe(false);
+    expect(actionDetail(actionRows(w)[0])).toBe(`escalation paused until ${clockOf(AT("15:20:31"))}`);
+  });
+
+  it.each(SKEWS)("running → ended on the page, the browser %s: the label changes, the numbers do not", async (_, skew) => {
+    // 35 settled and a 30-minute snooze, read at 15:10:00 on the server's clock.
+    const w = mountPanel({ actions: MOCK_4H_A, snooze: { ...SNOOZE_4H, paused_seconds: 35 * 60 + 19 * 60 + 29 }, now: serverAt("15:10:00") + skew });
+    await w.setProps({ now: serverAt("15:20:30") });
+    expect(norm(w.get('[data-testid="snooze-chip"]').text())).toBe("Escalation snoozed");
+    expect(norm(w.get('[data-testid="snooze-cap-text"]').text())).toBe("65 min of the 4 h limit granted (35 ended, 30 running) · 2 h 55 min left");
+    expect(w.get('[data-testid="snooze-bar-ended"]').attributes("style")).toContain("width: 14.6%");
+    expect(w.get('[data-testid="snooze-bar-running"]').attributes("style")).toContain("width: 12.5%");
+    await w.setProps({ now: serverAt("15:20:32") });
+    expect(norm(w.get('[data-testid="snooze-chip"]').text())).toBe("Snooze ended");
+    expect(norm(w.get('[data-testid="snooze-cap-text"]').text())).toBe("65 min of the 4 h limit used · 2 h 55 min left");
+    expect(w.get('[data-testid="snooze-bar-ended"]').attributes("style")).toContain("width: 27.1%");
+  });
+});
+
+describe("IncidentPhonePanel — 4n: the voice retry waiting", () => {
+  it("“calling again at …” on the first call's row while the retry is due", () => {
+    const w = mountPanel({
+      deliveries: [delivery({ id: "n1", kind: "voice", segments: 0, callback_status: "no-answer", retry_at: AT("14:50:00"), created_at: AT("14:47:58") })],
+      now: NOW_4H,
+    });
+    const r = rows(w)[0];
+    expect(part(r, "delivery-retry-at")).toBe(`calling again at ${clockOf(AT("14:50:00"))}`);
+    expect(norm(w.text())).not.toMatch(/retrying|timeout/i);
+  });
+
+  it("a placed retry still being called reads “Sending” and “Called again”", () => {
+    const w = mountPanel({
+      deliveries: [
+        delivery({ id: "p", kind: "voice", segments: 0, callback_status: "busy", created_at: AT("14:47:58") }),
+        delivery({ id: "c", kind: "voice", segments: 0, reason: "sending", provider_status: null, attempts: 0, retry_of: "p", created_at: AT("14:50:00") }),
+      ],
+      now: NOW_4H,
+    });
+    const [p, c] = rows(w);
+    expect(part(p, "delivery-callback")).toBe("Busy");
+    expect(part(c, "delivery-reason")).toBe("Sending");
+    expect(part(c, "delivery-alert")).toBe("Called again");
+  });
+});
+
+describe("IncidentPhonePanel — part (b) presence and privacy (§5.5, P14, P3)", () => {
+  it("telephony off, no delivery and no action — still no panel at all", () => {
+    const w = mountPanel({ deliveries: [], actions: [], snooze: null, telephonyEnabled: false });
+    expect(panel(w).exists()).toBe(false);
+    expect(norm(w.text())).toBe("");
+  });
+
+  it("an action alone keeps the panel, with telephony off", () => {
+    const w = mountPanel({ deliveries: [], actions: [action({ delivery_id: null })], telephonyEnabled: false, now: NOW_4H });
+    expect(panel(w).exists()).toBe(true);
+    expect(norm(w.get('[data-testid="incident-phone-count"]').text())).toBe("1 action");
+    expect(w.find('[data-testid="incident-phone-empty"]').exists()).toBe(false);
+    expect(actionDetail(actionRows(w)[0])).toBe(`escalation paused until ${clockOf(AT("14:43:12"))}`);
+  });
+
+  it("a nameless person: nothing is drawn for who, the rest stays", () => {
+    const w = mountPanel({ deliveries: MOCK_4H_D, actions: [action({ user_display_name: null })], now: NOW_4H });
+    const a = actionRows(w)[0];
+    expect(a.find('[data-testid="action-who"]').exists()).toBe(false);
+    expect(part(a, "action-via")).toBe("SMS reply");
+  });
+
+  it("an open reply code reads “reply code open”; no code is drawn for a delivery that has none", () => {
+    const w = mountPanel({ deliveries: [delivery({ id: "o1", ack: "open" }), delivery({ id: "o2", ack: "none" })], now: NOW_4H });
+    const [open, none] = rows(w);
+    expect(part(open, "delivery-ack")).toBe("reply code");
+    expect(part(open, "delivery-ack-state")).toBe("open");
+    expect(none.find('[data-testid="delivery-ack"]').exists()).toBe(false);
+  });
+
+  it("no reply code and no full number anywhere, even when one reaches the panel", () => {
+    const FULL = "+905551236869";
+    const CODE = "482193";
+    const leakyD = MOCK_4H_D.map((d) => ({ ...d, code: CODE, ack_code: CODE, number: FULL }) as PhoneDelivery);
+    const leakyA = MOCK_4H_A.map((a) => ({ ...a, code: CODE, number: FULL }) as PhoneAction);
+    const w = mountPanel({ deliveries: leakyD, actions: leakyA, snooze: { ...SNOOZE_4H, code: CODE } as IncidentSnooze, now: NOW_4H });
+    expect(anyRows(w)).toHaveLength(6);
+    expect(w.html()).not.toContain(CODE);
+    expect(w.html()).not.toContain("5551236869");
+    expect(w.text()).not.toMatch(/\d{6,}/);
+    expect(w.text()).not.toMatch(/\bACK\b|\bSNOOZE\b/);
   });
 });
 

@@ -9879,3 +9879,140 @@ that contract.
   as before; the P14 golden, captured on the tree before FR-041a, holds on the production wiring too.
 - **Not done.** FR-041b (inbound endpoints, acknowledgement, snooze, voice retry) and FR-041c (quotas,
   fallback, quiet hours, per-project provider override).
+
+## D-0284 — a reply or a keypress acts only through a signed request on an opaque route key; an ACK code belongs to one user-bound SMS and closes with its incident, its outage or the act made through it; a snooze pauses the ladder's clock, capped at 4 h; a voice retry is its own row, claimed before the call; the inbound limits are per process (FR-041b / NFR-034, iter-0218, 2026-11-20)
+
+**Context.** [`func-phone-alerts.md`](specs/func-phone-alerts.md), revisions 10–14 approved by the owner
+on 2026-11-19 and 2026-11-20; mock [`mock-phone-alerts-b.html`](design/mock-phone-alerts-b.html)
+approved on 2026-11-19 with three changes. Part (a) (D-0283) delivers alerts to phones and records
+them; nothing came back. Part (b) adds the inbound routes, the ACK code, acknowledgement and snooze
+from a phone, the provider's status callbacks and the voice retry. The spec's §5 and the amended D32
+are the contract and are not repeated; this record keeps what the build decided inside it, what the
+three external code review passes left standing, and what is accepted as it is.
+
+**Decision.**
+1. **Inbound is three signed routes selected by an opaque key.** `POST /api/v1/telephony/{routeKey}/sms`,
+   `…/voice/gather` and `…/status` live on a router of their own, outside the session and the forgery
+   guard. The route key (22 characters, `telephony_routes`) is created at the first telephony save and
+   replaced only by Regenerate URLs, which rotates it and writes `telephony.routes.regenerate` (target
+   `telephony routes · instance`, never the key) in one transaction. Only the `/sms` URL is pasted into
+   the provider's console; the other two travel with each call and message. The signed URL is rebuilt
+   from the telephony settings' **own** `public_base_url` (the mail fallback builds links only, so
+   without it inbound is `no_public_url`), never from `Host` or `X-Forwarded-*`. A body that is not a
+   form of at most 64 KiB, an unknown key, a disabled configuration or one without inbound, and a bad
+   signature are the same 403 and touch no row (P10). The access log redacts the key for every spelling
+   of a telephony path.
+2. **An ACK code belongs to one user-bound SMS of an actionable kind** — six digits, unique among the
+   number's open codes under every configured key, issued at reservation under the number's lock — and
+   **never to a call** (a keypress is tied to its call by `d`) or to an incident already acknowledged or
+   resolved. It is never returned by any endpoint; the reads say `ack: none | open | closed`. It closes:
+   with its incident's acknowledgement or resolve (both doors, the service incident's own close
+   included); for a monitor's row not attached yet, by the monitor's sequence (`incidents.monitor_seq`),
+   never a later outage's; through the act made with it — **a phone acknowledgement closes the code it
+   was made through, a snooze closes none** (owner, revision 14); after 24 hours (refused by the lookups
+   at once, the column closed by a leader pass every 5 minutes); and by `cerbix reencrypt`.
+3. **D32 as amended**: a monitor's DOWN row is attached at reservation only to the incident of **its
+   own outage**, judged once the incident's lock is granted; an open incident that goes on covering a
+   new outage takes that outage's number; a DOWN without its outage's sequence is refused. The opener
+   runs on every DOWN. On the phone paths the organisation, then the project, are locked before the
+   incident — the order the deletions cascade in.
+4. **Snooze pauses the ladder's clock.** The four columns of §5.3 and `pause(T)` measure every step and
+   `repeat_last` through the pause; the cap is 4 h on `pause(now)` (the elapsed part of a replaced
+   snooze counts, not its planned end); whole minutes are granted. Only an open, unacknowledged
+   incident with a ladder is snoozed, through `SnoozeIncidentByPrincipal` with the person's acknowledge
+   permission at reply time, audited `incident.snooze`. A snooze writes no `incident_updates` row and no
+   outbox event. The SPA shows it and offers neither a snooze nor its cancellation.
+5. **Callbacks and the voice retry.** `/status` stores `callback_status` and never `reason`. A
+   non-terminal status never replaces a terminal one; **a recorded `completed` or `canceled` is not
+   replaced by a later `no-answer`, `busy` or `failed`, which writes nothing at all** (owner, revision
+   13). `duration_s` is written once, by a recorded terminal status; the reads return it only for
+   `completed`. A retryable status on a call of an incident (or of a monitor that opens one itself)
+   schedules one retry 120 s later; **a later `completed` or `canceled` cancels it by clearing
+   `retry_at` only** (owner, revision 13). The retry is its own row (`retry_of`, unique), claimed by the
+   leader and committed before the provider is called; at call time a settled incident closes it as
+   `incident_settled` first; not placed 10 minutes after `retry_at`, it is abandoned —
+   no row, no call, `cerbix_phone_voice_retries_total{result="abandoned"}` and one log line.
+6. **(i) The inbound limits are counted within one process, not across the cluster.** In
+   `internal/api/inboundlimiter.go`, in memory per `api` (or `all`) process: 30 failed verifications a
+   minute per client address (resolved as the existing limiter resolves it behind a proxy); 600
+   verified requests a minute per route key in each of two budgets — the provider's status callbacks,
+   and a person's replies and keypresses together — so a storm of callbacks never refuses an `ACK`;
+   one help reply per number per 10 minutes; the tenth wrong code from a number within 10 minutes
+   ignores its `ACK` and `SNOOZE` for 10 minutes. Numbers are keyed by their keyed hash, never the
+   number. So **N replicas allow N times each limit, and a restart resets them.** Accepted because a
+   guess must arrive signed by the provider from a person's current verified number (a stranger gets
+   no reply), refused replies write nothing to count in the database, and the precedent is the
+   sign-in limiter (`internal/auth/ratelimit.go`), also per process.
+7. **(ii) What the second external pass left, and named** (spec §14):
+   - **A reply with a new outage's code after the earlier incident was acknowledged elsewhere** is
+     answered "already acknowledged" and writes nothing, so that code stays open until the leader's
+     catch-up closes it — or, when maintenance suppressed the opener so the open incident never took
+     the new outage, until its 24 hours pass. The suppression mechanism is read from the code, not
+     tested: the reconciler opens an incident only when the monitor is not suppressed
+     (`internal/ingest/reconciler.go`, ~:67), and a check enqueued during maintenance is commented
+     in `internal/store/monitors.go` (~:1361). The spec's wording stays the statement.
+   - **A DOWN of the incident's own outage that meets the incident's resolve** stays unattached with an
+     open code for one pass of the leader (at most 5 minutes); a reply in that window acts on the
+     monitor's open auto-incident then, or is told there is nothing to acknowledge.
+   - **Deadlocks with `DeleteOrganization` on paths that are not this feature's** — acknowledging and
+     resolving from the UI, deleting a phone channel or a monitor, each locking a child row before its
+     audit row asks for the organisation — are older than FR-041b and a separate task: correcting them
+     here would add locks to a project without a phone channel (P14).
+8. **(iii) Accepted: a duration of 0 from a late answer to an earlier attempt.** A delivery row that
+   the outbox re-sends is re-armed (D33), which clears its callback state. If the provider had in fact
+   placed the earlier attempt's call without confirming it within the budget, that call's late
+   `no-answer`, `busy` or `failed` callback carries the same `d` and is recorded as the new attempt's:
+   it writes `duration_s = 0` and may schedule a retry. The real answer's `completed` then replaces the
+   status and cancels a retry not yet claimed, but cannot write its duration, which is written once —
+   so the delivery reads `completed` with `duration_s` 0 ("Answered 0:00"), and from FR-041c the
+   minute it reserved is given back. Accepted because it needs a provider that placed a call it did not
+   confirm, and telling attempts apart needs a different callback address per attempt.
+9. **Reads.** Phone activity gains `actions` (`ack` | `snooze`, `via`, the minutes granted, the person
+   resolved at read, the delivery) and `snooze` (`snoozed_at`, `snoozed_until`, `active`,
+   `paused_seconds`, `granted_seconds`, `cap_seconds` — `granted_seconds` added after the external
+   review of the SPA: the SPA computes the limit from it, never from the reader's clock);
+   `domain.Incident`'s JSON is unchanged (P14). Both delivery reads
+   gain `callback_status`, `duration_s`, `retry_at`, `retry_of`, `ack` and **`recipient_kind: user |
+   number`** — read from the channel's `recipient` (fixed at creation, never rewritten by any store
+   statement), not from the row's `user_id`, which a retry claimed while its channel is disabled leaves
+   NULL on a person's delivery (owner, 2026-11-20). The incident panel says "no reply code: a fixed
+   number names nobody" on a fixed number's sent SMS only.
+10. **`CERBIX_TELEPHONY_TWILIO_API_BASE` is dev and test only.** An environment variable read once by
+    the roles that build telephony providers; set, it replaces the Twilio API root and logs one WARN
+    `telephony_twilio_api_base_overridden`; malformed, the process exits 1. Only the dev compose sets
+    it, so the stub can stand for Twilio; a test keeps it out of the production compose and the dev
+    config. It is not a YAML key or a setting.
+
+**Rejected.**
+- **A limiter shared across replicas** (in the database or a broker): a write per refused reply, and the
+  sign-in limiter's precedent is per process (item 6).
+- **A per-address limit before verification**: the provider sends from a small shared pool and would
+  be refused during the burst its legitimate callbacks belong to (§5.1).
+- **404 for an unknown key** (revision 2): it tells a scanner which keys exist.
+- **One row for a call and its retry** (revision 2): the retry would overwrite the first call's
+  reference, duration and late callbacks.
+- **Skipping a snoozed incident's steps**, or accruing the pause on the first pass after it ends: the
+  first fires every step that fell inside the snooze at once; the second loses the pause of an incident
+  not selected at that moment.
+- **A callback address per attempt**, to close item 8: a change of the reservation for a remainder that
+  needs a provider to have placed a call it did not confirm.
+- **`recipient_kind` from `phone_deliveries.user_id`**: wrong for a retry claimed while its channel is
+  disabled.
+- **Fixing the `DeleteOrganization` deadlocks of the non-phone paths here**: P14 (item 7).
+- **A YAML key or a setting for the Twilio API root**: telephony has no YAML seed (D36), and a setting
+  would offer every admin a way to send credentials elsewhere.
+- **Snooze or its cancellation from the SPA** (§5.5, a non-goal).
+
+**Consequences.**
+- **Upgrade.** Migration 00121 adds the columns and tables; with the snooze columns at their defaults
+  both ladder queries compute what they computed before. An older binary on this schema ignores the
+  snooze columns and fires deferred steps early (spec §8). The Down refuses while a phone action, a
+  snooze, an accumulated pause or an `incident_settled` row exists. A database that applied an earlier
+  version of 00121 from the branch must be recreated (runbook).
+- **Operators** paste one URL; Regenerate URLs refuses the old key at once, in-flight calls' keypresses
+  and callbacks included; inbound limits scale with the number of `api` processes.
+- **Unchanged (NFR-034).** A project without a phone channel delivers, suppresses and escalates exactly
+  as before; it gains row locks on the D32 opener and a `monitor_seq` nobody reads, and nothing it can
+  see. No phone event reaches the timeline, the status page, a feed, a webhook or subscriber mail (P19).
+- **Not done.** FR-041c (quotas, fallback, quiet hours, per-project provider override); the
+  `DeleteOrganization` deadlocks outside FR-041b.

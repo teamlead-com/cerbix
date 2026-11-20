@@ -124,7 +124,7 @@ func TestTwilioDefaultBaseURLAndIdentity(t *testing.T) {
 
 func TestTwilioSMSWithANumberFrom(t *testing.T) {
 	rec := newRecorder(t, 201, `{"sid":"`+testSMSID+`","status":"queued","to":"`+testTo+`"}`)
-	r := twilioAt(rec.srv.URL, testFrom).SendSMS(context.Background(), testTo, "[cerbix] DOWN api & co")
+	r := twilioAt(rec.srv.URL, testFrom).SendSMS(context.Background(), testTo, "[cerbix] DOWN api & co", SendOptions{})
 
 	got := rec.only(t)
 	if got.method != http.MethodPost {
@@ -150,7 +150,7 @@ func TestTwilioSMSWithANumberFrom(t *testing.T) {
 
 func TestTwilioSMSWithAMessagingServiceFrom(t *testing.T) {
 	rec := newRecorder(t, 201, `{"sid":"`+testSMSID+`"}`)
-	r := twilioAt(rec.srv.URL, testMG).SendSMS(context.Background(), testTo, "hello")
+	r := twilioAt(rec.srv.URL, testMG).SendSMS(context.Background(), testTo, "hello", SendOptions{})
 	got := rec.only(t)
 	wantForm(t, parseForm(t, got.body),
 		map[string]string{"To": testTo, "Body": "hello", "MessagingServiceSid": testMG},
@@ -163,7 +163,7 @@ func TestTwilioSMSWithAMessagingServiceFrom(t *testing.T) {
 func TestTwilioCallPassesTheTwiMLInline(t *testing.T) {
 	twiml := `<Response><Say language="en-US">cerbix alert.</Say><Say language="en-US">cerbix alert.</Say></Response>`
 	rec := newRecorder(t, 201, `{"sid":"`+testCAID+`","status":"queued"}`)
-	r := twilioAt(rec.srv.URL, testFrom).PlaceCall(context.Background(), testTo, twiml)
+	r := twilioAt(rec.srv.URL, testFrom).PlaceCall(context.Background(), testTo, twiml, SendOptions{})
 	got := rec.only(t)
 	if want := "/2010-04-01/Accounts/" + testSID + "/Calls.json"; got.path != want {
 		t.Errorf("path = %q, want %q", got.path, want)
@@ -182,7 +182,7 @@ func TestTwilioCallPassesTheTwiMLInline(t *testing.T) {
 // R14: a Messaging Service SID cannot place a call; refused before any request.
 func TestTwilioCallFromAMessagingServiceIsRejectedWithoutARequest(t *testing.T) {
 	rec := newRecorder(t, 201, `{"sid":"`+testCAID+`"}`)
-	r := twilioAt(rec.srv.URL, testMG).PlaceCall(context.Background(), testTo, "<Response/>")
+	r := twilioAt(rec.srv.URL, testMG).PlaceCall(context.Background(), testTo, "<Response/>", SendOptions{})
 	if n := len(rec.requests()); n != 0 {
 		t.Fatalf("a request was sent (%d)", n)
 	}
@@ -207,7 +207,7 @@ func TestTwilioWithAMessagingServiceFromDoesNotSupportVoice(t *testing.T) {
 func TestTwilioErrorAnswerIsRejectedWithItsCode(t *testing.T) {
 	body := `{"code": 21211, "message": "The 'To' number ` + testTo + ` is not a valid phone number.", "more_info": "https://www.twilio.com/docs/errors/21211", "status": 400}`
 	rec := newRecorder(t, 400, body)
-	r := twilioAt(rec.srv.URL, testFrom).SendSMS(context.Background(), testTo, "x")
+	r := twilioAt(rec.srv.URL, testFrom).SendSMS(context.Background(), testTo, "x", SendOptions{})
 	if r != (Result{Outcome: Rejected, HTTPStatus: 400, Code: "21211"}) {
 		t.Errorf("result = %+v", r)
 	}
@@ -223,7 +223,7 @@ func TestTwilioErrorCodeOutsideThePatternIsDropped(t *testing.T) {
 		``,
 	} {
 		rec := newRecorder(t, 400, body)
-		r := twilioAt(rec.srv.URL, testFrom).SendSMS(context.Background(), testTo, "x")
+		r := twilioAt(rec.srv.URL, testFrom).SendSMS(context.Background(), testTo, "x", SendOptions{})
 		if r != (Result{Outcome: Rejected, HTTPStatus: 400}) {
 			t.Errorf("body %q: result = %+v", body, r)
 		}
@@ -232,7 +232,7 @@ func TestTwilioErrorCodeOutsideThePatternIsDropped(t *testing.T) {
 
 func TestTwilioRefOutsideThePatternIsDropped(t *testing.T) {
 	rec := newRecorder(t, 201, `{"sid":"SM <script> `+testTo+`"}`)
-	r := twilioAt(rec.srv.URL, testFrom).SendSMS(context.Background(), testTo, "x")
+	r := twilioAt(rec.srv.URL, testFrom).SendSMS(context.Background(), testTo, "x", SendOptions{})
 	if r != (Result{Outcome: Sent, HTTPStatus: 201}) {
 		t.Errorf("result = %+v", r)
 	}
@@ -241,7 +241,7 @@ func TestTwilioRefOutsideThePatternIsDropped(t *testing.T) {
 func TestTwilioUnreachableStatuses(t *testing.T) {
 	for _, status := range []int{408, 429, 500, 503} {
 		rec := newRecorder(t, status, `{"code": 20500, "message": "Internal Server Error"}`)
-		r := twilioAt(rec.srv.URL, testFrom).SendSMS(context.Background(), testTo, "x")
+		r := twilioAt(rec.srv.URL, testFrom).SendSMS(context.Background(), testTo, "x", SendOptions{})
 		if r.Outcome != Unreachable || r.HTTPStatus != status || r.TransportClass != "" {
 			t.Errorf("status %d: result = %+v", status, r)
 		}
@@ -261,7 +261,7 @@ func TestTwilioTimeoutIsUnreachable(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	r := twilioAt(srv.URL, testFrom).SendSMS(ctx, testTo, "x")
+	r := twilioAt(srv.URL, testFrom).SendSMS(ctx, testTo, "x", SendOptions{})
 	if r != (Result{Outcome: Unreachable, TransportClass: "timeout"}) {
 		t.Errorf("result = %+v", r)
 	}
@@ -277,7 +277,7 @@ func TestTwilioTransportErrorKeepsOnlyTheClass(t *testing.T) {
 	addr := ln.Addr().String()
 	_ = ln.Close()
 
-	r := twilioAt("http://"+addr, testFrom).SendSMS(context.Background(), testTo, "x")
+	r := twilioAt("http://"+addr, testFrom).SendSMS(context.Background(), testTo, "x", SendOptions{})
 	if r != (Result{Outcome: Unreachable, TransportClass: "connection refused"}) {
 		t.Errorf("result = %+v", r)
 	}
@@ -297,7 +297,7 @@ func TestTwilioRedirectIsRejectedWithItsStatus(t *testing.T) {
 	rec := newRecorder(t, 302, "")
 	rec.header = map[string]string{"Location": target.URL + "/2010-04-01/Accounts/" + testSID + "/Messages.json"}
 
-	r := twilioAt(rec.srv.URL, testFrom).SendSMS(context.Background(), testTo, "x")
+	r := twilioAt(rec.srv.URL, testFrom).SendSMS(context.Background(), testTo, "x", SendOptions{})
 	if r != (Result{Outcome: Rejected, HTTPStatus: 302}) {
 		t.Errorf("result = %+v", r)
 	}
@@ -311,7 +311,7 @@ func TestTwilioAccountSIDIsEscapedInThePath(t *testing.T) {
 	rec := newRecorder(t, 201, `{"sid":"`+testSMSID+`"}`)
 	p := NewTwilio(TwilioConfig{AccountSID: "AC1/../../x?y", AuthToken: testToken, From: testFrom}, deliveryClient())
 	p.baseURL = rec.srv.URL
-	p.SendSMS(context.Background(), testTo, "x")
+	p.SendSMS(context.Background(), testTo, "x", SendOptions{})
 	got := rec.only(t)
 	if want := "/2010-04-01/Accounts/AC1%2F..%2F..%2Fx%3Fy/Messages.json"; got.path != want {
 		t.Errorf("path = %q, want %q", got.path, want)

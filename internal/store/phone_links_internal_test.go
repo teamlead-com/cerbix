@@ -35,7 +35,7 @@ func TestMonitorPhoneLink(t *testing.T) {
 	}
 	link := func(monitorID string, since time.Time) PhoneLink {
 		t.Helper()
-		l, err := w.st.MonitorPhoneLink(w.ctx, monitorID, since)
+		l, err := w.st.MonitorPhoneLink(w.ctx, monitorID, 0, since)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -113,7 +113,7 @@ func TestMonitorPhoneLinkPrefersOpenThenLatestResolution(t *testing.T) {
 	}
 	link := func() string {
 		t.Helper()
-		l, err := w.st.MonitorPhoneLink(w.ctx, m, enqueued)
+		l, err := w.st.MonitorPhoneLink(w.ctx, m, 0, enqueued)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -130,6 +130,45 @@ func TestMonitorPhoneLinkPrefersOpenThenLatestResolution(t *testing.T) {
 	open := w.openAuto(t, m)
 	if got := link(); got != open.ID {
 		t.Fatalf("an open one and two resolved: linked %s; want the open %s", got, open.ID)
+	}
+}
+
+// D32 revision 14, "the same holds where the link is looked for": a DOWN's link is the monitor's open
+// auto-incident of the DOWN's own outage — its monitor_seq equal to the DOWN's sequence, or none. An
+// open incident of an earlier outage is not linked (nor waited for); a recovery (seq 0) still links the
+// open incident whatever its number.
+func TestMonitorPhoneLinkOfADownIsItsOutagesIncident(t *testing.T) {
+	w := newPhoneDeliveryWorld(t)
+	m := w.monitor(t, "outage-link")
+	w.setSeq(t, m, 2)
+	old := w.openAuto(t, m)
+	r, err := w.st.IncidentRef(w.ctx, old.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := PhoneLink{IncidentID: old.ID, Ref: r}
+	link := func(seq int64) PhoneLink {
+		t.Helper()
+		l, err := w.st.MonitorPhoneLink(w.ctx, m, seq, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	if l := link(2); l != want {
+		t.Fatalf("the DOWN of the incident's own outage: %+v; want %+v", l, want)
+	}
+	if l := link(4); l != (PhoneLink{}) {
+		t.Fatalf("the DOWN of a later outage linked the old incident: %+v", l)
+	}
+	if l := link(0); l != want {
+		t.Fatalf("no sequence (a recovery): %+v; want the open incident %+v", l, want)
+	}
+	if _, err := w.st.pool.Exec(w.ctx, `UPDATE incidents SET monitor_seq = NULL WHERE id = $1`, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	if l := link(4); l != want {
+		t.Fatalf("an incident without monitor_seq: %+v; want it linked as before %+v", l, want)
 	}
 }
 

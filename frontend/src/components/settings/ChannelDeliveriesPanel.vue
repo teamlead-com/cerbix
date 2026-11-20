@@ -15,12 +15,19 @@
 // - Masked numbers only: the row prints the server's `number_masked`, nothing else.
 // - A failed read is not "nothing was sent": it says so in the dashed grammar of mock 4d.
 // - The time is the viewer's local clock with the offset in force at the instant (NFR-025, D-0235).
+//
+// Part (b) (mock phone-alerts-b 3h, 3i; spec §4.5, §5.4): the shared row adds the provider's final
+// report after the reason and "calling again at …" while a retry waits. A retry (`retry_of`) is moved
+// directly under the call it repeats — the one exception to the API's order — and says "Called
+// again" or "Not called again" in place of the alert; one closed without a call shows no number, as
+// nothing was dialled. No reply code's state and no phone action is drawn here: an action belongs to
+// an incident and is read there (§4.5).
 import { computed, onMounted, ref } from "vue";
 import { RouterLink } from "vue-router";
 import { api } from "@/api/client";
 import PhoneDeliveryRow from "@/components/PhoneDeliveryRow.vue";
 import { CHIP_BASE } from "@/lib/gate";
-import { type PhoneDelivery, alertSummary } from "@/lib/phone";
+import { type PhoneDelivery, alertSummary, channelDeliveryEntries, retryOutcome } from "@/lib/phone";
 
 const props = defineProps<{ channelId: string; channelName: string }>();
 const emit = defineEmits<{ close: [] }>();
@@ -46,8 +53,14 @@ async function load() {
 }
 onMounted(load);
 
-/** What each row prints beside the shared row's chip, worked out once per read. */
-const rows = computed(() => deliveries.value.map((d) => ({ d, summary: alertSummary(d) })));
+/** What each row prints beside the shared row's chip, worked out once per read. A retry names its
+ *  outcome in place of the alert, and one closed without a call has no number to show. */
+const rows = computed(() =>
+  channelDeliveryEntries(deliveries.value).map((e) => {
+    const outcome = e.child ? retryOutcome(e.delivery.reason) : null;
+    return { d: e.delivery, e, summary: outcome ?? alertSummary(e.delivery), mask: outcome === "Not called again" ? null : e.delivery.number_masked };
+  }),
+);
 </script>
 
 <template>
@@ -66,7 +79,14 @@ const rows = computed(() => deliveries.value.map((d) => ({ d, summary: alertSumm
     >Deliveries could not be read — this is not “nothing was sent”.</span>
     <p v-else-if="deliveries.length === 0" class="px-4 py-[22px] text-[13px] text-ink-3" data-testid="deliveries-empty">No alert has been sent through this channel yet.</p>
     <template v-else>
-      <PhoneDeliveryRow v-for="r in rows" :key="r.d.id" :delivery="r.d">
+      <PhoneDeliveryRow
+        v-for="r in rows"
+        :key="r.d.id"
+        :delivery="r.d"
+        :child="r.e.child"
+        :retry-of-clock="r.e.retryOfClock"
+        :retry-at-clock="r.e.retryAtClock"
+      >
         <span data-testid="delivery-alert">{{ r.summary }}</span>
         <RouterLink
           v-if="r.d.incident_id && r.d.incident_ref"
@@ -75,7 +95,7 @@ const rows = computed(() => deliveries.value.map((d) => ({ d, summary: alertSumm
           data-testid="delivery-ref"
         >{{ r.d.incident_ref }}</RouterLink>
         <span v-else class="text-ink-3" data-testid="delivery-no-incident">no incident</span>
-        <span v-if="r.d.number_masked" class="font-mono text-[12px] text-ink-2" data-testid="delivery-mask">{{ r.d.number_masked }}</span>
+        <span v-if="r.mask" class="font-mono text-[12px] text-ink-2" data-testid="delivery-mask">{{ r.mask }}</span>
       </PhoneDeliveryRow>
       <p class="px-4 py-3 text-[13px] text-ink-3" data-testid="deliveries-footnote">Older deliveries are kept 90 days and are not listed here.</p>
     </template>

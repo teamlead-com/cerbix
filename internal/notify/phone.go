@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/url"
 	"strconv"
 	"sync"
 	"time"
@@ -29,6 +31,9 @@ const (
 	phoneRecordTimeout = 5 * time.Second
 	// phoneProviderNone labels the rows of a delivery that has no provider at all.
 	phoneProviderNone = "none"
+	// phoneAckCodePlaceholder stands in for the ACK code in the SMS rendered before the reservation
+	// (R9): the code has a fixed width, so a text that renders with it renders with any code.
+	phoneAckCodePlaceholder = "000000"
 )
 
 // PhoneStore is the phone delivery record (§4.5, D31, D33).
@@ -43,6 +48,11 @@ type PhoneStore interface {
 	// FinishPhoneDelivery stores the provider's answer; an error matching domain.ErrPhoneDeliveryClosed
 	// when the row was closed meanwhile.
 	FinishPhoneDelivery(ctx context.Context, id string, out domain.PhoneOutcome) error
+	// DuePhoneRetries lists at most limit first calls whose voice retry is due and unclaimed (§5.4).
+	DuePhoneRetries(ctx context.Context, limit int) ([]domain.PhoneRetryDue, error)
+	// ClaimPhoneRetry claims the retry of parentID and COMMITS its row before any call (§5.4, R23,
+	// R24); target is the parent's channel as PhoneTargets read it a moment before.
+	ClaimPhoneRetry(ctx context.Context, parentID string, target domain.PhoneTarget) (domain.PhoneRetryClaim, error)
 }
 
 // TelephonySource is the telephony in force: telephony.Service in production.
@@ -55,6 +65,9 @@ type TelephonySource interface {
 type PhoneMetrics interface {
 	RecordPhoneDelivery(kind, provider, reason string)
 	RecordPhoneQuotaEvent(scope, kind, event string)
+	// RecordPhoneVoiceRetry counts what came of a voice retry beyond its child row (§5.4): today
+	// `abandoned` only.
+	RecordPhoneVoiceRetry(result string)
 }
 
 type phoneDeps struct {
@@ -296,6 +309,14 @@ func newPhoneRun(ph *phoneDeps, alert telephony.PhoneAlert, ev domain.PhoneEvent
 }
 
 // deliver is one channel's delivery.
+//
+// FR-041b (§4.4, §5.1, D33): the message is rendered AFTER the reservation, which issues the ACK code
+// and the row id its callbacks carry. An SMS is rendered once before it as a validation (R9) — with a
+// placeholder code when it may carry one — so that a render error reserves nothing; the real render
+// differs only by the code's digits, and should it fail all the same the row is finished
+// provider_unreachable without a call rather than left `sending`. The code, SNOOZE beside it and the
+// keys are offered only to a user-bound delivery of an actionable kind while inbound is active (P9);
+// everything else renders and requests exactly as part (a) did (P14).
 func (r *phoneRun) deliver(ctx context.Context, t domain.PhoneTarget) phoneResult {
 	in := domain.PhoneReserveInput{
 		ProjectID: t.ProjectID, ChannelID: t.ChannelID, OutboxEventID: r.ev.OutboxEventID, Kind: t.Kind,
@@ -303,6 +324,8 @@ func (r *phoneRun) deliver(ctx context.Context, t domain.PhoneTarget) phoneResul
 		MonitorSeq: r.ev.MonitorSeq, ServiceID: r.ev.ServiceID, UserID: t.UserID, Number: t.Number,
 		ServiceState: r.ev.ServiceState, EscalationStep: r.ev.EscalationStep,
 		Notes: append([]string(nil), r.ev.Notes...),
+		// §5.2 rev 11, R5: a user-bound SMS of an actionable kind; a call carries no code.
+		AckEligible: t.Kind == domain.ChannelSMS && t.UserID != "" && domain.PhoneAckKind(string(r.alert.Kind)),
 	}
 	if t.Unreadable() {
 		return phoneResult{err: t.NumberErr} // no row: nothing was decided, the retry decides
@@ -311,17 +334,24 @@ func (r *phoneRun) deliver(ctx context.Context, t domain.PhoneTarget) phoneResul
 		return r.unsent(ctx, t, in)
 	}
 
-	var body string
-	var segments int
 	if t.Kind == domain.ChannelSMS {
+		// Part (a)'s text, without a code: its notes are recorded at the reservation, as in part (a)
+		// (§4.4 "the row records link_omitted"). A code only lengthens the text, so a link dropped
+		// without one is dropped with one too; a link only the code pushes out is noted with the
+		// answer (render).
 		sms, err := telephony.RenderSMS(r.alert, r.encoding(), r.maxSegments())
 		if err != nil {
 			return phoneResult{err: fmt.Errorf("render: %w", err)}
 		}
-		body, segments = sms.Text, sms.Segments
 		in.Notes = append(in.Notes, sms.Notes...)
-	} else {
-		body = telephony.RenderVoice(r.alert, r.language(t))
+		if in.AckEligible {
+			// R9: the text as it may be sent, with a placeholder of the code's fixed width.
+			probe := r.alert
+			probe.AckCode, probe.AckSnooze = phoneAckCodePlaceholder, true
+			if _, err := telephony.RenderSMS(probe, r.encoding(), r.maxSegments()); err != nil {
+				return phoneResult{err: fmt.Errorf("render: %w", err)}
+			}
+		}
 	}
 
 	rec, cancel := r.recordContext(ctx)
@@ -354,11 +384,17 @@ func (r *phoneRun) deliver(ctx context.Context, t domain.PhoneTarget) phoneResul
 		return phoneResult{err: fmt.Errorf("unknown phone reservation status %q", res.Status)}
 	}
 
-	answer := r.call(ctx, t, body)
+	msg, err := r.render(t, in, res)
+	if err != nil {
+		// R9: the validation passed, so this cannot happen with a code the store issued; the row is
+		// finished rather than left `sending`, and the event is retried.
+		return r.finishUnsentRender(ctx, t, res.ID, err)
+	}
+	answer := r.call(ctx, t, msg.body, telephony.SendOptions{StatusCallback: res.Inbound.StatusURL(res.ID)})
 	outcome := domain.PhoneOutcome{Reason: string(answer.Outcome), HTTPStatus: answer.HTTPStatus,
-		Code: answer.Code, Ref: answer.Ref}
+		Code: answer.Code, Ref: answer.Ref, Notes: msg.notes, Subject: msg.subject}
 	if answer.Outcome == telephony.Sent {
-		outcome.Segments = segments
+		outcome.Segments = msg.segments
 	}
 	rec, cancel = r.recordContext(ctx)
 	err = r.ph.store.FinishPhoneDelivery(rec, res.ID, outcome)
@@ -387,13 +423,82 @@ func (r *phoneRun) deliver(ctx context.Context, t domain.PhoneTarget) phoneResul
 	}
 }
 
+// phoneMessage is a delivery's message as rendered after its reservation.
+type phoneMessage struct {
+	body     string
+	segments int // an SMS's
+	// notes are an ack-eligible SMS's renderer notes, merged with the answer (the store keeps each note
+	// once): link_omitted when only the code pushed the link out.
+	notes []string
+	// subject is the name an SMS carrying a code rendered (§5.2 revision 12), which the replies to that
+	// code name; "" for any other message.
+	subject string
+}
+
+// render is the message of a reserved delivery (§4.4, §5.1): an SMS ends with the row's code — SNOOZE
+// named beside ACK when the subject has a ladder — and a call asks for key 1 (and 2) in a Gather
+// posting to the row; each only for a user-bound delivery of an actionable kind while inbound is
+// active (P9). Without them it is part (a)'s message, byte for byte.
+func (r *phoneRun) render(t domain.PhoneTarget, in domain.PhoneReserveInput, res domain.PhoneReservation) (phoneMessage, error) {
+	a := r.alert
+	if t.Kind != domain.ChannelSMS {
+		if t.UserID != "" && domain.PhoneAckKind(string(a.Kind)) {
+			if g := res.Inbound.GatherURL(res.ID); g != "" {
+				a.Keys = &telephony.VoiceKeys{GatherURL: g, Snooze: res.HasLadder}
+			}
+		}
+		return phoneMessage{body: telephony.RenderVoice(a, r.language(t))}, nil
+	}
+	if in.AckEligible && res.Inbound.Active && res.AckCode != "" {
+		a.AckCode, a.AckSnooze = res.AckCode, res.HasLadder
+	}
+	sms, err := telephony.RenderSMS(a, r.encoding(), r.maxSegments())
+	if err != nil {
+		return phoneMessage{}, err
+	}
+	msg := phoneMessage{body: sms.Text, segments: sms.Segments}
+	if in.AckEligible {
+		msg.notes = sms.Notes
+	}
+	if a.AckCode != "" {
+		msg.subject = sms.Subject
+	}
+	return msg, nil
+}
+
+// finishUnsentRender finishes a reserved row whose message could not be rendered (R9):
+// provider_unreachable, no call, and the event retried. The error is the renderer's, which names no
+// code and no number.
+func (r *phoneRun) finishUnsentRender(ctx context.Context, t domain.PhoneTarget, id string, renderErr error) phoneResult {
+	rec, cancel := r.recordContext(ctx)
+	err := r.ph.store.FinishPhoneDelivery(rec, id, domain.PhoneOutcome{Reason: domain.PhoneReasonProviderUnreachable})
+	cancel()
+	switch {
+	case errors.Is(err, domain.ErrPhoneDeliveryClosed):
+	case err != nil:
+		return phoneResult{err: errors.Join(fmt.Errorf("render: %w", renderErr), err)}
+	default:
+		r.count(t, domain.PhoneReasonProviderUnreachable)
+	}
+	r.ph.logger.Error("phone message could not be rendered after its reservation; no call made",
+		"delivery_id", id, "channel_id", t.ChannelID, "kind", string(t.Kind), "err", renderErr)
+	return phoneResult{err: fmt.Errorf("render: %w", renderErr)}
+}
+
 // call places the request, bounded by min(phoneCallTimeout, what is left of the budget). A channel
 // whose turn comes after the budget ended is not called at all: provider_unreachable (D33).
-func (r *phoneRun) call(ctx context.Context, t domain.PhoneTarget, body string) telephony.Result {
+func (r *phoneRun) call(ctx context.Context, t domain.PhoneTarget, body string, opt telephony.SendOptions) telephony.Result {
+	return placePhone(ctx, r.provider, t.Kind, t.Number, body, opt)
+}
+
+// placePhone makes one provider request of kind to number, bounded by min(phoneCallTimeout, ctx). A
+// spent ctx makes no request: provider_unreachable (D33).
+func placePhone(ctx context.Context, p telephony.Provider, kind domain.ChannelType, number, body string,
+	opt telephony.SendOptions) telephony.Result {
 	if err := ctx.Err(); err != nil {
 		return telephony.Result{Outcome: telephony.Unreachable}
 	}
-	if t.Kind == domain.ChannelVoice && !r.provider.SupportsVoice() {
+	if kind == domain.ChannelVoice && !p.SupportsVoice() {
 		// The database says this voice channel is a route — its provider has voice — but this
 		// replica's settings snapshot still builds one without. The database is the authority;
 		// the snapshot catches up within its refresh, so the event is retried rather than the call
@@ -402,10 +507,10 @@ func (r *phoneRun) call(ctx context.Context, t domain.PhoneTarget, body string) 
 	}
 	callCtx, cancel := context.WithTimeout(ctx, phoneCallTimeout)
 	defer cancel()
-	if t.Kind == domain.ChannelVoice {
-		return r.provider.PlaceCall(callCtx, t.Number, body)
+	if kind == domain.ChannelVoice {
+		return p.PlaceCall(callCtx, number, body, opt)
 	}
-	return r.provider.SendSMS(callCtx, t.Number, body)
+	return p.SendSMS(callCtx, number, body, opt)
 }
 
 // unsent writes the final row of a channel that is no route at send (§4.5).
@@ -467,12 +572,7 @@ func (r *phoneRun) count(t domain.PhoneTarget, reason string) {
 	}
 }
 
-func (r *phoneRun) encoding() telephony.Encoding {
-	if r.settings.SMSEncoding == domain.TelephonySMSUnicode {
-		return telephony.EncodingUnicode
-	}
-	return telephony.EncodingTransliterate
-}
+func (r *phoneRun) encoding() telephony.Encoding { return telephony.EncodingOf(r.settings) }
 
 func (r *phoneRun) maxSegments() int {
 	if r.settings.SMSMaxSegments < 1 {
@@ -482,12 +582,14 @@ func (r *phoneRun) maxSegments() int {
 }
 
 // language is the recipient's own voice language, else the instance's, else §4.1's default.
-func (r *phoneRun) language(t domain.PhoneTarget) string {
+func (r *phoneRun) language(t domain.PhoneTarget) string { return voiceLanguage(t, r.settings) }
+
+func voiceLanguage(t domain.PhoneTarget, ts domain.TelephonySettings) string {
 	switch {
 	case t.Language != "":
 		return t.Language
-	case r.settings.VoiceLanguage != "":
-		return r.settings.VoiceLanguage
+	case ts.VoiceLanguage != "":
+		return ts.VoiceLanguage
 	default:
 		return "en-US"
 	}
@@ -510,11 +612,15 @@ func unreachableError(res telephony.Result) error {
 // unreachable, and the outbox retries.
 type unavailableProvider struct{}
 
-func (unavailableProvider) SendSMS(context.Context, string, string) telephony.Result {
+func (unavailableProvider) SendSMS(context.Context, string, string, telephony.SendOptions) telephony.Result {
 	return telephony.Result{Outcome: telephony.Unreachable}
 }
-func (unavailableProvider) PlaceCall(context.Context, string, string) telephony.Result {
+func (unavailableProvider) PlaceCall(context.Context, string, string, telephony.SendOptions) telephony.Result {
 	return telephony.Result{Outcome: telephony.Unreachable}
 }
-func (unavailableProvider) SupportsVoice() bool { return true }
-func (unavailableProvider) Name() string        { return phoneProviderNone }
+func (unavailableProvider) SupportsVoice() bool   { return true }
+func (unavailableProvider) SupportsInbound() bool { return false }
+func (unavailableProvider) VerifyInbound(string, url.Values, http.Header) bool {
+	return false
+}
+func (unavailableProvider) Name() string { return phoneProviderNone }

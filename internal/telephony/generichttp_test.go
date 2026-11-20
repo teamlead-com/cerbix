@@ -55,7 +55,7 @@ func TestGenericJSONSubstitutesEachPlaceholderAsAValue(t *testing.T) {
 		BodyTemplate: `{"to":"{{to}}","from":"{{from}}","msg":"Alert: {{text}} !","kind":"alert"}`,
 		From:         from,
 	})
-	r := g.SendSMS(context.Background(), testTo, text)
+	r := g.SendSMS(context.Background(), testTo, text, SendOptions{})
 	got := rec.only(t)
 	if got.method != http.MethodPost || got.path != "/send" {
 		t.Errorf("method/path = %s %s", got.method, got.path)
@@ -85,7 +85,7 @@ func TestGenericJSONInjectedRecipientStaysOneString(t *testing.T) {
 	text := "[cerbix] DOWN " + injected + " (prod)"
 	rec := newRecorder(t, 200, "")
 	g := genericAt(t, GenericHTTPConfig{URL: rec.srv.URL})
-	g.SendSMS(context.Background(), testTo, text)
+	g.SendSMS(context.Background(), testTo, text, SendOptions{})
 	body := rec.only(t).body
 
 	dec := json.NewDecoder(strings.NewReader(body))
@@ -123,7 +123,7 @@ func TestGenericFormSubstitutesEachPlaceholderAsAValue(t *testing.T) {
 		BodyTemplate: "To={{to}}&From={{from}}&Body=Alert:{{text}}&Type=alert",
 		From:         from,
 	})
-	r := g.SendSMS(context.Background(), testTo, text)
+	r := g.SendSMS(context.Background(), testTo, text, SendOptions{})
 	got := rec.only(t)
 	if got.method != http.MethodPut || got.contentType != ContentTypeForm {
 		t.Errorf("method/content type = %s %q", got.method, got.contentType)
@@ -141,7 +141,7 @@ func TestGenericFormInjectedRecipientStaysOneValue(t *testing.T) {
 	g := genericAt(t, GenericHTTPConfig{
 		URL: rec.srv.URL, ContentType: ContentTypeForm, BodyTemplate: "To={{to}}&Body={{text}}",
 	})
-	g.SendSMS(context.Background(), testTo, text)
+	g.SendSMS(context.Background(), testTo, text, SendOptions{})
 	wantForm(t, parseForm(t, rec.only(t).body), map[string]string{"To": testTo, "Body": text})
 }
 
@@ -149,7 +149,7 @@ func TestGenericFormInjectedRecipientStaysOneValue(t *testing.T) {
 func TestGenericSubstitutionIsOnePass(t *testing.T) {
 	rec := newRecorder(t, 200, "")
 	g := genericAt(t, GenericHTTPConfig{URL: rec.srv.URL, From: "{{to}}"})
-	g.SendSMS(context.Background(), testTo, "{{from}} {{to}}")
+	g.SendSMS(context.Background(), testTo, "{{from}} {{to}}", SendOptions{})
 	m := decodeJSONObject(t, rec.only(t).body)
 	if m["from"] != "{{to}}" || m["msg"] != "{{from}} {{to}}" || m["to"] != testTo {
 		t.Errorf("body = %v", m)
@@ -166,7 +166,7 @@ func TestGenericHeadersAreSentAndTheContentTypeIsTheConfiguredOne(t *testing.T) 
 			"Content-Type":  "text/plain",
 		},
 	})
-	g.SendSMS(context.Background(), testTo, "x")
+	g.SendSMS(context.Background(), testTo, "x", SendOptions{})
 	got := rec.only(t)
 	if got.header.Get("Authorization") != "Bearer gw-secret" || got.header.Get("X-Account") != "42" {
 		t.Errorf("headers = %v", got.header)
@@ -185,7 +185,7 @@ func TestGenericIdentityAndVoice(t *testing.T) {
 	if g.Name() != "generic_http" || g.SupportsVoice() {
 		t.Errorf("Name/SupportsVoice = %q/%v, want generic_http/false", g.Name(), g.SupportsVoice())
 	}
-	r := g.PlaceCall(context.Background(), testTo, "<Response/>")
+	r := g.PlaceCall(context.Background(), testTo, "<Response/>", SendOptions{})
 	if r != (Result{Outcome: Rejected, Code: "voice_unsupported"}) {
 		t.Errorf("result = %+v", r)
 	}
@@ -201,7 +201,7 @@ func TestGenericClassification(t *testing.T) {
 	}{{200, Sent}, {204, Sent}, {400, Rejected}, {401, Rejected}, {408, Unreachable}, {429, Unreachable}, {503, Unreachable}}
 	for _, c := range cases {
 		rec := newRecorder(t, c.status, `{"error":"no balance for `+testTo+`"}`)
-		r := genericAt(t, GenericHTTPConfig{URL: rec.srv.URL}).SendSMS(context.Background(), testTo, "x")
+		r := genericAt(t, GenericHTTPConfig{URL: rec.srv.URL}).SendSMS(context.Background(), testTo, "x", SendOptions{})
 		if r != (Result{Outcome: c.want, HTTPStatus: c.status}) {
 			t.Errorf("status %d: result = %+v", c.status, r)
 		}
@@ -219,7 +219,7 @@ func TestGenericRedirectIsRejectedWithItsStatus(t *testing.T) {
 	for _, status := range []int{301, 302, 307, 308} {
 		rec := newRecorder(t, status, "")
 		rec.header = map[string]string{"Location": target.URL + "/elsewhere"}
-		r := genericAt(t, GenericHTTPConfig{URL: rec.srv.URL}).SendSMS(context.Background(), testTo, "x")
+		r := genericAt(t, GenericHTTPConfig{URL: rec.srv.URL}).SendSMS(context.Background(), testTo, "x", SendOptions{})
 		if r != (Result{Outcome: Rejected, HTTPStatus: status}) {
 			t.Errorf("status %d: result = %+v", status, r)
 		}
@@ -252,7 +252,7 @@ func TestGenericResponseCodeField(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			rec := newRecorder(t, 400, c.body)
 			g := genericAt(t, GenericHTTPConfig{URL: rec.srv.URL, ResponseCodeField: c.field})
-			r := g.SendSMS(context.Background(), testTo, "x")
+			r := g.SendSMS(context.Background(), testTo, "x", SendOptions{})
 			if r != (Result{Outcome: Rejected, HTTPStatus: 400, Code: c.want}) {
 				t.Errorf("result = %+v, want code %q", r, c.want)
 			}

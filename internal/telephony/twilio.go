@@ -3,9 +3,14 @@ package telephony
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 )
 
@@ -44,23 +49,103 @@ func (t *Twilio) SupportsVoice() bool { return !t.fromIsMessagingService() }
 func (t *Twilio) fromIsMessagingService() bool { return strings.HasPrefix(t.cfg.From, "MG") }
 
 // SendSMS posts To, Body and either From or MessagingServiceSid.
-func (t *Twilio) SendSMS(ctx context.Context, to, text string) Result {
+func (t *Twilio) SendSMS(ctx context.Context, to, text string, opt SendOptions) Result {
 	form := url.Values{"To": {to}, "Body": {text}}
 	if t.fromIsMessagingService() {
 		form.Set("MessagingServiceSid", t.cfg.From)
 	} else {
 		form.Set("From", t.cfg.From)
 	}
+	if opt.StatusCallback != "" {
+		form.Set("StatusCallback", opt.StatusCallback)
+	}
 	return t.post(ctx, "Messages.json", form)
 }
 
 // PlaceCall posts To, From and the TwiML inline. A Messaging Service SID cannot call: rejected
 // without a request (R14).
-func (t *Twilio) PlaceCall(ctx context.Context, to, twiml string) Result {
+func (t *Twilio) PlaceCall(ctx context.Context, to, twiml string, opt SendOptions) Result {
 	if t.fromIsMessagingService() {
 		return Result{Outcome: Rejected, Code: CodeVoiceNeedsFromNumber}
 	}
-	return t.post(ctx, "Calls.json", url.Values{"To": {to}, "From": {t.cfg.From}, "Twiml": {twiml}})
+	form := url.Values{"To": {to}, "From": {t.cfg.From}, "Twiml": {twiml}}
+	if opt.StatusCallback != "" {
+		form.Set("StatusCallback", opt.StatusCallback)
+	}
+	return t.post(ctx, "Calls.json", form)
+}
+
+// SupportsInbound is true: replies, keypresses and status callbacks are Twilio's (§5.1).
+func (t *Twilio) SupportsInbound() bool { return true }
+
+// VerifyInbound compares X-Twilio-Signature with the signature of signedURL and form under this
+// account's auth token, in constant time. No header, no token or a different length is false.
+//
+// The URL is tried in the two forms the provider's official validators try (twilio-go
+// client/request_validator.go, twilio-python twilio/request_validator.py: "check signature of uri
+// with and without port, since sig generation on back end is inconsistent"): with the scheme's
+// default port added when it has none, and with whatever port it has removed — the provider signs a
+// voice callback over HTTPS with the port dropped. Both forms come from signedURL, which the caller
+// rebuilt from public_base_url; no header ever enters it.
+func (t *Twilio) VerifyInbound(signedURL string, form url.Values, h http.Header) bool {
+	got := h.Get("X-Twilio-Signature")
+	if got == "" || t.cfg.AuthToken == "" {
+		return false
+	}
+	withPort := TwilioSignature(t.cfg.AuthToken, twilioAddPort(signedURL), form)
+	withoutPort := TwilioSignature(t.cfg.AuthToken, twilioRemovePort(signedURL), form)
+	a := subtle.ConstantTimeCompare([]byte(got), []byte(withPort))
+	b := subtle.ConstantTimeCompare([]byte(got), []byte(withoutPort))
+	return a|b == 1
+}
+
+// twilioAddPort is the official validator's addPort: the URL unchanged when it has a port, else with
+// 443 (https) or 80 (any other scheme) added. An unparseable URL is returned unchanged.
+func twilioAddPort(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Port() != "" {
+		return raw
+	}
+	port := "80"
+	if u.Scheme == "https" {
+		port = "443"
+	}
+	u.Host += ":" + port
+	return u.String()
+}
+
+// twilioRemovePort is the official validator's removePort: the URL unchanged when it has no port,
+// else with the host alone, whatever the port was. An IPv6 literal keeps its brackets and loses only
+// the port after them.
+func twilioRemovePort(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Port() == "" {
+		return raw
+	}
+	u.Host = strings.TrimSuffix(u.Host, ":"+u.Port())
+	return u.String()
+}
+
+// TwilioSignature is the request signature Twilio documents (https://www.twilio.com/docs/usage/security):
+// the base64 of the HMAC-SHA1, keyed with the auth token, of the full URL followed by every POST
+// parameter as key then value, the keys sorted and a repeated key's values in the order received.
+func TwilioSignature(authToken, fullURL string, form url.Values) string {
+	keys := make([]string, 0, len(form))
+	for k := range form {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString(fullURL)
+	for _, k := range keys {
+		for _, v := range form[k] {
+			b.WriteString(k)
+			b.WriteString(v)
+		}
+	}
+	mac := hmac.New(sha1.New, []byte(authToken))
+	mac.Write([]byte(b.String()))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }
 
 // twilioAnswer is the part of a Twilio answer that is read: the resource's sid on success, the

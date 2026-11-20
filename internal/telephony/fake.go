@@ -3,6 +3,8 @@ package telephony
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/url"
 	"sync"
 )
 
@@ -11,19 +13,23 @@ type FakeCall struct {
 	Kind string // "sms" | "voice"
 	To   string
 	Body string // the SMS text or the call's TwiML
+	// StatusCallback is the SendOptions the request carried.
+	StatusCallback string
 }
 
 // FakeProvider is a Provider for other packages' tests: no network, every request recorded, results
 // scriptable per kind. Unscripted requests are Sent with status 201 and a unique Ref. Safe for
 // concurrent use.
 type FakeProvider struct {
-	mu          sync.Mutex
-	name        string
-	voice       bool
-	calls       []FakeCall
-	smsScript   []Result
-	callScript  []Result
-	nextRefSeed int
+	mu           sync.Mutex
+	name         string
+	voice        bool
+	calls        []FakeCall
+	smsScript    []Result
+	callScript   []Result
+	nextRefSeed  int
+	inboundToken string
+	inbound      bool
 }
 
 // NewFakeProvider returns a fake named "fake" that supports voice.
@@ -77,20 +83,20 @@ func (f *FakeProvider) Calls() []FakeCall {
 	return append([]FakeCall(nil), f.calls...)
 }
 
-func (f *FakeProvider) SendSMS(_ context.Context, to, text string) Result {
+func (f *FakeProvider) SendSMS(_ context.Context, to, text string, opt SendOptions) Result {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.calls = append(f.calls, FakeCall{Kind: "sms", To: to, Body: text})
+	f.calls = append(f.calls, FakeCall{Kind: "sms", To: to, Body: text, StatusCallback: opt.StatusCallback})
 	return f.next(&f.smsScript, "SM")
 }
 
-func (f *FakeProvider) PlaceCall(_ context.Context, to, twiml string) Result {
+func (f *FakeProvider) PlaceCall(_ context.Context, to, twiml string, opt SendOptions) Result {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.voice {
 		return Result{Outcome: Rejected, Code: CodeVoiceUnsupported}
 	}
-	f.calls = append(f.calls, FakeCall{Kind: "voice", To: to, Body: twiml})
+	f.calls = append(f.calls, FakeCall{Kind: "voice", To: to, Body: twiml, StatusCallback: opt.StatusCallback})
 	return f.next(&f.callScript, "CA")
 }
 
@@ -103,4 +109,28 @@ func (f *FakeProvider) next(script *[]Result, refPrefix string) Result {
 	}
 	f.nextRefSeed++
 	return Result{Outcome: Sent, HTTPStatus: 201, Ref: fmt.Sprintf("%sfake%d", refPrefix, f.nextRefSeed)}
+}
+
+// SetInbound makes the fake a provider with inbound whose signatures are Twilio's under token.
+func (f *FakeProvider) SetInbound(token string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.inbound, f.inboundToken = true, token
+}
+
+func (f *FakeProvider) SupportsInbound() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.inbound
+}
+
+// VerifyInbound is Twilio's check under the token SetInbound gave; false without inbound.
+func (f *FakeProvider) VerifyInbound(signedURL string, form url.Values, h http.Header) bool {
+	f.mu.Lock()
+	inbound, token := f.inbound, f.inboundToken
+	f.mu.Unlock()
+	if !inbound {
+		return false
+	}
+	return NewTwilio(TwilioConfig{AuthToken: token}, nil).VerifyInbound(signedURL, form, h)
 }

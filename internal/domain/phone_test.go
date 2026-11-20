@@ -74,12 +74,16 @@ func TestPhoneChannelTypes(t *testing.T) {
 }
 
 func TestValidPhoneReason(t *testing.T) {
-	for _, r := range []string{"sending", "sent", "provider_unreachable", "provider_rejected", "outcome_unknown", "not_deliverable", "voice_unsupported_by_provider", "telephony_disabled", "storm_limited"} {
+	for _, r := range []string{"sending", "sent", "provider_unreachable", "provider_rejected", "outcome_unknown", "not_deliverable", "voice_unsupported_by_provider", "telephony_disabled", "storm_limited", "incident_settled"} {
 		if !ValidPhoneReason(r) {
 			t.Errorf("%q must be valid", r)
 		}
 	}
-	for _, r := range []string{"", "no_incident_ref", "link_omitted", "SENT", "queued"} {
+	if PhoneReasonIncidentSettled != "incident_settled" {
+		t.Errorf("PhoneReasonIncidentSettled = %q", PhoneReasonIncidentSettled)
+	}
+	// Part (c)'s reasons join with part (c), not before.
+	for _, r := range []string{"", "no_incident_ref", "link_omitted", "SENT", "queued", "quota_exceeded", "quiet_hours_deferred"} {
 		if ValidPhoneReason(r) {
 			t.Errorf("%q must be invalid", r)
 		}

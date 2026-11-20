@@ -39,8 +39,13 @@ func New(c Config) http.Handler {
 	// Public status-page rendering is unauthenticated; its more-specific prefix takes precedence
 	// over the auth-gated /api/ handler (ServeMux longest-match).
 	mux.Handle("/api/v1/public/", c.API.PublicRouter())
+	// The provider's callbacks (FR-041b §5.1): authenticated by the provider's signature, never by a
+	// session, so outside RequireAuth too; without telephony wiring every request is its 403 (R35).
+	// Its failed-verification limit budgets the CLIENT, resolved behind the deployment's proxies as the
+	// sign-in limiters resolve it — not the proxy every request arrives from (§5.1).
+	mux.Handle("/api/v1/telephony/", c.API.WithInboundClientAddress(c.Auth.ClientIP).TelephonyRouter())
 	mux.Handle("/", c.SPA) // catch-all: serve the embedded SPA
-	bypass := []string{"/api/v1/public/"}
+	bypass := []string{"/api/v1/public/", "/api/v1/telephony/"}
 	if c.Agent {
 		bypass = append(bypass, "/api/v1/agent/")
 	}
@@ -70,7 +75,8 @@ func New(c Config) http.Handler {
 // design: the public router (status pages, subscriptions, push ingest) always, and the agent
 // router (agent-token auth) only when it is mounted — otherwise /api/v1/agent/* falls to the
 // session-authenticated /api/ handler, which must not be exempt (review of iter-0211, finding 2).
-// FR-041's telephony router joins them when it exists.
+// The telephony router (FR-041b R35) is the third: the provider calls it from its own servers, and
+// it authenticates every request by the provider's signature, not by anything a browser carries.
 func forgeryGuard(next http.Handler, bypass []string) http.Handler {
 	cop := http.NewCrossOriginProtection()
 	for _, pattern := range bypass {

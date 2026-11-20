@@ -1,0 +1,1089 @@
+<title>Cerbix Phone Alerts B</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+
+<style>
+/* Tokens and atoms VERBATIM from docs/design/mock-phone-alerts-a.html, which carries them verbatim
+   from frontend/src/style.css. Part (b) adds no colour token and no hue; its few new atoms are at
+   the end of this block, marked PART (b).
+   Spec: docs/specs/func-phone-alerts.md (FR-041 / NFR-034), revision 9, §5, §8, §9 items 1b and 4b. */
+:root {
+  --bg:#fafafb; --surface:#ffffff; --surface-2:#f5f5f8; --inset:#f0f0f4;
+  --border:#e9e9ef; --border-strong:#dadae4;
+  --ink:#17171f; --ink-2:#55556a; --ink-3:#8a8a9d;
+  --accent:#5854f2; --accent-2:#7a77ff; --accent-ink:#ffffff; --accent-weak:rgba(88,84,242,.10);
+  --focus:#5854f2;
+  --up:#12a05c; --up-weak:rgba(18,160,92,.12);
+  --down:#e0393f; --down-weak:rgba(224,57,63,.12);
+  --degraded:#b97800; --degraded-weak:rgba(185,120,0,.13);
+  --maint:#3a7de5; --maint-weak:rgba(58,125,229,.12);
+  --pending:#8a8a9d; --pending-weak:rgba(138,138,157,.14);
+  --shadow:0 1px 2px rgba(20,20,40,.04), 0 4px 16px rgba(20,20,40,.04);
+  --note:#5854f2; --note-bg:rgba(88,84,242,.055); --note-border:rgba(88,84,242,.28);
+  --knob:#ffffff;
+  color-scheme:light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg:#0b0b0f; --surface:#141419; --surface-2:#1a1a20; --inset:#101015;
+    --border:#262630; --border-strong:#34343f;
+    --ink:#f2f2f6; --ink-2:#a4a4b6; --ink-3:#6c6c7e;
+    --accent:#7d79ff; --accent-2:#928fff; --accent-ink:#0b0b0f; --accent-weak:rgba(125,121,255,.15);
+    --focus:#7d79ff;
+    --up:#35c67f; --up-weak:rgba(53,198,127,.15);
+    --down:#ff5f64; --down-weak:rgba(255,95,100,.15);
+    --degraded:#e0a53a; --degraded-weak:rgba(224,165,58,.15);
+    --maint:#5c9bff; --maint-weak:rgba(92,155,255,.15);
+    --pending:#6c6c7e; --pending-weak:rgba(108,108,126,.18);
+    --shadow:0 1px 2px rgba(0,0,0,.4), 0 6px 20px rgba(0,0,0,.3);
+    --note:#928fff; --note-bg:rgba(125,121,255,.09); --note-border:rgba(125,121,255,.32);
+    --knob:#ffffff;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg:#0b0b0f; --surface:#141419; --surface-2:#1a1a20; --inset:#101015;
+  --border:#262630; --border-strong:#34343f;
+  --ink:#f2f2f6; --ink-2:#a4a4b6; --ink-3:#6c6c7e;
+  --accent:#7d79ff; --accent-2:#928fff; --accent-ink:#0b0b0f; --accent-weak:rgba(125,121,255,.15);
+  --focus:#7d79ff;
+  --up:#35c67f; --up-weak:rgba(53,198,127,.15);
+  --down:#ff5f64; --down-weak:rgba(255,95,100,.15);
+  --degraded:#e0a53a; --degraded-weak:rgba(224,165,58,.15);
+  --maint:#5c9bff; --maint-weak:rgba(92,155,255,.15);
+  --pending:#6c6c7e; --pending-weak:rgba(108,108,126,.18);
+  --shadow:0 1px 2px rgba(0,0,0,.4), 0 6px 20px rgba(0,0,0,.3);
+  --note:#928fff; --note-bg:rgba(125,121,255,.09); --note-border:rgba(125,121,255,.32);
+  --knob:#ffffff;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+body{
+  margin:0; background:var(--bg); color:var(--ink);
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+:focus-visible{outline:2px solid var(--focus); outline-offset:2px; border-radius:4px}
+.mono{font-family:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace; font-variant-numeric:tabular-nums}
+.lbl{font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.07em; color:var(--ink-3)}
+h1,h2,h3,h4,h5,h6{margin:0; text-wrap:balance}
+p{margin:0}
+code{font-family:ui-monospace,Menlo,Consolas,monospace; font-size:.92em}
+a{color:var(--accent); text-decoration:none}
+button{font:inherit; color:inherit}
+
+.page{max-width:1180px; margin:0 auto; padding-block:28px 80px; padding-left:max(16px, env(safe-area-inset-left, 0px)); padding-right:max(16px, env(safe-area-inset-right, 0px)); display:flex; flex-direction:column; gap:44px}
+.head{display:flex; flex-direction:column; gap:10px; max-width:84ch}
+.head h1{font-size:24px; font-weight:600; letter-spacing:-.01em}
+.head p{color:var(--ink-2)}
+.eyebrow{display:flex; gap:10px; align-items:center; flex-wrap:wrap}
+.themes{display:inline-flex; border:1px solid var(--border); border-radius:6px; overflow:hidden; margin-left:auto}
+.themes button{border:0; background:var(--surface); padding:4px 10px; font-size:12px; color:var(--ink-3); cursor:pointer}
+.themes button.on{background:var(--accent-weak); color:var(--accent); font-weight:600}
+.toc{display:flex; flex-wrap:wrap; gap:6px 14px; font-size:12.5px}
+.toc a{color:var(--ink-2)} .toc a:hover{color:var(--accent)}
+
+/* annotation grammar, as in every approved mock: NEW = added by this change, dashed = where to look */
+.new{display:inline-flex; align-items:center; height:18px; padding:0 7px; border-radius:999px;
+  background:var(--note-bg); border:1px solid var(--note-border); color:var(--note);
+  font-size:10.5px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; vertical-align:middle}
+.note{border:1px solid var(--note-border); background:var(--note-bg); border-radius:6px; padding:12px 14px; color:var(--ink-2); font-size:13px; line-height:1.55}
+.note b{color:var(--note); font-weight:600}
+.hl{outline:1.5px dashed var(--note); outline-offset:3px; border-radius:3px}
+
+section{display:flex; flex-direction:column; gap:14px}
+section > header{display:flex; flex-direction:column; gap:4px}
+section > header h2{font-size:16px; font-weight:600}
+section > header .where{font-size:12.5px; color:var(--ink-3); max-width:110ch}
+section > header .where code{font-size:12px; color:var(--ink-2)}
+h3.sub{font-size:13px; font-weight:600; color:var(--ink-2); margin-top:6px}
+
+.contract{display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); border:1px solid var(--border); border-radius:6px; background:var(--surface); box-shadow:var(--shadow); overflow:hidden}
+.contract > div{padding:14px 16px; border-right:1px solid var(--border); border-bottom:1px solid var(--border); display:flex; flex-direction:column; gap:4px; min-width:0}
+.contract .v{font-size:15px; font-weight:600}
+.contract .d{font-size:12.5px; color:var(--ink-2)}
+
+.card{border:1px solid var(--border); border-radius:8px; background:var(--surface); box-shadow:var(--shadow); overflow:hidden; min-width:0}
+.stateline{display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-size:11.5px; color:var(--ink-3); padding:12px 16px 0}
+.stateline .tagv{border:1px solid var(--note-border); border-radius:3px; padding:1px 7px; font-size:10.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--note); background:var(--note-bg)}
+.inner{padding:12px 16px 16px; display:flex; flex-direction:column; gap:12px; min-width:0}
+.two{display:grid; grid-template-columns:1fr 1fr; gap:14px}
+.three{display:grid; grid-template-columns:repeat(3,1fr); gap:14px}
+@media (max-width:1000px){.three{grid-template-columns:1fr 1fr}}
+@media (max-width:900px){.two,.three{grid-template-columns:1fr}}
+ul.plain{margin:0; padding-left:18px; color:var(--ink-2); font-size:13px; display:flex; flex-direction:column; gap:7px}
+ul.plain b{color:var(--ink)}
+
+/* ── app atoms, faithful to the Tailwind classes of SettingsView.vue ───────────────────────── */
+.st-grid{display:grid; grid-template-columns:210px 1fr; gap:28px; padding:20px}
+@media (max-width:820px){.st-grid{grid-template-columns:1fr; gap:16px}}
+.st-nav{display:flex; flex-direction:column; gap:18px}
+.st-nav .g{padding:0 10px 5px; font-size:10.5px; font-weight:600; text-transform:uppercase; letter-spacing:.07em; color:var(--ink-3)}
+.st-nav .it{display:block; border-radius:6px; padding:7px 10px; font-size:13px; color:var(--ink-2)}
+.st-nav .it.on{background:var(--accent-weak); color:var(--accent); font-weight:500}
+.st-card{border:1px solid var(--border); border-radius:8px; background:var(--surface); box-shadow:var(--shadow); padding:18px; display:flex; flex-direction:column; gap:16px; min-width:0}
+.st-card.flat{box-shadow:none}
+.st-card h4{font-size:14px; font-weight:600}
+.st-card .top{display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap}
+.expl{font-size:12.5px; color:var(--ink-3); line-height:1.55; max-width:76ch}
+.foot{display:flex; align-items:center; flex-wrap:wrap; gap:12px; border-top:1px solid var(--border); padding-top:14px}
+.sub-h{font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.07em; color:var(--ink-2); padding-top:4px; border-top:1px solid var(--border); padding-top:14px}
+
+.fl{display:flex; flex-direction:column; gap:6px; min-width:0}
+.lab{font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.07em; color:var(--ink-3)}
+.lab .opt{margin-left:4px; font-weight:400; text-transform:none; letter-spacing:0; color:var(--ink-3)}
+.lab .stored{margin-left:4px; font-weight:400; text-transform:none; letter-spacing:0; color:var(--up)}
+.in{display:block; width:100%; border:1px solid var(--border); background:var(--surface-2); color:var(--ink); border-radius:6px; padding:8px 12px; font:13px/1.4 inherit; font-family:inherit; min-height:36px; overflow-wrap:anywhere}
+.in.mono{font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12.5px}
+.in.ph{color:var(--ink-3)}
+.in.dis{opacity:.6}
+.in.bad{border-color:color-mix(in srgb,var(--down) 60%,transparent)}
+.in.code{width:180px; font-family:ui-monospace,Menlo,monospace; font-size:15px; letter-spacing:.3em}
+textarea.in{min-height:96px; white-space:pre; overflow-x:auto; resize:none}
+.hint{font-size:11.5px; color:var(--ink-3); line-height:1.5}
+.g2{display:grid; grid-template-columns:1fr 1fr; gap:14px}
+.g3{display:grid; grid-template-columns:1fr 1fr 1fr; gap:14px}
+.g21{display:grid; grid-template-columns:2fr 1fr; gap:14px}
+@media (max-width:620px){.g2,.g3,.g21{grid-template-columns:1fr}}
+.chk{display:inline-flex; align-items:center; gap:8px; font-size:13px}
+.cb{width:15px; height:15px; border:1px solid var(--border-strong); border-radius:3px; display:inline-grid; place-items:center; font-size:10px; line-height:1; background:var(--surface); flex:none}
+.cb.on{background:var(--accent); border-color:var(--accent); color:var(--accent-ink)}
+.rd{width:15px; height:15px; border:1px solid var(--border-strong); border-radius:50%; display:inline-grid; place-items:center; background:var(--surface); flex:none}
+.rd.on{border-color:var(--accent)} .rd.on::after{content:""; width:7px; height:7px; border-radius:50%; background:var(--accent)}
+.choice{display:flex; flex-direction:column; gap:8px}
+.choice label{display:flex; align-items:flex-start; gap:8px; font-size:13px}
+.choice label .d{display:block; font-size:11.5px; color:var(--ink-3)}
+.choice label.off{opacity:.55}
+.btn{display:inline-flex; align-items:center; justify-content:center; height:36px; border-radius:6px; padding:0 16px; font-size:13px; font-weight:500; border:1px solid transparent; white-space:nowrap}
+.btn.sm{height:32px; padding:0 13px}
+.btn.xs{height:28px; padding:0 10px; font-size:12.5px; font-weight:400}
+.btn.pri{background:var(--accent); color:var(--accent-ink)}
+.btn.sec{border-color:var(--border); color:var(--ink-2); background:transparent}
+.btn.danger{background:var(--down); color:var(--knob)}
+.btn.dangerline{border-color:var(--border); color:var(--down)}
+.btn.dis{opacity:.5}
+.err{font-size:12.5px; color:var(--down); line-height:1.5}
+.ok{font-size:12.5px; color:var(--up)}
+.muted{font-size:12.5px; color:var(--ink-3)}
+.warn{border:1px solid color-mix(in srgb,var(--degraded) 40%,transparent); background:var(--degraded-weak); border-radius:6px; padding:9px 12px; font-size:12.5px; color:var(--ink-2); line-height:1.55}
+.warn b{color:var(--degraded); font-weight:600}
+.refuse{border:1px solid color-mix(in srgb,var(--down) 40%,transparent); background:var(--down-weak); border-radius:6px; padding:10px 12px; font-size:12.5px; color:var(--ink-2); line-height:1.55}
+.refuse b{color:var(--down); font-weight:600}
+.quiet{border:1px solid var(--border); background:var(--surface-2); border-radius:6px; padding:9px 12px; font-size:12.5px; color:var(--ink-2); line-height:1.55}
+.svc{display:inline-flex; align-items:center; gap:5px; border:1px solid var(--border); background:var(--surface); border-radius:999px; padding:1px 8px; font-size:11.5px; color:var(--ink); white-space:nowrap}
+.svc .k{font-size:10px; font-weight:600; text-transform:uppercase; letter-spacing:.05em; color:var(--ink-3)}
+.pill{display:inline-flex; align-items:center; gap:6px; border-radius:999px; padding:3px 10px; font-size:11.5px; font-weight:500; white-space:nowrap}
+.pill.on{background:var(--up-weak); color:var(--up)}
+.pill.off{background:var(--inset); color:var(--ink-3)}
+.pill.wait{background:var(--degraded-weak); color:var(--degraded)}
+.seg{display:inline-flex; border:1px solid var(--border); border-radius:6px; overflow:hidden}
+.seg span{padding:7px 12px; font-size:12.5px; color:var(--ink-2); background:var(--surface); border-right:1px solid var(--border)}
+.seg span:last-child{border-right:0}
+.seg span.on{background:var(--accent-weak); color:var(--accent); font-weight:500}
+.seg span.off{color:var(--ink-3); background:var(--surface-2); text-decoration:line-through; text-decoration-color:var(--border-strong)}
+.fakesel{border:1px solid var(--border-strong); background:var(--surface); border-radius:6px; font-size:13px; overflow:hidden; box-shadow:var(--shadow)}
+.fakesel div{padding:7px 12px; display:flex; align-items:center; gap:8px; flex-wrap:wrap}
+.fakesel div.on{background:var(--accent-weak)}
+.fakesel .e{color:var(--ink-3); font-size:12px}
+.fakesel .v{margin-left:auto; font-size:11.5px}
+.vok{color:var(--up)} .vno{color:var(--ink-3)}
+.steps{display:flex; flex-direction:column; gap:12px}
+.step .t{font-size:12px; font-weight:600; color:var(--ink-2)}
+.step .t.done{color:var(--up)}
+.step .t.dim{color:var(--ink-3); font-weight:500}
+.row{display:flex; align-items:center; flex-wrap:wrap; gap:8px 10px}
+
+/* channel table: SettingsView.vue channels tab */
+.tbl-wrap{overflow-x:auto}
+table.ch{width:100%; border-collapse:collapse; font-size:13px; min-width:640px}
+table.ch th{text-align:left; font-size:10.5px; font-weight:600; text-transform:uppercase; letter-spacing:.06em; color:var(--ink-3); padding:10px 16px; border-bottom:1px solid var(--border)}
+table.ch td{padding:11px 16px; border-bottom:1px solid var(--border); vertical-align:top}
+table.ch tr:last-child td{border-bottom:0}
+table.ch td.nm{font-weight:500}
+table.ch td.ty{color:var(--ink-2); font-family:inherit}
+table.ch .to{display:block; margin-top:2px; font-size:12px; color:var(--ink-3); font-weight:400}
+table.ch .to .mono{font-size:11.5px; color:var(--ink-2)}
+table.ch .act{text-align:right; white-space:nowrap}
+table.ch .act span{font-size:12.5px; color:var(--ink-2); margin-left:12px}
+table.ch .act span.del{color:var(--down)}
+table.ch .act span.dl{color:var(--accent)}
+.sw{display:inline-flex; align-items:center; width:34px; height:19px; border-radius:999px; background:var(--border-strong); flex:none}
+.sw i{display:block; width:15px; height:15px; border-radius:50%; background:var(--knob); transform:translateX(2px)}
+.sw.on{background:var(--up)} .sw.on i{transform:translateX(17px)}
+.sw.locked{opacity:.45}
+.nr{display:inline-flex; align-items:center; gap:6px; margin-top:5px; border:1px dashed var(--border-strong); border-radius:4px; padding:1px 7px; font-size:11.5px; color:var(--ink-2); font-weight:400; max-width:100%}
+.nr b{color:var(--degraded); font-weight:600}
+.dr{display:inline-flex; align-items:center; gap:6px; margin-top:5px; border:1px solid var(--border); background:var(--inset); border-radius:4px; padding:1px 7px; font-size:11.5px; color:var(--ink-2); font-weight:400}
+.dr b{color:var(--ink); font-weight:600}
+.only{display:block; margin-top:6px; font-weight:400}
+
+/* reason chips (§4.5, part a): status tokens only */
+.rs{display:inline-flex; align-items:center; gap:6px; border-radius:999px; padding:2px 9px; font-size:11.5px; font-weight:500; white-space:nowrap}
+.rs i{width:7px; height:7px; border-radius:50%; background:currentColor; flex:none}
+.rs.sent{color:var(--up); background:var(--up-weak)}
+.rs.sending{color:var(--pending); background:transparent; border:1px dashed var(--pending); padding:1px 8px}
+.rs.warn{color:var(--degraded); background:var(--degraded-weak)}
+.rs.bad{color:var(--down); background:var(--down-weak)}
+.rs.cfg{color:var(--ink-2); background:var(--pending-weak)}
+.nt{display:inline-flex; align-items:center; border:1px solid var(--border); border-radius:4px; padding:0 6px; font-family:ui-monospace,Menlo,monospace; font-size:10.5px; color:var(--ink-3); white-space:nowrap}
+.kind{display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--ink-2); white-space:nowrap}
+.kind svg{width:13px; height:13px; flex:none}
+
+/* incident page: IncidentDetailView.vue */
+.shell-top{display:flex; align-items:center; gap:8px; flex-wrap:wrap; border-bottom:1px solid var(--border); padding:10px 18px; font-size:12.5px; color:var(--ink-3); background:var(--surface)}
+.shell-top b{color:var(--ink); font-weight:500}
+.shell-top .sep{color:var(--border-strong)}
+.shell-top .acts{margin-left:auto; display:flex; gap:8px}
+.idv{max-width:900px; margin:0 auto; padding:22px 22px 22px; display:flex; flex-direction:column; gap:20px}
+.idv .hrow{display:flex; flex-wrap:wrap; align-items:center; gap:10px}
+.idv h5{font-size:22px; font-weight:600; letter-spacing:-.01em}
+.idv .meta{margin-top:7px; display:flex; flex-wrap:wrap; gap:4px 16px; font-size:13px; color:var(--ink-3)}
+.idv .meta .mono{color:var(--ink-2)}
+.basis{margin-top:6px; font-size:12.5px; color:var(--ink-3)}
+.basis .ip{color:var(--ink-2); font-weight:500}
+.bdg{display:inline-flex; align-items:center; border-radius:999px; padding:2px 9px; font-size:11.5px; font-weight:500; white-space:nowrap}
+.s-inv{color:var(--degraded); background:var(--degraded-weak)}
+.s-ide{color:var(--maint); background:var(--maint-weak)}
+.s-res{color:var(--up); background:var(--up-weak)}
+.i-major{color:var(--degraded); background:var(--degraded-weak)}
+.src{display:inline-block; border:1px solid var(--border); border-radius:4px; padding:0 6px; font-family:ui-monospace,Menlo,monospace; font-size:10.5px; text-transform:uppercase; letter-spacing:.04em; color:var(--ink-3)}
+.subj{display:inline-flex; align-items:center; gap:5px; border:1px solid var(--border); background:var(--surface-2); border-radius:999px; padding:2px 8px; font-size:11.5px; white-space:nowrap; color:var(--ink)}
+.subj .k{font-size:10.5px; font-weight:600; text-transform:uppercase; letter-spacing:.05em; color:var(--ink-3)}
+.esc{border-radius:999px; background:var(--degraded-weak); color:var(--degraded); padding:2px 9px; font-size:11.5px; font-weight:500}
+.panel{border:1px solid var(--border); border-radius:8px; background:var(--surface); box-shadow:var(--shadow); min-width:0}
+.panel > .h{display:flex; flex-wrap:wrap; align-items:center; gap:10px; border-bottom:1px solid var(--border); padding:13px 16px}
+.panel > .h h6{font-size:13px; font-weight:600}
+.panel > .h .r{margin-left:auto}
+.chip{display:inline-flex; align-items:center; border:1px solid var(--border); border-radius:999px; padding:1px 8px; font-size:11px; color:var(--ink-3); white-space:nowrap}
+.tl{list-style:none; margin:0; padding:0}
+.tl li{display:flex; gap:12px; border-bottom:1px solid var(--border); padding:13px 16px}
+.tl li:last-child{border-bottom:0}
+.tl .dot{margin-top:4px; width:9px; height:9px; border-radius:50%; flex:none}
+.tl .l1{display:flex; align-items:center; gap:8px; flex-wrap:wrap}
+.tl .l1 .st{font-size:12.5px; font-weight:500}
+.tl .l1 .mono{font-size:11px; color:var(--ink-3)}
+.tl .body{margin-top:4px; color:var(--ink-2); font-size:13px}
+.tl .body.sys{font-family:ui-monospace,Menlo,monospace; font-size:12.5px}
+/* NEW: the Phone panel rows */
+.pr{display:grid; grid-template-columns:96px 1fr; gap:4px 14px; border-bottom:1px solid var(--border); padding:12px 16px}
+.pr:last-child{border-bottom:0}
+@media (max-width:560px){.pr{grid-template-columns:1fr}}
+.pr .when{font-family:ui-monospace,Menlo,monospace; font-size:11.5px; color:var(--ink-3); padding-top:2px}
+.pr .when b{display:block; color:var(--ink-2); font-weight:500}
+.pr .l1{display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; font-size:13px}
+.pr .l1 .cn{font-weight:500}
+.pr .l1 .ms{font-family:ui-monospace,Menlo,monospace; font-size:12px; color:var(--ink-2)}
+.pr .l2{margin-top:5px; display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; font-size:12px; color:var(--ink-3)}
+.pr .l2 .mono{font-size:11.5px; color:var(--ink-2)}
+.pr .why{margin-top:4px; font-size:12px; color:var(--ink-3); line-height:1.5}
+.empty{padding:22px 16px; text-align:center; font-size:13px; color:var(--ink-3)}
+.unav{display:inline-flex; align-items:center; gap:6px; margin:12px 16px; border:1px dashed var(--border-strong); border-radius:6px; padding:4px 9px; font-size:12.5px; color:var(--ink-3)}
+
+/* public page miniature: PublicStatusView.vue */
+.pub{border:1px solid var(--border); border-radius:10px; background:var(--bg); overflow:hidden}
+.pub-top{height:52px; display:flex; align-items:center; gap:10px; border-bottom:1px solid var(--border); background:var(--surface); padding:0 18px}
+.pub-top .mark{width:24px; height:24px; border-radius:7px; background:var(--accent)}
+.pub-top b{font-size:14px; font-weight:600}
+.pub-main{padding:16px 18px 18px; display:flex; flex-direction:column; gap:10px}
+.art{border:1px solid var(--border); border-radius:8px; background:var(--surface); overflow:hidden}
+.art .hd{padding:12px 16px; display:flex; flex-wrap:wrap; align-items:center; gap:8px}
+.art .hd .tt{flex:1 1 200px; font-size:14px; font-weight:600}
+.art .pn{border-top:1px solid var(--border); background:var(--surface-2); padding:12px 16px; display:flex; flex-direction:column; gap:10px}
+.art .u{border-left:2px solid var(--border); padding-left:12px}
+.art .u .l{display:flex; flex-wrap:wrap; gap:8px; font-size:11px}
+.art .u .l b{color:var(--ink-2)}
+.art .u .l .mono{color:var(--ink-3)}
+.art .u p{margin-top:3px; font-size:13px; color:var(--ink-2)}
+
+/* /i/:ref: browser frame + LoginView.vue */
+.bf{border:1px solid var(--border); border-radius:10px; overflow:hidden; background:var(--bg); min-width:0}
+.bf .bar{display:flex; align-items:center; gap:8px; padding:8px 12px; border-bottom:1px solid var(--border); background:var(--surface-2)}
+.bf .bar i{width:9px; height:9px; border-radius:50%; background:var(--border-strong); flex:none}
+.bf .url{flex:1; min-width:0; border:1px solid var(--border); border-radius:6px; background:var(--surface); padding:3px 10px; font-family:ui-monospace,Menlo,monospace; font-size:11.5px; color:var(--ink-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.bf .body{padding:22px 18px; display:flex; flex-direction:column; gap:14px; align-items:stretch}
+.msgcard{max-width:520px; width:100%; margin:0 auto; border:1px solid var(--border); border-radius:8px; background:var(--surface); box-shadow:var(--shadow); padding:22px; display:flex; flex-direction:column; gap:10px}
+.msgcard h6{font-size:16px; font-weight:600}
+.msgcard p{font-size:13px; color:var(--ink-2); line-height:1.55}
+.login{max-width:360px; width:100%; margin:0 auto; border:1px solid var(--border); border-radius:8px; background:var(--surface); box-shadow:var(--shadow); overflow:hidden}
+.login .strip{display:flex; gap:2px; height:4px}
+.login .strip i{flex:1; background:var(--up)}
+.login .strip i.d{background:var(--degraded)}
+.login .in-b{padding:24px 24px 20px; display:flex; flex-direction:column; gap:12px}
+.login .brand{display:flex; align-items:center; gap:10px; margin-bottom:6px}
+.login .brand span:first-child{width:28px; height:28px; border-radius:8px; background:var(--accent)}
+.login .brand .w{font-family:ui-monospace,Menlo,monospace; font-size:16px; font-weight:600}
+.login h6{font-size:17px; font-weight:600}
+.spin{width:14px; height:14px; border-radius:50%; border:2px solid var(--border-strong); border-top-color:var(--accent); flex:none}
+.selfnote{display:flex; align-items:center; gap:10px; border:1px solid var(--border); border-radius:6px; background:var(--surface); padding:10px 14px; font-size:13px; box-shadow:var(--shadow)}
+.selfnote .d{width:8px; height:8px; border-radius:50%; background:var(--up); flex:none}
+.selfnote .x{margin-left:auto; font-size:12px; color:var(--ink-3)}
+
+/* SMS texts */
+.sms{display:flex; flex-direction:column; gap:8px; min-width:0}
+.bubble{border:1px solid var(--border); background:var(--surface-2); border-radius:12px 12px 12px 4px; padding:10px 12px; font-family:ui-monospace,Menlo,monospace; font-size:12px; line-height:1.55; color:var(--ink); overflow-wrap:anywhere; word-break:break-word}
+.bubble .cut{background:var(--degraded-weak); color:var(--degraded); border-radius:3px; padding:0 2px}
+.bubble .two-s{background:var(--note-bg); color:var(--note); border-radius:3px}
+.meter{display:flex; flex-wrap:wrap; gap:6px 12px; font-family:ui-monospace,Menlo,monospace; font-size:11px; color:var(--ink-3)}
+.meter b{color:var(--ink-2); font-weight:600}
+.sms .cap{font-size:12.5px; font-weight:600}
+.sms .why{font-size:12px; color:var(--ink-3); line-height:1.5}
+
+.ref{width:100%; border-collapse:collapse; font-size:12.5px}
+.ref th{text-align:left; font-size:10.5px; font-weight:600; text-transform:uppercase; letter-spacing:.06em; color:var(--ink-3); padding:9px 14px; border-bottom:1px solid var(--border)}
+.ref td{padding:10px 14px; border-bottom:1px solid var(--border); vertical-align:top; color:var(--ink-2)}
+.ref tr:last-child td{border-bottom:0}
+
+/* decisions */
+.dec{counter-reset:d; display:flex; flex-direction:column; gap:10px; margin:0; padding:0; list-style:none}
+.dec li{border:1px solid var(--border); border-radius:8px; background:var(--surface); padding:12px 14px 12px 54px; position:relative; font-size:13px; color:var(--ink-2); line-height:1.55}
+.dec li::before{counter-increment:d; content:"D-" counter(d); position:absolute; left:12px; top:12px; font-family:ui-monospace,Menlo,monospace; font-size:11px; font-weight:700; color:var(--note)}
+.dec li b{color:var(--ink); font-weight:600}
+.dec .alt{display:block; margin-top:5px; font-size:12.5px; color:var(--ink-3)}
+.dec .alt::before{content:"Alternative: "; font-weight:600; color:var(--ink-3)}
+.dec li.found{border-style:dashed}
+.out{display:block; margin-top:6px; font-size:12px; font-weight:600}
+.out.acc{color:var(--up)}
+.out.chg{color:var(--note)}
+.out.chg span{font-weight:400; color:var(--ink-2)}
+
+@media (prefers-reduced-motion: reduce){*{transition:none!important; animation:none!important}}
+
+/* ── PART (b) additions. Still no new colour token and no new hue: a snooze is the pause hue the
+   app already has for maintenance (--maint), an action by phone is the accent, the call outcome
+   chip is the reason chip's hues drawn OUTLINED so it never reads as a second reason. ───────── */
+
+/* the inbound URLs (1j) */
+.urls{display:flex; flex-direction:column; border:1px solid var(--border); border-radius:6px; overflow:hidden}
+.urow{display:grid; grid-template-columns:150px minmax(0,1fr) auto; gap:4px 12px; align-items:center; padding:10px 12px; border-bottom:1px solid var(--border); background:var(--surface)}
+.urow:last-child{border-bottom:0}
+.urow.aux{background:var(--surface-2)}
+.urow .k{font-size:12.5px; font-weight:500}
+.urow .k .d{display:block; font-size:11.5px; font-weight:400; color:var(--ink-3)}
+.urow .u{font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12px; color:var(--ink); overflow-wrap:anywhere; min-width:0}
+.urow .u .key{background:var(--note-bg); color:var(--note); border-radius:3px; padding:0 2px}
+.urow.dim .u{color:var(--ink-3)}
+@media (max-width:620px){.urow{grid-template-columns:minmax(0,1fr) auto} .urow .k{grid-column:1 / -1}}
+.pill.maint{background:var(--maint-weak); color:var(--maint)}
+
+/* call / message outcome from the provider (callback_status): outlined, after the reason chip */
+.cs{display:inline-flex; align-items:center; gap:5px; border:1px solid currentColor; border-radius:999px; padding:1px 8px; font-size:11.5px; font-weight:500; white-space:nowrap; background:transparent}
+.cs.ok{color:var(--up)} .cs.warn{color:var(--degraded)} .cs.bad{color:var(--down)} .cs.cfg{color:var(--ink-3)}
+.cs .du{font-family:ui-monospace,Menlo,monospace; font-weight:400}
+
+/* an action by phone: a row of its own in the Phone panel */
+.rs.act{color:var(--accent); background:var(--accent-weak)}
+.rs.snz{color:var(--maint); background:var(--maint-weak)}
+.pr.act{background:var(--note-bg)}
+.pr .l1 .who{font-weight:500}
+.via{display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--ink-2); white-space:nowrap}
+.via svg{width:13px; height:13px; flex:none}
+/* the retry: drawn under the call it repeats, joined to it */
+.pr.child{grid-template-columns:96px 1fr; position:relative}
+.pr.child > div:last-child{border-left:2px solid var(--border-strong); padding-left:12px}
+.retry-at{display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--ink-2)}
+.retry-at .spin{width:11px; height:11px; border-width:2px}
+
+/* the snooze on the incident (4j–4m) */
+.bdg.s-snz{color:var(--maint); background:var(--maint-weak)}
+.snz{display:flex; flex-direction:column; gap:8px; border-bottom:1px solid var(--border); padding:12px 16px; background:var(--surface-2)}
+.snz .t{display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; font-size:13px}
+.snz .t b{font-weight:600}
+.capbar{display:flex; align-items:center; gap:10px; font-size:12px; color:var(--ink-3)}
+.capbar .bar{flex:1 1 160px; max-width:280px; height:6px; border-radius:999px; background:var(--inset); overflow:hidden; display:flex}
+.capbar .bar i{display:block; height:100%; background:var(--maint)}
+.capbar .bar i.cur{background:color-mix(in srgb,var(--maint) 55%,transparent)}
+.capbar .mono{color:var(--ink-2)}
+
+/* "nothing here" — drawn as an explicit absence (D22, P19) */
+.nothing{border:1.5px dashed var(--border-strong); border-radius:6px; padding:10px 12px; font-size:12.5px; color:var(--ink-3); text-align:center; background:transparent}
+.nothing b{color:var(--ink-2); font-weight:600}
+.mail{border:1px solid var(--border); border-radius:8px; background:var(--surface); overflow:hidden; min-width:0}
+.mail .mh{display:grid; grid-template-columns:56px 1fr; gap:3px 10px; padding:10px 14px; border-bottom:1px solid var(--border); font-size:12px; color:var(--ink-3)}
+.mail .mh b{color:var(--ink-2); font-weight:500; overflow-wrap:anywhere}
+.mail .mb{padding:12px 14px; display:flex; flex-direction:column; gap:10px; font-size:13px; color:var(--ink-2)}
+
+/* the phone: a thread of SMS, and a call's spoken lines */
+.phone{border:1px solid var(--border); border-radius:14px; background:var(--surface); padding:12px; display:flex; flex-direction:column; gap:8px; min-width:0}
+.phone .who{font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.07em; color:var(--ink-3)}
+.bubble.me{border-radius:12px 12px 4px 12px; background:var(--accent-weak); border-color:var(--note-border); align-self:flex-end; max-width:85%}
+.bubble.sys{align-self:flex-start; max-width:92%}
+.silent{align-self:flex-start; font-size:12px; color:var(--ink-3); border:1px dashed var(--border-strong); border-radius:12px 12px 12px 4px; padding:6px 10px}
+.say{border:1px solid var(--border); background:var(--surface-2); border-radius:8px; padding:9px 12px; font-size:13px; line-height:1.55; color:var(--ink); display:flex; gap:9px; align-items:flex-start; min-width:0}
+.say svg{width:14px; height:14px; flex:none; margin-top:3px; color:var(--ink-3)}
+.say.alt{background:transparent; border-style:dashed}
+.kbd{display:inline-grid; place-items:center; min-width:22px; height:22px; border:1px solid var(--border-strong); border-bottom-width:2px; border-radius:5px; font-family:ui-monospace,Menlo,monospace; font-size:12px; font-weight:600; color:var(--ink); background:var(--surface)}
+.outc{display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.4fr); gap:6px 14px; align-items:start}
+@media (max-width:620px){.outc{grid-template-columns:1fr}}
+.outc .c{font-size:12px; color:var(--ink-3); line-height:1.5; padding-top:9px}
+.outc .c b{color:var(--ink-2); font-weight:600}
+</style>
+
+<div class="page">
+
+  <div class="head">
+    <div class="eyebrow">
+      <span class="lbl">Design mock · phone alerts, part (b) · FR-041b / NFR-034 · APPROVED by the owner 2026-11-19 with three changes · aligned with spec revision 11</span>
+      <span class="themes" role="group" aria-label="Theme">
+        <button type="button" data-t="" class="on">Auto</button><button type="button" data-t="light">Light</button><button type="button" data-t="dark">Dark</button>
+      </span>
+    </div>
+    <h1>A person answers an alert from their phone, and the incident shows who did, how and for how long</h1>
+    <p>Mock for <span class="mono">docs/specs/func-phone-alerts.md</span> revision 11, part (b): §5 (5.1–5.5), §8, §9 items 1b and 4b, §10–§11 in part (b), D5, D13, D32, P8–P11. It continues the approved mock of part (a) (<span class="mono">docs/design/mock-phone-alerts-a.html</span>): the same screens keep their numbers and new states continue their letters (1j…, 3h…, 4h…, 6l…). Section 7 is new: the audit rows. The owner approved it on 2026-11-19 with three changes, and revision 10 of the spec records them and every other item the mock raised (§14, “Mock of FR-041b”). Redrawn against revision 10 and then revision 11 (§14, “Backend plan of FR-041b”: a call carries no code, the spoken step sentence, the replies left unworded, no second call without an incident): the URL to paste, the four inbound states, <span class="mono">SNOOZE</span> beside <span class="mono">ACK</span>, who gets no reply at all, and the reply to a person whose permission was withdrawn.</p>
+    <nav class="toc" aria-label="Sections">
+      <a href="#s1">1 · Telephony → replies and keypresses</a><a href="#s3">3 · Channel deliveries</a><a href="#s4">4 · Incident → Phone panel and snooze</a><a href="#s6">6 · What the phone shows and says</a><a href="#s7">7 · Audit log</a><a href="#s8">8 · Not drawn</a><a href="#s9">9 · Decisions and gaps — resolved</a>
+    </nav>
+  </div>
+
+  <div class="contract">
+    <div><span class="lbl">Reply code</span><span class="v mono">ACK 482193</span><span class="d">6 digits, only on a user-bound delivery (D13) of a DOWN, a service alert or a step; open until acknowledged, resolved or 24 h (§5.2)</span></div>
+    <div><span class="lbl">Snooze</span><span class="v">1–120 min · key 2 = 30</span><span class="d">pauses the ladder's clock, never acknowledges; at most 4 h in all per incident (§5.3, P12)</span></div>
+    <div><span class="lbl">Voice retry</span><span class="v">once, 120 s later</span><span class="d">after no-answer, busy or failed; only for an open, unacknowledged incident; its own row (§5.4, P8)</span></div>
+    <div><span class="lbl">Inbound</span><span class="v mono">403</span><span class="d">the same answer for an unknown key, an inactive configuration and a bad signature (P10)</span></div>
+    <div><span class="lbl">The trace</span><span class="v mono">phone_actions</span><span class="d">who, when, SMS or call, which delivery, minutes; operators only, never public (§5.5, D22, P19)</span></div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════ 1 ═══════════════════════════════════════════════ -->
+  <section id="s1">
+    <header>
+      <h2>1 · Settings → Administration → Telephony: replies and keypresses <span class="new">part (b) block</span></h2>
+      <div class="where">the same tab and card as 1a–1i (<code>frontend/src/components/settings/TelephonyPanel.vue</code>), global admin only. A new sub-block <b>“Replies and keypresses”</b> sits directly after “Messages”, because it depends on the Public base URL set there, and before “Storm limits”. It shows the three inbound addresses of §5.1 (<code>POST /api/v1/telephony/{route_key}/sms</code>, <code>/voice/gather</code>, <code>/status</code>) and the explicit “Regenerate URLs” action (<code>POST /api/v1/settings/telephony/regenerate-routes</code>, §9). The settings read returns them as <code>inbound: { state, sms_url, gather_url, status_url }</code>; Regenerate answers the same object with the new URLs (§5.1, §9). The rest of the card is part (a)'s, unchanged.</div>
+    </header>
+
+    <!-- 1j -->
+    <div class="card">
+      <div class="stateline"><span class="tagv">1j · <span class="mono">active</span></span> Twilio, phone alerts on, this card's Public base URL saved (D5). The three addresses carry the instance's route key (22 characters, highlighted). Only the SMS address is pasted into the provider console; cerbix puts the other two on every call and message it sends (§5.1).</div>
+      <div class="inner">
+        <div class="st-card flat">
+          <div class="top"><h4>Phone alerts (SMS and voice calls)</h4><span class="pill on">On · Twilio</span></div>
+          <div class="sub-h">Messages</div>
+          <div class="g21">
+            <div class="fl"><span class="lab">Public base URL<span class="opt">(for the incident link and for replies)</span></span><span class="in mono">https://cerbix.example.com</span><span class="hint">Your provider must be able to reach this address. <span class="mono">https</span> unless the host is loopback.</span></div>
+            <div class="fl"><span class="lab">Voice language</span><span class="in mono">en-US</span></div>
+          </div>
+          <p class="hint">Names in SMS, Longest SMS: as in 1b.</p>
+
+          <div class="sub-h hl">Replies and keypresses</div>
+          <div class="row"><span class="pill on">Active</span><span class="muted">People can reply <span class="mono">ACK</span> or <span class="mono">SNOOZE</span> to an alert SMS and press 1 or 2 during an alert call.</span></div>
+          <p class="expl">Only alerts sent to a person's own verified number carry a reply code. A fixed number, such as a shared duty phone, gets the alert without one, because a reply from it would name nobody.</p>
+          <div class="urls">
+            <div class="urow">
+              <span class="k">Incoming SMS<span class="d">the only one to paste into Twilio</span></span>
+              <span class="u">https://cerbix.example.com/api/v1/telephony/<span class="key">q7Xf2Kc9LmW4tRb8NzJ3aV</span>/sms</span>
+              <span class="btn sec xs">Copy</span>
+            </div>
+            <div class="urow aux">
+              <span class="k">Keypresses<span class="d">sent by cerbix with each call · no entry anywhere</span></span>
+              <span class="u">https://cerbix.example.com/api/v1/telephony/<span class="key">q7Xf2Kc9LmW4tRb8NzJ3aV</span>/voice/gather</span>
+              <span class="btn sec xs">Copy</span>
+            </div>
+            <div class="urow aux">
+              <span class="k">Call and SMS status<span class="d">sent by cerbix with each call and SMS · no entry anywhere</span></span>
+              <span class="u">https://cerbix.example.com/api/v1/telephony/<span class="key">q7Xf2Kc9LmW4tRb8NzJ3aV</span>/status</span>
+              <span class="btn sec xs">Copy</span>
+            </div>
+          </div>
+          <ul class="plain">
+            <li><b>Where the SMS address goes:</b> Twilio console → Phone numbers → your From number → Messaging → “A message comes in”, method <span class="mono">HTTP POST</span>. With a Messaging Service as From, paste it in the service's Integration settings instead.</li>
+            <li><b>The other two need nothing from you.</b> They are listed so you can allow them through a proxy or a firewall. Without the status address cerbix cannot learn that a call went unanswered, and no call is placed again.</li>
+            <li><b>The address alone opens nothing.</b> A request is accepted only with a valid Twilio signature for this account; anything else gets the same refusal (P10).</li>
+          </ul>
+          <div class="row"><span class="btn dangerline xs">Regenerate URLs</span><span class="muted">Makes new addresses. The current ones stop working when you confirm (1k).</span></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 1k -->
+    <h3 class="sub">1k · “Regenerate URLs” — an explicit admin action with a confirmation (§5.1: rotating a credential keeps the key; only this changes it)</h3>
+    <div class="three">
+      <div class="card">
+        <div class="stateline"><span class="tagv">1k-1 · confirm</span> inline, the 1f grammar; nothing is sent until the danger button</div>
+        <div class="inner">
+          <div class="warn hl">
+            <b>Regenerate the inbound URLs?</b> The current addresses stop working as soon as you confirm. Until the new SMS address is in the Twilio console, replies are refused.
+            <ul class="plain" style="margin-top:8px">
+              <li>Calls placed before now still report to the old addresses: a keypress or a “no answer” from them is refused, so such a call is not placed again.</li>
+              <li>Reply codes already sent keep working once the new SMS address is pasted.</li>
+            </ul>
+          </div>
+          <div class="row"><span class="btn danger">Regenerate URLs</span><span class="btn sec">Cancel</span></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="stateline"><span class="tagv">1k-2 · done</span> the answer is the new <span class="mono">inbound</span> object (§5.1); the old key stops selecting anything at once. The SMS row is marked until the page is left</div>
+        <div class="inner">
+          <p class="ok">✓ New URLs generated. Paste the new SMS address into the Twilio console now.</p>
+          <div class="urls">
+            <div class="urow hl">
+              <span class="k">Incoming SMS<span class="d">the only one to paste into Twilio</span></span>
+              <span class="u">https://cerbix.example.com/api/v1/telephony/<span class="key">Tn5wRb2Yx8KdQe3MvL9cHs</span>/sms</span>
+              <span class="btn pri xs">Copy</span>
+            </div>
+            <div class="urow aux dim"><span class="k">Keypresses</span><span class="u">…/<span class="key">Tn5wRb2Yx8KdQe3MvL9cHs</span>/voice/gather</span><span class="btn sec xs">Copy</span></div>
+            <div class="urow aux dim"><span class="k">Call and SMS status</span><span class="u">…/<span class="key">Tn5wRb2Yx8KdQe3MvL9cHs</span>/status</span><span class="btn sec xs">Copy</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="stateline"><span class="tagv">1k-3 · refused</span> the server's own phrase, under the button, as every refusal on this card</div>
+        <div class="inner">
+          <div class="row"><span class="btn dangerline xs">Regenerate URLs</span></div>
+          <p class="err">Not regenerated: phone alerts are not configured.</p>
+          <p class="hint">The sentence after “Not regenerated:” is the <span class="mono">error</span> text of the answer, shown as it comes; the example is illustrative. The current addresses are unchanged.</p>
+          <div class="quiet"><span class="lbl" style="display:block; margin-bottom:4px">Unsaved changes on the card</span>Regenerate works on the saved configuration and does not save the form. The addresses are built from the <b style="color:var(--ink-2); font-weight:500">saved</b> Public base URL.</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 1l–1n -->
+    <h3 class="sub">1l–1n · <span class="mono">inbound.state</span> other than <span class="mono">active</span> — the first obstacle found, checking the provider, then the URL, then the switch (§5.1). Messages then carry no code and calls offer no keys (D5, P9)</h3>
+    <div class="three">
+      <div class="card">
+        <div class="stateline"><span class="tagv">1l · <span class="mono">no_public_url</span></span> Twilio, but this card has no Public base URL. The mail fallback builds links only (§5.1); URLs are <span class="mono">null</span></div>
+        <div class="inner">
+          <div class="fl"><span class="lab">Public base URL<span class="opt">(for the incident link and for replies)</span></span><span class="in mono ph">https://cerbix.example.com</span><span class="hint">Empty: links use <span class="mono">https://cerbix.example.com</span> from Email settings.</span></div>
+          <div class="row"><span class="pill off">Off · no public URL</span></div>
+          <div class="quiet hl">Replies and keypresses need a Public base URL on this card: the provider signs the exact address it calls, and cerbix checks that signature against this field. Links in messages keep using Email's URL. Until this is set, alerts carry no reply code and calls offer no keys.</div>
+          <p class="hint">No addresses and no Regenerate button: there is nothing to paste. With no URL anywhere, 1h's warning about links is shown above this as well. Phone alerts switched off as well still read <span class="mono">no_public_url</span>: the URL is checked before the switch.</p>
+          <div class="quiet"><span class="lbl" style="display:block; margin-bottom:4px">Variant · typed, not saved</span>Save to turn replies on. The addresses appear after the save.</div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="stateline"><span class="tagv">1m · <span class="mono">unsupported_by_provider</span></span> a generic HTTP gateway cannot receive; checked first; URLs are <span class="mono">null</span></div>
+        <div class="inner">
+          <div class="row"><span class="pill off">Not available</span></div>
+          <div class="quiet hl">A generic HTTP gateway only sends: it cannot receive replies or report what happened to a message. Alerts carry no reply code.</div>
+          <p class="hint">No addresses and no Regenerate button. Requests to the instance's route key are refused while this provider is in use (P10).</p>
+        </div>
+      </div>
+      <div class="card">
+        <div class="stateline"><span class="tagv">1n · <span class="mono">telephony_disabled</span></span> Twilio with its own Public base URL, <span class="mono">enabled: false</span>; the URLs are returned so the console can be set up before the switch</div>
+        <div class="inner">
+          <div class="row"><span class="pill off">Off</span></div>
+          <div class="urls">
+            <div class="urow dim"><span class="k">Incoming SMS</span><span class="u">…/telephony/<span class="key">q7Xf2Kc9LmW4tRb8NzJ3aV</span>/sms</span><span class="btn sec xs">Copy</span></div>
+          </div>
+          <div class="quiet">While phone alerts are off, these addresses refuse every request (P10). The SMS address can be pasted into the console now: it stays the same when phone alerts are turned on.</div>
+          <p class="hint">The other two rows are dimmed the same way; Regenerate stays available.</p>
+        </div>
+      </div>
+    </div>
+    <div class="note"><b>The status pill</b> follows <span class="mono">inbound.state</span>: <span class="mono">active</span> “Active”, <span class="mono">no_public_url</span> “Off · no public URL”, <span class="mono">unsupported_by_provider</span> “Not available”, <span class="mono">telephony_disabled</span> “Off”. <b>Copy</b> buttons copy the full address; the route key is highlighted only so a reader sees which part changes on Regenerate. <b>The route key is shown in full</b> to the global admin: the key selects a configuration, the signature authenticates (§5.1). <b>Only the SMS address is pasted</b>; the other two are marked as needing no entry anywhere (§5.1, revision 10).</div>
+  </section>
+
+  <!-- ═══════════════════════════════════════════════ 3 ═══════════════════════════════════════════════ -->
+  <section id="s3">
+    <header>
+      <h2>3 · Settings → Project → Notification channels: deliveries of one channel, with what the provider reported <span class="new">part (b) lines</span></h2>
+      <div class="where">the 3g panel (<code>ChannelDeliveriesPanel.vue</code>, <code>GET /api/v1/notification-channels/{channelID}/phone-deliveries</code>, newest first, last 50). Rows are the shared <code>PhoneDeliveryRow.vue</code>; part (b) adds the provider's report (<code>callback_status</code>, <code>duration_s</code>), the pending and the placed retry, and the <span class="mono">incident_settled</span> reason. The row still prints the HTTP status, the code and the attempts, and never says “timeout” or “retrying” (§4.5). This read carries no phone actions: an action belongs to an incident and is read there (§4.5). The fields are those of §4.5, revision 10.</div>
+    </header>
+
+    <div class="two">
+      <div class="card">
+        <div class="stateline"><span class="tagv">3h · a Voice call channel</span> newest first; a retry sits under the call it repeats, with its own time</div>
+        <div class="inner">
+          <div class="panel" style="box-shadow:none">
+            <div class="h"><h6>Deliveries · Call — Ada</h6><span class="chip">last 50</span><span class="r muted">✕ Close</span></div>
+            <div class="pr">
+              <div class="when"><b>14:47:58</b>today<br>UTC+03:00</div>
+              <div><div class="l1"><span class="rs sent"><i></i>Sent</span><span class="cs warn">No answer</span><span>Escalation step 1</span><a class="mono" href="#s4">7MQ4H2ZD</a><span class="ms">+90•••••6869</span></div>
+                <div class="l2"><span class="mono">HTTP 201</span><span>1 attempt</span><span class="mono">ref CA3f…a91c</span></div></div>
+            </div>
+            <div class="pr child hl">
+              <div class="when"><b>14:50:00</b>today<br>UTC+03:00</div>
+              <div><div class="l1"><span class="rs sent"><i></i>Sent</span><span class="cs ok">Answered <span class="du">0:41</span></span><span>Called again</span><a class="mono" href="#s4">7MQ4H2ZD</a><span class="ms">+90•••••6869</span></div>
+                <div class="l2"><span>retry of the 14:47:58 call</span><span class="mono">HTTP 201</span><span>1 attempt</span><span class="mono">ref CA9d…71e0</span></div></div>
+            </div>
+            <div class="pr">
+              <div class="when"><b>13:02:40</b>today<br>UTC+03:00</div>
+              <div><div class="l1"><span class="rs sent"><i></i>Sent</span><span class="cs warn">No answer</span><span>Monitor down · payments-api</span><a class="mono" href="#s4">X7K2P9QM</a><span class="ms">+90•••••6869</span></div>
+                <div class="l2"><span class="mono">HTTP 201</span><span>1 attempt</span><span class="mono">ref CA51…0b2e</span></div></div>
+            </div>
+            <div class="pr child">
+              <div class="when"><b>13:04:41</b>today<br>UTC+03:00</div>
+              <div><div class="l1"><span class="rs cfg"><i></i>Incident settled</span><span>Not called again</span><a class="mono" href="#s4">X7K2P9QM</a></div>
+                <div class="l2"><span>retry of the 13:02:40 call</span></div>
+                <p class="why">The incident was acknowledged or resolved before the call was due again.</p></div>
+            </div>
+            <div class="pr">
+              <div class="when"><b>09:12:55</b>today<br>UTC+03:00</div>
+              <div><div class="l1"><span class="rs sent"><i></i>Sent</span><span class="cs bad">Failed · code 13224</span><span>Monitor down · api-gateway</span><a class="mono" href="#s4">4RD8N1KC</a><span class="ms">+90•••••6869</span></div>
+                <div class="l2"><span class="mono">HTTP 201</span><span>1 attempt</span><span class="mono">ref CA0c…5d7a</span></div></div>
+            </div>
+            <div class="pr child">
+              <div class="when"><b>09:14:57</b>today<br>UTC+03:00</div>
+              <div><div class="l1"><span class="rs warn"><i></i>Storm limit</span><span>Not called again</span><a class="mono" href="#s4">4RD8N1KC</a></div>
+                <div class="l2"><span>retry of the 09:12:55 call</span><span>too many messages to this number for this incident in the last hour</span></div></div>
+            </div>
+            <div class="empty" style="padding:12px 16px; text-align:left">Older deliveries are kept 90 days and are not listed here.</div>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="stateline"><span class="tagv">3i · an SMS channel, and a retry not yet due</span> the handset report for SMS; the call row while its retry waits</div>
+        <div class="inner">
+          <div class="panel" style="box-shadow:none">
+            <div class="h"><h6>Deliveries · SMS — Chen</h6><span class="chip">last 50</span><span class="r muted">✕ Close</span></div>
+            <div class="pr">
+              <div class="when"><b>14:06:58</b>today<br>UTC+03:00</div>
+              <div><div class="l1"><span class="rs sent"><i></i>Sent</span><span class="cs ok">Delivered</span><span>Service alert · checkout down</span><a class="mono" href="#s4">7MQ4H2ZD</a><span class="ms">+1•••••0147</span></div>
+                <div class="l2"><span class="mono">HTTP 201</span><span>1 segment</span><span>1 attempt</span><span class="mono">ref SM3f…a91c</span></div></div>
+            </div>
+            <div class="pr">
+              <div class="when"><b>13:01:12</b>today<br>UTC+03:00</div>
+              <div><div class="l1"><span class="rs sent"><i></i>Sent</span><span class="cs ok">Delivered</span><span>Monitor down · payments-api</span><a class="mono" href="#s4">X7K2P9QM</a><span class="ms">+1•••••0147</span></div>
+                <div class="l2"><span class="mono">HTTP 201</span><span>1 segment</span><span>1 attempt</span><span class="mono">ref SM8b…04de</span></div></div>
+            </div>
+            <div class="pr">
+              <div class="when"><b>11:20:03</b>today<br>UTC+03:00</div>
+              <div><div class="l1"><span class="rs sent"><i></i>Sent</span><span class="cs bad">Undelivered · code 30003</span><span>Monitor down · search</span><a class="mono" href="#s4">P8XH3C2N</a><span class="ms">+1•••••0147</span></div>
+                <div class="l2"><span class="mono">HTTP 201</span><span>1 segment</span><span>1 attempt</span><span class="mono">ref SM77…e019</span></div></div>
+            </div>
+            <div class="pr">
+              <div class="when"><b>10:58:40</b>today<br>UTC+03:00</div>
+              <div><div class="l1"><span class="rs sent"><i></i>Sent</span><span>Monitor recovery · search</span><a class="mono" href="#s4">K1B6M4QZ</a><span class="ms">+1•••••0147</span></div>
+                <div class="l2"><span class="mono">HTTP 201</span><span>1 segment</span><span>1 attempt</span><span class="mono">ref SM20…44c1</span></div>
+                <p class="why">No report from the provider yet — nothing is shown until there is a final one.</p></div>
+            </div>
+          </div>
+          <div class="panel" style="box-shadow:none">
+            <div class="h"><h6>Deliveries · Call — Ada</h6><span class="chip">last 50</span></div>
+            <div class="pr hl">
+              <div class="when"><b>14:47:58</b>today<br>UTC+03:00</div>
+              <div><div class="l1"><span class="rs sent"><i></i>Sent</span><span class="cs warn">No answer</span><span>Escalation step 1</span><a class="mono" href="#s4">7MQ4H2ZD</a><span class="ms">+90•••••6869</span></div>
+                <div class="l2"><span class="mono">HTTP 201</span><span>1 attempt</span><span class="mono">ref CA3f…a91c</span><span class="retry-at"><span class="spin"></span>calling again at 14:50:00</span></div></div>
+            </div>
+          </div>
+          <p class="hint">“Calling again at …” is the row's <span class="mono">retry_at</span> (§5.4) until the retry row exists; then the line goes and the retry row appears under the call (3h). The why-line of 10:58:40 is drawn here once for the reader; the app shows nothing in that case (§4.5: only a terminal status is shown).</p>
+        </div>
+      </div>
+    </div>
+    <div class="note"><b>Two chips, two facts.</b> The filled chip is the <span class="mono">reason</span> — “Sent” means the provider accepted the request, and a later report never rewrites it (§4.5). The outlined chip after it is the provider's final report (<span class="mono">callback_status</span>): <span class="cs ok">Answered 0:41</span> <span class="cs ok">Delivered</span> <span class="cs warn">No answer</span> <span class="cs warn">Busy</span> <span class="cs bad">Failed · code …</span> <span class="cs bad">Undelivered · code …</span> <span class="cs cfg">Canceled</span>. The full table is 4o. <b>The retry</b> is its own row (<span class="mono">retry_of</span>, §5.4), drawn under the call it repeats with a joining rule and “retry of the HH:MM:SS call”, also in a newest-first list. <b>No phone actions here</b>: this read has none, so who answered from this SMS is shown on the incident only (§4.5).</div>
+  </section>
+
+  <!-- ═══════════════════════════════════════════════ 4 ═══════════════════════════════════════════════ -->
+  <section id="s4">
+    <header>
+      <h2>4 · Incident page: actions by phone, the snooze, the retry <span class="new">part (b) in the Phone panel</span></h2>
+      <div class="where">route <code>/incidents/:id</code> · <code>IncidentDetailView.vue</code> and <code>IncidentPhonePanel.vue</code>. The panel reads <code>GET /api/v1/incidents/{incidentID}/phone-activity</code> (<code>project:read</code>), which in part (b) returns <b>two lists</b>, deliveries and actions, and the <code>snooze</code> object (§5.5); a delivery carries <code>callback_status</code>, <code>duration_s</code>, <code>retry_at</code>, <code>retry_of</code> and <code>ack</code> (§4.5). The incident's own JSON does not change (P14), so the snooze shown in the header is read from the same phone-activity answer.</div>
+    </header>
+
+    <!-- 4h -->
+    <div class="card">
+      <div class="stateline"><span class="tagv">4h · an incident answered by phone</span> a service incident whose ladder was snoozed twice: by SMS, then by a keypress on the retried call. One list, oldest first, actions between deliveries. It is 14:56 now.</div>
+      <div class="shell-top"><span>Acme</span><span class="sep">/</span><span>prod</span><span class="sep">/</span><span>Incidents</span><span class="sep">/</span><b>Checkout — service down</b><span class="acts"><span class="btn sec sm">Acknowledge</span><span class="btn sec sm">Resolve</span></span></div>
+      <div class="idv">
+        <div>
+          <div class="hrow"><h5>Checkout — service down</h5><span class="bdg s-inv">Investigating</span><span class="bdg i-major">Major</span><span class="src">auto</span><span class="subj"><span class="k">service</span>· checkout</span><span class="esc">⛑ escalated to step 1 · 8m ago</span><span class="bdg s-snz hl">⏸ escalation snoozed until 15:20 · 24m left</span></div>
+          <div class="meta"><span>started <span class="mono">49m ago</span></span></div>
+          <p class="basis"><span class="ip">Major impact</span> — declared by service <a href="#s4">Checkout</a> for state <span class="mono">down</span></p>
+        </div>
+        <div class="panel">
+          <div class="h"><h6>Timeline</h6><span class="r chip">unchanged — no phone event becomes an update</span></div>
+          <ol class="tl">
+            <li><span class="dot s-inv"></span><div><div class="l1"><span class="st">Investigating</span><span class="mono">49m ago</span><span class="mono">· system</span></div><p class="body sys">Opened automatically: service DOWN confirmed over 2 evaluation(s).</p></div></li>
+            <li><span class="dot s-inv"></span><div><div class="l1"><span class="st">Investigating</span><span class="mono">12m ago</span><span class="mono">· chen@example.com</span></div><p class="body">Card authorisation is timing out; looking at the payment provider.</p></div></li>
+          </ol>
+        </div>
+        <div class="panel hl">
+          <div class="h"><h6>Phone</h6><span class="chip">4 deliveries · 2 actions</span><span class="r chip">not on the status page</span></div>
+          <div class="snz">
+            <div class="t"><span class="rs snz"><i></i>Escalation snoozed</span><span>until <b class="mono">15:20:31</b> <span class="muted">(UTC+03:00)</span> · <b>24 min</b> left</span><span class="muted">by Ada Park, key 2 on a call</span></div>
+            <div class="capbar"><span class="bar" aria-hidden="true"><i style="width:14.6%"></i><i class="cur" style="width:12.5%"></i></span><span><span class="mono">65 min</span> of the 4 h limit granted (35 ended, 30 running) · <span class="mono">2 h 55 min</span> left</span></div>
+          </div>
+          <div class="pr">
+            <div class="when"><b>14:06:58</b>49m ago</div>
+            <div><div class="l1"><span class="rs sent"><i></i>Sent</span><span class="cs ok">Delivered</span><span class="cn">SMS — Chen</span><span class="ms">+1•••••0147</span><span class="kind"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v11H8l-4 4z"/></svg>SMS</span><span class="muted">Service alert · down</span></div>
+              <div class="l2"><span class="mono">HTTP 201</span><span>1 segment</span><span>1 attempt</span><span class="mono">ref SM3f…a91c</span><span class="nt">reply code</span><span>closed</span></div></div>
+          </div>
+          <div class="pr">
+            <div class="when"><b>14:06:58</b>49m ago</div>
+            <div><div class="l1"><span class="rs sent"><i></i>Sent</span><span class="cs ok">Delivered</span><span class="cn">NOC duty phone</span><span class="ms">+44•••••0199</span><span class="kind"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v11H8l-4 4z"/></svg>SMS</span><span class="muted">Service alert · down</span></div>
+              <div class="l2"><span class="mono">HTTP 201</span><span>1 segment</span><span>1 attempt</span><span>no reply code: a fixed number names nobody</span></div></div>
+          </div>
+          <div class="pr act">
+            <div class="when"><b>14:08:12</b>48m ago</div>
+            <div><div class="l1"><span class="rs snz"><i></i>Snoozed 35 min</span><span class="who">Chen Li</span><span class="via"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v11H8l-4 4z"/></svg>SMS reply</span></div>
+              <div class="l2"><span>answered the 14:06:58 SMS</span><span>escalation paused until 14:43:12</span></div></div>
+          </div>
+          <div class="pr">
+            <div class="when"><b>14:47:58</b>8m ago</div>
+            <div><div class="l1"><span class="rs sent"><i></i>Sent</span><span class="cs warn">No answer</span><span class="cn">Call — Ada</span><span class="ms">+90•••••6869</span><span class="kind"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4h4l2 5-3 2a11 11 0 0 0 5 5l2-3 5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2"/></svg>Call</span><span class="muted">Escalation step 1</span></div>
+              <div class="l2"><span class="mono">HTTP 201</span><span>1 attempt</span><span class="mono">ref CA3f…a91c</span></div></div>
+          </div>
+          <div class="pr child">
+            <div class="when"><b>14:50:00</b>6m ago</div>
+            <div><div class="l1"><span class="rs sent"><i></i>Sent</span><span class="cs ok">Answered <span class="du">0:41</span></span><span class="cn">Call — Ada</span><span class="ms">+90•••••6869</span><span class="kind"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4h4l2 5-3 2a11 11 0 0 0 5 5l2-3 5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2"/></svg>Call</span><span class="muted">Called again</span></div>
+              <div class="l2"><span>retry of the 14:47:58 call</span><span class="mono">HTTP 201</span><span>1 attempt</span><span class="mono">ref CA9d…71e0</span></div></div>
+          </div>
+          <div class="pr act">
+            <div class="when"><b>14:50:31</b>5m ago</div>
+            <div><div class="l1"><span class="rs snz"><i></i>Snoozed 30 min</span><span class="who">Ada Park</span><span class="via"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4h4l2 5-3 2a11 11 0 0 0 5 5l2-3 5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2"/></svg>key 2 on a call</span></div>
+              <div class="l2"><span>answered the 14:50:00 call</span><span>escalation paused until 15:20:31</span></div></div>
+          </div>
+        </div>
+        <div class="panel" style="padding:14px 16px"><span class="lbl">Post an update</span></div>
+      </div>
+    </div>
+
+    <!-- 4i -->
+    <h3 class="sub">4i · Acknowledged by phone — and the retry that was then not placed</h3>
+    <div class="card">
+      <div class="stateline"><span class="tagv">4i · a monitor's incident</span> Ada's call went unanswered; Chen acknowledged by SMS; the retry, due two minutes after the unanswered call, found the incident settled (§5.4)</div>
+      <div class="idv" style="gap:14px">
+        <div>
+          <div class="hrow"><h5>payments-api is down</h5><span class="bdg s-inv">Investigating</span><span class="bdg i-major">Major</span><span class="src">auto</span><span class="subj"><span class="k">monitor</span>· payments-api</span></div>
+          <div class="meta"><span>started <span class="mono">14m ago</span></span><span>acknowledged by <b style="color:var(--ink-2); font-weight:500">Chen Li</b> · <span class="mono">11m ago</span></span></div>
+          <p class="hint" style="margin-top:6px">The header line is today's (<span class="mono">acknowledged_by_name</span>); it does not say “by phone” — the Phone panel and the audit row do.</p>
+        </div>
+        <div class="panel">
+          <div class="h"><h6>Phone</h6><span class="chip">3 deliveries · 1 action</span><span class="r chip">not on the status page</span></div>
+          <div class="pr">
+            <div class="when"><b>13:01:12</b>14m ago</div>
+            <div><div class="l1"><span class="rs sent"><i></i>Sent</span><span class="cs ok">Delivered</span><span class="cn">SMS — Chen</span><span class="ms">+1•••••0147</span><span class="kind"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v11H8l-4 4z"/></svg>SMS</span><span class="muted">Monitor down</span></div>
+              <div class="l2"><span class="mono">HTTP 201</span><span>1 segment</span><span>1 attempt</span><span class="nt">reply code</span><span>closed</span></div></div>
+          </div>
+          <div class="pr">
+            <div class="when"><b>13:02:40</b>13m ago</div>
+            <div><div class="l1"><span class="rs sent"><i></i>Sent</span><span class="cs warn">No answer</span><span class="cn">Call — Ada</span><span class="ms">+90•••••6869</span><span class="kind"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4h4l2 5-3 2a11 11 0 0 0 5 5l2-3 5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2"/></svg>Call</span><span class="muted">Escalation step 1</span></div>
+              <div class="l2"><span class="mono">HTTP 201</span><span>1 attempt</span><span class="mono">ref CA51…0b2e</span></div></div>
+          </div>
+          <div class="pr act">
+            <div class="when"><b>13:03:55</b>11m ago</div>
+            <div><div class="l1"><span class="rs act"><i></i>Acknowledged</span><span class="who">Chen Li</span><span class="via"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v11H8l-4 4z"/></svg>SMS reply</span></div>
+              <div class="l2"><span>answered the 13:01:12 SMS</span></div></div>
+          </div>
+          <div class="pr child hl">
+            <div class="when"><b>13:04:41</b>10m ago</div>
+            <div><div class="l1"><span class="rs cfg"><i></i>Incident settled</span><span class="cn">Call — Ada</span><span class="kind"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4h4l2 5-3 2a11 11 0 0 0 5 5l2-3 5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2"/></svg>Call</span><span class="muted">Not called again</span></div>
+              <div class="l2"><span>retry of the 13:02:40 call</span></div>
+              <p class="why">The incident was acknowledged or resolved before the call was due again.</p></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4j–4m snooze states -->
+    <h3 class="sub">4j–4m · The snooze over its life: header chip and the strip at the top of the Phone panel (§5.3)</h3>
+    <div class="two">
+      <div class="card">
+        <div class="stateline"><span class="tagv">4j · running</span> drawn in full in 4h</div>
+        <div class="inner">
+          <div class="hrow" style="display:flex; flex-wrap:wrap; gap:8px"><span class="esc">⛑ escalated to step 1 · 8m ago</span><span class="bdg s-snz">⏸ escalation snoozed until 15:20 · 24m left</span></div>
+          <div class="panel" style="box-shadow:none">
+            <div class="snz" style="border-bottom:0">
+              <div class="t"><span class="rs snz"><i></i>Escalation snoozed</span><span>until <b class="mono">15:20:31</b> <span class="muted">(UTC+03:00)</span> · <b>24 min</b> left</span><span class="muted">by Ada Park, key 2 on a call</span></div>
+              <div class="capbar"><span class="bar" aria-hidden="true"><i style="width:14.6%"></i><i class="cur" style="width:12.5%"></i></span><span><span class="mono">65 min</span> of the 4 h limit granted · <span class="mono">2 h 55 min</span> left</span></div>
+            </div>
+          </div>
+          <p class="hint">“left” counts down on the page with the clock. The next step's time is not shown: it depends on predicates checked only when it fires, and is not in the read (§5.5).</p>
+        </div>
+      </div>
+      <div class="card">
+        <div class="stateline"><span class="tagv">4k · shortened by the 4 h limit</span> the request was cut to what was left (§5.3)</div>
+        <div class="inner">
+          <div class="pr act" style="border:1px solid var(--border); border-radius:6px">
+            <div class="when"><b>17:41:09</b>2m ago</div>
+            <div><div class="l1"><span class="rs snz"><i></i>Snoozed 12 min</span><span class="who">Chen Li</span><span class="via"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v11H8l-4 4z"/></svg>SMS reply</span></div>
+              <div class="l2"><span>answered the 17:39:50 SMS</span><span>the 4 h limit is now reached</span></div></div>
+          </div>
+          <div class="capbar"><span class="bar" aria-hidden="true"><i style="width:95%"></i><i class="cur" style="width:5%"></i></span><span><span class="mono">4 h</span> of the 4 h limit granted · <b style="color:var(--ink-2)">none left</b></span></div>
+          <p class="hint">The row says the limit was reached; it cannot say what was asked for (“SNOOZE 60”), because <span class="mono">phone_actions</span> keeps only the minutes granted; the person was told of the shortening in the reply (§5.5).</p>
+        </div>
+      </div>
+      <div class="card">
+        <div class="stateline"><span class="tagv">4l · ended</span> <span class="mono">snoozed_until</span> is past; the incident is still open and unacknowledged</div>
+        <div class="inner">
+          <div class="hrow" style="display:flex; flex-wrap:wrap; gap:8px"><span class="esc">⛑ escalated to step 2 · 1m ago</span><span class="muted">no snooze chip</span></div>
+          <div class="panel" style="box-shadow:none">
+            <div class="snz" style="border-bottom:0; background:transparent">
+              <div class="t"><span class="rs cfg"><i></i>Snooze ended</span><span>at <b class="mono">15:20:31</b> <span class="muted">(UTC+03:00)</span> · escalation resumed with its steps shifted by the pause</span></div>
+              <div class="capbar"><span class="bar" aria-hidden="true"><i style="width:27.1%"></i></span><span><span class="mono">65 min</span> of the 4 h limit used · <span class="mono">2 h 55 min</span> left</span></div>
+            </div>
+          </div>
+          <p class="hint">The strip stays while the incident is open, so the delay of the next steps has an explanation on the page.</p>
+        </div>
+      </div>
+      <div class="card">
+        <div class="stateline"><span class="tagv">4m · no snooze left, and after the end</span></div>
+        <div class="inner">
+          <div class="snz" style="border:1px solid var(--border); border-radius:6px">
+            <div class="t"><span class="rs cfg"><i></i>Snooze limit used</span><span><span class="mono">4 h</span> of 4 h · replies asking for more are refused</span></div>
+          </div>
+          <ul class="plain">
+            <li><b>Acknowledged</b> — the strip and the chip go (the ladder has stopped); the snooze rows stay in the list.</li>
+            <li><b>Resolved</b> — the same.</li>
+            <li><b>Never snoozed</b> — no strip, no chip; nothing about snooze is drawn.</li>
+            <li><b>Read failed</b> — 4d's dashed line; the header shows no snooze chip rather than a guessed one.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4n -->
+    <h3 class="sub">4n · The voice retry: waiting, placed, or closed without a call — <span class="mono">incident_settled</span> and the ordinary reasons of §4.5 (§5.4, P8)</h3>
+    <div class="card">
+      <div class="tbl-wrap">
+        <table class="ref" style="min-width:760px">
+          <thead><tr><th style="width:250px">What the panel shows</th><th style="width:200px">Stored</th><th>When</th></tr></thead>
+          <tbody>
+            <tr><td><span class="retry-at"><span class="spin"></span>calling again at 14:50:00</span><br><span class="muted">on the first call's row</span></td><td class="mono">retry_at set, no child row</td><td>the first call ended <span class="mono">no-answer</span>, <span class="mono">busy</span> or <span class="mono">failed</span>, and 120 s have not passed</td></tr>
+            <tr><td><span class="rs sending"><i></i>Sending</span> <span class="muted">Called again</span></td><td class="mono">child row, sending</td><td>the leader claimed it and is calling (§5.4)</td></tr>
+            <tr><td><span class="rs sent"><i></i>Sent</span> <span class="cs ok">Answered <span class="du">0:41</span></span> <span class="muted">Called again</span></td><td class="mono">child row, sent</td><td>placed; its own report follows. A second <span class="mono">no-answer</span> is shown and not retried: once per delivery (P8)</td></tr>
+            <tr><td><span class="rs cfg"><i></i>Incident settled</span> <span class="muted">Not called again</span></td><td class="mono">incident_settled</td><td>“The incident was acknowledged or resolved before the call was due again.”</td></tr>
+            <tr><td><span class="rs warn"><i></i>Storm limit</span> <span class="muted">Not called again</span></td><td class="mono">storm_limited</td><td>the part (a) line: “too many messages to this number for this incident in the last hour”</td></tr>
+            <tr><td><span class="rs cfg"><i></i>Not deliverable</span> <span class="muted">Not called again</span></td><td class="mono">not_deliverable</td><td>the part (a) cause: “Ada Park had no verified number when it was sent” / “… could no longer open this project …”</td></tr>
+            <tr><td><span class="rs cfg"><i></i>Phone alerts off</span> <span class="muted">Not called again</span></td><td class="mono">telephony_disabled</td><td>“Phone alerts were switched off on this instance.”</td></tr>
+            <tr><td><span class="rs cfg"><i></i>Calls not supported</span> <span class="muted">Not called again</span></td><td class="mono">voice_unsupported_by_provider</td><td>“The instance's provider cannot place calls.”</td></tr>
+            <tr><td><span class="muted">nothing — no “calling again”, no retry row</span></td><td class="mono">retry_at never set, or cleared</td><td>a call that has no incident and will not get one — a burn alert, a monitor without <span class="mono">auto_incident</span> — is not called again; one whose incident never opened by the due time loses its <span class="mono">retry_at</span> and gets no retry row (§5.4)</td></tr>
+            <tr><td><span class="rs bad"><i></i>Rejected by provider</span> <span class="muted">Called again</span></td><td class="mono">provider_rejected</td><td>the part (a) line: <span class="mono">HTTP 400 · code …</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="inner" style="padding-top:12px">
+        <p class="hint">Every child row says “retry of the HH:MM:SS call” on its second line and sits under its call. Quota and quiet hours (also checked at retry time) are reasons of part (c) and are drawn with it.</p>
+      </div>
+    </div>
+
+    <!-- 4o -->
+    <h3 class="sub">4o · What the provider reported — the outlined chip after the reason (§4.5: stored in <span class="mono">callback_status</span>, never in <span class="mono">reason</span>)</h3>
+    <div class="card">
+      <div class="tbl-wrap">
+        <table class="ref" style="min-width:700px">
+          <thead><tr><th style="width:150px">Status</th><th style="width:230px">Call</th><th>SMS</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">completed</td><td><span class="cs ok">Answered <span class="du">0:41</span></span> — the duration from <span class="mono">duration_s</span></td><td>—</td></tr>
+            <tr><td class="mono">delivered</td><td>—</td><td><span class="cs ok">Delivered</span></td></tr>
+            <tr><td class="mono">no-answer</td><td><span class="cs warn">No answer</span></td><td>—</td></tr>
+            <tr><td class="mono">busy</td><td><span class="cs warn">Busy</span></td><td>—</td></tr>
+            <tr><td class="mono">failed</td><td><span class="cs bad">Failed · code 13224</span></td><td><span class="cs bad">Failed · code 30006</span></td></tr>
+            <tr><td class="mono">undelivered</td><td>—</td><td><span class="cs bad">Undelivered · code 30003</span></td></tr>
+            <tr><td class="mono">canceled</td><td><span class="cs cfg">Canceled</span></td><td>—</td></tr>
+            <tr><td>not final<br><span class="muted">queued, sent, ringing…</span></td><td colspan="2">nothing — the row reads as in part (a) until the final report arrives</td></tr>
+            <tr><td>anything else</td><td colspan="2"><span class="cs cfg">raw-status</span> — shown as stored, never dropped (P7)</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="inner" style="padding-top:12px">
+        <p class="hint">“code …” is the callback's error code, stored in <span class="mono">provider_code</span>. A reply SMS from cerbix (6n–6p) is the provider's response to an inbound request: it has no delivery row and no line here (§5.1).</p>
+      </div>
+    </div>
+
+    <!-- 4p -->
+    <h3 class="sub">4p · Where none of this appears — the same incident outside the operators' page (D22, P19)</h3>
+    <div class="three">
+      <div class="pub">
+        <div class="pub-top"><span class="mark"></span><b>Acme status</b></div>
+        <div class="pub-main">
+          <div class="art">
+            <div class="hd"><span class="tt">Checkout — service down</span><span class="bdg s-inv">Investigating</span><span class="bdg i-major">Major</span></div>
+            <div class="pn">
+              <div class="u"><div class="l"><b>Investigating</b><span class="mono">12m ago</span></div><p>Card authorisation is timing out; looking at the payment provider.</p></div>
+              <div class="u"><div class="l"><b>Investigating</b><span class="mono">49m ago</span></div><p>Opened automatically: service DOWN confirmed over 2 evaluation(s).</p></div>
+            </div>
+          </div>
+          <div class="nothing"><b>Nothing here about phones</b> — not who acknowledged or snoozed, not that a call went unanswered, not the snooze.</div>
+        </div>
+      </div>
+      <div class="mail">
+        <div class="mh"><span>From</span><b>Acme status</b><span>Subject</span><b>[Investigating] Checkout — service down</b></div>
+        <div class="mb">
+          <p>Card authorisation is timing out; looking at the payment provider.</p>
+          <div class="nothing"><b>Nothing here about phones</b> — subscriber mail carries the public update only.</div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="stateline"><span class="tagv">and also nothing in</span></div>
+        <div class="inner">
+          <ul class="plain">
+            <li><b>The incident's Timeline</b> (4h) — no update is written for an acknowledgement, a snooze or a call; the Phone panel is a separate block under it.</li>
+            <li><b>Status-page history and feeds</b> — the public incident only.</li>
+            <li><b>Webhooks</b> — no phone event in any payload.</li>
+            <li><b>The incident list</b> — no phone or snooze column.</li>
+          </ul>
+          <div class="nothing">The snooze chip is drawn on the operators' incident page only.</div>
+        </div>
+      </div>
+    </div>
+    <div class="note"><b>One list, by time.</b> Deliveries and actions are merged into one oldest-first list, like the Timeline above it; an action row has a light accent ground, its chip (“Acknowledged”, “Snoozed 30 min”) leads, then the person and how they did it (“SMS reply”, “key 1 on a call”, “key 2 on a call”), and the second line names the message or call it answered. <b>The snooze</b> is the pause hue (the one the app uses for maintenance), in the header next to the escalation chip and as a strip at the top of the Phone panel with the 4 h limit as a bar. <b>Refused replies</b> (wrong code, already acknowledged, no permission) write nothing (§5.2, §5.3) and so appear nowhere on this page (§5.2). <b>Times</b> are the viewer's clock with the offset in force at the instant, as part (a)'s rows (NFR-025).</div>
+  </section>
+
+  <!-- ═══════════════════════════════════════════════ 6 ═══════════════════════════════════════════════ -->
+  <section id="s6">
+    <header>
+      <h2>6 · What the phone shows and says <span class="new">texts of part (b)</span></h2>
+      <div class="where">rendered by <code>internal/notify</code> and the inbound handlers; not an SPA surface, drawn because the owner reads them. Frame ASCII as in part (a) (§4.4); counts are exact GSM-7 septets for the drawn text. A reply SMS is the provider's response to the person's own message — no delivery row (§5.1). Where the spec gives the words they are used (“Acknowledged.”, “Snoozed for 30 minutes.”, “2 open: ACK 482193 payments-api, ACK 551020 checkout”, “no escalation is scheduled”); every other sentence is the mock's, as approved; §4.4 and §5.2 of revision 10 fix the <span class="mono">SNOOZE</span> mention, who gets no reply, the ASCII rule and the reply without a project name. Instance: <span class="mono">public_base_url = https://cerbix.example.com</span>, replies active (1j).</div>
+    </header>
+
+    <h3 class="sub">6l · An alert SMS with a reply code — the code goes last and is never cut; <span class="mono">SNOOZE</span> is named beside <span class="mono">ACK</span> only when the subject has a ladder at send time (§4.4, §5.2)</h3>
+    <div class="three">
+      <div class="sms"><span class="cap">Monitor DOWN · with a ladder</span><div class="bubble">[cerbix] DOWN payments-api (prod) - incident X7K2P9QM https://cerbix.example.com/i/X7K2P9QM <span class="two-s">ACK or SNOOZE 482193</span></div><div class="meter"><span>GSM-7</span><span><b>114</b> septets</span><span><b>1</b> segment</span></div><p class="why">The monitor has an escalation policy. <span class="mono">SNOOZE 482193</span> alone means 30 minutes.</p></div>
+      <div class="sms"><span class="cap">Monitor DOWN · no ladder</span><div class="bubble">[cerbix] DOWN payments-api (prod) - incident X7K2P9QM https://cerbix.example.com/i/X7K2P9QM <span class="two-s">ACK 482193</span></div><div class="meter"><span>GSM-7</span><span><b>104</b> septets</span><span><b>1</b> segment</span></div><p class="why">No policy on the monitor: a snooze would be refused, so it is not offered — the rule of the spoken “Press 2” (P9).</p></div>
+      <div class="sms"><span class="cap">Service alert · with a ladder</span><div class="bubble">[cerbix] DOWN service checkout (prod) - incident 7MQ4H2ZD https://cerbix.example.com/i/7MQ4H2ZD ACK or SNOOZE 551020</div><div class="meter"><span>GSM-7</span><span><b>118</b> septets</span><span><b>1</b> segment</span></div></div>
+      <div class="sms"><span class="cap">Escalation step</span><div class="bubble">[cerbix] ESCALATION step 2: payments-api (prod) - incident X7K2P9QM https://cerbix.example.com/i/X7K2P9QM ACK or SNOOZE 482193</div><div class="meter"><span>GSM-7</span><span><b>128</b> septets</span><span><b>1</b> segment</span></div><p class="why">A step always has its ladder.</p></div>
+      <div class="sms"><span class="cap">6l-4 · <span class="mono">SNOOZE</span> dropped for space</span><div class="bubble">[cerbix] DOWN payments-api-eu-central-1-card-authorisation-gateway-primary (prod) - incident X7K2P9QM https://cerbix.example.com/i/X7K2P9QM ACK 482193</div><div class="meter"><span>GSM-7</span><span><b>152</b> septets</span><span><b>1</b> segment</span><span>with the mention: <b>162</b></span></div><p class="why"><span class="mono">sms_max_segments = 1</span>, a ladder: the mention goes first, before any name is shortened (§4.4). The names then fit whole.</p></div>
+      <div class="sms"><span class="cap">6l-1 · incident not open yet</span><div class="bubble">[cerbix] DOWN payments-api (prod) ACK 482193</div><div class="meter"><span>GSM-7</span><span><b>46</b> septets</span><span>note <b>no_incident_ref</b></span></div><p class="why">The code works anyway: it points at the monitor, and the incident is found when the reply arrives (D32, P21). Drawn for a monitor without a ladder.</p></div>
+      <div class="sms"><span class="cap">6l-2 · link dropped to fit, code kept</span><div class="bubble">[cerbix] DOWN Платёжный шлюз (прод) - incident X7K2P9QM ACK 482193</div><div class="meter"><span>UCS-2</span><span><b>66</b> units</span><span><b>1</b> segment of 70</span><span>note <b>link_omitted</b></span></div><p class="why"><span class="mono">unicode</span>, <span class="mono">sms_max_segments = 1</span>: the link goes, the code stays (§4.4). A code never travels without a link for want of a URL: replies need the URL that links use (1l).</p></div>
+      <div class="sms"><span class="cap">6l-3 · shortened, one segment</span><div class="bubble">[cerbix] DOWN payments-<span class="cut">...</span> (production-europe-central-cluster-tenant-acme-retail-divi<span class="cut">...</span>) - incident X7K2P9QM https://cerbix.example.com/i/X7K2P9QM ACK 482193</div><div class="meter"><span>GSM-7</span><span><b>160</b> septets</span><span><b>1</b> segment</span></div><p class="why"><span class="mono">sms_max_segments = 1</span>: the <span class="mono">SNOOZE</span> mention is gone first, then the name goes to its 12-character floor, then the project is shortened; the link and the code stay whole.</p></div>
+    </div>
+
+    <h3 class="sub">6m · An alert SMS without a code — every case where a reply could not work (D5, D13, P9)</h3>
+    <div class="three">
+      <div class="sms"><span class="cap">A fixed number (duty phone)</span><div class="bubble">[cerbix] DOWN service checkout (prod) - incident 7MQ4H2ZD https://cerbix.example.com/i/7MQ4H2ZD</div><p class="why">D13: a shared phone names nobody. Its replies are ignored (6p).</p></div>
+      <div class="sms"><span class="cap">Replies off (1l, 1m, 1n)</span><div class="bubble">[cerbix] DOWN payments-api (prod) - incident X7K2P9QM https://cerbix.example.com/i/X7K2P9QM</div><p class="why">The part (a) text, unchanged.</p></div>
+      <div class="sms"><span class="cap">Recovery, budget burn</span><div class="bubble">[cerbix] RECOVERED payments-api (prod) - incident X7K2P9QM https://cerbix.example.com/i/X7K2P9QM</div><p class="why">Nothing to act on (§5.2): no code. A burn SMS stays as in part (a).</p></div>
+    </div>
+
+    <h3 class="sub">6n · Replies to <span class="mono">ACK</span> — every outcome of §5.2 (case-insensitive, trimmed)</h3>
+    <div class="three">
+      <div class="phone"><span class="who">Acknowledged</span><div class="bubble me">ACK 482193</div><div class="bubble sys">Acknowledged: incident X7K2P9QM payments-api.</div><div class="meter"><span><b>45</b> septets</span><span>audit <b>via=sms</b>, a phone action</span></div></div>
+      <div class="phone"><span class="who">One open code — the code may be left out</span><div class="bubble me">ack</div><div class="bubble sys">Acknowledged: incident X7K2P9QM payments-api.</div><div class="meter"><span><b>45</b> septets</span></div></div>
+      <div class="phone"><span class="who">Already acknowledged — and by whom</span><div class="bubble me">ACK 482193</div><div class="bubble sys">Already acknowledged by Chen Li: incident X7K2P9QM payments-api.</div><div class="meter"><span><b>64</b> septets</span><span>nothing written</span></div><p class="why">When that person was deleted or has no name: “Already acknowledged: incident X7K2P9QM payments-api.” (53).</p></div>
+      <div class="phone"><span class="who">Already resolved</span><div class="bubble me">ACK 482193</div><div class="bubble sys">Already resolved: incident X7K2P9QM payments-api.</div><div class="meter"><span><b>49</b> septets</span><span>nothing written</span></div></div>
+      <div class="phone"><span class="who">Nothing to acknowledge</span><div class="bubble me">ACK 482193</div><div class="bubble sys">Nothing to acknowledge: payments-api has no open incident.</div><div class="meter"><span><b>58</b> septets</span></div><p class="why">No open auto-incident: the monitor has none, or it already recovered (§5.2).</p></div>
+      <div class="phone"><span class="who">Several open codes</span><div class="bubble me">ACK</div><div class="bubble sys">2 open: ACK 482193 payments-api, ACK 551020 service checkout</div><div class="meter"><span><b>60</b> septets</span><span>nothing acknowledged</span></div><p class="why">Each named as its alert SMS named it (6l) — a service as “service checkout” (§5.2).</p></div>
+      <div class="phone"><span class="who">More than three open</span><div class="bubble me">ACK</div><div class="bubble sys">5 open: ACK 610447 search, ACK 551020 service checkout, ACK 482193 payments-api and 2 more</div><div class="meter"><span><b>90</b> septets</span><span>newest first, at most three</span></div></div>
+      <div class="phone"><span class="who">A code that is not open for this number</span><div class="bubble me">ACK 482139</div><div class="bubble sys">ACK 482139: no open alert has this code.</div><div class="meter"><span><b>40</b> septets</span><span>counts as a wrong code</span></div></div>
+      <div class="phone"><span class="who">No open code at all</span><div class="bubble me">ACK</div><div class="bubble sys">No open alert for this number.</div><div class="meter"><span><b>30</b> septets</span></div></div>
+      <div class="phone"><span class="who">Permission gone (P11)</span><div class="bubble me">ACK 482193</div><div class="bubble sys">Not acknowledged: you may no longer acknowledge incident X7K2P9QM payments-api.</div><div class="meter"><span><b>79</b> septets</span><span>no project name</span><span>nothing written</span></div><p class="why">Only what the alert already told them (§5.2).</p></div>
+    </div>
+
+    <h3 class="sub">6o · Replies to <span class="mono">SNOOZE</span> — every outcome of §5.3 (<span class="mono">SNOOZE &lt;code&gt; &lt;minutes&gt;</span>, 1–120; <span class="mono">SNOOZE 45</span> and <span class="mono">SNOOZE</span> = 30 with one open code)</h3>
+    <div class="three">
+      <div class="phone"><span class="who">Snoozed</span><div class="bubble me">SNOOZE 482193 45</div><div class="bubble sys">Snoozed for 45 minutes: incident X7K2P9QM payments-api.</div><div class="meter"><span><b>55</b> septets</span><span>audit <b>snoozed 45m · via=sms</b></span></div><p class="why">One minute reads “Snoozed for 1 minute: …”.</p></div>
+      <div class="phone"><span class="who">One open code, no minutes</span><div class="bubble me">snooze</div><div class="bubble sys">Snoozed for 30 minutes: incident X7K2P9QM payments-api.</div><div class="meter"><span><b>55</b> septets</span></div></div>
+      <div class="phone"><span class="who">Shortened by the 4 h limit</span><div class="bubble me">SNOOZE 60</div><div class="bubble sys">Snoozed for 12 minutes - the 4 hour limit is reached: incident X7K2P9QM payments-api.</div><div class="meter"><span><b>85</b> septets</span><span>audit <b>snoozed 12m</b></span></div><p class="why">The sentence of §5.3 with a hyphen: replies are ASCII only (§5.2).</p></div>
+      <div class="phone"><span class="who">Limit used up</span><div class="bubble me">SNOOZE 482193 30</div><div class="bubble sys">Not snoozed: incident X7K2P9QM has used its 4 hour snooze limit.</div><div class="meter"><span><b>64</b> septets</span><span>nothing written</span></div></div>
+      <div class="phone"><span class="who">No ladder</span><div class="bubble me">SNOOZE 482193 30</div><div class="bubble sys">Not snoozed: no escalation is scheduled for incident X7K2P9QM.</div><div class="meter"><span><b>62</b> septets</span><span>nothing written</span></div><p class="why">Also for a service whose policy was detached (§5.3).</p></div>
+      <div class="phone"><span class="who">Already acknowledged</span><div class="bubble me">SNOOZE 482193 30</div><div class="bubble sys">Not snoozed: incident X7K2P9QM is already acknowledged by Chen Li.</div><div class="meter"><span><b>66</b> septets</span></div></div>
+      <div class="phone"><span class="who">Already resolved</span><div class="bubble me">SNOOZE 482193 30</div><div class="bubble sys">Not snoozed: incident X7K2P9QM is already resolved.</div><div class="meter"><span><b>51</b> septets</span></div></div>
+      <div class="phone"><span class="who">Nothing to snooze</span><div class="bubble me">SNOOZE 482193 30</div><div class="bubble sys">Nothing to snooze: payments-api has no open incident.</div><div class="meter"><span><b>53</b> septets</span></div></div>
+      <div class="phone"><span class="who">Several open codes</span><div class="bubble me">SNOOZE 45</div><div class="bubble sys">2 open: SNOOZE 482193 payments-api, SNOOZE 551020 service checkout</div><div class="meter"><span><b>66</b> septets</span><span>nothing snoozed</span></div></div>
+      <div class="phone"><span class="who">Minutes out of range or not a number</span><div class="bubble me">SNOOZE 240</div><div class="bubble sys">SNOOZE takes 1 to 120 minutes, e.g. SNOOZE 482193 45</div><div class="meter"><span><b>52</b> septets</span></div><p class="why">Also <span class="mono">SNOOZE 0</span>, <span class="mono">SNOOZE 482193 abc</span>. The example names the one open code; with none open the reply is “No open alert for this number.” (§5.2)</p></div>
+      <div class="phone"><span class="who">Permission gone, wrong code, no open code</span><p class="why">As for <span class="mono">ACK</span> in 6n: “Not snoozed: you may no longer snooze incident X7K2P9QM payments-api.” (69), and the wrong-code and no-open-code replies with <span class="mono">SNOOZE</span> in place of <span class="mono">ACK</span>.</p></div>
+    </div>
+
+    <h3 class="sub">6p · Help, and the replies that get no answer</h3>
+    <div class="three">
+      <div class="phone"><span class="who">Anything unrecognised</span><div class="bubble me">ok on it</div><div class="bubble sys">cerbix: reply ACK &lt;code&gt; to acknowledge, or SNOOZE &lt;code&gt; &lt;minutes&gt; (1-120) to pause escalation. With one open alert the code can be left out.</div><div class="meter"><span><b>142</b> septets</span><span>at most once per number per 10 min</span></div><p class="why">Also a malformed command: <span class="mono">ACK 12345</span>, <span class="mono">ACK 482193 extra</span> (§5.2).</p></div>
+      <div class="phone"><span class="who">Unrecognised again within 10 min</span><div class="bubble me">thanks</div><span class="silent">no reply — a loop with another auto-responder must not grow (§5.2)</span></div>
+      <div class="phone"><span class="who">After 10 wrong codes in 10 min</span><div class="bubble me">ACK 100000</div><span class="silent">no reply; ACK and SNOOZE from this number ignored for 10 min, with a metric</span><p class="why">A verified number that guessed ten wrong codes.</p></div>
+      <div class="phone hl"><span class="who">A number that is nobody's current verified number</span><div class="bubble me">ACK 482193</div><span class="silent"><b style="color:var(--ink-2)">No reply of any kind</b> — no help, no “wrong code”; an empty response and a metric (§5.2)</span><p class="why">A stranger; a shared duty phone of a fixed-number channel (D13); and a person whose number was removed or replaced after the code was sent (P11) — every reply would be a message the instance pays for.</p></div>
+    </div>
+
+    <h3 class="sub">6q · The call: what is spoken, and the answer to each key (§4.4, §5.1: <span class="mono">&lt;Gather numDigits="1"&gt;</span>)</h3>
+    <div class="two">
+      <div class="card">
+        <div class="stateline"><span class="tagv">the script</span> the facts twice, then the keys (§4.4). A step is announced as part (a) announces it, with no state — the step's data holds none (§4.4, revision 11); names spoken, never interpreted</div>
+        <div class="inner">
+          <div class="say"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg><span>cerbix alert. escalation step 2 for payments-api in prod.</span></div>
+          <div class="say"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg><span>cerbix alert. escalation step 2 for payments-api in prod.</span></div>
+          <div class="say hl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg><span>Press 1 to acknowledge. Press 2 to snooze for 30 minutes.</span></div>
+          <ul class="plain">
+            <li><b>No ladder at send time</b> — the second sentence is not spoken: “Press 1 to acknowledge.” (§4.4, P9).</li>
+            <li><b>Replies off (1l–1n), a fixed number (D13)</b> — no key sentence at all; the call ends after the facts.</li>
+            <li><b>A monitor DOWN</b> — “cerbix alert. payments-api in prod is down.”; a service — “cerbix alert. service checkout in prod is down.”; a repeated step — “cerbix alert. escalation step 3, repeated, for service checkout in prod.” (part (a), unchanged).</li>
+            <li><b>No key pressed</b> — the call ends after the last sentence.</li>
+          </ul>
+        </div>
+      </div>
+      <div class="card">
+        <div class="stateline"><span class="tagv">the answer to a key</span> one sentence, then the call ends</div>
+        <div class="inner">
+          <div class="outc"><span class="c"><span class="kbd">1</span> <b>acknowledged</b></span><div class="say"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg><span>Acknowledged.</span></div></div>
+          <div class="outc"><span class="c"><span class="kbd">1</span> already acknowledged</span><div class="say alt"><span>Already acknowledged by Chen Li.</span></div></div>
+          <div class="outc"><span class="c"><span class="kbd">1</span> already resolved</span><div class="say alt"><span>This incident is already resolved.</span></div></div>
+          <div class="outc"><span class="c"><span class="kbd">1</span> no open incident</span><div class="say alt"><span>There is nothing to acknowledge.</span></div></div>
+          <div class="outc"><span class="c"><span class="kbd">1</span> permission gone</span><div class="say alt"><span>You may no longer acknowledge this incident.</span></div></div>
+          <div class="outc"><span class="c"><span class="kbd">2</span> <b>snoozed</b></span><div class="say"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg><span>Snoozed for 30 minutes.</span></div></div>
+          <div class="outc"><span class="c"><span class="kbd">2</span> shortened</span><div class="say alt"><span>Snoozed for 12 minutes. The 4 hour limit is reached.</span></div></div>
+          <div class="outc"><span class="c"><span class="kbd">2</span> limit used up</span><div class="say alt"><span>Not snoozed. The 4 hour limit is reached.</span></div></div>
+          <div class="outc"><span class="c"><span class="kbd">2</span> permission gone</span><div class="say alt"><span>Not snoozed. You may no longer snooze this incident.</span></div></div>
+          <div class="outc"><span class="c"><span class="kbd">2</span> no open incident</span><div class="say alt"><span>Not snoozed. There is nothing to snooze.</span></div></div>
+          <div class="outc"><span class="c"><span class="kbd">2</span> no ladder now</span><div class="say alt"><span>Not snoozed. No escalation is scheduled.</span></div></div>
+          <div class="outc"><span class="c"><span class="kbd">2</span> acknowledged / resolved</span><div class="say alt"><span>Not snoozed. Already acknowledged by Chen Li. · Not snoozed. This incident is already resolved.</span></div></div>
+          <div class="outc"><span class="c"><span class="kbd">1</span> or <span class="kbd">2</span> — the number called is no longer this person's verified number</span><div class="say alt"><span>Goodbye.</span></div></div>
+          <div class="outc"><span class="c"><span class="kbd">3</span>–<span class="kbd">9</span> <span class="kbd">*</span> <span class="kbd">#</span> any other key</span><div class="say alt"><span>Goodbye.</span></div></div>
+        </div>
+      </div>
+    </div>
+    <div class="note"><b>Replies name the incident</b> by its reference and subject, so a person with two alerts knows which one they answered; they carry no clock time, because cerbix does not know the person's time zone (§5.2). <b>Names in replies</b> (“Chen Li”, “payments-api”) are normalised and transliterated as in alert SMS (§4.4). <b>The keypress answers</b> are the spec's “Acknowledged.” and “Snoozed for 30 minutes.”, and for the refusals the same facts as the SMS replies, in sentences made to be heard (§5.2). A keypress from a number no longer verified changes nothing and hears “Goodbye.”. <b>A call carries no code</b>: a key is tied to its call by the Gather address (§5.2, revision 11).</div>
+  </section>
+
+  <!-- ═══════════════════════════════════════════════ 7 ═══════════════════════════════════════════════ -->
+  <section id="s7">
+    <header>
+      <h2>7 · Audit log: an acknowledgement and a snooze by phone, and Regenerate URLs <span class="new">new rows</span></h2>
+      <div class="where">no new rendering: the existing <code>AuditRows.vue</code> row (dot, actor, action in words, mono target, age). <span class="mono">incident.acknowledge</span> and <span class="mono">incident.snooze</span> are project audit rows (<code>insertProjectAudit</code>) and appear in <b>Settings → Organization → Members → Audit log</b> (org admin); <span class="mono">telephony.routes.regenerate</span> is a global admin's and appears in <b>Settings → Administration → Instance audit</b>. Targets are the spec's (§5.2, §5.3); no number and no code in any of them (P3).</div>
+    </header>
+    <div class="two">
+      <div class="card">
+        <div class="stateline"><span class="tagv">7a · Organization → Members → Audit log</span> with the approved action words</div>
+        <div class="inner">
+          <div class="panel" style="box-shadow:none">
+            <ul class="tl">
+              <li style="align-items:center"><span class="dot" style="background:var(--accent); width:7px; height:7px; margin-top:0"></span><span style="font-size:13px; min-width:0"><b style="font-weight:500">Ada Park</b> snoozed an incident's escalation <span style="color:var(--ink-3)">· <span class="mono hl" style="font-size:12px">incident 0b5c7f42-6a1d-4e2b-9c3e-7d8f1a2b3c4d · snoozed 30m · via=voice</span></span></span><span class="mono" style="margin-left:auto; font-size:11.5px; color:var(--ink-3); flex:none">5m ago</span></li>
+              <li style="align-items:center"><span class="dot" style="background:var(--accent); width:7px; height:7px; margin-top:0"></span><span style="font-size:13px; min-width:0"><b style="font-weight:500">Chen Li</b> snoozed an incident's escalation <span style="color:var(--ink-3)">· <span class="mono" style="font-size:12px">incident 0b5c7f42-6a1d-4e2b-9c3e-7d8f1a2b3c4d · snoozed 35m · via=sms</span></span></span><span class="mono" style="margin-left:auto; font-size:11.5px; color:var(--ink-3); flex:none">48m ago</span></li>
+              <li style="align-items:center"><span class="dot" style="background:var(--accent); width:7px; height:7px; margin-top:0"></span><span style="font-size:13px; min-width:0"><b style="font-weight:500">Chen Li</b> acknowledged an incident <span style="color:var(--ink-3)">· <span class="mono hl" style="font-size:12px">incident 5e0d2c91-3b7a-4f68-8d1e-2a9c6b4f0e73 · acknowledged · via=sms</span></span></span><span class="mono" style="margin-left:auto; font-size:11.5px; color:var(--ink-3); flex:none">1h ago</span></li>
+              <li style="align-items:center"><span class="dot" style="background:var(--accent); width:7px; height:7px; margin-top:0"></span><span style="font-size:13px; min-width:0"><b style="font-weight:500">Ada Park</b> acknowledged an incident <span style="color:var(--ink-3)">· <span class="mono" style="font-size:12px">incident 9a41e6b0-7c25-4d93-b8f2-1e6d0c3a5b47 · acknowledged</span></span></span><span class="mono" style="margin-left:auto; font-size:11.5px; color:var(--ink-3); flex:none">yesterday</span></li>
+            </ul>
+          </div>
+          <p class="hint">The last row is an acknowledgement in the app, for contrast: no <span class="mono">via=</span>. A snooze is always by phone, so its target always ends in <span class="mono">via=sms</span> or <span class="mono">via=voice</span>; the minutes are those granted (“snoozed 12m” after a SNOOZE 60 that hit the limit).</p>
+        </div>
+      </div>
+      <div class="card">
+        <div class="stateline"><span class="tagv">7b · Administration → Instance audit</span> global-admin actions, no organization</div>
+        <div class="inner">
+          <div class="panel" style="box-shadow:none">
+            <ul class="tl">
+              <li style="align-items:center"><span class="dot" style="background:var(--accent); width:7px; height:7px; margin-top:0"></span><span style="font-size:13px; min-width:0"><b style="font-weight:500">Root Admin</b> regenerated the inbound phone URLs <span style="color:var(--ink-3)">· <span class="mono hl" style="font-size:12px">telephony routes · instance</span></span></span><span class="mono" style="margin-left:auto; font-size:11.5px; color:var(--ink-3); flex:none">2m ago</span></li>
+              <li style="align-items:center"><span class="dot" style="background:var(--accent); width:7px; height:7px; margin-top:0"></span><span style="font-size:13px; min-width:0"><b style="font-weight:500">Root Admin</b> changed the telephony settings</span><span class="mono" style="margin-left:auto; font-size:11.5px; color:var(--ink-3); flex:none">3m ago</span></li>
+            </ul>
+          </div>
+          <p class="hint">The target of <span class="mono">telephony.routes.regenerate</span> is <span class="mono">telephony routes · instance</span> — never the key, old or new (§5.1). The second row is part (a)'s <span class="mono">settings.telephony.update</span>, with the approved words.</p>
+          <div class="nothing"><b>Not in any audit row:</b> a refused reply, a call or a message, a voice retry — those are deliveries, not changes.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════════════════════════════════════════ 8 ═══════════════════════════════════════════════ -->
+  <section id="s8">
+    <header>
+      <h2>8 · Not drawn, and why</h2>
+      <div class="where">named, so the absence reads as a decision.</div>
+    </header>
+    <ul class="plain">
+      <li><b>Snooze from the app</b> — the app offers neither a snooze nor its cancellation; a snooze taken by mistake is replaced by a shorter one from the phone or ended by acknowledging (§5.5, a non-goal in §12). The app's Acknowledge button is unchanged.</li>
+      <li><b>Part (c)</b> — quotas and usage, quiet hours, the fallback channel, the project override and its own route key, and the <span class="mono">quota_exceeded</span> / <span class="mono">quiet_hours_deferred</span> reasons (also when a retry is closed by them).</li>
+      <li><b>Account → Phone and the channel editor</b> — no change in part (b). A fixed-number channel getting no reply code is explained where it shows: in 1j's text and on the delivery row (4h).</li>
+      <li><b>The inbound endpoints' TwiML</b> — the words are in §6; the XML is the builder's (§5.1).</li>
+      <li><b>Metrics</b> (<span class="mono">cerbix_phone_inbound_total{kind,result}</span>) — not an SPA surface.</li>
+    </ul>
+  </section>
+
+  <!-- ═══════════════════════════════════════════════ 9 ═══════════════════════════════════════════════ -->
+  <section id="s9">
+    <header>
+      <h2>9 · Decisions and gaps — all resolved by the owner on 2026-11-19</h2>
+      <div class="where">The draft put twenty-four decisions and seven API gaps to the owner. Every one is resolved in the spec, revision 10, §14 “Mock of FR-041b”; this mock is redrawn to match and lists none of them here.</div>
+    </header>
+    <div class="contract">
+      <div><span class="lbl">Decisions</span><span class="v">24 resolved</span><span class="d">21 stand as drawn; three changed by the owner — <span class="mono">SNOOZE</span> beside <span class="mono">ACK</span> with a ladder (6l), no reply of any kind to a number that is nobody's current verified number (6p), no project name for a withdrawn permission (6n, 6q)</span></div>
+      <div><span class="lbl">Gaps 1–5</span><span class="v">closed</span><span class="d"><span class="mono">inbound</span> in the settings read and the answer of Regenerate (§5.1, §9); the fields of an action, of a delivery, and the <span class="mono">snooze</span> object (§4.5, §5.5)</span></div>
+      <div><span class="lbl">Gaps 6–7</span><span class="v">not taken</span><span class="d">the minutes asked for are not stored — the panel shows those granted (§5.5); the channel's delivery list has no actions — they are read on the incident (§4.5)</span></div>
+    </div>
+  </section>
+
+</div>
+
+<script>
+/* Theme switch for the mock only (Auto follows the OS, as the app does). */
+document.querySelectorAll(".themes button").forEach(function (b) {
+  b.addEventListener("click", function () {
+    var t = b.getAttribute("data-t");
+    if (t) document.documentElement.setAttribute("data-theme", t);
+    else document.documentElement.removeAttribute("data-theme");
+    document.querySelectorAll(".themes button").forEach(function (x) { x.classList.toggle("on", x === b); });
+  });
+});
+</script>

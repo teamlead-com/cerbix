@@ -91,6 +91,13 @@ func TestMonitorDownWaitsForItsIncidentRef(t *testing.T) {
 		if n := len(fs.linkCalls); n != 5 {
 			t.Fatalf("%d lookups; want the first and four more", n)
 		}
+		// D32 revision 14: every lookup, the waits included, asks for the incident of the DOWN's own
+		// outage — an open incident of an earlier one is not the one to wait for.
+		for i, lc := range fs.linkCalls {
+			if lc.seq != 7 || !lc.since.IsZero() {
+				t.Fatalf("lookup %d: %+v; want the DOWN's sequence 7 and no recovery time", i, lc)
+			}
+		}
 		if gap := fs.linkCalls[4].at.Sub(fs.linkCalls[0].at); gap < 40*time.Millisecond {
 			t.Fatalf("the four retries took %v; want them 10 ms apart here (250 ms in production)", gap)
 		}
@@ -172,8 +179,8 @@ func TestMonitorRecoveryLink(t *testing.T) {
 			fs, nf, w := linkWorld(t)
 			fs.monitorLinks["m1"] = []store.PhoneLink{incLink} // open, or resolved since: the store's choice
 			deliverOne(t, fs, w, monitorEvent(t, "e1", domain.StatusDown, domain.StatusUp, enqueued))
-			if len(fs.linkCalls) != 1 || !fs.linkCalls[0].since.Equal(enqueued) {
-				t.Fatalf("lookups %+v; want one, since the event's created_at %v", fs.linkCalls, enqueued)
+			if len(fs.linkCalls) != 1 || !fs.linkCalls[0].since.Equal(enqueued) || fs.linkCalls[0].seq != 0 {
+				t.Fatalf("lookups %+v; want one, since the event's created_at %v, of any outage", fs.linkCalls, enqueued)
 			}
 			c := nf.phoneCalls[0]
 			if c.alert.Kind != telephony.KindMonitorRecovered || c.alert.IncidentRef != incLink.Ref ||

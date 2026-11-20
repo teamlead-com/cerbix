@@ -36,6 +36,52 @@ type PhoneDeliveryView struct {
 	ServiceState         *string               `json:"service_state"`
 	EscalationStep       *int                  `json:"escalation_step"`
 	RecipientDisplayName *string               `json:"recipient_display_name"`
+	// RecipientKind is who the delivery was addressed to at the send: PhoneRecipientUser (a person's
+	// own verified number) or PhoneRecipientNumber (a fixed number, which names nobody and so never
+	// carries a reply code, D13). Never empty. It is the channel's recipient mode, which is fixed at
+	// the channel's creation, so it reads the same for a row whose user was deleted since, and for a
+	// voice retry written while its channel named nobody.
+	RecipientKind string `json:"recipient_kind"`
+
+	// Part (b) (§4.5): what the provider reported afterwards and what followed. Each is null when there
+	// is none: CallbackStatus until a callback arrives (as the provider spelled it), DurationS unless
+	// CallbackStatus is `completed` (revision 13: the row may hold 0 for a call nobody answered, and
+	// the reads do not return it), RetryAt once the second call was placed or closed (or when none
+	// is due), RetryOf on every row but a retry. Ack is PhoneAckNone, PhoneAckOpen or PhoneAckClosed —
+	// never the code itself.
+	CallbackStatus *string    `json:"callback_status"`
+	DurationS      *int       `json:"duration_s"`
+	RetryAt        *time.Time `json:"retry_at"`
+	RetryOf        *string    `json:"retry_of"`
+	Ack            string     `json:"ack"`
+}
+
+// PhoneActionView is one acknowledgement or snooze made from a phone (§5.5): who, when, by SMS or a
+// keypress, from which delivery, and a snooze's minutes as GRANTED (what was asked is not stored).
+// UserDisplayName is resolved at read (null for a deleted or nameless person); DeliveryID is null once
+// the delivery row was purged (R26).
+type PhoneActionView struct {
+	ID              string    `json:"id"`
+	Action          string    `json:"action"` // PhoneActionAck | PhoneActionSnooze
+	Via             string    `json:"via"`    // PhoneViaSMS | PhoneViaVoice
+	Minutes         *int      `json:"minutes"`
+	CreatedAt       time.Time `json:"created_at"`
+	UserDisplayName *string   `json:"user_display_name"`
+	DeliveryID      *string   `json:"delivery_id"`
+}
+
+// IncidentSnoozeView is an incident's snooze as the Phone panel reads it (§5.5): the current (or last)
+// snooze, whether it is in force now, the pause of §5.3 at the read (pause(now()), settled snoozes
+// included), the pause granted in all (settled snoozes and the whole current window, run or not — what
+// the SPA's limit line is computed from, never the reader's clock) and the cap. The phone-activity
+// answer carries null for an incident never snoozed.
+type IncidentSnoozeView struct {
+	SnoozedAt      time.Time `json:"snoozed_at"`
+	SnoozedUntil   time.Time `json:"snoozed_until"`
+	Active         bool      `json:"active"`
+	PausedSeconds  int64     `json:"paused_seconds"`
+	GrantedSeconds int64     `json:"granted_seconds"`
+	CapSeconds     int64     `json:"cap_seconds"`
 }
 
 // Kinds of a delivery's subject.

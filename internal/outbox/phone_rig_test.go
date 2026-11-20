@@ -241,6 +241,17 @@ func (s *memPhoneStore) FinishPhoneDelivery(_ context.Context, id string, out do
 	return nil
 }
 
+// DuePhoneRetries: the outbox never runs the voice retry (the scheduler leader does, §5.4), so the
+// rig has none due.
+func (s *memPhoneStore) DuePhoneRetries(context.Context, int) ([]domain.PhoneRetryDue, error) {
+	return nil, nil
+}
+
+// ClaimPhoneRetry: nothing is due in the rig, so nothing is claimed.
+func (s *memPhoneStore) ClaimPhoneRetry(context.Context, string, domain.PhoneTarget) (domain.PhoneRetryClaim, error) {
+	return domain.PhoneRetryClaim{Status: domain.PhoneRetryNotClaimed}, nil
+}
+
 // end settles a row; called with s.mu held.
 func (s *memPhoneStore) end(row *memRow, reason string) {
 	row.reason = reason

@@ -65,6 +65,28 @@ func (s *Service) CurrentProvider(ctx context.Context) (Provider, error) {
 	return s.build(ts)
 }
 
+// ErrInboundInactive: inbound is not active in the settings as stored now — the provider has none, the
+// group has no public_base_url of its own, or telephony is off (§5.1).
+var ErrInboundInactive = errors.New("telephony inbound is not active")
+
+// CurrentInbound is the provider and the group of the inbound configuration, from the settings as
+// they are stored NOW, never the snapshot (R20): a disable or a regenerate is in force at once on
+// every replica. Any error — disabled, unreadable secret, inbound inactive — is a refusal.
+func (s *Service) CurrentInbound(ctx context.Context) (Provider, domain.TelephonySettings, error) {
+	ts, err := s.settings.CurrentTelephony(ctx)
+	if err != nil {
+		return nil, domain.TelephonySettings{}, fmt.Errorf("telephony: read the current settings: %w", err)
+	}
+	p, err := s.build(ts)
+	if err != nil {
+		return nil, domain.TelephonySettings{}, err
+	}
+	if !p.SupportsInbound() || domain.TelephonyInboundState(ts) != domain.TelephonyInboundActive {
+		return nil, domain.TelephonySettings{}, ErrInboundInactive
+	}
+	return p, ts, nil
+}
+
 // build makes the provider ts describes.
 func (s *Service) build(ts domain.TelephonySettings) (Provider, error) {
 	if !ts.Enabled {

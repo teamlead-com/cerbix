@@ -330,3 +330,29 @@ func TestTelephonySettingsDraftTemplateDoesNotBlockAnotherProvider(t *testing.T)
 		}
 	}
 }
+
+// R13 P2-6: without instance settings the three telephony settings routes answer the same 501.
+func TestTelephonyRoutesWithoutSettingsAnswerTheSame501(t *testing.T) {
+	h := newHandler(seededStore())
+	type answer struct {
+		code int
+		body string
+	}
+	var got []answer
+	for _, c := range []struct{ method, path, body string }{
+		{http.MethodGet, telephonyPath, ""},
+		{http.MethodPut, telephonyPath, telephonySaveBody},
+		{http.MethodPost, telephonyPath + "/regenerate-routes", ""},
+	} {
+		rec := do(h, globalAdmin, c.method, c.path, c.body)
+		got = append(got, answer{rec.Code, rec.Body.String()})
+		if rec.Code != http.StatusNotImplemented {
+			t.Errorf("%s %s = %d %s, want 501", c.method, c.path, rec.Code, rec.Body.String())
+		}
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i] != got[0] {
+			t.Errorf("answer %d = %+v, differs from the GET's %+v", i, got[i], got[0])
+		}
+	}
+}

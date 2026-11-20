@@ -48,7 +48,7 @@ func TestTelephonyProviderDialsThroughTheNotificationEgressGuard(t *testing.T) {
 		if err != nil {
 			t.Fatalf("provider: %v", err)
 		}
-		return p.SendSMS(context.Background(), "+905551236869", "[cerbix] test")
+		return p.SendSMS(context.Background(), "+905551236869", "[cerbix] test", telephony.SendOptions{})
 	}
 
 	def, err := config.Parse([]byte("log:\n  level: info\n"))
@@ -118,5 +118,33 @@ func TestServeWiresPhoneDelivery(t *testing.T) {
 	}
 	if got := strings.Count(text, "WithPhoneMetrics("); got != len(sites) {
 		t.Errorf("WithPhoneMetrics( appears %d time(s) against %d scheduler construction(s)", got, len(sites))
+	}
+}
+
+// FR-041b §5.4: the voice retry is placed by the leader, through the notifier that carries the phone
+// wiring. A leader construction without WithPhoneRetry would leave every first call unanswered and its
+// retry row scheduled for ever (P8), with nothing failing.
+func TestEveryLeaderConstructionWiresThePhoneRetry(t *testing.T) {
+	src, err := os.ReadFile("cli.go")
+	if err != nil {
+		t.Fatalf("read cli.go: %v", err)
+	}
+	text := string(src)
+	sites := regexp.MustCompile(`scheduler\.New\(`).FindAllStringIndex(text, -1)
+	if len(sites) == 0 {
+		t.Fatal("no scheduler.New( construction found in cli.go — this guard is now blind")
+	}
+	for i, at := range sites {
+		end := len(text)
+		if i+1 < len(sites) {
+			end = sites[i+1][0]
+		}
+		if !strings.Contains(text[at[0]:end], "WithPhoneRetry(phoneRetrier)") {
+			t.Errorf("scheduler construction #%d does not call WithPhoneRetry(phoneRetrier): a voice retry "+
+				"would stay scheduled and never be placed (P8)", i+1)
+		}
+	}
+	if got := strings.Count(text, "WithPhoneRetry("); got != len(sites) {
+		t.Errorf("WithPhoneRetry( appears %d time(s) against %d scheduler construction(s)", got, len(sites))
 	}
 }

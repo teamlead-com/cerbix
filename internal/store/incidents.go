@@ -92,9 +92,19 @@ func scanIncident(row pgx.Row) (domain.Incident, error) {
 // the updated incident, or ErrNotFound if it is gone / already resolved.
 // AcknowledgeIncidentByPrincipal is the ONLY door: nothing machine-driven acknowledges an incident,
 // and a system door here would widen the unaudited surface for a caller that does not exist (D3). A
-// future machine acknowledgement adds its door in the change that adds the caller.
+// future machine acknowledgement adds its door in the change that adds the caller. A phone's
+// acknowledgement is this door too, with the channel stated (AcknowledgeIncidentByPrincipalViaPhone).
 func (s *Store) AcknowledgeIncidentByPrincipal(ctx context.Context, id, by string, actor AuditActor) (domain.Incident, error) {
-	return s.acknowledgeIncident(ctx, id, by, actor)
+	res, err := s.acknowledgeIncident(ctx, id, by, actor, nil)
+	if err != nil {
+		return domain.Incident{}, err
+	}
+	if res.Outcome == IncidentAckAlreadyResolved {
+		// Unchanged answer: a resolved incident is not acknowledgeable, and the caller has always
+		// been told that as ErrNotFound.
+		return domain.Incident{}, ErrNotFound
+	}
+	return res.Incident, nil
 }
 
 // acknowledgeIncident takes the actor BY VALUE, which is D3 and not a signature preference.
@@ -110,39 +120,76 @@ func (s *Store) AcknowledgeIncidentByPrincipal(ctx context.Context, id, by strin
 // dereference. With the value parameter `nil` is a compile error, which is what makes this a
 // property rather than a promise. Its two siblings keep the pointer because their `…BySystem` doors
 // are real callers that legitimately pass none.
-func (s *Store) acknowledgeIncident(ctx context.Context, id, by string, actor AuditActor) (domain.Incident, error) {
+//
+// phone is the one pointer here, and it is not an attribution: nil is the API's door, exactly as it
+// was; a ref is the phone's (FR-041b §5.2), which audits the channel, writes the phone_actions row
+// and names the acknowledger. Both close the incident's ACK codes on the first acknowledgement (R32).
+func (s *Store) acknowledgeIncident(ctx context.Context, id, by string, actor AuditActor,
+	phone *PhoneActionRef) (IncidentAckResult, error) {
 	// Same row, same rule as `AddIncidentUpdate`: lock, then read the clock, then write. A single
 	// UPDATE looks atomic and is — but its `now()` is fixed when the statement's transaction began,
 	// so an acknowledgement that waited behind a timeline update stamps `updated_at` BEFORE the
 	// update it queued behind, walking the incident's own modification time backwards.
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return domain.Incident{}, fmt.Errorf("store: begin acknowledge: %w", err)
+		return IncidentAckResult{}, fmt.Errorf("store: begin acknowledge: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
-	var status domain.IncidentStatus
-	err = tx.QueryRow(ctx, `SELECT status FROM incidents WHERE id = $1 FOR UPDATE`, id).Scan(&status)
+	// A phone's acknowledgement first takes its organisation and project FOR KEY SHARE, the top of a
+	// delete's cascade, before the incident (lockPhoneActionTenantTx); the API's takes no such lock
+	// (P14). After the incident, on the first acknowledgement: the audit row (FOR KEY SHARE on the
+	// organisation — on the phone's path already held — and on the actor), the delivery rows in id
+	// order (closeIncidentAckCodesLockingTx, the phone's own delivery among them), and the
+	// phone_actions row, whose key-share locks on the project, the incident and the delivery are then
+	// held already. The person's is the one taken late, and is no side of a cycle: deleting a user
+	// locks no organisation, project, incident or delivery row (phone_deliveries.user_id has no key).
+	if phone != nil {
+		ok, err := lockPhoneActionTenantTx(ctx, tx, id)
+		if err != nil {
+			return IncidentAckResult{}, err
+		}
+		if !ok {
+			return IncidentAckResult{}, ErrNotFound
+		}
+	}
+	// FOR NO KEY UPDATE, not FOR UPDATE: it excludes every other writer of the row just the same, and
+	// lets a foreign-key check on the incident through — the one a re-armed phone delivery makes while
+	// holding the row that the code closing below must lock (closeIncidentAckCodesTx).
+	locked, err := scanIncident(tx.QueryRow(ctx,
+		`SELECT `+incidentColumns+` FROM incidents WHERE id = $1 FOR NO KEY UPDATE`, id))
 	if noRows(err) {
-		return domain.Incident{}, ErrNotFound
+		return IncidentAckResult{}, ErrNotFound
 	}
 	if err != nil {
-		return domain.Incident{}, fmt.Errorf("store: lock incident for acknowledge: %w", err)
+		return IncidentAckResult{}, fmt.Errorf("store: lock incident for acknowledge: %w", err)
 	}
-	if status.Terminal() {
-		// Unchanged answer: a resolved incident is not acknowledgeable, and the caller has always
-		// been told that as ErrNotFound.
-		return domain.Incident{}, ErrNotFound
+	if phone != nil && phoneActionStep != nil {
+		phoneActionStep(id, "incident_locked")
+	}
+	if locked.Status.Terminal() {
+		return IncidentAckResult{Outcome: IncidentAckAlreadyResolved, Incident: locked}, nil
+	}
+	if locked.AcknowledgedAt != nil {
+		// D8a: a repeated acknowledgement is a genuine NO-OP. It used to rewrite `updated_at` on every
+		// retry, so an audit row would have recorded a change that did not happen — and FR-026 may not
+		// claim "an idempotent no-op audits nothing" while the write underneath is not idempotent. Now
+		// it writes nothing at all, decided under the row lock, so a concurrent second acknowledgement
+		// loses the same way; the row it answers with is the row as it stands.
+		res := IncidentAckResult{Outcome: IncidentAckAlreadyAcknowledged, Incident: locked}
+		if phone != nil {
+			if res.AcknowledgedByName, err = acknowledgedByNameTx(ctx, tx, locked.AcknowledgedBy); err != nil {
+				return IncidentAckResult{}, err
+			}
+		}
+		return res, nil
 	}
 	var asOf time.Time
 	if err := tx.QueryRow(ctx, `SELECT statement_timestamp()`).Scan(&asOf); err != nil {
-		return domain.Incident{}, fmt.Errorf("store: read acknowledge instant: %w", err)
+		return IncidentAckResult{}, fmt.Errorf("store: read acknowledge instant: %w", err)
 	}
-	// D8a: a repeated acknowledgement is a genuine NO-OP. It used to rewrite `updated_at` on every
-	// retry, so an audit row would have recorded a change that did not happen — and FR-026 may not
-	// claim "an idempotent no-op audits nothing" while the write underneath is not idempotent. The
-	// guard is in the statement rather than in Go, so a concurrent second acknowledgement loses the
-	// same way under the row lock.
+	// D8a: the guard stays in the statement as well, so the SQL is true on its own terms; under the
+	// row lock nothing can have acknowledged it since the read above.
 	row := tx.QueryRow(ctx,
 		`UPDATE incidents
 		    SET acknowledged_at = COALESCE(acknowledged_at, $3),
@@ -153,24 +200,52 @@ func (s *Store) acknowledgeIncident(ctx context.Context, id, by string, actor Au
 		id, by, asOf)
 	inc, firstAck, err := scanIncidentWithFlag(row)
 	if noRows(err) {
-		return domain.Incident{}, ErrNotFound
+		return IncidentAckResult{}, ErrNotFound
 	}
 	if err != nil {
-		return domain.Incident{}, fmt.Errorf("store: acknowledge incident: %w", err)
+		return IncidentAckResult{}, fmt.Errorf("store: acknowledge incident: %w", err)
 	}
+	res := IncidentAckResult{Outcome: IncidentAckAcknowledged, Incident: inc}
 	// An audit row means a change HAPPENED (D8): a retry must not manufacture history. The
 	// `actor != nil` half of this condition is gone with the pointer (D3) — there was never a
 	// caller that could satisfy it, and the parameter no longer admits one.
 	if firstAck {
-		if err := insertIncidentAudit(ctx, tx, inc.ProjectID, actor,
-			IncidentAuditAcknowledge, IncidentAcknowledgeTarget(actor, inc.ID)); err != nil {
-			return domain.Incident{}, err
+		target := IncidentAcknowledgeTarget(actor, inc.ID)
+		if phone != nil {
+			target = IncidentAcknowledgeViaTarget(actor, inc.ID, phone.Via)
+		}
+		if err := insertIncidentAudit(ctx, tx, inc.ProjectID, actor, IncidentAuditAcknowledge, target); err != nil {
+			return IncidentAckResult{}, err
+		}
+		// The codes are closed BEFORE the phone_actions row is written, and the row's delivery — the
+		// one the person acted through, whose code closes with them (§5.2, owner ruling on M1) — is
+		// locked and closed in the same id-ordered pass: the row's foreign key takes a key-share lock
+		// on that delivery, and taken first, out of id order, it would be a wait cycle with the D32
+		// attachment or reencrypt's close of every code (closeIncidentAckCodesLockingTx).
+		acting := ""
+		if phone != nil {
+			acting = phone.DeliveryID
+		}
+		if err := closeIncidentAckCodesLockingTx(ctx, tx, inc, inc.AcknowledgedAt, acting); err != nil {
+			return IncidentAckResult{}, err
+		}
+		if phone != nil {
+			if err := insertPhoneActionTx(ctx, tx, inc.ProjectID, inc.ID, by, domain.PhoneActionAck, nil, *phone); err != nil {
+				return IncidentAckResult{}, err
+			}
+		}
+	} else {
+		res.Outcome = IncidentAckAlreadyAcknowledged
+	}
+	if phone != nil {
+		if res.AcknowledgedByName, err = acknowledgedByNameTx(ctx, tx, inc.AcknowledgedBy); err != nil {
+			return IncidentAckResult{}, err
 		}
 	}
 	if cerr := tx.Commit(ctx); cerr != nil {
-		return domain.Incident{}, fmt.Errorf("store: commit acknowledge: %w", cerr)
+		return IncidentAckResult{}, fmt.Errorf("store: commit acknowledge: %w", cerr)
 	}
-	return inc, nil
+	return res, nil
 }
 
 // ErrWrongIncidentDoor: a create reached a door that does not take that kind of incident.
@@ -222,10 +297,24 @@ func (s *Store) createIncident(ctx context.Context, inc domain.Incident, basis d
 	// D32: the opening of a MONITOR's auto-incident — the system door, and only it: not a manual
 	// incident, not an Alertmanager one, not a service's — is serialised with that monitor's phone
 	// reservations by the monitor's lock, taken before the insert, and attaches their rows after it.
+	// An opener that finds the monitor's auto-incident already open — still open once its lock is
+	// granted — opens no second one: under the same lock that incident goes on covering the monitor's
+	// current outage (D32 revision 14, raiseMonitorAutoIncidentTx), and the caller hears ErrAlreadyOpen,
+	// as from the unique index. One resolved while the opener waited counts as none: a new one opens.
 	attachPhone := actor == nil && inc.Source == domain.SourceAuto && inc.MonitorID != "" && inc.ServiceID == ""
 	if attachPhone {
 		if err := lockPhoneMonitorTx(ctx, tx, inc.MonitorID); err != nil {
 			return domain.Incident{}, err
+		}
+		covered, err := raiseMonitorAutoIncidentTx(ctx, tx, inc.MonitorID)
+		if err != nil {
+			return domain.Incident{}, err
+		}
+		if covered {
+			if err := tx.Commit(ctx); err != nil {
+				return domain.Incident{}, fmt.Errorf("store: commit the open auto-incident's outage: %w", err)
+			}
+			return domain.Incident{}, ErrAlreadyOpen
 		}
 	}
 
@@ -255,15 +344,22 @@ func (s *Store) createIncident(ctx context.Context, inc domain.Incident, basis d
 		// after the fact is a supported act. Without the stamp such an incident falls out of BOTH
 		// status-page lists at once — the active one filters `status <> 'resolved'`, the recent one
 		// `resolved_at IS NOT NULL` — so the operator writes it down and it appears nowhere.
+		//
+		// A monitor's auto-incident (attachPhone) stores the monitor's state_sequence of its opening, read
+		// in this statement under the D32 lock taken above: the outage its unattached DOWN rows belong to
+		// (FR-041b §5.2, §8 revision 13), raised later only while it stays open over a new outage (D32
+		// revision 14, raiseMonitorAutoIncidentTx). Every other incident stores NULL.
 		`INSERT INTO incidents (project_id, monitor_id, service_id, title, status, impact, source, external_key,
-		                        resolved_at, impact_basis)
+		                        resolved_at, impact_basis, monitor_seq)
 		 SELECT p.id, $2, $3, $4, $5, COALESCE($6::text, p.default_incident_impact), $7, $8,
 		        CASE WHEN $5 = 'resolved' THEN statement_timestamp() ELSE NULL END,
-		        jsonb_build_object('source', $9::text)
+		        jsonb_build_object('source', $9::text),
+		        CASE WHEN $10::bool THEN (SELECT m.state_sequence FROM monitors m WHERE m.id = $2::uuid) END
 		   FROM projects p
 		  WHERE p.id = $1
 		 RETURNING `+incidentColumns,
-		inc.ProjectID, monitorID, serviceID, inc.Title, inc.Status, impact, inc.Source, externalKey, string(basis))
+		inc.ProjectID, monitorID, serviceID, inc.Title, inc.Status, impact, inc.Source, externalKey, string(basis),
+		attachPhone)
 	created, err := scanIncident(row)
 	if err != nil {
 		if noRows(err) {
@@ -433,10 +529,12 @@ const (
 
 // openMonitorAutoIncidentFrom selects the monitor's open auto-incident ($1 = the monitor id): source
 // auto, not yet resolved, the newest. The reconciler's dedupe (FindOpenAutoIncidentByMonitor), the
-// phone deliveries' attachment and lookup (openMonitorAutoIncidentTx, FR-041a D32) and the phone link
-// (autoIncidentLink) must mean the SAME incident — were one copy edited alone, a DOWN's phone rows
-// would silently stop attaching, or its message link another incident — so the first two read this
-// one text and the third its two fragments.
+// phone deliveries' attachment and lookup (openMonitorAutoIncidentTx, FR-041a D32), the opener's raise
+// (raiseMonitorAutoIncidentTx) and the phone link (autoIncidentLink) must mean the SAME incident —
+// were one copy edited alone, a DOWN's phone rows would silently stop attaching, or its message link
+// another incident — so the first three read this one text and the fourth its two fragments. A DOWN's
+// lookup and link then keep it only when it is of the DOWN's own outage (D32 revision 14,
+// incidentOfOutage), the same rule in both.
 const openMonitorAutoIncidentFrom = `FROM incidents
 		 WHERE monitor_id = $1 AND ` + autoIncidentSQL + ` AND ` + incidentUnresolvedSQL + `
 		 ORDER BY started_at DESC LIMIT 1`
@@ -533,13 +631,15 @@ func (s *Store) addIncidentUpdate(ctx context.Context, upd domain.IncidentUpdate
 
 	// THE ORDER OF THESE THREE STEPS IS THE INVARIANT: lock, then read the clock, then write.
 	//
-	// (1) The incident row is locked FOR UPDATE before anything is decided. Every rule below is
-	// about the row's CURRENT status, and a rule evaluated against a value read outside the lock is
-	// a rule about the past. The API's pre-check is exactly that, which is why it is a courtesy and
-	// this is the enforcement.
+	// (1) The incident row is locked before anything is decided. Every rule below is about the row's
+	// CURRENT status, and a rule evaluated against a value read outside the lock is a rule about the
+	// past. The API's pre-check is exactly that, which is why it is a courtesy and this is the
+	// enforcement. FOR NO KEY UPDATE excludes every other writer of the row as FOR UPDATE did, and
+	// lets a foreign-key check on the incident through: a resolve closes the incident's ACK codes
+	// (FR-041b §5.2), and a phone delivery re-armed meanwhile holds its row while it checks this one.
 	var current domain.IncidentStatus
 	err = tx.QueryRow(ctx,
-		`SELECT status FROM incidents WHERE id = $1 FOR UPDATE`, upd.IncidentID).Scan(&current)
+		`SELECT status FROM incidents WHERE id = $1 FOR NO KEY UPDATE`, upd.IncidentID).Scan(&current)
 	if noRows(err) {
 		return domain.IncidentUpdate{}, ErrNotFound
 	}
@@ -601,6 +701,12 @@ func (s *Store) addIncidentUpdate(ctx context.Context, upd domain.IncidentUpdate
 	eventType := domain.EventIncidentUpdated
 	if upd.Status == domain.IncidentResolved {
 		eventType = domain.EventIncidentResolved
+		// A resolve ends the incident's ACK codes (FR-041b §5.2) — a monitor's auto-incident's
+		// recovery included, for the DOWN rows sent before it opened (P21) — of the incident's outage
+		// or an earlier one by the monitor's sequence, never a later outage's (§8 revision 13).
+		if err := closeIncidentAckCodesTx(ctx, tx, evInc, evInc.ResolvedAt); err != nil {
+			return domain.IncidentUpdate{}, err
+		}
 	}
 	seq, err := nextIncidentEventSeqTx(ctx, tx, upd.IncidentID)
 	if err != nil {

@@ -62,6 +62,9 @@ const labels: Record<string, string> = {
   "outbox.replay_all": "replayed every dead outbox event",
   "agenttoken.create": "issued an agent token",
   "agenttoken.revoke": "revoked an agent token",
+  // Phone alerts (FR-041a/b, mock-phone-alerts-b §7b); the regenerate target names the instance, never a key.
+  "settings.telephony.update": "changed the telephony settings",
+  "telephony.routes.regenerate": "regenerated the inbound phone URLs",
 };
 const destructive = ["user.delete", "provider.disable", "agenttoken.revoke"];
 </script>

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import ChannelDeliveriesPanel from "@/components/settings/ChannelDeliveriesPanel.vue";
 import type { PhoneDelivery } from "@/lib/phone";
+import { instantClockDayLabel } from "@/lib/wallclock";
 
 // FR-041a §4.5, mock 3g: a channel's last 50 phone deliveries, opened from its row. Rows come in
 // the API's order (NEWEST first) and are never re-sorted. What each row shows follows the owner's
@@ -45,6 +46,12 @@ function delivery(over: Partial<PhoneDelivery>): PhoneDelivery {
     service_state: null,
     escalation_step: null,
     recipient_display_name: "Ada Park",
+    callback_status: null,
+    duration_s: null,
+    retry_at: null,
+    retry_of: null,
+    ack: "none",
+    recipient_kind: "user",
     ...over,
   };
 }
@@ -299,5 +306,159 @@ describe("ChannelDeliveriesPanel — mock 3g", () => {
     mounted.push(w);
     await flushPromises();
     expect(w.find('[data-testid="deliveries-unavailable"]').exists()).toBe(true);
+  });
+});
+
+// FR-041b, mock phone-alerts-b §3 (3h, 3i, "Two chips, two facts"): the same list with what the provider
+// reported, the retry under the call it repeats, and the retry still waiting. No phone actions here:
+// this read has none (§4.5), and no reply code's state is drawn in a channel's list (3i).
+describe("ChannelDeliveriesPanel — part (b): 3h, 3i", () => {
+  const clockOf = (iso: string) => instantClockDayLabel(iso).clock;
+  const call = (over: Partial<PhoneDelivery>) =>
+    delivery({ channel_id: "nc-call", channel_name: "Call — Ada", kind: "voice", segments: 0, ...over });
+
+  // Mock 3h, newest first as the API returns it: each retry is newer than its call.
+  const MOCK_3H: PhoneDelivery[] = [
+    call({
+      id: "r1",
+      incident_id: "inc-7",
+      incident_ref: "7MQ4H2ZD",
+      created_at: TODAY("11:50:00"),
+      callback_status: "completed",
+      duration_s: 41,
+      provider_ref: "CA9d000000000000071e0",
+      retry_of: "c1",
+      alert_kind: "escalation_step",
+      escalation_step: 1,
+      subject: null,
+    }),
+    call({
+      id: "c1",
+      incident_id: "inc-7",
+      incident_ref: "7MQ4H2ZD",
+      created_at: TODAY("11:47:58"),
+      callback_status: "no-answer",
+      provider_ref: "CA3f00000000000000a91c",
+      alert_kind: "escalation_step",
+      escalation_step: 1,
+      subject: null,
+    }),
+    call({
+      id: "r2",
+      incident_id: "inc-1",
+      incident_ref: "X7K2P9QM",
+      created_at: TODAY("10:04:41"),
+      reason: "incident_settled",
+      provider_status: null,
+      attempts: 0,
+      retry_of: "c2",
+    }),
+    call({ id: "c2", incident_id: "inc-1", incident_ref: "X7K2P9QM", created_at: TODAY("10:02:40"), callback_status: "no-answer" }),
+    call({
+      id: "r3",
+      incident_id: "inc-3",
+      incident_ref: "4RD8N1KC",
+      created_at: TODAY("09:14:57"),
+      reason: "storm_limited",
+      notes: ["storm_per_incident"],
+      provider_status: null,
+      attempts: 0,
+      retry_of: "c3",
+      subject: { kind: "monitor", name: "api-gateway" },
+    }),
+    call({
+      id: "c3",
+      incident_id: "inc-3",
+      incident_ref: "4RD8N1KC",
+      created_at: TODAY("09:12:55"),
+      callback_status: "failed",
+      provider_code: "13224",
+      subject: { kind: "monitor", name: "api-gateway" },
+    }),
+  ];
+
+  it("3h: a retry sits under the call it repeats, in a newest-first list", async () => {
+    const w = await mountPanel(ok(MOCK_3H));
+    expect(rows(w).map((r) => r.attributes("data-id"))).toEqual(["c1", "r1", "c2", "r2", "c3", "r3"]);
+    expect(rows(w).map((r) => r.attributes("data-child") ?? "")).toEqual(["", "true", "", "true", "", "true"]);
+  });
+
+  it("3h: the call — reason, then the outlined report, the alert, the ref, the mask", async () => {
+    const [c1, , c2, , c3] = rows(await mountPanel(ok(MOCK_3H)));
+    expect(part(c1, "delivery-reason")).toBe("Sent");
+    expect(part(c1, "delivery-callback")).toBe("No answer");
+    expect(c1.get('[data-testid="delivery-callback"]').classes()).toEqual(expect.arrayContaining(["border-current", "text-degraded"]));
+    expect(part(c1, "delivery-alert")).toBe("Escalation step 1");
+    expect(part(c1, "delivery-ref")).toBe("7MQ4H2ZD");
+    expect(part(c1, "delivery-mask")).toBe("+90•••••6869");
+    expect(detail(c1)).toBe("HTTP 201 1 attempt ref CA3f…a91c");
+    expect(part(c2, "delivery-alert")).toBe("Monitor down · payments-api");
+    expect(part(c3, "delivery-callback")).toBe("Failed · code 13224");
+    expect(c3.get('[data-testid="delivery-callback"]').classes()).toContain("text-down");
+  });
+
+  it("3h: a placed retry — “Answered 0:41”, “Called again”, its ref and mask, and the call it repeats", async () => {
+    const r1 = rows(await mountPanel(ok(MOCK_3H)))[1];
+    expect(r1.get('[data-testid="delivery-body"]').classes()).toEqual(expect.arrayContaining(["border-l-2", "border-border-strong"]));
+    expect(part(r1, "delivery-callback")).toBe("Answered 0:41");
+    expect(part(r1, "delivery-alert")).toBe("Called again");
+    expect(part(r1, "delivery-ref")).toBe("7MQ4H2ZD");
+    expect(part(r1, "delivery-mask")).toBe("+90•••••6869");
+    expect(detail(r1)).toBe(`retry of the ${clockOf(TODAY("11:47:58"))} call HTTP 201 1 attempt ref CA9d…71e0`);
+    expect(part(r1, "delivery-clock")).toBe(clockOf(TODAY("11:50:00")));
+  });
+
+  it("3h: retries closed without a call — “Not called again”, no number, the call and why", async () => {
+    const r = rows(await mountPanel(ok(MOCK_3H)));
+    const settled = r[3];
+    expect(part(settled, "delivery-reason")).toBe("Incident settled");
+    expect(part(settled, "delivery-alert")).toBe("Not called again");
+    expect(part(settled, "delivery-ref")).toBe("X7K2P9QM");
+    expect(settled.find('[data-testid="delivery-mask"]').exists()).toBe(false);
+    expect(detail(settled)).toBe(`retry of the ${clockOf(TODAY("10:02:40"))} call`);
+    expect(part(settled, "delivery-why")).toBe("The incident was acknowledged or resolved before the call was due again.");
+    const storm = r[5];
+    expect(part(storm, "delivery-reason")).toBe("Storm limit");
+    expect(part(storm, "delivery-alert")).toBe("Not called again");
+    expect(storm.find('[data-testid="delivery-mask"]').exists()).toBe(false);
+    expect(detail(storm)).toBe(`retry of the ${clockOf(TODAY("09:12:55"))} call too many messages to this number for this incident in the last hour`);
+  });
+
+  it("3i: an SMS channel — the handset's report; nothing before a final one; no reply code's state", async () => {
+    const sms = [
+      delivery({ id: "s1", callback_status: "delivered", ack: "closed", provider_ref: "SM3f00000000000000a91c" }),
+      delivery({ id: "s2", callback_status: "undelivered", provider_code: "30003", ack: "open" }),
+      delivery({ id: "s3", callback_status: "sent" }),
+    ];
+    const r = rows(await mountPanel(ok(sms)));
+    expect(part(r[0], "delivery-callback")).toBe("Delivered");
+    expect(r[0].get('[data-testid="delivery-callback"]').classes()).toContain("text-up");
+    expect(detail(r[0])).toBe("HTTP 201 1 segment 1 attempt ref SM3f…a91c");
+    expect(part(r[1], "delivery-callback")).toBe("Undelivered · code 30003");
+    expect(r[2].find('[data-testid="delivery-callback"]').exists()).toBe(false);
+    for (const row of r) expect(row.find('[data-testid="delivery-ack"]').exists()).toBe(false);
+    expect(r[2].find('[data-testid="delivery-why"]').exists(), "the app shows nothing until a final report").toBe(false);
+  });
+
+  it("3i: a fixed number's SMS draws nothing about a code either — the phrase is the incident's (4h)", async () => {
+    const r = rows(await mountPanel(ok([delivery({ id: "f1", channel_name: "NOC duty phone", recipient_kind: "number", recipient_display_name: null })])));
+    expect(detail(r[0])).toBe("HTTP 201 1 segment 1 attempt");
+    expect(r[0].find('[data-testid="delivery-no-code"]').exists()).toBe(false);
+    expect(norm(r[0].text())).not.toMatch(/reply code|names nobody/);
+  });
+
+  it("3i: the call while its retry waits — “calling again at …” on its second line", async () => {
+    const w = await mountPanel(ok([call({ id: "w1", created_at: TODAY("11:47:58"), callback_status: "no-answer", retry_at: TODAY("11:50:00") })]));
+    const row = rows(w)[0];
+    expect(part(row, "delivery-retry-at")).toBe(`calling again at ${clockOf(TODAY("11:50:00"))}`);
+    expect(detail(row)).toBe(`HTTP 201 1 attempt calling again at ${clockOf(TODAY("11:50:00"))}`);
+    expect(norm(w.text())).not.toMatch(/retrying|timeout/i);
+  });
+
+  it("no code and no full number anywhere", async () => {
+    const leaky = MOCK_3H.map((d) => ({ ...d, code: "482193", number: "+905551236869" }) as PhoneDelivery);
+    const w = await mountPanel(ok(leaky));
+    expect(w.html()).not.toContain("482193");
+    expect(w.html()).not.toContain("5551236869");
   });
 });

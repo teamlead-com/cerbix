@@ -4876,8 +4876,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List an incident's phone deliveries (project:read)
-         * @description FR-041a §4.5, §5.5. Every sms and voice attempt made for the incident, oldest first (the order of the incident's timeline), with its reason. The number is its mask only (P3). The body carries `deliveries` only; the actions of part (b) join it later.
+         * An incident's phone activity — deliveries, actions and snooze (project:read)
+         * @description FR-041a §4.5, §5.5; FR-041b §4.5, §5.5. `deliveries`: every sms and voice attempt made for the incident, oldest first (the order of the incident's timeline), with its reason, the provider's later report, the retry and the state of its ACK code. The number is its mask only and the code is never returned (P3). `actions`: the acknowledgements and snoozes made from a phone, oldest first. `snooze`: the incident's current or last snooze, or null when it was never snoozed.
          */
         get: {
             parameters: {
@@ -7428,7 +7428,7 @@ export interface paths {
         };
         /**
          * List a channel's last 50 phone deliveries (project:read)
-         * @description FR-041a §4.5. Newest first, each with the incident it concerned (`incident_id`, `incident_ref`; absent for a delivery with no incident). A channel of one of the four other types answers an empty list. Reasons and masked numbers only (P3, D34).
+         * @description FR-041a §4.5. Newest first, each with the incident it concerned (`incident_id`, `incident_ref`; absent for a delivery with no incident). A channel of one of the four other types answers an empty list. Reasons and masked numbers only (P3, D34). The body carries `deliveries` only (R27).
          */
         get: {
             parameters: {
@@ -7447,7 +7447,7 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["PhoneActivity"];
+                        "application/json": components["schemas"]["PhoneDeliveryList"];
                     };
                 };
                 403: components["responses"]["Forbidden"];
@@ -8387,6 +8387,230 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/telephony/regenerate-routes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Regenerate the inbound URLs (global admin only)
+         * @description FR-041b §5.1. Replaces the instance's route key in one step: the URLs that carried the old key select nothing from that moment, and the answer is the new `inbound` object. No body. Allowed in every inbound state, `telephony_disabled` and `unsupported_by_provider` included. Refused with 409 `telephony_not_configured` only before the group was ever saved, when there is no key to replace. Writes the instance-level audit row `telephony.routes.regenerate` (target `telephony routes · instance`); a key is never an audit target.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The new inbound object. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TelephonyInbound"];
+                    };
+                };
+                403: components["responses"]["Forbidden"];
+                /** @description `telephony_not_configured`: the telephony group has never been saved, so there is no key yet. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ReasonError"];
+                    };
+                };
+                /** @description Instance settings are not configurable in this deployment. */
+                501: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/telephony/{routeKey}/sms": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The 22-character key of the inbound URLs (FR-041b §5.1). It selects a configuration; it is never logged. */
+                routeKey: components["parameters"]["TelephonyRouteKey"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * An inbound SMS from the provider (provider signature, no session)
+         * @description FR-041b §5.1, §5.2. Called by the provider, never by a browser: authenticated by the provider's signature over the URL and the form, and by the route key in the path. The body is at most 64 KiB. A reply is `ACK`, `ACK <code>`, `SNOOZE [<code>] [<minutes>]` or anything else, which answers help. Every answer is 200 `text/xml` TwiML. An unknown key, an inactive configuration and a bad signature are the same 403, with no row touched; a verified request past the per-key limit is 429.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description The 22-character key of the inbound URLs (FR-041b §5.1). It selects a configuration; it is never logged. */
+                    routeKey: components["parameters"]["TelephonyRouteKey"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/x-www-form-urlencoded": components["schemas"]["TelephonyInboundForm"];
+                };
+            };
+            responses: {
+                200: components["responses"]["TwiML"];
+                403: components["responses"]["TwiML"];
+                429: components["responses"]["TwiML"];
+                /** @description A verified request the server could not serve (a database failure): TwiML, an empty `<Response/>`, as `text/xml; charset=utf-8`. */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "text/xml": string;
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/telephony/{routeKey}/voice/gather": {
+        parameters: {
+            query: {
+                /** @description The id of the delivery row the call or message was placed for. */
+                d: components["parameters"]["TelephonyDeliveryID"];
+            };
+            header?: never;
+            path: {
+                /** @description The 22-character key of the inbound URLs (FR-041b §5.1). It selects a configuration; it is never logged. */
+                routeKey: components["parameters"]["TelephonyRouteKey"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A keypress during an alert call (provider signature, no session)
+         * @description FR-041b §5.1, §5.2. The `<Gather>` action of an alert call; `d` is the delivery row the call was placed for. 1 acknowledges, 2 snoozes 30 minutes (when the incident has an escalation ladder). Answers 200 `text/xml` TwiML. An unknown key, an inactive configuration and a bad signature are the same 403, with no row touched; a verified request past the per-key limit is 429.
+         */
+        post: {
+            parameters: {
+                query: {
+                    /** @description The id of the delivery row the call or message was placed for. */
+                    d: components["parameters"]["TelephonyDeliveryID"];
+                };
+                header?: never;
+                path: {
+                    /** @description The 22-character key of the inbound URLs (FR-041b §5.1). It selects a configuration; it is never logged. */
+                    routeKey: components["parameters"]["TelephonyRouteKey"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/x-www-form-urlencoded": components["schemas"]["TelephonyInboundForm"];
+                };
+            };
+            responses: {
+                200: components["responses"]["TwiML"];
+                403: components["responses"]["TwiML"];
+                429: components["responses"]["TwiML"];
+                /** @description A verified request the server could not serve (a database failure): TwiML, an empty `<Response/>`, as `text/xml; charset=utf-8`. */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "text/xml": string;
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/telephony/{routeKey}/status": {
+        parameters: {
+            query: {
+                /** @description The id of the delivery row the call or message was placed for. */
+                d: components["parameters"]["TelephonyDeliveryID"];
+            };
+            header?: never;
+            path: {
+                /** @description The 22-character key of the inbound URLs (FR-041b §5.1). It selects a configuration; it is never logged. */
+                routeKey: components["parameters"]["TelephonyRouteKey"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A message or call status from the provider (provider signature, no session)
+         * @description FR-041b §5.1, §5.4. The provider's status callback for the delivery `d`: it stores the status as the provider spelled it, a call's duration, and may schedule the one voice retry. Answers 200 `text/xml` with an empty `<Response/>`. An unknown key, an inactive configuration and a bad signature are the same 403, with no row touched; a verified request past the per-key limit is 429.
+         */
+        post: {
+            parameters: {
+                query: {
+                    /** @description The id of the delivery row the call or message was placed for. */
+                    d: components["parameters"]["TelephonyDeliveryID"];
+                };
+                header?: never;
+                path: {
+                    /** @description The 22-character key of the inbound URLs (FR-041b §5.1). It selects a configuration; it is never logged. */
+                    routeKey: components["parameters"]["TelephonyRouteKey"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/x-www-form-urlencoded": components["schemas"]["TelephonyInboundForm"];
+                };
+            };
+            responses: {
+                200: components["responses"]["TwiML"];
+                403: components["responses"]["TwiML"];
+                429: components["responses"]["TwiML"];
+                /** @description A verified request the server could not serve (a database failure): TwiML, an empty `<Response/>`, as `text/xml; charset=utf-8`. */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "text/xml": string;
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/public/branding": {
         parameters: {
             query?: never;
@@ -8930,6 +9154,71 @@ export interface components {
         };
         PhoneActivity: {
             deliveries: components["schemas"]["PhoneDelivery"][];
+            actions: components["schemas"]["PhoneAction"][];
+            /** @description The incident's current or last snooze; null when it was never snoozed. */
+            snooze: components["schemas"]["IncidentSnooze"] | null;
+        };
+        PhoneDeliveryList: {
+            deliveries: components["schemas"]["PhoneDelivery"][];
+        };
+        /** @description An acknowledgement or a snooze made from a phone (FR-041b §5.5). */
+        PhoneAction: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            action: "ack" | "snooze";
+            /** @enum {string} */
+            via: "sms" | "voice";
+            /** @description A snooze's minutes as granted (what was asked is not stored); null for an acknowledgement. */
+            minutes: number | null;
+            /** Format: date-time */
+            created_at: string;
+            /** @description Resolved at read, never an email; null for a deleted or nameless person. */
+            user_display_name: string | null;
+            /**
+             * Format: uuid
+             * @description The delivery the person answered; null once that row was purged.
+             */
+            delivery_id: string | null;
+        };
+        /** @description An incident's current or last escalation snooze (FR-041b §5.3, §5.5). */
+        IncidentSnooze: {
+            /** Format: date-time */
+            snoozed_at: string;
+            /** Format: date-time */
+            snoozed_until: string;
+            /** @description The snooze is in force now. */
+            active: boolean;
+            /**
+             * Format: int64
+             * @description The total time the ladder has been paused at the read, settled snoozes included.
+             */
+            paused_seconds: number;
+            /**
+             * Format: int64
+             * @description The pause granted in all — the settled snoozes and the whole current window, run or not — rounded up to a whole second. What the SPA says about the limit is computed from this, cap_seconds and the two instants alone, never from the reader's clock.
+             */
+            granted_seconds: number;
+            /**
+             * Format: int64
+             * @description The most the ladder may be paused in total (14400).
+             */
+            cap_seconds: number;
+        };
+        /** @description The reply path of the telephony group (FR-041b §5.1). The URLs are null in `no_public_url` and `unsupported_by_provider` (nothing to build or paste), and while no route key exists; in `telephony_disabled` they are returned, so the console can be set up before the switch is on. */
+        TelephonyInbound: {
+            /** @enum {string} */
+            state: "active" | "unsupported_by_provider" | "no_public_url" | "telephony_disabled";
+            /** @description The inbound-SMS URL, route key included. */
+            sms_url: string | null;
+            /** @description The keypress URL, route key included. */
+            gather_url: string | null;
+            /** @description The status-callback URL, route key included. */
+            status_url: string | null;
+        };
+        /** @description The provider's form fields; which are read depends on the route and the provider. At most 64 KiB. */
+        TelephonyInboundForm: {
+            [key: string]: string;
         };
         PhoneDelivery: {
             /** Format: uuid */
@@ -8950,7 +9239,7 @@ export interface components {
             /** @description The mask; null for a delivery that had no number (`not_deliverable`). Never the number. */
             number_masked: string | null;
             /** @enum {string} */
-            reason: "sending" | "sent" | "provider_unreachable" | "provider_rejected" | "outcome_unknown" | "not_deliverable" | "voice_unsupported_by_provider" | "telephony_disabled" | "storm_limited";
+            reason: "sending" | "sent" | "provider_unreachable" | "provider_rejected" | "outcome_unknown" | "not_deliverable" | "voice_unsupported_by_provider" | "telephony_disabled" | "storm_limited" | "incident_settled";
             /** @description Annotations, not reasons: `no_incident_ref`, `no_public_url`, `link_omitted`, `no_verified_number`, `recipient_not_eligible`, and on a `storm_limited` row the limit that refused it — `storm_per_incident` (its monitor-counted form, and the service-counted form of a service's health or recovery alert whose incident was not found, included) or `storm_per_number`. The limit's value is never recorded. */
             notes: string[];
             /** @description HTTP status of the provider's answer. */
@@ -8964,6 +9253,25 @@ export interface components {
             created_at: string;
             /** Format: date-time */
             updated_at: string;
+            /** @description The provider's later report as it spelled it (`delivered`, `no-answer`, …); null until one arrives. */
+            callback_status: string | null;
+            /** @description The seconds of a call whose callback_status is completed; null otherwise. */
+            duration_s: number | null;
+            /**
+             * Format: date-time
+             * @description When the one voice retry is due; null once it was placed or closed, and for a delivery with none due.
+             */
+            retry_at: string | null;
+            /**
+             * Format: uuid
+             * @description The first call this delivery repeats; null on every other row.
+             */
+            retry_of: string | null;
+            /**
+             * @description The state of the delivery's ACK code: `none` (no code was issued; always for a call), `open` (it can be used now, 24 hours at most) or `closed`. The code itself is never returned.
+             * @enum {string}
+             */
+            ack: "none" | "open" | "closed";
             /** @description The monitor or service the delivery was about, resolved at read; null when there is none or it was deleted. */
             subject: components["schemas"]["PhoneDeliverySubject"] | null;
             /**
@@ -8975,6 +9283,11 @@ export interface components {
             escalation_step: number | null;
             /** @description The recipient's display name, resolved at read — never an email: a name holding an '@' is cut to the part before the first '@'. Null for a `number` channel, a deleted user, an empty name, or a name with nothing before its '@'. */
             recipient_display_name: string | null;
+            /**
+             * @description Who the delivery was addressed to at the send: `user` — a person's own verified number — or `number` — a fixed number, such as a shared duty phone, which names nobody and so never carries a reply code (D13). It is the channel's recipient mode, fixed when the channel was created, so it stays the same after the person is deleted.
+             * @enum {string}
+             */
+            readonly recipient_kind: "user" | "number";
         };
         PhoneDeliverySubject: {
             /** @enum {string} */
@@ -10953,7 +11266,7 @@ export interface components {
         ReasonError: {
             error: string;
             /** @enum {string} */
-            reason?: "telephony_disabled" | "encryption_key_missing" | "voice_unsupported_by_provider" | "number_invalid" | "number_in_use" | "number_unverified" | "code_incorrect" | "code_expired" | "code_attempts_exhausted" | "send_limited" | "no_number" | "number_already_verified" | "recipient_not_eligible" | "recipient_fixed" | "headers_conflict" | "template_invalid" | "no_verified_number" | "provider_rejected" | "provider_unreachable" | "via_invalid";
+            reason?: "telephony_disabled" | "encryption_key_missing" | "voice_unsupported_by_provider" | "number_invalid" | "number_in_use" | "number_unverified" | "code_incorrect" | "code_expired" | "code_attempts_exhausted" | "send_limited" | "no_number" | "number_already_verified" | "recipient_not_eligible" | "recipient_fixed" | "telephony_not_configured" | "headers_conflict" | "template_invalid" | "no_verified_number" | "provider_rejected" | "provider_unreachable" | "via_invalid";
         };
         /** @description The 409 of a telephony write refused while `security.encryption_key` is unset (D29). Nothing was saved. */
         EncryptionKeyMissingError: {
@@ -11056,6 +11369,7 @@ export interface components {
             sms_encoding?: "transliterate" | "unicode";
             sms_max_segments?: number;
             storm?: components["schemas"]["TelephonyStorm"];
+            inbound?: components["schemas"]["TelephonyInbound"];
         };
         SetTelephonyTwilio: {
             account_sid?: string;
@@ -11727,6 +12041,15 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description TwiML as `text/xml; charset=utf-8`: a `<Response>` that says or does something, or an empty `<Response/>` (a refusal, a status callback). Every refusal of one route is the same answer. */
+        TwiML: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "text/xml": string;
+            };
+        };
         /** @description Authenticated but insufficient role. */
         Forbidden: {
             headers: {
@@ -11810,6 +12133,10 @@ export interface components {
         MembershipID: string;
         MonitorID: string;
         IncidentID: string;
+        /** @description The 22-character key of the inbound URLs (FR-041b §5.1). It selects a configuration; it is never logged. */
+        TelephonyRouteKey: string;
+        /** @description The id of the delivery row the call or message was placed for. */
+        TelephonyDeliveryID: string;
         PageID: string;
         ServiceID: string;
         /** @description A gate override's immutable id (FR-024 D13a). Malformed is 400 before the store is asked. */

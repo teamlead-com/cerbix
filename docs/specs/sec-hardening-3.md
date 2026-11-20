@@ -458,7 +458,7 @@ things.
      - **AMQP.** A job stays in its region's queue until consumed or until its per-message TTL
        expires. The TTL is the monitor's `interval_seconds` (`internal/dispatch/amqp.go:577-580`).
      - **Pull.** A row stays in `pull_jobs` until claimed or until `expires_at`, also the monitor's
-       interval (`internal/scheduler/scheduler.go:2155`, `internal/store/pulljobs.go:143`).
+       interval (`internal/scheduler/scheduler.go:2194`, `internal/store/pulljobs.go:143`).
      - **The bound.** The interval is at most 86 400 s (`maxIntervalSeconds`,
        `internal/domain/monitor.go:438`).
      - **Only beta rows are affected:** monitors whose stored config lacks a defaulted key.
@@ -468,7 +468,7 @@ things.
        the executor restarts. Two consecutive refusals set `credential_ready=false`
        (`internal/dispatch/health.go:33-52`, `internal/worker/worker.go:105-112`,
        `internal/agent/agent.go:127-134`). The scheduler then stops handing that region credentialed
-       jobs, as `no_capable_executor` (`internal/scheduler/scheduler.go:1976-1990`). With no job
+       jobs, as `no_capable_executor` (`internal/scheduler/scheduler.go:2015-2029`). With no job
        there is no success to clear the streak. Only a restart sets readiness from the keyring again
        (`agent.go:109-113`, `worker.go:51`).
      - **With the mapping,** each such job produces one `probe_error` `unsupported_version` for its
@@ -621,7 +621,7 @@ This is the visible proof of S15 on a live stack. The old assertion encoded the 
 ### 3.1 The clients and who uses them
 
 **Delivery.** `Guard.HTTPClient` (`internal/prober/guard.go:167-181` at `7744e95`) is used only for delivery
-(`internal/cli/cli.go:586-591`, D-0141).
+(`internal/cli/cli.go:594-599`, D-0141).
 - It dials every hop through the `notification_egress` guard, which denies private addresses by
   default.
 - Its `CheckRedirect` only caps the chain at 10. Every other redirect rule is the library's.
@@ -716,7 +716,7 @@ front of it.
     `internal/outbox/outbox.go:25`), until the event dead-letters.
   - The same holds for the webhooks of one incident event, and for that event's status-page
     subscribers. The incident fan-out returns the webhooks' error and only logs the subscribers'
-    (`internal/cli/cli.go:1156-1163`), so a redirecting webhook makes every retry mail the
+    (`internal/cli/cli.go:1164-1171`), so a redirecting webhook makes every retry mail the
     subscribers again.
   - This is today's behaviour for any failing channel; A adds redirects to the failures. The runbook
     says so, and says to fix the URL or disable the channel. Per-channel delivery state is out of
@@ -1051,7 +1051,7 @@ One message builder in `internal/mailer` serves both senders, so neither concate
       - `subscribe.Deliver` keeps sending to the remaining recipients and returns only the first
         error (`internal/subscribe/subscribe.go:49-54`);
       - the incident fan-out logs that error as `subscriber_email_failed` and does not fail the event
-        (`internal/cli/cli.go:1156-1163`).
+        (`internal/cli/cli.go:1164-1171`).
 
       Revision 3 said that the event failed and the outbox re-mailed every valid subscriber. That
       was wrong, and it is corrected here; the behaviour the owner confirmed is unchanged. The

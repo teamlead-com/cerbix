@@ -147,7 +147,7 @@ func TestServiceBuildsTheCurrentProviderWithTheInjectedClient(t *testing.T) {
 	if p.Name() != "generic_http" || p.SupportsVoice() {
 		t.Fatalf("provider = %s voice=%v", p.Name(), p.SupportsVoice())
 	}
-	if res := p.SendSMS(context.Background(), "+15005550006", "hi"); res.Outcome != Sent {
+	if res := p.SendSMS(context.Background(), "+15005550006", "hi", SendOptions{}); res.Outcome != Sent {
 		t.Fatalf("send = %+v", res)
 	}
 	if hits.Load() != 1 || transport.n.Load() != 1 {

@@ -81,3 +81,34 @@ describe("MembersPanel audit trail", () => {
     expect(rows[0].html()).toContain("bg-accent");
   });
 });
+
+// FR-041b, mock §7a: an acknowledgement and a snooze by phone are project audit rows and read in the
+// org trail with the approved words. The `via=` suffix is part of the target and is shown as it
+// comes, in the mono target; an in-app acknowledgement has none.
+describe("MembersPanel audit trail · phone actions (FR-041b)", () => {
+  it("words incident.snooze and incident.acknowledge, the target with its via= as it comes", async () => {
+    const now = new Date().toISOString();
+    const rows = [
+      { id: "p1", org_id: "o1", action: "incident.snooze", target: "incident 0b5c7f42-6a1d-4e2b-9c3e-7d8f1a2b3c4d · snoozed 30m · via=voice", actor_name: "Ada Park", via_token: false, created_at: now },
+      { id: "p2", org_id: "o1", action: "incident.acknowledge", target: "incident 5e0d2c91-3b7a-4f68-8d1e-2a9c6b4f0e73 · acknowledged · via=sms", actor_name: "Chen Li", via_token: false, created_at: now },
+      { id: "p3", org_id: "o1", action: "incident.acknowledge", target: "incident 9a41e6b0-7c25-4d93-b8f2-1e6d0c3a5b47 · acknowledged", actor_name: "Ada Park", via_token: false, created_at: now },
+    ];
+    apiMock.GET.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/organizations") return { data: [{ id: "o1", slug: "acme", name: "Acme" }] };
+      if (path === "/api/v1/organizations/{orgID}/projects") return { data: [{ id: "p1", slug: "api", name: "API" }] };
+      if (path === "/api/v1/organizations/{orgID}/audit") return { data: rows };
+      return { data: [] };
+    });
+    const w = mount(MembersPanel);
+    await flushPromises();
+
+    const got = w.findAll('[data-testid="audit-row"]').map((r) => r.text().replace(/\s+/g, " "));
+    expect(got).toHaveLength(3);
+    expect(got[0]).toContain("Ada Park snoozed an incident's escalation · incident 0b5c7f42-6a1d-4e2b-9c3e-7d8f1a2b3c4d · snoozed 30m · via=voice");
+    expect(got[1]).toContain("Chen Li acknowledged an incident · incident 5e0d2c91-3b7a-4f68-8d1e-2a9c6b4f0e73 · acknowledged · via=sms");
+    expect(got[2]).toContain("Ada Park acknowledged an incident · incident 9a41e6b0-7c25-4d93-b8f2-1e6d0c3a5b47 · acknowledged");
+    expect(got[2]).not.toContain("via=");
+    // neither is a removal
+    for (const r of w.findAll('[data-testid="audit-row"]')) expect(r.html()).toContain("bg-accent");
+  });
+});

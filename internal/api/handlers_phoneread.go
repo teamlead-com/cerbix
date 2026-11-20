@@ -68,12 +68,20 @@ func (h *Handler) getIncidentByRef(w http.ResponseWriter, r *http.Request) {
 	}{inc.ID, proj.ID, proj.OrgID})
 }
 
-// phoneDeliveriesBody is the body of both delivery reads. `actions` joins it with part (b) (R13).
+// phoneDeliveriesBody is the body of the channel's read (openapi PhoneDeliveryList, R27).
 type phoneDeliveriesBody struct {
 	Deliveries []domain.PhoneDeliveryView `json:"deliveries"`
 }
 
-// getIncidentPhoneActivity lists an incident's phone deliveries (project:read).
+// phoneActivityBody is the body of an incident's read (openapi PhoneActivity, §5.5): the deliveries, the
+// acknowledgements and snoozes made from a phone, and the snooze — null for an incident never snoozed.
+type phoneActivityBody struct {
+	Deliveries []domain.PhoneDeliveryView `json:"deliveries"`
+	Actions    []domain.PhoneActionView   `json:"actions"`
+	Snooze     *domain.IncidentSnoozeView `json:"snooze"`
+}
+
+// getIncidentPhoneActivity lists an incident's phone deliveries and actions and its snooze (project:read).
 func (h *Handler) getIncidentPhoneActivity(w http.ResponseWriter, r *http.Request) {
 	inc, ok := h.incidentAccess(w, r, authz.ActionProjectRead)
 	if !ok {
@@ -84,7 +92,20 @@ func (h *Handler) getIncidentPhoneActivity(w http.ResponseWriter, r *http.Reques
 		h.serverError(w, "list_incident_phone_deliveries", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, phoneDeliveriesBody{Deliveries: nonNilDeliveries(deliveries)})
+	actions, err := h.store.ListIncidentPhoneActions(r.Context(), inc.ID)
+	if err != nil {
+		h.serverError(w, "list_incident_phone_actions", err)
+		return
+	}
+	if actions == nil {
+		actions = []domain.PhoneActionView{}
+	}
+	snooze, err := h.store.IncidentSnooze(r.Context(), inc.ID)
+	if err != nil {
+		h.serverError(w, "incident_snooze", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, phoneActivityBody{Deliveries: nonNilDeliveries(deliveries), Actions: actions, Snooze: snooze})
 }
 
 // listChannelPhoneDeliveries lists a channel's last phone deliveries (project:read).

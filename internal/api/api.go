@@ -185,6 +185,28 @@ type Store interface {
 	IncidentByRef(ctx context.Context, ref string) (domain.Incident, error)
 	ListIncidentPhoneDeliveries(ctx context.Context, incidentID string) ([]domain.PhoneDeliveryView, error)
 	ListChannelPhoneDeliveries(ctx context.Context, channelID string, limit int) ([]domain.PhoneDeliveryView, error)
+	// FR-041b §5.5: an incident's acknowledgements and snoozes made from a phone, and its snooze.
+	ListIncidentPhoneActions(ctx context.Context, incidentID string) ([]domain.PhoneActionView, error)
+	IncidentSnooze(ctx context.Context, incidentID string) (*domain.IncidentSnoozeView, error)
+	// FR-041b §5.1: the inbound URLs of the stored telephony group, and a new route key for them
+	// (store.ErrTelephonyNotConfigured while the group was never saved).
+	TelephonyInbound(ctx context.Context) (domain.TelephonyInbound, error)
+	RegenerateTelephonyRoutes(ctx context.Context, actor store.AuditActor) (domain.TelephonyInbound, error)
+	// FR-041b §5.1–§5.4: what the TelephonyRouter reads and writes once a request is verified — the
+	// route a key selects (store.ErrNotFound for any other key), the person a number is now (P11), the
+	// ACK codes open for them, what a reply or a keypress acts on, the two phone doors (the caller
+	// checks the permission, the delivery's ownership and P11), the provider's status callback — and
+	// the memberships the replying person's principal is built from.
+	TelephonyRouteByKey(ctx context.Context, key string) (domain.TelephonyRoute, error)
+	VerifiedPhoneSender(ctx context.Context, number string) (domain.PhoneSender, bool, error)
+	OpenPhoneAckCodes(ctx context.Context, sender domain.PhoneSender) ([]domain.PhoneOpenCode, error)
+	PhoneActionTarget(ctx context.Context, deliveryID string) (domain.PhoneActionTarget, error)
+	AcknowledgeIncidentByPrincipalViaPhone(ctx context.Context, incidentID, userID string, actor store.AuditActor,
+		ref store.PhoneActionRef) (store.IncidentAckResult, error)
+	SnoozeIncidentByPrincipal(ctx context.Context, incidentID string, minutes int, actor store.AuditActor,
+		ref store.PhoneActionRef) (store.IncidentSnoozeResult, error)
+	RecordPhoneCallback(ctx context.Context, deliveryID string, cb domain.PhoneCallback) (domain.PhoneCallbackResult, error)
+	ListMembershipsForUser(ctx context.Context, userID string) ([]domain.Membership, error)
 	AddIncidentUpdateByPrincipal(ctx context.Context, upd domain.IncidentUpdate, actor store.AuditActor) (domain.IncidentUpdate, error)
 	ListIncidentUpdates(ctx context.Context, incidentID string) ([]domain.IncidentUpdate, error)
 	UpsertPostmortemByPrincipal(ctx context.Context, incidentID, body, author string, actor store.AuditActor) (domain.Postmortem, error)
@@ -431,6 +453,10 @@ type Handler struct {
 	// 501 until then rather than run unbounded.
 	change        *changeLimiter
 	changeMetrics ChangeMetrics
+	// The telephony router's in-memory limits (FR-041b R17) and its client-address resolver for the
+	// failed-verification limit (the direct peer when nil).
+	inboundLimits *inboundLimiter
+	inboundAddr   func(*http.Request) string
 }
 
 // PullWaiter blocks until a pull job is enqueued for a region (or the max hold / request
@@ -469,7 +495,8 @@ func New(store Store, logger *slog.Logger, minPasswordLen int) *Handler {
 		minPasswordLen = 8
 	}
 	return &Handler{store: store, logger: logger, minPasswordLen: minPasswordLen,
-		renderCache: newStatusPageCache(), historySlots: make(chan struct{}, historyRenderSlots)}
+		renderCache: newStatusPageCache(), historySlots: make(chan struct{}, historyRenderSlots),
+		inboundLimits: newInboundLimiter(time.Now)}
 }
 
 // effectiveMinPasswordLen resolves the live policy value, falling back to the
@@ -872,6 +899,7 @@ func (h *Handler) Router() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/settings/telephony", h.getTelephonySettings)
 	mux.HandleFunc("PUT /api/v1/settings/telephony", h.putTelephonySettings)
 	mux.HandleFunc("POST /api/v1/settings/telephony/test-sms", h.postTelephonyTestSMS)
+	mux.HandleFunc("POST /api/v1/settings/telephony/regenerate-routes", h.postTelephonyRegenerateRoutes)
 	mux.HandleFunc("GET /api/v1/admin/audit", h.listGlobalAudit)
 	mux.HandleFunc("GET /api/v1/admin/users", h.listAllUsers)
 	mux.HandleFunc("PATCH /api/v1/admin/users/{userID}", h.updateAdminUser)

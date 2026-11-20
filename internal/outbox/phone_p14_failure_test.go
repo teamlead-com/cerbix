@@ -56,7 +56,7 @@ func (s *p14FailingReads) read(method string) error {
 	return errP14Read
 }
 
-func (s *p14FailingReads) MonitorPhoneLink(context.Context, string, time.Time) (store.PhoneLink, error) {
+func (s *p14FailingReads) MonitorPhoneLink(context.Context, string, int64, time.Time) (store.PhoneLink, error) {
 	return store.PhoneLink{}, s.read("MonitorPhoneLink")
 }
 func (s *p14FailingReads) ServicePhoneLink(context.Context, string, time.Time) (store.PhoneLink, error) {
@@ -98,6 +98,12 @@ func (r p14FailingRecord) RecordUnsentPhoneDelivery(context.Context, domain.Phon
 }
 func (r p14FailingRecord) FinishPhoneDelivery(context.Context, string, domain.PhoneOutcome) error {
 	return r.reads.fail("FinishPhoneDelivery")
+}
+func (r p14FailingRecord) DuePhoneRetries(context.Context, int) ([]domain.PhoneRetryDue, error) {
+	return nil, r.reads.fail("DuePhoneRetries")
+}
+func (r p14FailingRecord) ClaimPhoneRetry(context.Context, string, domain.PhoneTarget) (domain.PhoneRetryClaim, error) {
+	return domain.PhoneRetryClaim{}, r.reads.fail("ClaimPhoneRetry")
 }
 
 // p14Telephony is telephony switched on, with a provider that must never be built.

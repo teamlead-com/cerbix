@@ -16,8 +16,8 @@ func TestFakeProviderRecordsAndAnswersSentByDefault(t *testing.T) {
 	if !f.SupportsVoice() {
 		t.Errorf("a new fake supports voice")
 	}
-	r1 := f.SendSMS(context.Background(), testTo, "hello")
-	r2 := f.PlaceCall(context.Background(), testTo, "<Response/>")
+	r1 := f.SendSMS(context.Background(), testTo, "hello", SendOptions{})
+	r2 := f.PlaceCall(context.Background(), testTo, "<Response/>", SendOptions{})
 	if r1.Outcome != Sent || r1.HTTPStatus != 201 || r1.Ref == "" {
 		t.Errorf("sms result = %+v", r1)
 	}
@@ -36,19 +36,19 @@ func TestFakeProviderScriptedResultsInOrderThenDefault(t *testing.T) {
 	f.ScriptSMS(Result{Outcome: Unreachable, HTTPStatus: 503}, Result{Outcome: Rejected, HTTPStatus: 400, Code: "21211"})
 	f.ScriptCall(Result{Outcome: Rejected, HTTPStatus: 400, Code: "13224"})
 
-	if r := f.SendSMS(context.Background(), testTo, "a"); r != (Result{Outcome: Unreachable, HTTPStatus: 503}) {
+	if r := f.SendSMS(context.Background(), testTo, "a", SendOptions{}); r != (Result{Outcome: Unreachable, HTTPStatus: 503}) {
 		t.Errorf("first sms = %+v", r)
 	}
-	if r := f.PlaceCall(context.Background(), testTo, "x"); r != (Result{Outcome: Rejected, HTTPStatus: 400, Code: "13224"}) {
+	if r := f.PlaceCall(context.Background(), testTo, "x", SendOptions{}); r != (Result{Outcome: Rejected, HTTPStatus: 400, Code: "13224"}) {
 		t.Errorf("first call = %+v", r)
 	}
-	if r := f.SendSMS(context.Background(), testTo, "b"); r != (Result{Outcome: Rejected, HTTPStatus: 400, Code: "21211"}) {
+	if r := f.SendSMS(context.Background(), testTo, "b", SendOptions{}); r != (Result{Outcome: Rejected, HTTPStatus: 400, Code: "21211"}) {
 		t.Errorf("second sms = %+v", r)
 	}
-	if r := f.SendSMS(context.Background(), testTo, "c"); r.Outcome != Sent {
+	if r := f.SendSMS(context.Background(), testTo, "c", SendOptions{}); r.Outcome != Sent {
 		t.Errorf("third sms = %+v, want the default", r)
 	}
-	if r := f.PlaceCall(context.Background(), testTo, "y"); r.Outcome != Sent {
+	if r := f.PlaceCall(context.Background(), testTo, "y", SendOptions{}); r.Outcome != Sent {
 		t.Errorf("second call = %+v, want the default", r)
 	}
 	if n := len(f.Calls()); n != 5 {
@@ -63,7 +63,7 @@ func TestFakeProviderWithoutVoice(t *testing.T) {
 	if f.SupportsVoice() {
 		t.Fatal("SupportsVoice after SetSupportsVoice(false)")
 	}
-	if r := f.PlaceCall(context.Background(), testTo, "x"); r != (Result{Outcome: Rejected, Code: CodeVoiceUnsupported}) {
+	if r := f.PlaceCall(context.Background(), testTo, "x", SendOptions{}); r != (Result{Outcome: Rejected, Code: CodeVoiceUnsupported}) {
 		t.Errorf("result = %+v", r)
 	}
 	if n := len(f.Calls()); n != 0 {
@@ -73,7 +73,7 @@ func TestFakeProviderWithoutVoice(t *testing.T) {
 
 func TestFakeProviderCallsIsACopy(t *testing.T) {
 	f := NewFakeProvider()
-	f.SendSMS(context.Background(), testTo, "a")
+	f.SendSMS(context.Background(), testTo, "a", SendOptions{})
 	c := f.Calls()
 	if len(c) != 1 {
 		t.Fatalf("recorded %d calls, want 1", len(c))
@@ -94,8 +94,8 @@ func TestFakeProviderIsSafeForConcurrentUse(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			to := fmt.Sprintf("+1202555%04d", i)
-			f.SendSMS(context.Background(), to, "x")
-			f.PlaceCall(context.Background(), to, "y")
+			f.SendSMS(context.Background(), to, "x", SendOptions{})
+			f.PlaceCall(context.Background(), to, "y", SendOptions{})
 			f.SetSupportsVoice(true)
 			_ = f.SupportsVoice()
 			_ = f.Calls()

@@ -65,8 +65,8 @@ type PhoneEventRef struct {
 	// recovery's link). A monitor DOWN's is looked up by the store under D32's lock instead.
 	IncidentID string
 	MonitorID  string
-	// MonitorSeq is a monitor event's Seq. Required on every monitor DOWN: D32 attaches only the rows
-	// of the outage whose seq the incident opener sees, and a 0 is stored as NULL and never attached.
+	// MonitorSeq is a monitor event's Seq. Required on every monitor DOWN — the store refuses one
+	// without it: D32 attaches only the rows of the outage whose seq the incident opener sees.
 	MonitorSeq int64
 	ServiceID  string
 	// ServiceState is the state a service's health onset announced; EscalationStep the 1-based

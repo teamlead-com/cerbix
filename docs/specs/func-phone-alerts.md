@@ -1,7 +1,44 @@
 # func-phone-alerts — an alert that reaches a person: SMS and voice calls (FR-041 / NFR-034)
 
-> **STATUS: revision 9 — APPROVED by the owner on 2026-11-18. FR-041a is implemented in
-> [iter-0216](../iterations/iter-0216.md) / [D-0283](../decisions.md); FR-041b and FR-041c are not.** Revision 9 adds one thing the
+> **STATUS: revision 14 — APPROVED by the owner on 2026-11-20. FR-041a is implemented in
+> [iter-0216](../iterations/iter-0216.md) / [D-0283](../decisions.md), FR-041b in
+> [iter-0218](../iterations/iter-0218.md) / [D-0284](../decisions.md); FR-041c is not.** Revision 14 answers
+> the second pass of the external code review of the backend of FR-041b (CHANGES REQUIRED, P0 0 /
+> P1 2 / P2 1 — dispositions in §14). One finding needed the text to change: a monitor that
+> fails again while the incident of its earlier outage is still open. D32 now attaches a DOWN
+> row at reservation only to the incident of **its own outage**, by the monitor's sequence, and
+> an open incident that goes on covering a new outage takes that outage's number. This amends
+> D32 of §3, with the owner's approval; no other decision of §3 changed. Correcting the code
+settled one more rule with the owner (§5.2, §14): an acknowledgement from a phone closes the
+code it was made through, and a snooze closes none.
+>
+> Revision 13 (2026-11-19, approved by the owner) answered
+> the external code review of the backend of FR-041b (CHANGES REQUIRED, P0 0 / P1 3 / P2 3 / P3 1
+> — dispositions in §14). Four things needed the text to say something it did not: what
+> `duration_s` reads for a call nobody answered, a late retry of a settled incident, no code for
+> an incident already acknowledged, and which outage an unattached code belongs to — by the
+> monitor's sequence, replacing revision 12's time bound. No decision of §3 changed.
+>
+> Revision 12 (2026-11-19, approved by the owner) answered
+> what writing the backend of FR-041b left open (§14, "Backend of FR-041b"): four replies without
+> a decision, which codes the end of an outage closes, how late a second call may be placed, and a
+> bare `ACK` from a person holding several codes of one incident. No decision of §3 changed.
+>
+> Revision 11 (2026-11-19, approved by the owner) answered
+> the five questions planning the backend of FR-041b raised (§14, "Backend plan of FR-041b"): a
+> call carries no ACK code, what the inbound state is before any provider is chosen, the replies
+> the text had left unworded, the spoken sentence of an escalation step, and when a second call is
+> scheduled at all. No decision of §3 changed.
+>
+> Revision 10 (2026-11-19, approved by the owner) added
+> what drawing the mock of FR-041b showed the specification lacks (§14, "Mock of FR-041b"): which
+> of the three inbound URLs an admin pastes into the provider's console, what the settings and the
+> two delivery reads return for the inbound state, the provider's status, the retry, the open code
+> and the snooze, who gets no reply at all, and three changes the owner made to what was drawn.
+> The mock `docs/design/mock-phone-alerts-b.html` is approved with those changes. No decision of
+> §3 changed.
+>
+> Revision 9 (2026-11-18, approved by the owner) added one thing the
 > owner asked for (§14, "Verification by a call"): a verification code can be **spoken by a call**
 > instead of sent by SMS, so that a number in a country the provider does not deliver SMS to can
 > still be verified and rung. Nothing else changed.
@@ -505,12 +542,29 @@ phone path may depend on winning that race:
   lock for the monitor — an advisory lock keyed by the monitor id, not the monitor's row, which
   every check result updates:
   - the **reservation** of a monitor-DOWN delivery (D33) takes the lock, looks for the monitor's
-    open auto-incident, inserts the row with that `incident_id` or with NULL, and commits. The row
-    also stores `monitor_seq`, the `Seq` its event carries;
+    open auto-incident **of the row's own outage**, inserts the row with that `incident_id` or
+    with NULL, and commits. The row also stores `monitor_seq`, the `Seq` its event carries; the
+    incident is of the row's outage when its `incidents.monitor_seq` (§8) equals that number, or
+    when it has none (opened before the column existed). Revision 14: before it, any open
+    auto-incident of the monitor was taken, and a monitor that failed again while the incident
+    of its earlier outage was still open — its resolve late, or failed — had the new outage's row
+    attached to the old incident, to lose its code when that incident was resolved or to get
+    none because it was acknowledged. The same holds where the link is looked for (above): an
+    open incident of another outage is not the one to wait for or to link;
+  - an incident the reservation found open may be resolved by the time its row lock is granted
+    — the resolve was committing. It is judged as it is **then**: for a monitor-DOWN row a
+    resolved incident is no incident, and the row is written unattached, with its code;
   - the transaction that **opens** a monitor's auto-incident — and only that one: not a manual
     incident, not an Alertmanager one, not a service's — takes the lock, inserts the incident,
     and sets `incident_id` on that monitor's rows that have none, are of the monitor-DOWN alert
-    kind, and whose `monitor_seq` equals the monitor's current `state_sequence`.
+    kind, and whose `monitor_seq` equals the monitor's current `state_sequence`;
+  - when the opener finds the monitor's auto-incident **already open** and opens no second one —
+    a monitor disabled and enabled again while failing, an earlier outage whose resolve never
+    happened — that incident goes on covering the new outage: under the same lock its
+    `monitor_seq` is raised to the monitor's current `state_sequence` and the rows of that
+    number are attached as above. Without this the rows of such an outage would never find the
+    one incident there is. That an out-of-order resolve can then close an incident over a
+    monitor that is down is the reconciler's behaviour before this feature and is not changed.
 
   Whichever commits first, the other sees it. The sequence replaces a time bound: the opener is
   not told when the transition happened, and the result's own timestamp comes from the prober's
@@ -815,7 +869,12 @@ SMS text, rendered by `notify` from the `PhoneAlert` (D16):
   than 12 characters, with `...`), then the project name, then the project is dropped. The link and
   the code are never truncated; if they alone do not fit, the link is dropped and the row records
   `link_omitted`. The number of segments actually sent is stored and is what quotas count (§6.1).
-- The `ACK <code>` suffix appears only when D5 and D13 both allow it (P9).
+- The `ACK <code>` suffix appears only when D5 and D13 both allow it (P9). It stands at the end of
+  the message. It names `SNOOZE` beside `ACK` only when the alert's subject has a ladder at send
+  time (§5.3) — the rule the spoken "Press 2" follows below — so that snooze is not a command a
+  person learns of only from the help reply. The mention of `SNOOZE` is the first thing dropped
+  when the message does not fit `sms_max_segments`, before any name is shortened; the code is
+  still never dropped.
 - Content is limited to what a project viewer may already see. No heartbeat message bodies, no URLs
   of monitored targets, no secret values — probe `msg` text can echo target responses and is
   excluded.
@@ -823,7 +882,10 @@ SMS text, rendered by `notify` from the `PhoneAlert` (D16):
 Voice: TTS reads the same facts in words ("cerbix alert. payments A P I in prod is down.")
 twice, then (FR-041b, when active) "Press 1 to acknowledge. Press 2 to snooze for 30 minutes."
 The second sentence is spoken only when the alert's subject has a ladder at send time (§5.3):
-offering a snooze that will be refused breaks P9. Names are XML-escaped inside `<Say>`; a name
+offering a snooze that will be refused breaks P9. FR-041b adds those sentences and changes no
+other: an escalation step is still announced as FR-041a announces it ("escalation step 2 for
+payments-api in prod."), without a state — the step's data holds none, and "is down" would be a
+guess. Names are XML-escaped inside `<Say>`; a name
 containing markup is spoken, never interpreted.
 
 **`generic_http`.** The destination is taken from the verified number and from nowhere else.
@@ -907,6 +969,20 @@ A `storm_limited` row names the limit that refused it in `notes`: `storm_per_inc
 monitor-counted form of §6.2 included) or `storm_per_number`. The limit's **value** is not
 recorded and not shown: it is a setting only a global admin reads, and it may have changed since.
 
+**What a delivery says from FR-041b.** Both reads also carry, on each delivery:
+
+| Field | Value |
+| --- | --- |
+| `callback_status` | the provider's last reported status (§5.1), as the provider spelled it; `null` until one arrives. The SPA shows only a terminal one, and an unknown one as it is |
+| `duration_s` | the seconds of a call whose `callback_status` is `completed`; `null` otherwise — the row may hold `0` for a call nobody answered (§5.1, §6.1), and the reads do not return it |
+| `retry_at` | when the second call is due, while it has not been placed or closed; `null` otherwise |
+| `retry_of` | the id of the first call on the row that is its retry (§5.4); `null` otherwise |
+| `ack` | `none` — no code was issued; `open`; `closed`. **The code itself is never returned**: it is the recipient's, and whoever reads it could acknowledge as them from nowhere |
+| `recipient_kind` | `user` — the delivery went to a person's own verified number; `number` — to a fixed number, which names nobody and so never carries a reply code (D13). It is the channel's recipient mode, which cannot change after the channel is created, so it reads the same after the person is deleted. The incident's Phone panel uses it to say, on an SMS that went out to a fixed number, why the message has no reply code |
+
+`reason` gains `incident_settled` (§5.4). The channel's read carries no actions: an action belongs
+to an incident and is read there (§5.5).
+
 **What the record does not hold.** Neither the class of a transport failure (a timeout is a
 `provider_unreachable` like any other) nor whether the outbox will try the event again. The SPA
 therefore shows the provider's HTTP status and code and the number of attempts, and says neither
@@ -952,10 +1028,40 @@ One place for the consequences of D31, D20 and D33, because they are spread over
 - `POST /api/v1/telephony/{route_key}/status` — a call or message status
 
 `route_key` is an opaque random id (22 chars) generated per provider configuration — the instance
-one now, each project override in FR-041c — and shown in the settings as the URLs to paste into the
-provider console. It exists from FR-041b so that FR-041c's per-project accounts never force
+one now, each project override in FR-041c — and shown in the settings inside the three URLs. **Only
+the `/sms` URL is pasted into the provider console** (the number's incoming-message webhook): the
+`/voice/gather` and `/status` URLs are handed to the provider by cerbix itself with every call and
+message (above), and the settings show them for the admin's firewall and proxy rules, marked as
+needing no entry anywhere. Revisions up to 9 called all three "URLs to paste". It exists from FR-041b so that FR-041c's per-project accounts never force
 operators to reconfigure their providers (builder check Q6). Rotating a credential set keeps its
 key; "regenerate URLs" is an explicit admin action.
+
+**When inbound is active, and what the settings say about it.** Inbound is active when telephony
+is enabled, the provider supports inbound (Twilio does, `generic_http` does not) and the telephony
+settings hold **their own** `public_base_url` (D5). The fallback to `mail.public_base_url` (§4.1)
+builds the incident link and nothing else: the provider's signature is computed over the exact URL
+it called, and the address mail links use may be another host. From FR-041b
+`GET /api/v1/settings/telephony` returns
+
+```
+inbound: { state, sms_url, gather_url, status_url }
+```
+
+- `state` is one of `active`, `unsupported_by_provider`, `no_public_url`, `telephony_disabled`:
+  the first obstacle found, checking the provider, then the URL, then the switch.
+- **Before any provider was chosen** — the telephony group was never saved — the provider check
+  is skipped and the state is what the next two checks give: `no_public_url` or
+  `telephony_disabled`. `unsupported_by_provider` is said only of a provider that exists.
+  `regenerate-routes` answers 409 `telephony_not_configured` in that case and in no other: there
+  is no key yet to replace.
+- The three URLs are complete, route key included (a global admin reads the whole key: the key
+  selects a configuration, the signature is what authenticates), and are `null` in
+  `no_public_url` and `unsupported_by_provider`, where there is nothing to build or to paste.
+  In `telephony_disabled` they are returned, so that the console can be set up before the switch.
+- `POST /api/v1/settings/telephony/regenerate-routes` answers 200 with the same `inbound` object
+  holding the new URLs; the old key stops selecting anything in the same transaction. Its audit
+  row is `telephony.routes.regenerate` with the target `telephony routes · instance` — never the
+  key, old or new.
 
 Order of handling, and nothing before step 2 is trusted:
 
@@ -989,7 +1095,12 @@ its legitimate callbacks during exactly the burst they belong to.
 `/status` writes `callback_status` (and the error code when there is one) on the row `d` names; it
 never changes `reason` (§4.5). Calls are placed **without** subscribing to intermediate status
 events, so the provider reports only the terminal status of a call; a status that is not terminal
-is stored and changes nothing else. `duration_s` is written once: the handler's
+is stored and changes nothing else — not the duration either: `duration_s` is written only by a
+callback whose status is terminal and was recorded, and a call nobody answered stores `0`, which
+is what gives its reserved minute back (§6.1). A row whose recorded status is `completed` or
+`canceled` takes nothing from a later `no-answer`, `busy` or `failed` — no status, no duration,
+no retry: that is a late copy from an earlier attempt, and the call was answered or withdrawn.
+`duration_s` is written once: the handler's
 `UPDATE … WHERE id = $1 AND duration_s IS NULL` and the quota adjustment of §6.1 are one
 transaction, and the adjustment is made only when that update changed the row. Providers repeat
 callbacks, and two copies arriving together must not adjust twice.
@@ -1000,9 +1111,16 @@ storm guard.
 
 ### 5.2 The ACK code
 
-- Issued per **user-bound** delivery (D13) of a kind a person can act on: a monitor DOWN, a service
+- Issued per **user-bound SMS** delivery (D13) of a kind a person can act on: a monitor DOWN, a service
   alert firing, an escalation step. Not on a recovery, not on a burn alert. 6 digits, unique among
   the codes still **open** for that number, stored on the delivery row with `ack_open = true`.
+  **No code is issued when the incident the delivery belongs to at reservation is already
+  acknowledged or resolved** — a repeated DOWN of an acknowledged incident, a re-sent event: the
+  message then carries no `ACK` suffix (P9), and no code is left open to make a bare `ACK` about
+  another incident answer with a list.
+  **A call carries no code** — its `ack` is `none` (§4.5): nothing speaks a code, a keypress is
+  tied to its call by `d` in the Gather URL (§5.1), and a code nobody was told would make a bare
+  `ACK` from a person holding one SMS and one call answer with a list of two.
 - **What it points at** is the delivery's subject — a monitor or a service — or its incident when
   the alert carries one (an escalation step). The incident is resolved when the reply arrives: the
   open auto-incident of that monitor or service (D32). No open incident then — a monitor without
@@ -1012,25 +1130,83 @@ storm guard.
   (`ack_open`), closed by the acknowledge and resolve paths — for the rows of that incident and,
   for a monitor's auto-incident, also for that monitor's rows that never got an `incident_id`
   (D32 attaches them; this is the second lock on the same door) — and by the scheduler's purge
-  pass. The resolve paths are two: an incident update that resolves (`addIncidentUpdate`), and the
+  pass. **Of the rows without an `incident_id`, only those of the incident's own outage or an
+  earlier one are closed**: the incident of a monitor stores the monitor's `state_sequence` at
+  its opening (`incidents.monitor_seq`, §8), and a row is closed when its `monitor_seq` is not
+  greater — the number D32 already attaches rows by. A monitor that recovered and fell again has
+  DOWN rows of the new outage that are not attached yet, and the old incident may be resolved
+  after they were written, by hand or by the leader's catch-up pass; a bound by time (revision
+  12) closed them then. An incident opened before this column existed has none and keeps the
+  time bound: rows created no later than its acknowledgement or resolve. The resolve paths are two: an incident update that resolves (`addIncidentUpdate`), and the
   service incident's own close (`resolveServiceIncidentTx`, `internal/store/serviceincidents.go`),
   which does not go through the first. A
   partial index cannot call `now()` or look at another table, so revision 2's
   `UNIQUE … WHERE the code is open` was not DDL.
-- `ACK 482193` acknowledges. `ACK` alone works when exactly one code is open for the sender's
-  number; with several, the reply lists them (`2 open: ACK 482193 payments-api, ACK 551020
-  checkout`) and acknowledges nothing.
+- `ACK 482193` acknowledges. `ACK` alone works when the codes open for the sender's number leave
+  no doubt what is meant: exactly one code, or several that all point at **one incident** when the
+  reply arrives — an alert and its escalation steps each carry a code, and a person who holds
+  three messages about one outage has one thing to acknowledge. The action is recorded against
+  the newest of those deliveries. Codes that point at more than one incident, or at none that is
+  open, are listed (`2 open: ACK 482193 payments-api, ACK 551020 checkout`) and nothing is
+  acknowledged.
 - **The sender** is matched by the keyed hash of the number the provider reports, which must equal
   the hash the code was issued to **and** still be that user's verified number at reply time (P11).
 - Replies are case-insensitive, trimmed; anything unrecognised gets one help reply per number per
   10 minutes (a reply loop with another automated responder must not amplify).
+- **A number that is nobody's current verified number gets no reply at all** — no help, no "wrong
+  code", an empty `<Response/>` — and a metric. Every reply is a message the instance pays for,
+  and the inbound number is reachable by anyone who learns it. This covers the person whose
+  number was removed or replaced after the code was issued (P11): they are a stranger to the
+  instance now.
+- From a current verified number: a code that is not open for that number gets its own reply and
+  counts towards the guessing limit below; when no code is open for the number at all, the reply
+  says there is no open alert. A code issued to that number while it belonged to someone else is
+  not open for its present holder.
+- **What a reply says.** Every reply that concerns an alert names it — the incident's reference
+  and the monitor or service. A person whose permission was withdrawn since the alert is told
+  only that they may no longer acknowledge it: **no project name**, nothing they could not read
+  in the alert they already hold. Replies are ASCII only, so that one never turns a GSM-7 message
+  into UCS-2 (the sentence of §5.3 about the limit is sent with a hyphen where this document
+  writes a dash), and they state durations, never a time of day: the person's time zone is not
+  known here.
+- **Wordings the cases above leave open.**
+  - A command that is malformed — `ACK 12345`, `ACK 482193 extra` — is unrecognised and gets the
+    help reply under its 10-minute limit. Minutes outside 1–120 or not a number (`SNOOZE 0`,
+    `SNOOZE 482193 abc`, `SNOOZE 240`) get a reply that states the range; when exactly one code
+    is open its example names that code, and with none open the reply is the "no open alert" one.
+    With several codes open the reply states the range and the form of the command and names no
+    code (`Minutes must be 1-120. Reply SNOOZE <code> <minutes>.`). The code is judged before the
+    minutes: a code that is not open for the number gets the wrong-code reply and counts towards
+    the guessing limit, whatever the minutes say.
+  - One minute is "1 minute".
+  - "Already acknowledged" names who did it only when that person still exists and has a name;
+    otherwise it says only that.
+  - A list of open codes holds at most three, newest first, then "and N more": a provider caps
+    one message at 1600 characters.
+  - A monitor or a service is named in a reply exactly as the alert SMS named it (§4.4), so that
+    the reply can be matched against the message on the person's screen. A name that SMS
+    shortened is shortened the same way in the reply. With `sms_encoding: unicode` a name that is
+    not ASCII is **left out**, not transliterated: the reply then names the incident's reference
+    alone, and an entry of a list its code alone — a transliteration is a name the person never
+    saw, and replies stay ASCII.
+  - A person whose permission was withdrawn, replying about an alert that has **no open
+    incident**, gets the reply a person with the permission gets — there is nothing to
+    acknowledge, or to snooze. It names nothing beyond the alert they hold, and silence reads as
+    a fault.
+- **A keypress** follows the same rules with spoken sentences: key 2 refused says "Not snoozed."
+  and why — the person may no longer snooze this incident, or there is nothing to snooze. A
+  keypress on a call to a number that is no longer that person's verified number changes nothing
+  and is answered "Goodbye." — the person is on the line, a silent hang-up reads as a fault, and
+  unlike an SMS reply the sentence costs nothing.
+- **A reply that is refused writes nothing** — no `phone_actions` row, no audit row — and is shown
+  to no operator; the guessing metric is its only trace.
 - **Guessing.** Ten wrong codes from one number within 10 minutes and further `ACK`/`SNOOZE`
   messages from it are ignored for 10 minutes, with a metric. A verification code already had such
   a limit; a code that stays open for 24 h needs one more.
 - **The write.** Acknowledgement goes through the principal door with the user as principal — the
   inbound handlers live in `internal/api`, and `TestTheAPINeverCallsASystemDoor`
   (`internal/api/incidentdoors_test.go`) forbids them the system door. The permission checked is
-  the acknowledge endpoint's. Three things the present door does not give, and the phone path
+  the acknowledge endpoint's. Four things the present door does not give, and the phone path
   needs:
   - **the audit row must say it came from a phone.** `insertProjectAudit` stores
     `actor_user_id`, `via_token`, `action` and `target`, and `incidentAuditTarget`
@@ -1043,15 +1219,23 @@ storm guard.
     acknowledgement. The phone path gets a result — acknowledged now; already acknowledged, and by
     whom (display name); already resolved — so the reply can say which;
   - an `incident.acknowledge` by phone also inserts a `phone_actions` row (§5.5) in the same
-    transaction.
+    transaction;
+  - **an acknowledgement from a phone closes the code it was made through**, in the same
+    transaction, whichever outage that code was issued for. A code of a later outage that is
+    not attached yet acts on the monitor's open incident, which may still be the earlier
+    outage's; the close by the monitor's sequence would leave that code open until the
+    leader's catch-up, and a second `ACK` with it would be answered "already acknowledged" by
+    a code that should be gone. **A snooze closes no code**: the person acknowledges later with
+    the code they hold, or snoozes again with it.
 
 ### 5.3 Snooze
 
 `SNOOZE <code> <minutes>` (1–120) or keypress 2 (30 min) **pauses the ladder's clock** (AUTHOR'S
 CALL, builder check Q4). The code may be left out when exactly one code is open for the sender's
-number, as with `ACK`: `SNOOZE 45` then means 45 minutes — a code has six digits and minutes at
-most three, so the two cannot be confused — and `SNOOZE` alone means 30. With several open codes
-the reply lists them and snoozes nothing. `AdvanceEscalations` measures every step offset from `dueBase` and fires
+number, as with `ACK` — one code, or several that all point at one incident (§5.2): `SNOOZE 45`
+then means 45 minutes — a code has six digits and minutes at
+most three, so the two cannot be confused — and `SNOOZE` alone means 30. With open codes of more
+than one incident the reply lists them and snoozes nothing. `AdvanceEscalations` measures every step offset from `dueBase` and fires
 all steps that have come due in one pass, so "skip while snoozed" would dump every step that fell
 inside the snooze at its end.
 
@@ -1094,7 +1278,10 @@ pause(T) = escalation_paused_total
 - **The cap.** The total pause of one incident is at most 4 h (**AUTHOR'S CALL**) so a ladder
   cannot be snoozed forever. A request that would exceed it is shortened to what is left and the
   reply says so ("Snoozed for 12 minutes — the 4 hour limit is reached."); with nothing left it is
-  refused.
+  refused. What counts against the cap is `pause(now)` — the settled total and the **elapsed**
+  part of a snooze still running, as the settle above adds it — not that snooze's planned end: a
+  30-minute snooze replaced after 20 minutes has spent 20 minutes of the 4 hours, and 220 are
+  left.
 - **`repeat_last`.** A repeat is due `renotify_seconds` after `last_escalated_at`, not after
   `dueBase`, so shifting `dueBase` alone would not hold a repeat back. A repeat is due at
   `last_escalated_at + renotify_seconds + (pause(now()) - escalation_paused_at_step)`.
@@ -1119,7 +1306,10 @@ again 120 s later, at most once (P8). A retry is not a ladder step and does not 
 - **Only for a delivery that belongs to an incident**, judged when the retry is due — by then a
   monitor's row has been attached to its incident (D32). A burn alert and a monitor without
   `auto_incident` have nothing whose acknowledgement could cancel a retry.
-- **Scheduling**: the callback sets `retry_at` on the delivery row. The scheduler leader claims due
+- **Scheduling**: the callback sets `retry_at` on the delivery row — only when the row has an
+  incident already, or its monitor opens one by itself (`auto_incident`); a burn alert's row never
+  gets one. When the retry is due and there is still no incident, no retry row is written and
+  `retry_at` is cleared. The scheduler leader claims due
   rows with `FOR UPDATE SKIP LOCKED`, sets `retry_claimed_at` and **commits** — and only then
   calls the provider. Holding the transaction open across a 5 s HTTP call would pin a pool
   connection per call, and a leader change during the call would let the next leader claim the
@@ -1127,12 +1317,24 @@ again 120 s later, at most once (P8). A retry is not a ladder step and does not 
 - **The retry is its own row**, with `retry_of` naming the first (unique, so there is one). The
   first call's provider reference, duration and late callbacks stay on the first row; revision 2
   had one row and would have overwritten them.
+- **A later answer cancels it.** A terminal status that is not one of the three — `completed`,
+  `canceled` — arriving for a row whose retry is scheduled and not yet claimed clears `retry_at`.
+  Callbacks arrive out of order and from an earlier attempt of a re-sent row (§5.1); without this
+  a person who answered is called a second time.
 - **Checked again at retry time**, in this order: the incident is still open and unacknowledged
   (`status <> 'resolved'` **and** `acknowledged_at IS NULL` — an auto-incident that recovered is
   resolved without ever being acknowledged, and revision 2 would have called about it); the channel
   is still a route (D31); telephony is enabled; the storm guard, the quota and quiet hours allow
   it. A check that fails closes the retry row with its reason and places no call: `incident_settled`
   for the first, and the ordinary reasons of §4.5 for the others.
+- **Not later than 10 minutes.** A retry that has not been placed 10 minutes after its `retry_at`
+  — the number could not be read on every pass, or no leader ran — is abandoned: `retry_at` is
+  cleared, no retry row is written, no call is placed, and a metric and one log line naming the
+  delivery are its trace. **A settled incident is judged first:** a late retry whose incident is
+  resolved or acknowledged closes as `incident_settled` like any other, and a retry with no
+  incident is cleared as above — "abandoned" counts only calls that should have been placed. A retry row carries the number's hash and mask, and here there may be
+  none to write. Without the bound a number that never reads is tried every few seconds for as
+  long as the incident stays open, and a second call an hour late is not the call §5.4 promises.
 
 ### 5.5 What the operator sees
 
@@ -1140,6 +1342,27 @@ Acknowledgements and snoozes made from a phone are rows of `phone_actions` (§8)
 or `voice`, which delivery, the minutes of a snooze. With the incident's `phone_deliveries` they
 make the **Phone** panel of the incident page: every attempt with its reason, every action with its
 actor. `GET /api/v1/incidents/{incidentID}/phone-activity` (`project:read`) returns both lists.
+Each action carries `id`, `action` (`ack` | `snooze`), `via` (`sms` | `voice`), `minutes` (a
+snooze: the minutes granted; what was asked for is not stored — the person was told of a
+shortening in the reply), `created_at`, `user_display_name` (resolved at read, as on a delivery,
+§4.5) and `delivery_id`.
+
+The same answer carries `snooze`, because the incident's own JSON does not change (P14):
+`null` for an incident never snoozed, otherwise
+`{ snoozed_at, snoozed_until, active, paused_seconds, granted_seconds, cap_seconds }` — `active` is
+`now() < snoozed_until`, `paused_seconds` is `pause(now())` of §5.3, `granted_seconds` is the pause
+granted in all — the settled snoozes and the whole of the current window, run or not, a fraction
+of a second counted as a whole one, so that what the SPA says is left is never a minute the door
+would refuse — and
+`cap_seconds` is the 4 h. **What the SPA says about the limit it computes from `granted_seconds`,
+`cap_seconds` and the two instants alone, never from the reader's clock**: the two clocks differ, and
+the remainder sits on a whole minute, where a fraction of a second turns 30 minutes granted into 31
+and one minute left into none. The reader's clock only decides when to read again.
+When the next step fires is not returned: it depends on predicates checked only then.
+
+Snooze is a phone action only: the SPA offers neither a snooze nor its cancellation. A snooze taken
+by mistake is replaced by a shorter one from the phone (§5.3) or ended by acknowledging.
+
 The panel is rendered when the incident has at least one delivery or action, or when
 `telephony_enabled` is true (§4.2); an instance that does not use telephony sees no empty panel on
 every incident page. The public
@@ -1289,6 +1512,14 @@ Marked with the part that needs it.
   unique `(number_hash, ack_code) WHERE ack_open`; `(number_hash, created_at)` for the storm guard.
 - (b) `phone_actions (id, project_id, incident_id FK ON DELETE CASCADE, user_id, delivery_id,
   action ack|snooze, via sms|voice, minutes NULL, created_at)`.
+- (b) `incidents.monitor_seq bigint NULL` — the monitor's `state_sequence` when its auto-incident
+  was opened, raised when the incident goes on covering a later outage, both under the lock of
+  D32; NULL for every other incident and for one opened
+  before the column existed. Never serialised (P14).
+- (b) **The down migration refuses while there is something to lose**: a `phone_actions` row, an
+  incident with a snooze or an accumulated pause, a delivery row closed as `incident_settled` —
+  as part (a)'s refuses. A rollback that drops what people did from their phones, and makes an
+  open incident's ladder fire the steps it was holding, is done after deleting that by hand.
 - (a) `incidents.ref text NOT NULL UNIQUE DEFAULT <a database function>` (D21, D27): eight Crockford
   base32 characters, generated in the database so that an `INSERT` that does not name the column —
   every insert of an older binary — still succeeds. Backfilled by the migration. The function draws
@@ -1334,10 +1565,11 @@ page's request contracts); the new request bodies need a registry of their own b
 | a | `POST /api/v1/notification-channels/{channelID}/verify/send`; `POST /api/v1/notification-channels/{channelID}/verify` | `project:manage` | `number` mode; `via` on the send (§4.2) |
 | a | `GET /api/v1/projects/{projectID}/phone-recipients` | `project:write` | §4.3 |
 | a | `GET /api/v1/notification-channels/{channelID}/phone-deliveries` | `project:read` | last 50 |
-| a | `GET /api/v1/incidents/{incidentID}/phone-activity` | `project:read` | deliveries; actions from (b) |
+| a | `GET /api/v1/incidents/{incidentID}/phone-activity` | `project:read` | deliveries; from (b) `actions` and `snooze` (§5.5) and the delivery fields of §4.5 |
 | a | `GET /api/v1/incidents/by-ref/{ref}` | `project:read`, after the 404 step | D21 |
 | b | `POST /api/v1/telephony/{route_key}/sms`, `/voice/gather`, `/status` | provider signature | form bodies, TwiML answers (§5.1) |
-| b | `POST /api/v1/settings/telephony/regenerate-routes` | global admin | |
+| b | `POST /api/v1/settings/telephony/regenerate-routes` | global admin | answers the new `inbound` object (§5.1) |
+| b | `GET /api/v1/settings/telephony` | global admin | gains `inbound: { state, sms_url, gather_url, status_url }` (§5.1) |
 | c | `GET`, `PUT`, `DELETE /api/v1/projects/{projectID}/telephony`; `…/telephony/test-sms` | `project:manage` | §6.5 |
 | c | `GET /api/v1/settings/telephony/usage`; `GET /api/v1/projects/{projectID}/telephony/usage` | global admin; `project:read` | quota read-out |
 
@@ -1372,7 +1604,8 @@ SPA — **a mock must be approved before any frontend code**; one mock per part:
 Metrics — labels are low-cardinality by rule (`internal/metrics/metrics.go`), so no project id is
 one: `cerbix_phone_deliveries_total{kind,provider,reason}`,
 `cerbix_phone_inbound_total{kind,result}`, `cerbix_phone_quota_events_total{scope,kind,event}`
-(`scope`: `instance`, `project`, `storm`; `event`: `warn_80`, `exceeded`), and
+(`scope`: `instance`, `project`, `storm`; `event`: `warn_80`, `exceeded`),
+`cerbix_phone_voice_retries_total{result}` (`abandoned`, §5.4), and
 `cerbix_phone_instance_quota_used{kind}` — a gauge read from the database, exported by the
 scheduler leader and cleared on step-down like the other leader gauges. Per-project usage is an API
 read-out, not a metric.
@@ -1471,7 +1704,12 @@ that accepts outbound messages and calls and can send **signed** inbound request
 | b | Snooze | 0/+5/+10 snoozed 30 at +3; replaced at +23; the incident unselectable when the snooze ends; the 4 h cap, shortened and refused; `repeat_last` with `renotify_seconds` longer than the snooze, and its **second** repeat one `renotify_seconds` after the first; a step with no target leaves `escalation_paused_at_step` alone; `SNOOZE 45` and `SNOOZE` with one open code and with two; an incident without a ladder writes nothing, a service whose policy was detached included; pageability re-checked at fire time | P12, P17 |
 | b | Status | a callback never changes `reason`; a repeated callback is a no-op; (c) `duration_s = 0` returns the reserved minute, and two copies of one callback arriving together adjust the quota once | P6 |
 | b | Voice retry | two leaders claiming one row; a leader change during the call; a resolved-unacknowledged incident; a delivery without an incident; the child row keeps the parent's reference | P8 |
+| b | Backend of FR-041b | a bare `ACK` and a bare `SNOOZE` with three open codes of one incident act once, on the newest delivery, and with codes of two incidents list them; bad minutes with several codes open name no code, and a wrong code with bad minutes counts as a wrong code; a non-ASCII name on a `unicode` instance is absent from the reply and from a list entry, a shortened name is shortened as in the alert SMS; permission withdrawn and no open incident: the reply of a person with the permission; the cap after a 30-minute snooze replaced at 20 minutes leaves 220; a monitor that recovered and fell again keeps the new outage's code when the old incident's close runs late; a retry whose number never reads is abandoned 10 minutes after `retry_at` with no row and no call | P8, P9, P11 |
+| b | Code review of the backend | `no-answer` then `completed` for one row clears the scheduled retry and no second call is placed; a non-terminal or malformed status with a duration writes no `duration_s`, and the `completed` after it does; the reads return `null` for a stored `0`; a late retry of a resolved incident closes `incident_settled` and counts nothing as abandoned; an SMS for an acknowledged incident carries no code and no `ACK` suffix; the old incident resolved by hand after the new outage's DOWN row was written leaves that row's code open when the incident has a `monitor_seq`, and an incident without one keeps the time bound; down refuses with a `phone_actions` row and with a snoozed incident; a signature over an IPv6 `public_base_url` with a port verifies; a path with an empty segment after the telephony prefix logs no key; regenerate answers 501 where the settings do | P3, P8, P9 |
+| b | Code review, second pass | a monitor that fell again with the old incident still open: the new DOWN row is reserved unattached and with a code, through the real reservation, and keeps the code when the old incident is resolved by hand; the same with the old incident's resolve committing while the reservation waits for its lock; an already-open incident found by the opener takes the new sequence and the new outage's rows, and a reply with their code acknowledges it; an incident without `monitor_seq` attaches as before; the old incident's resolve arriving while the opener waits for it: nothing is raised and a new incident opens; a reply with the code of a new outage's unattached row acknowledges the still-open earlier incident and closes that code, and a snooze through a code leaves it open for a later `ACK`; a monitor's DOWN without its outage's sequence is refused; acknowledging and snoozing from a phone against a project being deleted, in both orders, on PostgreSQL: no deadlock; a path that leaves the telephony prefix through `..` segments, encoded and not, through the full server stack and for `CONNECT`, logs no key | P3, P7, P21 |
 | b | Timeline | after an ACK, a snooze and a not-phoned delivery: no new `incident_updates` row; the public page JSON, each feed and a captured webhook contain none of it | P19 |
+| b | API — what the SPA draws | `inbound.state` in each of its four values, and the URLs `null` exactly in two of them; the mail fallback alone leaves inbound `no_public_url`; regenerate answers new URLs, the old key is a 403, the audit target holds no key; a delivery's `ack` in its three values and no response of any endpoint contains a code; `snooze` before, during and after a snooze, with `paused_seconds` across a replaced one | P9, P10 |
+| b | Replies | a number nobody holds: an empty response, no row, the metric; a wrong code from a verified number: its reply and the limit; no open code; a reply after the permission was withdrawn holds no project name; every reply is ASCII and names no time of day; the `SNOOZE` mention with and without a ladder, and dropped first when the message does not fit | P9, P11 |
 | c | Quotas | N concurrent deliveries against one remaining unit; a rejected delivery returns its reservation; the one-minute rule with and without a callback; a call across a month boundary is adjusted in the month it was placed; an adjustment past the limit is applied; what the non-alert messages count against, a reply on a project's route key included | P13 |
 | c | Fallback | each not-phoned reason, `voice_unsupported_by_provider` included × {delivered, failed then retried, unavailable}; the retry redoes only the fallback; a phone channel with a live fallback stays a route with telephony off | P7, P20 |
 | c | Quiet hours | each rule of D17 and D23, D24; the same decision with the monitor's incident opened before and after the send; an incident without `impact_basis`; a window across midnight; both daylight-saving changes; `start = end` refused; `number` mode unaffected | P21 |
@@ -1486,6 +1724,7 @@ that accepts outbound messages and calls and can send **signed** inbound request
   (there is no such operation in cerbix); resolving from a six-digit code, without looking at
   anything, invites closing an outage that is still going.
 - Push notifications / a mobile app.
+- Snoozing, or cancelling a snooze, from the SPA (§5.5).
 - Changing on-call schedules to rotate users instead of channels (D12).
 - Phoning for manual or Alertmanager incidents (D30); any change to the Alertmanager receiver.
 - Queuing quiet-hours alerts for morning replay (§6.4).
@@ -1706,3 +1945,159 @@ corrected when the iteration is closed. Before this pass the owner settled what 
 left open: an unverified number can be removed from Account → Phone, with phone alerts on or off,
 which the mock does not draw; the Telephony screen's wording for a Messaging Service stays as
 built. Not covered by any pass: a live provider.
+
+**Mock of FR-041b (2026-11-19): approved by the owner with three changes.** The mock
+`docs/design/mock-phone-alerts-b.html` put twenty-four decisions and seven gaps of the API to the
+owner. Twenty-one decisions stand as drawn; what each of the others became, and the gaps:
+
+| Item | Disposition |
+| --- | --- |
+| Which URLs are pasted (found by the mock) | **Corrected.** Only `/sms`; the other two travel with each call and message (§5.1). |
+| Inbound needs the telephony settings' own `public_base_url` (found) | **Confirmed** as D5 reads; the mail fallback does not activate inbound (§5.1). |
+| `SNOOZE` not mentioned in an alert SMS | **Changed by the owner.** Named beside `ACK` when the subject has a ladder; dropped first when space is short (§4.4). |
+| A wrong code gets a reply | **Kept, and bounded by the owner:** a number that is nobody's current verified number gets no reply of any kind (§5.2). |
+| A person whose permission was withdrawn is told the project | **Changed by the owner.** The reply names no project (§5.2). |
+| The dash in the sentence about the 4 h limit is not GSM-7 (found) | **Corrected.** Replies are ASCII only (§5.2). |
+| Refused replies are seen by no operator (found) | **Confirmed**: nothing is written (§5.2). |
+| The audit target of "regenerate URLs" was not given (found) | **Added**: `telephony routes · instance`, no key (§5.1). |
+| Snooze only from the phone (found) | **Confirmed**, and a non-goal now (§5.5, §12). |
+| Gaps 1–2 — the inbound state and URLs in the settings read; the answer of regenerate | **Added** (§5.1, §9). |
+| Gaps 3–5 — the fields of an action; of a delivery; where the snooze state is read | **Added** (§4.5, §5.5). |
+| Gap 6 — the minutes asked for are not stored | **Not taken.** The panel shows the minutes granted (§5.5). |
+| Gap 7 — the channel's delivery list has no actions | **Not taken.** Actions are read on the incident (§4.5). |
+
+What is drawn and needs no text here — one chronological list of deliveries and actions, the
+retry under its first call, the provider's status as a second chip, an unchanged incident header,
+the wording of the spoken menu and of the audit actions — is the mock's, as approved.
+
+**Backend plan of FR-041b (2026-11-19): five questions, answered by the owner.** Planning the
+backend found five places where the text did not decide, and the builder stopped before writing
+code.
+
+| Question | Answer |
+| --- | --- |
+| Does a call get an ACK code? | **No** (§5.2). The mock drew it so; §5.2 said "every user-bound delivery". |
+| The inbound state before a provider is chosen; when regenerate refuses | The provider check is skipped; 409 `telephony_not_configured` only then (§5.1). |
+| Replies and spoken answers without a wording | Given in §5.2. Two differ from what the builder proposed: a keypress from a number no longer verified is answered "Goodbye.", not with silence; a service is named as the alert SMS named it, not by its slug. |
+| The spoken sentence of an escalation step | FR-041a's stays (§4.4); the mock's "is down" is corrected in the mock. |
+| A second call for a delivery that will have no incident | Not scheduled (§5.4). |
+
+**Backend of FR-041b (2026-11-19): what writing it left open, answered by the owner.** The
+backend was written against revision 11; the builder marked four replies as undecided and
+reported three rules of the text that he built as written and would not have chosen.
+
+| Item | Answer |
+| --- | --- |
+| Minutes out of range with several codes open | The range and the form of the command, no code named; a code is judged before the minutes (§5.2). |
+| The name on a `unicode` instance, and a shortened name | A name that is not ASCII is left out; a shortened name is shortened as the alert SMS shortened it (§5.2). |
+| The 4 h cap when a running snooze is replaced | The elapsed part counts, not the planned end (§5.3) — what the settle rule already added. |
+| Permission withdrawn and no open incident | The reply a person with the permission gets (§5.2). |
+| A monitor that recovered and fell again loses the new outage's code | **Changed.** Rows without an incident are closed only when created no later than the acknowledgement or the resolve (§5.2). |
+| A retry whose number never reads is tried for as long as the incident is open | **Bounded.** Abandoned 10 minutes after `retry_at`, whatever held it (§5.4). |
+| A bare `ACK` with several codes of one incident lists them | **Changed.** It acknowledges; so does a bare `SNOOZE` (§5.2, §5.3). |
+
+**External code review of the backend of FR-041b (2026-11-19): CHANGES REQUIRED, P0 0 / P1 3 /
+P2 3 / P3 1.** Reviewed at `5d51e46`, read against revision 12, the findings reproduced by tests
+on throwaway databases in both storage modes.
+
+| Finding | Disposition |
+| --- | --- |
+| P1-1 — a scheduled retry survives a later `completed` or `canceled` | **Confirmed.** A later answer cancels it (§5.4). |
+| P1-2 — a non-terminal or malformed status writes `duration_s` and blocks the real one | **Confirmed.** Written only with a recorded terminal status (§5.1). |
+| P1-3 — the down migration drops phone actions and snooze state without a word | **Confirmed.** It refuses (§8). |
+| P2-4 — removing the port breaks an IPv6 host and a genuine signature gets 403 | **Confirmed**; a correction of the code. |
+| P2-5 — an empty path segment puts the route key into the access log | **Confirmed** against P3; a correction of the code. |
+| P2-6 — regenerate does not answer the 501 the contract states | **Confirmed**; a correction of the code. |
+| P3-7 — three tests depend on the wall clock | **Confirmed**; corrected. |
+| Question — `duration_s` of a call nobody answered: §4.5 said `null`, §5.1 and §6.1 store `0` | The row stores `0`; the reads return `null` unless `completed` (§4.5). |
+| Question — a late retry of a settled incident | `incident_settled` first, "abandoned" after (§5.4). |
+| Builder's decision — a code issued after the acknowledgement stays open | **Changed.** No code is issued (§5.2). |
+| The open place — a new outage's code closed by the old incident's end | **By the monitor's sequence** (§5.2, §8), not the time of creation the owner had first chosen: the reviewer showed an old incident resolved after the new outage began, where no clock helps. |
+
+Left as it is: a late callback of an earlier attempt of a re-sent row can write a duration of `0`
+before the real one arrives — it needs the provider to have placed a call it did not confirm
+within the budget, and telling attempts apart needs a different callback address. The builder's
+other decisions the reviewer weighed — limits kept per process, callbacks matched by `d`, a code
+of unknown outcome kept open, whole minutes, the name an SMS carried stored on its row, a list
+for codes of mixed standing, "newest" by creation — stand; so does what the owner settled with
+the builder while the findings were corrected — a recorded `completed` or `canceled` is not
+replaced by a later retryable status (§5.1), and cancelling a retry only clears `retry_at`; the per-process limits are recorded
+in the decisions and the runbook when the iteration is closed.
+
+**External code review of the backend of FR-041b, second pass (2026-11-20): CHANGES REQUIRED,
+P0 0 / P1 2 / P2 1.** Reviewed at `37581ba`. Of the seven findings of the first pass six are
+closed; the access log was closed for the spellings tested and not for all.
+
+| Finding | Disposition |
+| --- | --- |
+| P1 — acknowledging or snoozing from a phone deadlocks with the deletion of the project: the `phone_actions` row's foreign key asks for the project after the incident is locked, the cascade holds them in the other order | **Confirmed**; a correction of the code — the project is locked before the incident, the order the reservation already keeps. The reviewer's note on a re-armed row that names its incident after its own lock is corrected with it. |
+| P1 — a monitor that fails again while its earlier incident is open or being resolved has the new outage's row attached to the old incident | **Confirmed, and the text changed** (D32): attachment at reservation by the monitor's sequence, an incident judged as it is once its lock is granted, and an already-open incident taking the new outage's number. The matrix row of revision 13 passed only because its test wrote the row past the reservation. |
+| P2 — a path that climbs out of the telephony prefix through `..` is logged as sent, key included | **Confirmed** against P3; a correction of the code — the key is redacted when the path as sent **or** as cleaned lies under the prefix. |
+
+The two places the builder had left and named — the monitor's sequence and the attachment read
+in two statements of one transaction, and a service incident's close under REPEATABLE READ that
+may not see a code just issued — the reviewer examined and agreed with.
+
+What correcting the second pass settled, and what it left:
+
+- **Settled with the owner.** A reply with the code of a new outage's unattached row, while the
+  earlier incident is still open, acknowledges that incident, as §5.2 says; the acknowledgement
+  closes the code it was made through, and a snooze closes none (§5.2).
+- **The builder's, accepted.** The organisation is locked before the project on the phone paths:
+  the audit row's reference to the organisation was the other half of the same deadlock, against
+  the deletion of an organisation. A monitor's DOWN with no outage sequence is refused, not
+  attached to whatever incident is open — every present source writes the number. The opener is
+  called on every DOWN and judges under the D32 lock, so an open incident found there is locked
+  and judged again before its number is raised; a project without a phone channel gains row
+  locks and a number nobody reads, and nothing it can see (P14). The access log redacts a little
+  more than asked: a path that passes under the prefix while it is being cleaned.
+- **Left, and named.** A reply with a new outage's code when the earlier incident was already
+  acknowledged elsewhere is answered "already acknowledged" and writes nothing, so that code
+  stays open until the leader's catch-up — or its 24 h, under maintenance suppression. A DOWN of
+  the incident's own outage that meets the incident's resolve stays unattached with an open code
+  for one pass of the leader; the runbook says so. Deadlocks with the deletion of an organisation
+  on paths that are not this feature's — acknowledging and resolving from the UI, deleting a
+  phone channel or a monitor, each locking a child row before its audit row asks for the
+  organisation — are older than FR-041b and are a separate task: correcting them here would add
+  locks to a project that has no phone channel.
+
+**External code review of the backend of FR-041b, third pass (2026-11-20): APPROVED, no
+findings.** Reviewed at `2539735`, the whole branch against revision 14, with the reviewer's own
+concurrent runs in both storage modes. The three findings of the second pass are closed; the
+lock order of the opener, the opener called on every DOWN against P14, the refusal of a DOWN
+without its outage's sequence and the close of the code an acknowledgement was made through
+were examined and agreed with, and so were the three things left and named above. Not reviewed,
+because not built yet: the SPA, the E2E suite and the iteration's documents; a real provider.
+
+**What building the SPA and the E2E suite of FR-041b added (2026-11-20).** Two things the text
+did not have, both settled with the owner in the builder's session. A delivery's read carries
+`recipient_kind` (§4.5): the mock's sentence about a fixed number could not be drawn from
+`recipient_display_name`, which is `null` for a deleted person too. And a process may be started
+with `CERBIX_TELEPHONY_TWILIO_API_BASE`, which moves the **outbound** root of the Twilio API so
+that the dev stack's provider stub can stand for the provider: an environment variable only — no
+YAML key and no setting, so nobody can redirect an account's credentials from the UI — read once
+at start, logged at WARN, refused when malformed, and absent from the production compose file,
+which a test guards. Inbound signature verification is untouched by it.
+
+**External review of the SPA, the E2E suite and the documents of FR-041b (2026-11-20): CHANGES
+REQUIRED, P0 0 / P1 0 / P2 1 / P3 0.** Reviewed at `cc38f1f`. The three backend edits, the E2E
+suite, the stub's signature, the documents and the builder's four decisions were agreed with; the
+SPA's departures from the mock were listed and found justified, but one.
+
+| Finding | Disposition |
+| --- | --- |
+| P2 — the snooze strip and the last snooze's line compute what was granted from the reader's clock, on the boundary of a whole minute, and add the running window again once the snooze has ended: a browser 200 ms behind draws "31 min granted (1 ended, 30 running)" over one 30-minute snooze, and "none left" with a minute left | **Confirmed.** The read gains `granted_seconds` (§5.5), and the SPA computes the limit from the server's numbers alone. |
+
+Left as it is: on a `generic_http` instance the sentence about a fixed number is drawn although no
+SMS there carries a code — it is true, and the incident page cannot see the inbound state.
+
+**The same review, second pass (2026-11-20): APPROVED, no findings.** Reviewed at `3bcaef5`. The
+finding is closed: no path of the SPA gives the reader's clock to a number of the limit, and the
+clock decides only the countdown of the current window and the moment the strip turns from
+running to ended. `granted_seconds` rounded up was checked against the door on the boundaries of
+a second and of a minute: what the SPA says is left is what the door grants, neither a minute
+more nor one less. Not run in this pass: the E2E suite on a live stack; a real provider.
+
+**Closed by the owner on 2026-11-20** and merged into `main` on his order. The check of part (b)
+on a live provider — the provider's own signature through a proxy, a keypress on a real call, the
+status report that schedules the second call — was **not made**: the owner put it after FR-041c.

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { api } from "@/api/client";
 import type { components } from "@/api/schema";
@@ -32,7 +32,7 @@ import { utcClockLabel } from "@/lib/wallclock";
 import { forwardStatuses, impactBadge, impactBasisForm, impactPhrase, relTime, statusBadge, systemNoteKind } from "@/lib/incident";
 import { PM_SECTIONS, emptySections, parsePostmortem, renderSections, serializePostmortem } from "@/lib/postmortem";
 import { sealedLabel } from "@/lib/services";
-import type { PhoneDelivery } from "@/lib/phone";
+import { type IncidentSnooze, type PhoneAction, type PhoneDelivery, snoozeHeaderChip } from "@/lib/phone";
 
 type Incident = components["schemas"]["AuthedIncident"];
 type IncidentUpdate = components["schemas"]["IncidentUpdate"];
@@ -102,6 +102,14 @@ const openedAt = computed(() => incident.value?.started_at || "");
 // which the panel says in its own sentence (4d) without touching anything else on the page.
 const phoneState = ref<"idle" | "loading" | "ready" | "failed" | "hidden">("idle");
 const phoneDeliveries = ref<PhoneDelivery[]>([]);
+// FR-041b §5.5, mock 4h–4m: the same answer carries the actions made from a phone and the snooze.
+// The header's snooze chip is drawn from it — the incident's JSON does not change (P14) — so no
+// request is added. `nowMs` is the page's clock, ticking only while a snooze runs, so the window's
+// "left" counts down and a snooze that ends on the page drops its chip; it never feeds a number of
+// the 4 h limit, which comes from the answer's `granted_seconds` alone (§5.5 revision 14).
+const phoneActions = ref<PhoneAction[]>([]);
+const phoneSnooze = ref<IncidentSnooze | null>(null);
+const nowMs = ref(Date.now());
 
 function workspaceGeneration() {
   return ws.transition?.generation ?? 0;
@@ -127,6 +135,8 @@ function clearLoadedData() {
   precededStatus.value = null;
   phoneState.value = "idle";
   phoneDeliveries.value = [];
+  phoneActions.value = [];
+  phoneSnooze.value = null;
   editingPm.value = false;
 }
 
@@ -164,6 +174,8 @@ async function loadPreceded(ticket: number, generation: number, projectID: strin
 
 async function loadPhone(ticket: number, generation: number, projectID: string) {
   phoneDeliveries.value = [];
+  phoneActions.value = [];
+  phoneSnooze.value = null;
   if (!incident.value || !isCurrentContext(ticket, generation, projectID)) return;
   phoneState.value = "loading";
   try {
@@ -178,11 +190,36 @@ async function loadPhone(ticket: number, generation: number, projectID: string) 
     }
     // The API's order — oldest first (P3-2) — is the panel's order; nothing re-sorts it.
     phoneDeliveries.value = res.data.deliveries ?? [];
+    phoneActions.value = res.data.actions ?? [];
+    phoneSnooze.value = res.data.snooze ?? null;
+    nowMs.value = Date.now();
     phoneState.value = "ready";
   } catch {
     if (isCurrentContext(ticket, generation, projectID)) phoneState.value = "failed";
   }
 }
+
+/** Acknowledged or resolved: the ladder has stopped, so no snooze chip and no strip (mock 4m). */
+const phoneSettled = computed(() => !!incident.value?.acknowledged_at || incident.value?.status === "resolved");
+const snoozeClock = computed(() => ({ now: nowMs.value, settled: phoneSettled.value }));
+/** The header chip (4h, 4j): only from an answer that was read, and only while the snooze runs. */
+const snoozeChip = computed(() => (phoneState.value === "ready" ? snoozeHeaderChip(phoneSnooze.value, snoozeClock.value) : null));
+
+let snoozeTimer: ReturnType<typeof setInterval> | undefined;
+function stopSnoozeClock() {
+  if (snoozeTimer !== undefined) clearInterval(snoozeTimer);
+  snoozeTimer = undefined;
+}
+// The clock ticks while there is a running snooze to count down — never on a page without one.
+watch(
+  () => phoneState.value === "ready" && !!phoneSnooze.value?.active && !phoneSettled.value && nowMs.value < new Date(phoneSnooze.value.snoozed_until).getTime(),
+  (running) => {
+    if (!running) return stopSnoozeClock();
+    if (snoozeTimer === undefined) snoozeTimer = setInterval(() => (nowMs.value = Date.now()), 5_000);
+  },
+  { immediate: true },
+);
+onBeforeUnmount(stopSnoozeClock);
 
 /** The upstream service's slug from the impact links this page already holds; the id, shortened, when the graph no longer names it. */
 function upstreamSlug(c: IncidentChange): string {
@@ -458,6 +495,12 @@ watch(
             class="rounded-full bg-degraded-weak px-[9px] py-[2px] text-[11.5px] font-medium text-degraded"
             :title="'The escalation engine has notified ' + incident.escalation_step + ' step(s) of the policy'"
           >⛑ escalated to step {{ incident.escalation_step }}<template v-if="incident.last_escalated_at"> · {{ relTime(incident.last_escalated_at) }}</template></span>
+          <!-- FR-041b mock 4h, 4j: the snooze, in the pause hue, next to the escalation chip. -->
+          <span
+            v-if="snoozeChip"
+            class="rounded-full bg-maint-weak px-[9px] py-[2px] text-[11.5px] font-medium text-maint"
+            data-testid="incident-snooze-chip"
+          >{{ snoozeChip }}</span>
         </div>
         <div class="mt-[7px] flex flex-wrap gap-x-4 gap-y-1 text-[13px] text-ink-3">
           <span>started <span class="font-mono text-ink-2">{{ relTime(incident.started_at) }}</span></span>
@@ -625,6 +668,10 @@ watch(
         :state="phoneState"
         :deliveries="phoneDeliveries"
         :telephony-enabled="!!session.telephonyEnabled"
+        :actions="phoneActions"
+        :snooze="phoneSnooze"
+        :settled="phoneSettled"
+        :now="nowMs"
       />
 
       <!-- add update -->

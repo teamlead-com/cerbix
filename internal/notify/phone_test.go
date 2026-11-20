@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -63,6 +64,29 @@ type phoneStore struct {
 	finished       map[string]domain.PhoneOutcome // by channel
 	deliveryCh     map[string]string              // delivery id → channel
 	nextID         int
+
+	// FR-041b: what a Proceed reservation reports, by channel — the row's id (rowID: the same row on
+	// every attempt of the event, as D33's re-arm keeps it), its ACK code and its ladder — and the
+	// inbound path every reservation reads (R4).
+	rowID   map[string]string
+	ackCode map[string]string
+	ladder  map[string]bool
+	inbound domain.PhoneInboundRoute
+
+	// The voice retry (§5.4): the due parents, the claim scripted per parent, and every claim made.
+	due      []domain.PhoneRetryDue
+	dueErr   error
+	claims   map[string]domain.PhoneRetryClaim // by parent
+	claimErr map[string]error                  // by parent
+	claimed  []retryClaimArgs
+	// targetsErr fails PhoneTargets.
+	targetsErr error
+}
+
+// retryClaimArgs is one ClaimPhoneRetry call as the fake received it.
+type retryClaimArgs struct {
+	parentID string
+	target   domain.PhoneTarget
 }
 
 func newPhoneStore(targets ...domain.PhoneTarget) *phoneStore {
@@ -70,10 +94,15 @@ func newPhoneStore(targets ...domain.PhoneTarget) *phoneStore {
 		reserveStatus: map[string]domain.PhoneReservationStatus{}, existing: map[string]string{},
 		unsentExisting: map[string]string{},
 		reserveErr:     map[string]error{}, finishErr: map[string]error{},
-		finished: map[string]domain.PhoneOutcome{}, deliveryCh: map[string]string{}}
+		finished: map[string]domain.PhoneOutcome{}, deliveryCh: map[string]string{},
+		rowID: map[string]string{}, ackCode: map[string]string{}, ladder: map[string]bool{},
+		claims: map[string]domain.PhoneRetryClaim{}, claimErr: map[string]error{}}
 }
 
 func (s *phoneStore) PhoneTargets(_ context.Context, ids []string) ([]domain.PhoneTarget, error) {
+	if s.targetsErr != nil {
+		return nil, s.targetsErr
+	}
 	var out []domain.PhoneTarget
 	for _, id := range ids {
 		for _, t := range s.targets {
@@ -97,6 +126,9 @@ func (s *phoneStore) ReservePhoneDelivery(ctx context.Context, in domain.PhoneRe
 	}
 	s.nextID++
 	id := fmt.Sprintf("d%d", s.nextID)
+	if fixed := s.rowID[in.ChannelID]; fixed != "" {
+		id = fixed
+	}
 	s.deliveryCh[id] = in.ChannelID
 	switch st := s.reserveStatus[in.ChannelID]; st {
 	case domain.PhoneReservationStormLimited:
@@ -106,7 +138,8 @@ func (s *phoneStore) ReservePhoneDelivery(ctx context.Context, in domain.PhoneRe
 	case domain.PhoneReservationExisting:
 		return domain.PhoneReservation{ID: id, Status: st, Reason: s.existing[in.ChannelID]}, nil
 	case "", domain.PhoneReservationProceed:
-		return domain.PhoneReservation{ID: id, Status: domain.PhoneReservationProceed, Reason: domain.PhoneReasonSending, Attempts: 1}, nil
+		return domain.PhoneReservation{ID: id, Status: domain.PhoneReservationProceed, Reason: domain.PhoneReasonSending,
+			Attempts: 1, AckCode: s.ackCode[in.ChannelID], HasLadder: s.ladder[in.ChannelID], Inbound: s.inbound}, nil
 	default: // a status this package does not know
 		return domain.PhoneReservation{ID: id, Status: st}, nil
 	}
@@ -143,6 +176,43 @@ func (s *phoneStore) FinishPhoneDelivery(ctx context.Context, id string, out dom
 	return nil
 }
 
+// DuePhoneRetries lists the scripted due parents, at most limit.
+func (s *phoneStore) DuePhoneRetries(_ context.Context, limit int) ([]domain.PhoneRetryDue, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dueErr != nil {
+		return nil, s.dueErr
+	}
+	out := append([]domain.PhoneRetryDue(nil), s.due...)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// ClaimPhoneRetry records the claim and answers the parent's script (default NotClaimed). A child row
+// it reports is registered under the parent's channel, so FinishPhoneDelivery records it there.
+func (s *phoneStore) ClaimPhoneRetry(_ context.Context, parentID string, target domain.PhoneTarget) (domain.PhoneRetryClaim, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.claimed = append(s.claimed, retryClaimArgs{parentID: parentID, target: target})
+	if err := s.claimErr[parentID]; err != nil {
+		return domain.PhoneRetryClaim{}, err
+	}
+	c, ok := s.claims[parentID]
+	if !ok {
+		return domain.PhoneRetryClaim{Status: domain.PhoneRetryNotClaimed}, nil
+	}
+	if c.ChildID != "" {
+		for _, d := range s.due {
+			if d.ParentID == parentID {
+				s.deliveryCh[c.ChildID] = d.ChannelID
+			}
+		}
+	}
+	return c, nil
+}
+
 // fakeTelephony is the telephony in force: settings and a provider (or the error building it).
 type fakeTelephony struct {
 	ts       domain.TelephonySettings
@@ -167,11 +237,21 @@ func enabledTelephony(p telephony.Provider) *fakeTelephony {
 	return &fakeTelephony{ts: ts, provider: p}
 }
 
-// phoneMetrics counts series as "kind|provider|reason" and "scope|kind|event".
+// phoneMetrics counts series as "kind|provider|reason", "scope|kind|event" and voice retries by result.
 type phoneMetrics struct {
 	mu         sync.Mutex
 	deliveries map[string]int
 	quota      map[string]int
+	retries    map[string]int
+}
+
+func (m *phoneMetrics) RecordPhoneVoiceRetry(result string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.retries == nil {
+		m.retries = map[string]int{}
+	}
+	m.retries[result]++
 }
 
 func (m *phoneMetrics) RecordPhoneDelivery(kind, provider, reason string) {
@@ -564,12 +644,14 @@ type slowProvider struct {
 	called    map[string]bool
 }
 
-func (s *slowProvider) Name() string        { return "fake" }
-func (s *slowProvider) SupportsVoice() bool { return true }
-func (s *slowProvider) PlaceCall(ctx context.Context, to, _ string) telephony.Result {
-	return s.SendSMS(ctx, to, "")
+func (s *slowProvider) Name() string                                       { return "fake" }
+func (s *slowProvider) SupportsVoice() bool                                { return true }
+func (s *slowProvider) SupportsInbound() bool                              { return false }
+func (s *slowProvider) VerifyInbound(string, url.Values, http.Header) bool { return false }
+func (s *slowProvider) PlaceCall(ctx context.Context, to, _ string, opt telephony.SendOptions) telephony.Result {
+	return s.SendSMS(ctx, to, "", opt)
 }
-func (s *slowProvider) SendSMS(ctx context.Context, to, _ string) telephony.Result {
+func (s *slowProvider) SendSMS(ctx context.Context, to, _ string, _ telephony.SendOptions) telephony.Result {
 	s.mu.Lock()
 	s.inFlight++
 	s.maxFlight = max(s.maxFlight, s.inFlight)
@@ -741,11 +823,11 @@ type scriptedByNumber struct {
 	results map[string]telephony.Result
 }
 
-func (s *scriptedByNumber) SendSMS(ctx context.Context, to, text string) telephony.Result {
+func (s *scriptedByNumber) SendSMS(ctx context.Context, to, text string, opt telephony.SendOptions) telephony.Result {
 	if r, ok := s.results[to]; ok {
 		return r
 	}
-	return s.FakeProvider.SendSMS(ctx, to, text)
+	return s.FakeProvider.SendSMS(ctx, to, text, opt)
 }
 
 // D16: a phone channel among a text path's channels is skipped — the others deliver as before and

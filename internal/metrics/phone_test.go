@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"bytes"
+	"sort"
 	"strings"
 	"testing"
 
@@ -56,6 +57,82 @@ func TestPhoneDeliveriesAndStormCounters(t *testing.T) {
 		"# HELP cerbix_phone_quota_events_total Phone quota and storm-guard events by scope, channel kind and event.",
 		"# TYPE cerbix_phone_quota_events_total counter",
 		`cerbix_phone_quota_events_total{scope="storm",kind="sms",event="exceeded"} 1`,
+	}, "\n")
+	if got := phoneLines(t, reg); got != want {
+		t.Fatalf("phone series:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// FR-041b §5.4: a voice retry closed because its incident settled is a finished row like any other.
+func TestRecordPhoneDeliveryIncidentSettled(t *testing.T) {
+	reg := New(buildinfo.Info{}, "scheduler")
+	reg.RecordPhoneDelivery("voice", "twilio", "incident_settled")
+	want := strings.Join([]string{
+		"# HELP cerbix_phone_deliveries_total Finished phone deliveries by channel kind, provider and reason.",
+		"# TYPE cerbix_phone_deliveries_total counter",
+		`cerbix_phone_deliveries_total{kind="voice",provider="twilio",reason="incident_settled"} 1`,
+	}, "\n")
+	if got := phoneLines(t, reg); got != want {
+		t.Fatalf("phone series:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// FR-041b §9 and R30: cerbix_phone_inbound_total{kind,result} — both labels closed, a value outside
+// either set dropped; never a number, a code or a route key.
+func TestRecordPhoneInboundClosedSet(t *testing.T) {
+	reg := New(buildinfo.Info{}, "api")
+	results := []string{
+		"acknowledged", "already_acknowledged", "already_resolved", "no_incident", "several_open",
+		"wrong_code", "no_open_code", "permission_gone", "snoozed", "snooze_shortened", "snooze_limit",
+		"snooze_no_ladder", "minutes_invalid", "help", "help_suppressed", "stranger", "guessing_locked",
+		"guess_limit_reached", "number_not_current", "goodbye", "recorded", "forbidden", "rate_limited",
+	}
+	for _, r := range results {
+		reg.RecordPhoneInbound("sms", r)
+	}
+	reg.RecordPhoneInbound("gather", "acknowledged")
+	reg.RecordPhoneInbound("status", "recorded")
+	reg.RecordPhoneInbound("status", "recorded")
+	// Outside the closed sets: dropped.
+	reg.RecordPhoneInbound("voice", "acknowledged")
+	reg.RecordPhoneInbound("sms", "+905551236869")
+	reg.RecordPhoneInbound("sms", "482193")
+	reg.RecordPhoneInbound("sms", "q7Xf2Kc9"+"LmW4tRb8"+"NzJ3aV")
+	reg.RecordPhoneInbound("", "help")
+	reg.RecordPhoneInbound("SMS", "help")
+
+	lines := []string{
+		"# HELP cerbix_phone_inbound_total Inbound telephony requests by route and result.",
+		"# TYPE cerbix_phone_inbound_total counter",
+		`cerbix_phone_inbound_total{kind="gather",result="acknowledged"} 1`,
+	}
+	sorted := append([]string(nil), results...)
+	sort.Strings(sorted)
+	for _, r := range sorted {
+		lines = append(lines, `cerbix_phone_inbound_total{kind="sms",result="`+r+`"} 1`)
+	}
+	lines = append(lines, `cerbix_phone_inbound_total{kind="status",result="recorded"} 2`)
+	if got, want := phoneLines(t, reg), strings.Join(lines, "\n"); got != want {
+		t.Fatalf("phone series:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// FR-041b §5.4 "Not later than 10 minutes": cerbix_phone_voice_retries_total{result} — a closed set,
+// today only `abandoned` (a retry not placed 10 minutes after its retry_at); nothing exported until
+// observed, a value outside the set dropped.
+func TestRecordPhoneVoiceRetry(t *testing.T) {
+	reg := New(buildinfo.Info{}, "scheduler")
+	reg.RecordPhoneVoiceRetry("placed") // outside the closed set: dropped
+	reg.RecordPhoneVoiceRetry("+905551236869")
+	if got := phoneLines(t, reg); got != "" {
+		t.Fatalf("values outside the closed set exported:\n%s", got)
+	}
+	reg.RecordPhoneVoiceRetry("abandoned")
+	reg.RecordPhoneVoiceRetry("abandoned")
+	want := strings.Join([]string{
+		"# HELP cerbix_phone_voice_retries_total Voice retries by what came of them; abandoned: not placed 10 minutes after their retry time.",
+		"# TYPE cerbix_phone_voice_retries_total counter",
+		`cerbix_phone_voice_retries_total{result="abandoned"} 2`,
 	}, "\n")
 	if got := phoneLines(t, reg); got != want {
 		t.Fatalf("phone series:\n%s\nwant:\n%s", got, want)

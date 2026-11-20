@@ -63,23 +63,27 @@ func (s *Store) phoneChannelIDs(ctx context.Context, of, query string, arg any) 
 // auto-incident; failing that, when resolvedSince is not zero (a recovery), its latest auto-incident
 // resolved at or after resolvedSince — the outbox event's `created_at`, never the payload's time,
 // which no writer sets. An older outage, a manual incident and another monitor's are never linked.
-// The zero PhoneLink when there is none.
-func (s *Store) MonitorPhoneLink(ctx context.Context, monitorID string, resolvedSince time.Time) (PhoneLink, error) {
-	return s.autoIncidentLink(ctx, "monitor_id", monitorID, resolvedSince)
+// seq, when positive (a DOWN: its event's sequence), narrows the open incident to the one of that
+// outage — incidents.monitor_seq equal to seq, or none — as the reservation attaches the row (D32
+// revision 14, incidentOfOutage): an open incident of an earlier outage is not the one to wait for or
+// to link. 0 takes any (a recovery). The zero PhoneLink when there is none.
+func (s *Store) MonitorPhoneLink(ctx context.Context, monitorID string, seq int64, resolvedSince time.Time) (PhoneLink, error) {
+	return s.autoIncidentLink(ctx, "monitor_id", monitorID, seq, resolvedSince)
 }
 
 // ServicePhoneLink is the incident a service alert's phone delivery links to (R15): the service's open
 // auto-incident, else its latest auto-incident resolved at or after resolvedSince, else none.
 func (s *Store) ServicePhoneLink(ctx context.Context, serviceID string, resolvedSince time.Time) (PhoneLink, error) {
-	return s.autoIncidentLink(ctx, "service_id", serviceID, resolvedSince)
+	return s.autoIncidentLink(ctx, "service_id", serviceID, 0, resolvedSince)
 }
 
 // autoIncidentLink is both links: subject is the column that anchors the incident to its subject, a
 // constant of this file and never input. An open incident wins over any resolved one; among resolved
 // ones the latest resolution does. "Open auto-incident" is the shared text of
 // openMonitorAutoIncidentFrom (autoIncidentSQL, incidentUnresolvedSQL), extended by D32's recovery
-// rule: or resolved at or after resolvedSince.
-func (s *Store) autoIncidentLink(ctx context.Context, subject, id string, resolvedSince time.Time) (PhoneLink, error) {
+// rule: or resolved at or after resolvedSince. seq > 0 (a monitor's DOWN) keeps only an incident of that
+// outage (incidentOfOutage's rule in SQL); a service's incidents have no monitor_seq and pass 0.
+func (s *Store) autoIncidentLink(ctx context.Context, subject, id string, seq int64, resolvedSince time.Time) (PhoneLink, error) {
 	var since *time.Time
 	if !resolvedSince.IsZero() {
 		since = &resolvedSince
@@ -88,8 +92,9 @@ func (s *Store) autoIncidentLink(ctx context.Context, subject, id string, resolv
 	err := s.pool.QueryRow(ctx, `SELECT id::text, ref FROM incidents
 		 WHERE `+subject+` = $1 AND `+autoIncidentSQL+`
 		   AND (`+incidentUnresolvedSQL+` OR ($2::timestamptz IS NOT NULL AND resolved_at >= $2::timestamptz))
+		   AND ($3::bigint <= 0 OR monitor_seq IS NULL OR monitor_seq = $3::bigint)
 		 ORDER BY (`+incidentUnresolvedSQL+`) DESC, resolved_at DESC NULLS LAST, started_at DESC
-		 LIMIT 1`, id, since).Scan(&l.IncidentID, &l.Ref)
+		 LIMIT 1`, id, since, seq).Scan(&l.IncidentID, &l.Ref)
 	if noRows(err) {
 		return PhoneLink{}, nil
 	}

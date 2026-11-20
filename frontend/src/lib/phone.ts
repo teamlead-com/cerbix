@@ -13,11 +13,14 @@
 
 import type { components } from "@/api/schema";
 import { CHIP_DORM, CHIP_DOWN, CHIP_WARN } from "@/lib/gate";
+import { type ClockDayLabel, instantClockDayLabel } from "@/lib/wallclock";
 
 type Schemas = components["schemas"];
 
 export type PhoneDelivery = Schemas["PhoneDelivery"];
 export type PhoneDeliveryReason = PhoneDelivery["reason"];
+export type PhoneAction = Schemas["PhoneAction"];
+export type IncidentSnooze = Schemas["IncidentSnooze"];
 export type UserPhone = Schemas["UserPhone"];
 export type TelephonyView = Schemas["TelephonySettingsView"];
 export type TelephonyTestSMSResult = Schemas["TelephonyTestSMSResult"];
@@ -48,7 +51,7 @@ export function kindLabel(kind: PhoneDelivery["kind"]): string {
   return kind === "voice" ? "Call" : "SMS";
 }
 
-// ── Delivery reasons (§4.5, part a: the whole closed set, P6) ───────────────────────────────────
+// ── Delivery reasons (§4.5, parts a and b: the whole closed set, P6) ────────────────────────────
 
 export type DeliveryTone = "ok" | "warn" | "bad" | "config" | "pending";
 
@@ -62,10 +65,11 @@ const REASON_LABEL: Record<PhoneDeliveryReason, string> = {
   voice_unsupported_by_provider: "Calls not supported",
   telephony_disabled: "Phone alerts off",
   storm_limited: "Storm limit",
+  incident_settled: "Incident settled",
 };
 
-/** The nine reasons of part (a), in the order of §4.5's table — a literal list, held equal to the
- *  schema enum by the type below. */
+/** The nine reasons of part (a) and part (b)'s `incident_settled`, in the order of §4.5's table — a
+ *  literal list, held equal to the schema enum by the type below. */
 export const DELIVERY_REASONS = [
   "sending",
   "sent",
@@ -76,6 +80,7 @@ export const DELIVERY_REASONS = [
   "voice_unsupported_by_provider",
   "telephony_disabled",
   "storm_limited",
+  "incident_settled",
 ] as const;
 const deliveryReasonsComplete: Same<(typeof DELIVERY_REASONS)[number], PhoneDeliveryReason> = true;
 void deliveryReasonsComplete;
@@ -100,6 +105,7 @@ export function deliveryReasonTone(reason: PhoneDeliveryReason): DeliveryTone {
     case "not_deliverable":
     case "voice_unsupported_by_provider":
     case "telephony_disabled":
+    case "incident_settled":
       return "config";
     case "sending":
       return "pending";
@@ -134,6 +140,9 @@ export interface DeliveryDetail {
   /** A full sentence under the line — only `outcome_unknown` has one. */
   why: string | null;
 }
+
+/** Mock 3h, 4i, 4n: why a voice retry was closed without a call (§5.4). */
+const INCIDENT_SETTLED_WHY = "The incident was acknowledged or resolved before the call was due again.";
 
 const OUTCOME_UNKNOWN_WHY =
   "The process sending it stopped before the provider's answer was stored. It may have arrived; cerbix did not send it again, so it is not counted as delivered.";
@@ -233,6 +242,8 @@ export function deliveryDetail(d: PhoneDelivery): DeliveryDetail {
       return { parts: [{ text: stormText(d), style: "plain" }], why: null };
     case "sending":
       return { parts: [{ text: "waiting for the provider's answer", style: "plain" }], why: null };
+    case "incident_settled":
+      return { parts: [], why: INCIDENT_SETTLED_WHY };
     default: {
       const unreachable: never = d.reason;
       return { parts: [{ text: String(unreachable), style: "mono" }], why: null };
@@ -624,3 +635,377 @@ export const VOICE_LANGUAGES: readonly string[] = [
   "ko-KR",
   "zh-CN",
 ];
+
+// ── FR-041b: what the provider reported, the voice retry, actions by phone, the snooze ───────────
+// Mock phone-alerts-b §3 (3h, 3i) and §4 (4h–4o); spec §4.5, §5.3–§5.5. Every clock below is the
+// viewer's, through wallclock's `instantClockDayLabel`, as part (a)'s rows (NFR-025).
+
+/** The outlined chip's hue: the reason chip's hues, drawn outlined so it never reads as a second
+ *  reason (mock "Two chips, two facts"). */
+export type CallbackTone = "ok" | "warn" | "bad" | "cfg";
+
+export const CALLBACK_TONE_CLASS: Record<CallbackTone, string> = {
+  ok: "border-current bg-transparent text-up",
+  warn: "border-current bg-transparent text-degraded",
+  bad: "border-current bg-transparent text-down",
+  cfg: "border-current bg-transparent text-ink-3",
+};
+
+export interface CallbackChip {
+  text: string;
+  /** "0:41" for an answered call (`duration_s`), drawn in mono after the text; else null. */
+  duration: string | null;
+  tone: CallbackTone;
+}
+
+/** A call's length as m:ss ("0:41", "2:05"). */
+export function callDuration(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+/** The statuses a provider reports on the way (domain.phoneTerminalCallbackStatuses' complement as
+ *  the backend tests it): nothing is drawn for them — "the row reads as in part (a) until the final
+ *  report arrives" (4o). */
+const CALLBACK_NOT_FINAL = new Set(["queued", "sending", "sent", "ringing", "in-progress", "initiated", "accepted", "scheduled", "read"]);
+
+function withCode(word: string, code: string | null): string {
+  return code ? `${word} · code ${code}` : word;
+}
+
+/**
+ * The provider's final report (`callback_status`) as the outlined chip after the reason (4o):
+ * "Answered 0:41", "Delivered", "No answer", "Busy", "Failed · code …", "Undelivered · code …",
+ * "Canceled". Nothing before a final report; any other status as stored, never dropped (P7). The
+ * code is the callback's, stored in `provider_code` (§4.5).
+ */
+export function callbackChip(
+  d: Pick<PhoneDelivery, "callback_status" | "duration_s" | "provider_code">,
+): CallbackChip | null {
+  const st = d.callback_status;
+  if (!st || CALLBACK_NOT_FINAL.has(st)) return null;
+  switch (st) {
+    case "completed":
+      return { text: "Answered", duration: d.duration_s === null ? null : callDuration(d.duration_s), tone: "ok" };
+    case "delivered":
+      return { text: "Delivered", duration: null, tone: "ok" };
+    case "no-answer":
+      return { text: "No answer", duration: null, tone: "warn" };
+    case "busy":
+      return { text: "Busy", duration: null, tone: "warn" };
+    case "failed":
+      return { text: withCode("Failed", d.provider_code), duration: null, tone: "bad" };
+    case "undelivered":
+      return { text: withCode("Undelivered", d.provider_code), duration: null, tone: "bad" };
+    case "canceled":
+      return { text: "Canceled", duration: null, tone: "cfg" };
+    default:
+      return { text: st, duration: null, tone: "cfg" };
+  }
+}
+
+/** 4h's sentence on an SMS to a fixed number: it carries no reply code because a shared phone names
+ *  nobody (D13), so its replies could act as no one (1j says the same on the Telephony card). */
+export const FIXED_NUMBER_NO_CODE = "no reply code: a fixed number names nobody";
+
+/** What the incident's Phone panel says about a delivery's reply code, at the end of its second line. */
+export type DeliveryAck = { kind: "state"; state: "open" | "closed" } | { kind: "fixed"; text: string };
+
+/**
+ * The reply code on a delivery row (4h; owner ruling 2026-11-20): the code's state — "reply code ·
+ * open|closed", never the code — when one was issued; on an SMS to a fixed number (`recipient_kind:
+ * number`) that went out (`reason: sent`, as 4h draws it) without one, why it has none
+ * (FIXED_NUMBER_NO_CODE); nothing otherwise — a fixed number's row that sent nothing (no message
+ * carried anything), a person's SMS without a code (a recovery, replies not set up) and every call,
+ * which never carries one (controller ruling 2026-11-20).
+ */
+export function deliveryAck(d: Pick<PhoneDelivery, "kind" | "ack" | "recipient_kind" | "reason">): DeliveryAck | null {
+  if (d.ack === "open" || d.ack === "closed") return { kind: "state", state: d.ack };
+  if (d.kind === "sms" && d.recipient_kind === "number" && d.reason === "sent") return { kind: "fixed", text: FIXED_NUMBER_NO_CODE };
+  return null;
+}
+
+/**
+ * What a retry row says in place of the alert (4n): "Called again" when the provider was asked —
+ * sending, sent, rejected, and the two outcomes of an attempt that got no usable answer — and "Not
+ * called again" when a check at retry time closed it (§5.4: `incident_settled` and the ordinary
+ * reasons of §4.5).
+ */
+export function retryOutcome(reason: PhoneDeliveryReason): "Called again" | "Not called again" {
+  switch (reason) {
+    case "sending":
+    case "sent":
+    case "provider_rejected":
+    case "provider_unreachable":
+    case "outcome_unknown":
+      return "Called again";
+    case "incident_settled":
+    case "storm_limited":
+    case "not_deliverable":
+    case "telephony_disabled":
+    case "voice_unsupported_by_provider":
+      return "Not called again";
+    default: {
+      const unreachable: never = reason;
+      void unreachable;
+      return "Not called again";
+    }
+  }
+}
+
+/** One delivery as a list draws it, with what part (b) adds around the row. */
+export interface DeliveryEntry {
+  delivery: PhoneDelivery;
+  /** A retry row (`retry_of`): drawn with the joining rule and "Called again" / "Not called again". */
+  child: boolean;
+  /** The clock of the call it repeats, for "retry of the HH:MM:SS call"; null when that call is not
+   *  in the list. */
+  retryOfClock: string | null;
+  /** "calling again at HH:MM:SS" (3i, 4n): the row's `retry_at` while its retry row is not there. */
+  retryAtClock: string | null;
+}
+
+function deliveryEntry(d: PhoneDelivery, byId: Map<string, PhoneDelivery>, repeated: Set<string>): DeliveryEntry {
+  const parent = d.retry_of ? byId.get(d.retry_of) : undefined;
+  return {
+    delivery: d,
+    child: !!d.retry_of,
+    retryOfClock: parent ? instantClockDayLabel(parent.created_at).clock : null,
+    retryAtClock: d.retry_at && !repeated.has(d.id) ? instantClockDayLabel(d.retry_at).clock : null,
+  };
+}
+
+function indexDeliveries(ds: PhoneDelivery[]) {
+  const byId = new Map(ds.map((d) => [d.id, d]));
+  const repeated = new Set(ds.flatMap((d) => (d.retry_of ? [d.retry_of] : [])));
+  return { byId, repeated };
+}
+
+/**
+ * A channel's list (3h, 3i): the API's newest-first order, except that a retry sits directly under
+ * the call it repeats. A retry whose call is not in the list (past the last 50) keeps its place.
+ */
+export function channelDeliveryEntries(ds: PhoneDelivery[]): DeliveryEntry[] {
+  const { byId, repeated } = indexDeliveries(ds);
+  const childrenOf = new Map<string, PhoneDelivery[]>();
+  for (const d of ds) {
+    if (d.retry_of && byId.has(d.retry_of)) childrenOf.set(d.retry_of, [...(childrenOf.get(d.retry_of) ?? []), d]);
+  }
+  const out: DeliveryEntry[] = [];
+  for (const d of ds) {
+    if (d.retry_of && byId.has(d.retry_of)) continue; // drawn under its call
+    out.push(deliveryEntry(d, byId, repeated));
+    for (const c of childrenOf.get(d.id) ?? []) out.push(deliveryEntry(c, byId, repeated));
+  }
+  return out;
+}
+
+/** An action by phone as the incident's Phone panel draws it (4h, 4i, 4k). */
+export interface PhoneActionEntry {
+  action: PhoneAction;
+  /** "Acknowledged" or "Snoozed 30 min". */
+  chip: string;
+  /** `act` the accent chip, `snz` the pause hue (mock 4 note). */
+  tone: "act" | "snz";
+  /** The person, resolved at read; null for a deleted or nameless one (nothing is drawn). */
+  who: string | null;
+  /** "SMS reply", "key 1 on a call" or "key 2 on a call". */
+  via: string;
+  viaKind: "sms" | "voice";
+  /** "answered the 14:06:58 SMS" / "answered the 14:50:00 call"; null when that delivery is gone. */
+  answered: string | null;
+  /** A snooze's end — "escalation paused until 14:43:12" — or, for the one that reached the cap,
+   *  "the 4 h limit is now reached" (4k). Null for an acknowledgement. */
+  after: string | null;
+}
+
+export type ActivityEntry = { type: "delivery"; entry: DeliveryEntry } | { type: "action"; action: PhoneActionEntry };
+
+/** How a person answered, in words (mock 4 note). */
+export function actionVia(a: Pick<PhoneAction, "action" | "via">): string {
+  if (a.via === "sms") return "SMS reply";
+  return a.action === "ack" ? "key 1 on a call" : "key 2 on a call";
+}
+
+/** The facts of a snooze's limit, in whole minutes (§5.3, §5.5 revision 14) — computed from
+ *  `granted_seconds`, `cap_seconds` and the two instants ALONE, never from the reader's clock: the two
+ *  clocks differ, and the remainder sits on a whole minute, where a fraction of a second turns 30
+ *  minutes granted into 31 and one minute left into none (the external review's P2). `granted_seconds`
+ *  is the settled snoozes plus the WHOLE current window, run or not, so these numbers are the same
+ *  while the snooze runs, after it ended and across the moment the page sees it end. */
+interface SnoozeFacts {
+  atMs: number;
+  untilMs: number;
+  capMin: number;
+  grantedMin: number;
+  /** Whole minutes of the cap not yet granted; 0 is "none left" (the door grants whole minutes). */
+  leftCapMin: number;
+  runningMin: number;
+  endedMin: number;
+}
+
+function snoozeFacts(s: IncidentSnooze): SnoozeFacts {
+  const atMs = new Date(s.snoozed_at).getTime();
+  const untilMs = new Date(s.snoozed_until).getTime();
+  const capMin = Math.round(s.cap_seconds / 60);
+  // What the door would grant once this window has run: floor((cap - granted) / 1 min). The server
+  // rounds granted_seconds UP, so this is exactly the door's answer, never a minute more.
+  const leftCapMin = Math.max(0, Math.floor((s.cap_seconds - s.granted_seconds) / 60));
+  const grantedMin = capMin - leftCapMin;
+  // The current window, in the whole minutes the door grants; the rest of granted was settled before it.
+  const runningMin = Math.min(grantedMin, Math.max(0, Math.round((untilMs - atMs) / 60000)));
+  return { atMs, untilMs, capMin, grantedMin, leftCapMin, runningMin, endedMin: grantedMin - runningMin };
+}
+
+/**
+ * The incident's phone activity as ONE list, oldest first (4h, 4i): deliveries and actions merged
+ * by time, each keeping the API's own order; a delivery comes before an action of the same instant.
+ * A retry is not moved — in an oldest-first list it already follows its call — and an action made
+ * between the call and its retry stays between them (4i).
+ */
+export function incidentActivityEntries(
+  ds: PhoneDelivery[],
+  actions: PhoneAction[],
+  snooze: IncidentSnooze | null,
+): ActivityEntry[] {
+  const { byId, repeated } = indexDeliveries(ds);
+  const facts = snooze ? snoozeFacts(snooze) : null;
+  const lastSnooze = [...actions].reverse().find((a) => a.action === "snooze");
+  const capText = facts ? pauseLength(facts.capMin) : "";
+
+  const words = (a: PhoneAction): PhoneActionEntry => {
+    const answeredRow = a.delivery_id ? byId.get(a.delivery_id) : undefined;
+    let after: string | null = null;
+    if (a.action === "snooze") {
+      if (a === lastSnooze && facts && facts.leftCapMin === 0) after = `the ${capText} limit is now reached`;
+      else if (a === lastSnooze && snooze) after = `escalation paused until ${instantClockDayLabel(snooze.snoozed_until).clock}`;
+      else if (a.minutes !== null) {
+        const end = new Date(new Date(a.created_at).getTime() + a.minutes * 60000);
+        after = `escalation paused until ${instantClockDayLabel(end).clock}`;
+      }
+    }
+    return {
+      action: a,
+      chip: a.action === "ack" ? "Acknowledged" : a.minutes !== null ? `Snoozed ${a.minutes} min` : "Snoozed",
+      tone: a.action === "ack" ? "act" : "snz",
+      who: a.user_display_name || null,
+      via: actionVia(a),
+      viaKind: a.via,
+      answered: answeredRow
+        ? `answered the ${instantClockDayLabel(answeredRow.created_at).clock} ${answeredRow.kind === "voice" ? "call" : "SMS"}`
+        : null,
+      after,
+    };
+  };
+
+  const out: ActivityEntry[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < ds.length || j < actions.length) {
+    const takeAction =
+      j < actions.length &&
+      (i >= ds.length || new Date(actions[j].created_at).getTime() < new Date(ds[i].created_at).getTime());
+    if (takeAction) out.push({ type: "action", action: words(actions[j++]) });
+    else out.push({ type: "delivery", entry: deliveryEntry(ds[i++], byId, repeated) });
+  }
+  return out;
+}
+
+/** A length of pause as the strip prints it: "65 min", "2 h 55 min", "4 h" (4h, 4k–4m) — whole
+ *  hours in hours, under two hours in minutes, else both. */
+export function pauseLength(minutes: number): string {
+  const m = Math.max(0, Math.round(minutes));
+  if (m > 0 && m % 60 === 0) return `${m / 60} h`;
+  if (m < 120) return `${m} min`;
+  return `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+
+/** The 4 h limit as a bar and its words (4h, 4k, 4l). */
+export interface SnoozeCapBar {
+  /** The settled part (4l: everything used), in % of the cap, to one decimal. */
+  endedPct: number;
+  /** The running snooze, drawn lighter; 0 once it ended. */
+  runningPct: number;
+  /** "65 min" — granted while running, used once ended. */
+  granted: string;
+  /** "(35 ended, 30 running)" while a snooze runs after an earlier one; else null. */
+  detail: string | null;
+  /** "2 h 55 min", or null for "none left". */
+  left: string | null;
+  /** "4 h". */
+  cap: string;
+}
+
+export type SnoozeStrip =
+  | { state: "running"; until: ClockDayLabel; leftMin: number; by: string | null; cap: SnoozeCapBar }
+  | { state: "ended"; until: ClockDayLabel; cap: SnoozeCapBar }
+  | { state: "limit"; granted: string; cap: string };
+
+export interface SnoozeClock {
+  /** The page's clock (ms). It decides only when a running snooze is drawn as ended before the next
+   *  read, and the window's own countdown ("N min left", the header chip) — never a number of the
+   *  4 h limit (§5.5 revision 14). */
+  now: number;
+  /** The incident is acknowledged or resolved: the ladder has stopped, so no strip and no chip. */
+  settled: boolean;
+}
+
+const pct = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 1000) / 10 : 0);
+/** The settled part of a running snooze's bar: the whole granted width less the running part, so the
+ *  bar's outer width is the same before and after the page sees the snooze end. */
+const endedPct = (f: SnoozeFacts) => Math.max(0, Math.round((pct(f.grantedMin, f.capMin) - pct(f.runningMin, f.capMin)) * 10) / 10);
+
+function running(s: IncidentSnooze, f: SnoozeFacts, now: number): boolean {
+  return s.active && now < f.untilMs;
+}
+
+/**
+ * The strip at the top of the Phone panel (4j–4m): `running` while the snooze is in force (the
+ * server's `active`, and its end not yet passed on the page's clock), `ended` once it is over with
+ * part of the 4 h left, `limit` once it is over with none left. Null when the incident was never
+ * snoozed, or is acknowledged or resolved (4m: the strip goes; the action rows stay).
+ */
+export function snoozeStrip(s: IncidentSnooze | null, actions: PhoneAction[], c: SnoozeClock): SnoozeStrip | null {
+  if (!s || c.settled) return null;
+  const f = snoozeFacts(s);
+  const until = instantClockDayLabel(s.snoozed_until);
+  const cap = pauseLength(f.capMin);
+  const left = f.leftCapMin > 0 ? pauseLength(f.leftCapMin) : null;
+  if (running(s, f, c.now)) {
+    const granted = pauseLength(f.grantedMin);
+    let detail: string | null = null;
+    if (f.endedMin > 0) {
+      let ended = pauseLength(f.endedMin);
+      let run = pauseLength(f.runningMin);
+      // As the mock prints it: "65 min … (35 ended, 30 running)" — the unit is the total's.
+      if (/^\d+ min$/.test(granted) && /^\d+ min$/.test(ended) && /^\d+ min$/.test(run)) {
+        ended = ended.replace(" min", "");
+        run = run.replace(" min", "");
+      }
+      detail = `(${ended} ended, ${run} running)`;
+    }
+    const by = [...actions].reverse().find((a) => a.action === "snooze");
+    return {
+      state: "running",
+      until,
+      leftMin: Math.max(0, Math.floor((f.untilMs - c.now) / 60000)),
+      by: by ? (by.user_display_name ? `by ${by.user_display_name}, ${actionVia(by)}` : `by ${actionVia(by)}`) : null,
+      cap: { endedPct: endedPct(f), runningPct: pct(f.runningMin, f.capMin), granted, detail, left, cap },
+    };
+  }
+  if (!left) return { state: "limit", granted: pauseLength(f.grantedMin), cap };
+  return {
+    state: "ended",
+    until,
+    cap: { endedPct: pct(f.grantedMin, f.capMin), runningPct: 0, granted: pauseLength(f.grantedMin), detail: null, left, cap },
+  };
+}
+
+/** The header chip next to the escalation chip (4h, 4j): only while the snooze runs. */
+export function snoozeHeaderChip(s: IncidentSnooze | null, c: SnoozeClock): string | null {
+  if (!s || c.settled) return null;
+  const f = snoozeFacts(s);
+  if (!running(s, f, c.now)) return null;
+  const left = Math.max(0, Math.floor((f.untilMs - c.now) / 60000));
+  return `⏸ escalation snoozed until ${instantClockDayLabel(s.snoozed_until).clock.slice(0, 5)} · ${left}m left`;
+}

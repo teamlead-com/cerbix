@@ -147,3 +147,20 @@ func TestClientIPByCIDR(t *testing.T) {
 		t.Fatalf("all-trusted chain = %q, want leftmost 10.0.0.1", got)
 	}
 }
+
+// ClientIP is clientIP under the Authenticator's own proxy configuration — the resolver the sign-in
+// limiters use, exported for the telephony router's failed-verification limit (FR-041b §5.1).
+func TestAuthenticatorClientIPUsesItsProxyConfiguration(t *testing.T) {
+	req := httptest.NewRequest("POST", "/api/v1/telephony/x/sms", nil)
+	req.RemoteAddr = "10.0.0.5:54321"
+	req.Header.Set("X-Forwarded-For", "1.2.3.4, 203.0.113.7")
+	if got := (&Authenticator{}).ClientIP(req); got != "10.0.0.5" {
+		t.Errorf("no trusted proxy: %q, want the peer", got)
+	}
+	if got := (&Authenticator{trustedProxies: 1}).ClientIP(req); got != "203.0.113.7" {
+		t.Errorf("one trusted hop: %q, want 203.0.113.7", got)
+	}
+	if got := (&Authenticator{trustedProxies: 5, trustedProxyNets: mustCIDRs(t, "10.0.0.0/8")}).ClientIP(req); got != "203.0.113.7" {
+		t.Errorf("trusted CIDRs supersede the hop count: %q, want 203.0.113.7", got)
+	}
+}

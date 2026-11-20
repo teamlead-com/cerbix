@@ -57,8 +57,9 @@ func (a AuditActor) valid() error {
 	return nil
 }
 
-// IncidentAuditAction is the closed vocabulary of D4 — five words, as a TYPE rather than as a string,
-// so no incident path can spell an action the list does not have.
+// IncidentAuditAction is the closed vocabulary of D4 — five words, and FR-041b's sixth, the snooze of
+// an escalation from a phone (§5.3) — as a TYPE rather than as a string, so no incident path can
+// spell an action the list does not have.
 //
 // The closure is a property of this helper and NOT of the column: `audit_logs.action` is free text
 // with no CHECK and already carries `member.add`, `token.create`, `gate.policy.*` and more. Revision 1
@@ -71,6 +72,8 @@ const (
 	IncidentAuditNote        IncidentAuditAction = "incident.note"
 	IncidentAuditAcknowledge IncidentAuditAction = "incident.acknowledge"
 	IncidentAuditPostmortem  IncidentAuditAction = "incident.postmortem"
+	// IncidentAuditSnooze is a phone's snooze (FR-041b §5.3); only that door writes it.
+	IncidentAuditSnooze IncidentAuditAction = "incident.snooze"
 )
 
 // ProjectAuditDefaultIncidentImpact is the audit action of a project's default-impact write
@@ -171,4 +174,17 @@ func IncidentPostmortemTarget(actor AuditActor, id string, created bool) string 
 		verb = "created"
 	}
 	return incidentAuditTarget(actor, "incident "+id+" · postmortem "+verb)
+}
+
+// IncidentAcknowledgeViaTarget is an acknowledgement made from a phone (FR-041b §5.2): the channel is
+// appended to the target the action already writes — `incident <id> · acknowledged · via=sms` or
+// `· via=voice` — because audit_logs has no column it could go in instead.
+func IncidentAcknowledgeViaTarget(actor AuditActor, id, via string) string {
+	return incidentAuditTarget(actor, "incident "+id+" · acknowledged · via="+via)
+}
+
+// IncidentSnoozeTarget is a snooze from a phone (FR-041b §5.3): the minutes GRANTED, which a cap may
+// have shortened, then the channel — `incident <id> · snoozed 12m · via=sms`.
+func IncidentSnoozeTarget(actor AuditActor, id string, minutes int, via string) string {
+	return incidentAuditTarget(actor, fmt.Sprintf("incident %s · snoozed %dm · via=%s", id, minutes, via))
 }

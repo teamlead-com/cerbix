@@ -48,7 +48,7 @@ type PhoneStore interface {
 	// voice channels linked to a monitor, and those among ids. They open no channel config.
 	MonitorPhoneChannelIDs(ctx context.Context, monitorID string) ([]string, error)
 	PhoneChannelIDs(ctx context.Context, ids []string) ([]string, error)
-	MonitorPhoneLink(ctx context.Context, monitorID string, resolvedSince time.Time) (store.PhoneLink, error)
+	MonitorPhoneLink(ctx context.Context, monitorID string, seq int64, resolvedSince time.Time) (store.PhoneLink, error)
 	ServicePhoneLink(ctx context.Context, serviceID string, resolvedSince time.Time) (store.PhoneLink, error)
 	GetProject(ctx context.Context, id string) (domain.Project, error)
 	GetService(ctx context.Context, projectID, id string) (domain.Service, error)
@@ -362,9 +362,11 @@ func (w *Worker) phoneLink(ctx context.Context, ps *phoneSend) store.PhoneLink {
 	lookup := func() (store.PhoneLink, error) {
 		switch ps.link {
 		case linkMonitorDown:
-			return w.store.MonitorPhoneLink(ctx, ps.subject, time.Time{})
+			// D32 revision 14: the incident of the DOWN's own outage — an open incident of an earlier
+			// one is neither linked nor waited for.
+			return w.store.MonitorPhoneLink(ctx, ps.subject, ps.ev.MonitorSeq, time.Time{})
 		case linkMonitorRecover:
-			return w.store.MonitorPhoneLink(ctx, ps.subject, ps.since)
+			return w.store.MonitorPhoneLink(ctx, ps.subject, 0, ps.since)
 		case linkService:
 			return w.store.ServicePhoneLink(ctx, ps.subject, ps.since)
 		case linkIncident:

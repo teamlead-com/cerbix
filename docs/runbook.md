@@ -1641,13 +1641,14 @@ event. A rise that loses a race with an operator's write on the same incident fa
 (`service_alert_eval_failed`, SQLSTATE 40001) and lands on the next evaluation tick; one such line
 during an acknowledge is expected, repeated ones for the same services are not.
 
-## Phone alerts (FR-041a / NFR-034)
+## Phone alerts (FR-041a, FR-041b / NFR-034)
 
 Since iter-0216 an alert can ring a phone. The contract is
-[`func-phone-alerts.md`](specs/func-phone-alerts.md) (D-0283). Part (a) is built: the `sms` and
+[`func-phone-alerts.md`](specs/func-phone-alerts.md) (D-0283, D-0284). Part (a) is built: the `sms` and
 `voice` channel types, verified numbers, one instance-wide provider, the delivery record, the incident
-short reference `/i/<ref>` and the storm guard. Acknowledge and snooze from the phone (FR-041b) and
-quotas, fallback and quiet hours (FR-041c) are not.
+short reference `/i/<ref>` and the storm guard. Part (b) — replies and keypresses that acknowledge or
+snooze, the provider's status callbacks and the voice retry — is built in iter-0218.
+Quotas, fallback and quiet hours (FR-041c) are not built.
 
 Phone channels receive only the alerts that ask a person to act (spec D18): a monitor down or
 recovered, a service alert or recovery, an escalation step, a burn alert. Manual and Alertmanager
@@ -1667,6 +1668,27 @@ incidents do not phone (D30).
 - **Before rolling back**, disable every phone channel; turning telephony off is not enough, because
   an older binary still meets an enabled channel of an unknown type. The down migration is not needed for a rollback; running it
   drops every number, channel column and delivery row.
+- **Migration 00121** (part b) adds the ACK code, callback and retry columns of `phone_deliveries`
+  (and the reason `incident_settled`), the snooze columns and `monitor_seq` of `incidents`, and the
+  tables `phone_actions` and `telephony_routes`; an instance whose telephony was already saved gets its
+  route key here. With the snooze columns at their defaults the escalation ladders run as before. An
+  older binary on this schema ignores the snooze columns and fires snoozed steps early, so finish the
+  upgrade of every `all`, `api` and `scheduler` process before people start replying. Its down
+  migration **refuses** while a `phone_actions` row, a snooze, an accumulated pause or an
+  `incident_settled` delivery row exists, and its error says what to delete; deleting
+  them drops what people did from their phones and lets a snoozed ladder fire the steps it was holding.
+- **A database that applied an earlier 00121** (development and test databases that ran the branch
+  `phone-alerts-b` before `71cf1b2`, 2026-11-19; never a release) must be recreated. 00121 was changed
+  in place on the branch twice (`870bf2a` added `phone_deliveries.sms_subject_name`, `71cf1b2`
+  `incidents.monitor_seq`), and goose never re-runs a version it has applied, so such a database lacks
+  columns the code reads. To tell: `goose_db_version` holds version 121 but
+  `SELECT 1 FROM information_schema.columns WHERE table_name = 'incidents' AND column_name = 'monitor_seq'`
+  returns nothing. To recreate the dev database (everything in it is lost; the bootstrap admin comes
+  back on start): stop the cerbix containers (`docker stop cerbix-cerbix-1`; on the distributed stack
+  also `cerbix-api-1` and `cerbix-scheduler-1`), run
+  `docker exec cerbix-postgres-1 psql -U cerbix -d postgres -c 'DROP DATABASE cerbix WITH (FORCE)' -c 'CREATE DATABASE cerbix'`,
+  then `make dev-up` — the start applies every migration. A test database (`cerbix_test`) is dropped
+  and recreated the same way; a throwaway test container is simply removed.
 
 ### Turning phone alerts on
 
@@ -1682,7 +1704,8 @@ incidents do not phone (D30).
      and optionally `response_code_field`, the top-level JSON key that holds the gateway's error code
      (without it a refusal is its HTTP status alone). A gateway that reports a failure inside a 2xx is
      not supported. Provider calls go through the notification egress guard.
-   - **Messages.** `public_base_url` for the link in an SMS (empty: the mail settings' public URL);
+   - **Messages.** `public_base_url` for the link in an SMS (empty: the mail settings' public URL —
+     for links only; replies need it set here, see "Replies and keypresses");
      the voice language (default `en-US`; each person may choose their own); SMS encoding
      (`transliterate` or `unicode`) and the longest SMS (1–4 segments, default 2).
    - **Storm limits** (default 5 per number per incident per hour, 20 per number per hour).
@@ -1737,11 +1760,22 @@ status page. Rows are kept 90 days.
 | `voice_unsupported_by_provider` | a `voice` channel while the provider cannot place calls | use Twilio with a number as `from`, or an `sms` channel |
 | `telephony_disabled` | telephony was off | turn it on, or remove the channel |
 | `storm_limited` | the storm guard refused it; `notes` names the limit (`storm_per_incident` or `storm_per_number`) | a flapping monitor; fix it, or raise the limit |
+| `incident_settled` | (part b) a voice retry whose incident was acknowledged or resolved before it was due; no call | nothing — the retry was no longer needed |
 
 A row shows the HTTP status, the provider code and the number of attempts — never provider text, and
 never whether the outbox will try again. The link notes say why an SMS carried no link:
 `no_incident_ref` (sent before the incident opened), `no_public_url`, `link_omitted` (too long for the
 segment budget).
+
+From part (b) a row also shows the provider's **final report** as a second chip once it arrives
+(`callback_status`: Delivered, Answered m:ss, No answer, Busy, Failed or Undelivered with the code,
+Canceled — a later report never changes `reason`); a voice retry as its own row under its call ("retry
+of the HH:MM:SS call"), and "calling again at HH:MM:SS" while one is due; and, on the incident's panel,
+the reply code's state ("reply code · open" or "· closed" — never the code itself), or "no reply code: a
+fixed number names nobody" on a fixed number's SMS. The acknowledgements and snoozes made from phones
+are rows of the same panel, and a running snooze shows in the incident header and as a strip at the
+top of the panel. Snooze has no button in the web app: a snooze taken by mistake is replaced by a
+shorter one from the phone, or ended by acknowledging.
 
 ### A phone channel that is "Not a route"
 
@@ -1751,6 +1785,80 @@ was deleted, its number is not confirmed, it is disabled, phone alerts are off, 
 place calls, its recipient can no longer open the project, or its recipient has no verified number
 (`deliverable.reason`). A channel that is the only route of a paging service shows "Only route for"
 with the services (`only_route_for`).
+
+### Replies and keypresses (FR-041b)
+
+With inbound active, a person's alert SMS ends with `ACK <code>` (and names `SNOOZE` when the subject
+has an escalation ladder), and an alert call offers key 1 (acknowledge) and, with a ladder, key 2
+(snooze 30 minutes). A fixed number names nobody, so its messages carry no code and its calls no keys.
+
+**Setting up the inbound addresses** (Settings → Administration → Telephony, "Replies and keypresses";
+`GET /api/v1/settings/telephony` → `inbound`):
+
+1. **Set this page's own Public base URL** — the address the provider can reach. Inbound needs it
+   here: the mail settings' public URL is a fallback for the **link** in an SMS only, because the
+   provider signs the exact URL it calls. Without it the state is `no_public_url` ("Off · no public
+   URL") and no message offers `ACK`. It must be `https`; plain `http` is accepted only for a loopback
+   host (`localhost`, `127.x`, `[::1]`), which suits a development stack and nothing else.
+2. **Paste only the SMS address** (`…/api/v1/telephony/<route key>/sms`) into the Twilio console as
+   the number's incoming-message webhook (HTTP POST). The keypress (`…/voice/gather`) and status
+   (`…/status`) addresses are sent by cerbix with every call and message; they are shown for firewall
+   and proxy rules and need no entry anywhere.
+3. **Let the proxy pass the three paths through unchanged.** cerbix rebuilds the signed URL from the
+   Public base URL plus the request's path and query, never from `Host` or `X-Forwarded-*`; a proxy
+   that rewrites the path breaks every signature.
+
+| `inbound.state` | Meaning | URLs |
+| --- | --- | --- |
+| `active` | Twilio, telephony on, own Public base URL set | all three |
+| `no_public_url` | no Public base URL on this page (the mail one does not count) | `null` |
+| `unsupported_by_provider` | the generic HTTP gateway has no inbound | `null` |
+| `telephony_disabled` | telephony is off; the URLs are shown so the console can be set up first, and every request to them is refused | all three |
+
+Every request that is not a form body of at most 64 KiB, names an unknown key, reaches a disabled
+configuration or carries a bad signature gets the same `403` with an empty `<Response/>` and changes
+nothing. Replies are ASCII and name no time of day. A number that is nobody's current verified number
+gets no reply at all. A refused reply writes nothing and is shown to no operator; the metric below is
+its only trace.
+
+**Regenerating the route key.** "Regenerate URLs" (or `POST /api/v1/settings/telephony/regenerate-routes`,
+global admin; 409 `telephony_not_configured` before the first save) replaces the key and writes the
+audit row `telephony.routes.regenerate` (target `telephony routes · instance`, never the key). **The old
+key answers 403 at once.** Until the new SMS address is pasted into the console, every reply is
+refused; calls and messages sent before the regeneration carry the old key in their keypress and
+status addresses, so a keypress on such a call and its status callback are refused too (no
+acknowledgement, no retry from that callback). Regenerate only when the key leaked, and paste the new
+SMS address right away. Rotating the auth token keeps the key.
+
+**Limits are per process** (D-0284). Each `api` (or `all`) process keeps, in memory: 30 failed
+verifications a minute per client address (behind a proxy, as the sign-in limiter resolves it; 429 over
+it); 600 verified requests a minute per route key for status callbacks and 600 for replies and
+keypresses together (429 over it); one help reply per number per 10 minutes; and after ten wrong codes
+from a number within 10 minutes, its `ACK` and `SNOOZE` are ignored for 10 minutes. With N replicas
+behind the provider each limit is N times as large, and a restart resets them.
+
+**A code that stays open for a while.** Codes close with their incident, with the outage they belong
+to (by the monitor's sequence), with the acknowledgement made through them, and after 24 hours; the
+lookups refuse a 24-hour-old code at once and a leader pass closes the column every 5 minutes. Two
+cases are accepted as they are (D-0284):
+- a DOWN of the incident's own outage that meets the incident's resolve stays unattached with an open
+  code until the leader's next code pass, at most 5 minutes; a reply in that window acts on the
+  monitor's open auto-incident then, or is told there is nothing to acknowledge;
+- a reply with a new outage's code after the earlier incident was acknowledged elsewhere is answered
+  "already acknowledged" and writes nothing; that code stays open until the leader's catch-up, or for
+  its 24 hours when maintenance suppressed the opening of the new outage's incident (the mechanism
+  is read from the code, not tested: the reconciler opens an incident only when not suppressed,
+  `internal/ingest/reconciler.go` ~:67, and `internal/store/monitors.go` ~:1361 comments the
+  enqueue during maintenance; the spec's wording is the statement).
+
+**The voice retry.** A call the provider reports `no-answer`, `busy` or `failed` is placed once more
+120 s later when it belongs to an incident, as its own row. A later `completed` or `canceled` cancels
+it; at call time an acknowledged or resolved incident closes it as `incident_settled`, and a channel no
+longer a route, telephony off or the storm guard close it with their reasons. A retry not placed 10
+minutes after it fell due is **abandoned**: no row, no call, one WARN line
+`phone retry abandoned: not placed within 10 minutes of its retry time` naming the delivery, and the
+metric below. One accepted remainder: a late report of an earlier attempt of a re-sent call can leave
+it reading "Answered 0:00" (D-0284).
 
 ### Key rotation
 
@@ -1766,6 +1874,27 @@ lookups match a number under every configured key.
 - `cerbix_phone_deliveries_total{kind,provider,reason}` — finished phone deliveries; the leader's stale
   sweep counts the rows it closes as `outcome_unknown`.
 - `cerbix_phone_quota_events_total{scope,kind,event}` — in part (a), the storm guard's `exceeded`.
+- `cerbix_phone_inbound_total{kind,result}` (part b) — every inbound request, by route (`kind`: `sms`,
+  `gather`, `status`) and what it came to (`result`). Read it by result:
+  - `forbidden` — failed verification (unknown key, disabled configuration, bad signature, malformed
+    body). A steady stream after a key regeneration means the console still holds the old SMS address;
+    one that never stops, someone probing.
+  - `rate_limited` — over a per-process budget (above).
+  - `acknowledged`, `snoozed`, `snooze_shortened` — people acting; `recorded` — a status callback stored.
+  - `already_acknowledged`, `already_resolved`, `no_incident`, `no_open_code`, `several_open`,
+    `snooze_limit`, `snooze_no_ladder`, `minutes_invalid`, `permission_gone`, `help`,
+    `help_suppressed` — replies that acted on nothing, each answered.
+  - `wrong_code`, `guess_limit_reached`, `guessing_locked` — wrong codes from a verified number; a
+    rise of `guess_limit_reached` is someone guessing.
+  - `stranger` — a number that is nobody's current verified number (no reply sent);
+    `number_not_current`, `goodbye` — a keypress from a number no longer the person's.
+- `cerbix_phone_voice_retries_total{result}` (part b) — `abandoned`: a retry not placed 10 minutes after
+  it fell due (a number that could not be read, or no leader). Any value above zero deserves a look at
+  the leader's log; placed retries are counted in `cerbix_phone_deliveries_total` like any call.
+- Part (b) log lines: `incident_acknowledged` (ids and `via` only), `phone_ack_codes_closed`,
+  `phone_retry_rows_written`, `retry_phone_calls_failed`, `close_phone_ack_codes_failed`,
+  `telephony_inbound_failed`. No line carries a code, a number, the auth token or the route key; the
+  access log redacts the key from every telephony path.
 - Leader log lines: `stale_phone_deliveries_closed`, `phone_verifications_purged`,
   `phone_deliveries_purged`. A failed code send logs `phone_code_send_failed` with the way and the
   outcome, never the number.
@@ -1786,9 +1915,27 @@ outbox for every project, outside FR-041a.
 - **The provider stub.** `make dev-up` (and `make dev-up-distributed`) starts `phonestub`
   (`node:22-alpine` running `docker/phone-stub/server.mjs`, compose profile `phone`, port 8026). It
   answers like an SMS gateway, records every message — header **names** only, never their values — and
-  forwards nothing. Point Generic HTTP at `http://phonestub:8026/sms`; read what it received at
+  sends nothing to a phone. Point Generic HTTP at `http://phonestub:8026/sms`; read what it received at
   `GET http://localhost:8026/_stub/messages`, clear it with `DELETE`, queue one programmed answer with
   `POST /_stub/next {status, body}`. `make dev-down` stops it with the rest.
+- **The stub also stands for Twilio** (part b). The dev compose sets
+  `CERBIX_TELEPHONY_TWILIO_API_BASE: "http://phonestub:8026"` on `cerbix`, `api` and `scheduler`, so
+  their Twilio provider posts to the stub, which records the SMS and calls (the spoken text, the Gather
+  action, the status callback). The process logs one WARN `telephony_twilio_api_base_overridden` with
+  the URL; a malformed value stops it with exit 1. **This variable is for the dev and test stack only
+  and is never set in production**: it sends the account's credentials to whatever it names. To drive
+  inbound: `POST /_stub/twilio/config {"auth_token": <the token saved in Settings → Telephony>}`, set
+  the Public base URL to `http://localhost:8080` (the stub forwards a loopback origin to the cerbix
+  service; on the distributed stack use `http://localhost:8082` and
+  `POST /_stub/twilio/config {"forward_to": "http://api:8080"}`), then `POST /_stub/twilio/sms`,
+  `/_stub/twilio/press` or `/_stub/twilio/status`; the stub signs each request as the provider would.
+  `e2e/tests/phone-alerts-b.spec.ts` does this with a token and an Account SID made up at run time; it
+  shares the stub with `phone-alerts.spec.ts`, so the two must not run in parallel. `make dev-test`
+  refuses to run when the running `cerbix` container lacks the variable; `./e2e/run.sh` run directly
+  does not check. A stack started
+  outside `make dev-up` without the variable would send that run's first request to the real Twilio
+  API, where the made-up account is refused and nothing is sent. The run leaves its token stored in
+  the settings (no field clears a stored secret) with the Account SID restored, so it is inert.
 - **The reset seed.** `e2e/seed/e2e-phone-reset.sql` runs from `dev-ready-single`, so on **every**
   `make dev-up` and before every `make dev-test` (targeted runs included): it removes the bootstrap
   admin's own phone number and code rows (by subject and by requester) and the code rows of deleted

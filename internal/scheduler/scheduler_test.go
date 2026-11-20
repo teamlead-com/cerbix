@@ -136,6 +136,10 @@ type fakeStore struct {
 	phoneDeliveryPurges     int32
 	phoneVerificationAge    time.Duration
 	phoneDeliveryAge        time.Duration
+	// FR-041b's 24 h code pass: its calls, the age it was handed, and its failure.
+	phoneAckCloses int32
+	phoneAckAge    time.Duration
+	phoneAckErr    error
 }
 
 type staticCredentialRegions map[string]bool
@@ -604,6 +608,11 @@ func (f *fakeStore) PurgePhoneDeliveries(_ context.Context, olderThan time.Durat
 	atomic.AddInt32(&f.phoneDeliveryPurges, 1)
 	f.phoneDeliveryAge = olderThan
 	return 0, nil
+}
+func (f *fakeStore) ClosePhoneAckCodes(_ context.Context, olderThan time.Duration) (int, error) {
+	atomic.AddInt32(&f.phoneAckCloses, 1)
+	f.phoneAckAge = olderThan
+	return 0, f.phoneAckErr
 }
 func (f *fakeStore) PullQueueStats(context.Context) ([]metrics.PullStat, error) {
 	return nil, nil

@@ -265,9 +265,9 @@ func sendVerificationCode(ctx context.Context, w http.ResponseWriter, p telephon
 	defer cancel()
 	var res telephony.Result
 	if via == codeViaVoice {
-		res = p.PlaceCall(ctx, number, telephony.VerificationCodeVoice(code, language))
+		res = p.PlaceCall(ctx, number, telephony.VerificationCodeVoice(code, language), telephony.SendOptions{})
 	} else {
-		res = p.SendSMS(ctx, number, telephony.VerificationCodeText(code))
+		res = p.SendSMS(ctx, number, telephony.VerificationCodeText(code), telephony.SendOptions{})
 	}
 	switch res.Outcome {
 	case telephony.Sent:
@@ -644,7 +644,7 @@ func (h *Handler) postTelephonyTestSMS(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), providerSendTimeout)
 	defer cancel()
-	res := provider.SendSMS(ctx, number, telephony.TestMessageText)
+	res := provider.SendSMS(ctx, number, telephony.TestMessageText, telephony.SendOptions{})
 	out := telephonyTestSMSResult{Outcome: testSMSOutcomes[res.Outcome], HTTPStatus: res.HTTPStatus, ProviderCode: res.Code}
 	if out.Outcome == "" {
 		out.Outcome = testSMSOutcomes[telephony.Rejected]

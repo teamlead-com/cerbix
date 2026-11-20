@@ -42,6 +42,10 @@ func (w phoneDeliveryWorld) monitor(t *testing.T, name string) string {
 	if err != nil {
 		t.Fatalf("monitor: %v", err)
 	}
+	// The monitor is in its first outage: the sequence a DOWN of this world carries unless a test says
+	// otherwise (MonitorSeq 1), so an auto-incident opened now is that DOWN's (D32 revision 14 attaches
+	// a row only to the incident of its own outage).
+	w.setSeq(t, m.ID, 1)
 	return m.ID
 }
 
@@ -699,6 +703,28 @@ func TestRecordUnsentPhoneDelivery(t *testing.T) {
 	}
 	if _, err := w.st.ReservePhoneDelivery(w.ctx, noMonitor); err == nil {
 		t.Fatal("monitor DOWN reservation without a monitor accepted")
+	}
+	// Nor one without its outage's sequence (D32 revision 14): the incident of its own outage cannot be
+	// told from another's, and every DOWN event carries one. Refused on both writers, with no row, and
+	// with an incident of the monitor open, which such a row used to join whatever its outage.
+	noSeq := w.in(t, domain.PhoneAlertMonitorDown, domain.TelephonyStorm{})
+	noSeq.MonitorID = w.monitor(t, "no-seq")
+	if _, err := w.st.pool.Exec(w.ctx, `UPDATE monitors SET state_sequence = 2 WHERE id = $1`, noSeq.MonitorID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.st.CreateIncidentBySystem(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: noSeq.MonitorID,
+		Title: "down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "system"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := w.st.RecordUnsentPhoneDelivery(w.ctx, noSeq, domain.PhoneReasonTelephonyDisabled); err == nil {
+		t.Fatal("unsent monitor DOWN without a sequence accepted")
+	}
+	if _, err := w.st.ReservePhoneDelivery(w.ctx, noSeq); err == nil {
+		t.Fatal("monitor DOWN reservation without a sequence accepted")
+	}
+	if n := countSQL(t, w.st, w.ctx, `SELECT count(*) FROM phone_deliveries WHERE outbox_event_id = $1`,
+		noSeq.OutboxEventID); n != 0 {
+		t.Fatalf("%d rows written for a monitor DOWN without a sequence", n)
 	}
 	// A reason that is a provider outcome or the guard's is refused.
 	for _, reason := range []string{domain.PhoneReasonSent, domain.PhoneReasonStormLimited, "nope"} {

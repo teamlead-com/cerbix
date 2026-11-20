@@ -741,3 +741,100 @@ describe("TelephonyPanel · after a save", () => {
     expect(session().fetchMe).not.toHaveBeenCalled();
   });
 });
+
+// FR-041b §5.1, mock §1 (1j–1n): the "Replies and keypresses" block sits directly after Messages and
+// before Storm limits, drawn from the read's `inbound`. The block's own states are pinned in
+// TelephonyInboundCard.spec.ts; here: where it sits, that Regenerate never saves the form, that a
+// save's answer redraws it, and the Public base URL's words in part (b).
+describe("TelephonyPanel · part (b) replies and keypresses", () => {
+  const BASE = "https://cerbix.example.com/api/v1/telephony/";
+  const KEY = "q7Xf2Kc9LmW4tRb8NzJ3aV";
+  const NEW_KEY = "Tn5wRb2Yx8KdQe3MvL9cHs";
+  const inbound = (state: string, key: string | null) => ({
+    state,
+    sms_url: key ? `${BASE}${key}/sms` : null,
+    gather_url: key ? `${BASE}${key}/voice/gather` : null,
+    status_url: key ? `${BASE}${key}/status` : null,
+  });
+
+  it("a view without inbound draws no block", async () => {
+    const w = await mountPanel();
+    expect(has(w, "telephony-inbound")).toBe(false);
+    expect(w.text()).not.toContain("Replies and keypresses");
+  });
+
+  it("sits after Messages and before Storm limits, under its own heading", async () => {
+    telephonyView = twilioView({ public_base_url: "https://cerbix.example.com", inbound: inbound("active", KEY) });
+    const w = await mountPanel();
+    expect(has(w, "telephony-inbound")).toBe(true);
+    const html = w.html();
+    const messages = html.indexOf("Messages</div>");
+    const heading = html.indexOf("Replies and keypresses</div>");
+    const block = html.indexOf('data-testid="telephony-inbound"');
+    const storm = html.indexOf("Storm limits</div>");
+    expect(messages).toBeGreaterThan(-1);
+    expect(heading).toBeGreaterThan(messages);
+    expect(block).toBeGreaterThan(heading);
+    expect(storm).toBeGreaterThan(block);
+    expect(text(w, "telephony-inbound-pill")).toBe("Active");
+  });
+
+  it("Copy and Regenerate are not form controls: they stay usable while the key is missing", async () => {
+    telephonyView = twilioView({ encryption_key_configured: false, inbound: inbound("telephony_disabled", KEY) });
+    const w = await mountPanel();
+    expect(tid(w, "telephony-inbound-copy-sms").element.matches(":disabled")).toBe(false);
+    expect(tid(w, "telephony-inbound-regenerate").element.matches(":disabled")).toBe(false);
+  });
+
+  it("Regenerate replaces the addresses with the answer and leaves the form alone", async () => {
+    telephonyView = twilioView({ public_base_url: "https://cerbix.example.com", inbound: inbound("active", KEY) });
+    apiMock.POST.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/settings/telephony/regenerate-routes") return ok(inbound("active", NEW_KEY));
+      return ok({});
+    });
+    const w = await mountPanel();
+    await tid(w, "telephony-voice-language").setValue("de-DE");
+    expect(text(w, "telephony-inbound-unsaved")).toContain("Regenerate works on the saved configuration and does not save the form.");
+
+    await tid(w, "telephony-inbound-regenerate").trigger("click");
+    await tid(w, "telephony-inbound-confirm-go").trigger("click");
+    await flushPromises();
+
+    expect(apiMock.PUT).not.toHaveBeenCalled();
+    expect(text(w, "telephony-inbound-url-sms")).toBe(`${BASE}${NEW_KEY}/sms`);
+    expect(text(w, "telephony-inbound-regenerated")).toContain("New URLs generated.");
+    // the typed value survives: Regenerate does not reload or save the form
+    expect((tid(w, "telephony-voice-language").element as HTMLInputElement).value).toBe("de-DE");
+  });
+
+  it("a save's answer redraws the block (1l → 1j)", async () => {
+    telephonyView = twilioView({ inbound: inbound("no_public_url", null) });
+    apiMock.PUT.mockResolvedValue(ok(twilioView({ public_base_url: "https://cerbix.example.com", inbound: inbound("active", KEY) })));
+    const w = await mountPanel();
+    expect(text(w, "telephony-inbound-pill")).toBe("Off · no public URL");
+    expect(has(w, "telephony-inbound-typed")).toBe(false);
+
+    await tid(w, "telephony-public-base-url").setValue("https://cerbix.example.com");
+    expect(text(w, "telephony-inbound-typed")).toBe("Save to turn replies on. The addresses appear after the save.");
+
+    await save(w);
+    expect(text(w, "telephony-inbound-pill")).toBe("Active");
+    expect(text(w, "telephony-inbound-url-sms")).toBe(`${BASE}${KEY}/sms`);
+    expect(has(w, "telephony-inbound-typed")).toBe(false);
+  });
+
+  it("the Public base URL is for the incident link and for replies", async () => {
+    const w = await mountPanel();
+    const label = norm(tid(w, "telephony-public-base-url").element.closest("label")!.textContent ?? "");
+    expect(label).toContain("Public base URL(for the incident link and for replies)");
+  });
+
+  it("its hint: Email's URL while empty, and the provider's reach once filled", async () => {
+    const w = await mountPanel();
+    expect(text(w, "telephony-public-url-hint")).toBe("Empty: links use https://cerbix.example.com from Email settings.");
+    await tid(w, "telephony-public-base-url").setValue("https://alerts.example.com");
+    expect(text(w, "telephony-public-url-hint")).toBe(
+      "Your provider must be able to reach this address. https unless the host is loopback.",
+    );
+  });
+});

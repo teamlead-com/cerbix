@@ -115,10 +115,11 @@ func phoneReadStore() *fakeStore {
 	code := "ok"
 	r.deliveries = []domain.PhoneDeliveryView{
 		{ID: "d1", ChannelID: "nc-sms", ChannelName: "duty sms", Kind: "sms", AlertKind: "down", NumberMasked: &masked,
-			Reason: "sent", Notes: []string{}, ProviderCode: &code, Segments: 1, Attempts: 1},
+			Reason: "sent", Notes: []string{}, ProviderCode: &code, Segments: 1, Attempts: 1, RecipientKind: domain.PhoneRecipientNumber},
 		{ID: "d2", ChannelID: "nc-sms", ChannelName: "duty sms", Kind: "sms", AlertKind: "down",
-			Reason: "not_deliverable", Notes: []string{"no_incident_ref"}, Attempts: 1},
-		{ID: "d3", ChannelID: "nc3", ChannelName: "globex", Kind: "sms", AlertKind: "down", Reason: "sent", Notes: []string{}, Attempts: 1},
+			Reason: "not_deliverable", Notes: []string{"no_incident_ref"}, Attempts: 1, RecipientKind: domain.PhoneRecipientNumber},
+		{ID: "d3", ChannelID: "nc3", ChannelName: "globex", Kind: "sms", AlertKind: "down", Reason: "sent", Notes: []string{}, Attempts: 1,
+			RecipientKind: domain.PhoneRecipientUser},
 	}
 	r.incidentOf["d1"] = "inc1"
 	r.incidentOf["d3"] = "inc3"
@@ -219,8 +220,8 @@ func TestIncidentPhoneActivity(t *testing.T) {
 	noNumber(t, "phone-activity", rec.Body.String())
 	var body map[string]json.RawMessage
 	_ = json.Unmarshal(rec.Body.Bytes(), &body)
-	if len(body) != 1 {
-		t.Fatalf("body keys = %v, want deliveries only (R13)", body)
+	if len(body) != 3 || body["actions"] == nil || body["snooze"] == nil {
+		t.Fatalf("body keys = %v, want deliveries, actions and snooze (§5.5)", body)
 	}
 	var d []map[string]any
 	_ = json.Unmarshal(body["deliveries"], &d)
@@ -243,7 +244,7 @@ func TestIncidentPhoneActivity(t *testing.T) {
 	fs := phoneReadStore()
 	fs.phoneReads().incidentOf = map[string]string{}
 	rec = do(newHandler(fs), o1Viewer, http.MethodGet, "/api/v1/incidents/inc1/phone-activity", "")
-	if rec.Body.String() != `{"deliveries":[]}`+"\n" {
+	if rec.Body.String() != `{"deliveries":[],"actions":[],"snooze":null}`+"\n" {
 		t.Fatalf("empty = %q", rec.Body.String())
 	}
 	// Access: hidden 404, no project:read 403, unknown 404.

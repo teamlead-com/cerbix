@@ -16,12 +16,27 @@
 // The time is the viewer's local clock with the offset in force at the instant (NFR-025, D-0235);
 // its second line is the calendar day (`when: "day"`, mock 3g) or the age (`when: "ago"`, mock 4a,
 // as the incident's Timeline above it prints its times).
+//
+// Part (b) (mock phone-alerts-b 3h, 3i, 4h–4o; spec §4.5, §5.4):
+// - the provider's final report (`callbackChip`) is the OUTLINED chip right after the reason chip:
+//   two chips, two facts — "Sent" is the provider's acceptance and a later report never rewrites it;
+// - a retry (`child`) is drawn with the joining rule on its content column, and its second line
+//   starts "retry of the HH:MM:SS call" (`retryOfClock`; nothing when that call is not in the list);
+// - a call whose retry is due and not yet written ends its second line with "calling again at …"
+//   (`retryAtClock`, the row's `retry_at`);
+// - `showAck` (the incident's panel only — a channel's list draws no code state, mock 3i) prints the
+//   reply code's state, "reply code · open|closed"; never the code itself, which no read returns. On
+//   a SENT SMS to a fixed number, which never carries one, it says why instead: "no reply code: a
+//   fixed number names nobody" (`deliveryAck`, mock 4h, owner ruling 2026-11-20).
 import { computed } from "vue";
 import { CHIP_BASE } from "@/lib/gate";
 import { relTime } from "@/lib/incident";
 import {
   type PhoneDelivery,
+  CALLBACK_TONE_CLASS,
   DELIVERY_TONE_CLASS,
+  callbackChip,
+  deliveryAck,
   deliveryDetail,
   deliveryNotes,
   deliveryReasonLabel,
@@ -29,7 +44,17 @@ import {
 } from "@/lib/phone";
 import { instantClockDayLabel } from "@/lib/wallclock";
 
-const props = withDefaults(defineProps<{ delivery: PhoneDelivery; when?: "day" | "ago" }>(), { when: "day" });
+const props = withDefaults(
+  defineProps<{
+    delivery: PhoneDelivery;
+    when?: "day" | "ago";
+    child?: boolean;
+    retryOfClock?: string | null;
+    retryAtClock?: string | null;
+    showAck?: boolean;
+  }>(),
+  { when: "day", child: false, retryOfClock: null, retryAtClock: null, showAck: false },
+);
 
 const at = computed(() => instantClockDayLabel(props.delivery.created_at));
 const detail = computed(() => deliveryDetail(props.delivery));
@@ -39,6 +64,17 @@ const chipClass = computed(() => [
   "rounded-full font-medium",
   DELIVERY_TONE_CLASS[deliveryReasonTone(props.delivery.reason)],
 ]);
+const callback = computed(() => callbackChip(props.delivery));
+const callbackClass = computed(() =>
+  callback.value
+    ? [
+        "inline-flex items-center gap-[5px] whitespace-nowrap rounded-full border px-2 py-px text-[11.5px] font-medium",
+        CALLBACK_TONE_CLASS[callback.value.tone],
+      ]
+    : [],
+);
+/** The reply code: its state when one was issued, why there is none on a fixed number's SMS, else nothing. */
+const ack = computed(() => (props.showAck ? deliveryAck(props.delivery) : null));
 const NOTE_CHIP = "inline-flex items-center whitespace-nowrap rounded-[4px] border border-border px-[6px] font-mono text-[10.5px] text-ink-3";
 </script>
 
@@ -46,6 +82,7 @@ const NOTE_CHIP = "inline-flex items-center whitespace-nowrap rounded-[4px] bord
   <div
     class="grid grid-cols-[96px_1fr] gap-x-[14px] gap-y-1 border-b border-border px-4 py-3 last:border-b-0 max-[560px]:grid-cols-1"
     :data-id="delivery.id"
+    :data-child="child ? 'true' : undefined"
     data-testid="delivery-row"
   >
     <div class="pt-[2px] font-mono text-[11.5px] text-ink-3">
@@ -54,12 +91,14 @@ const NOTE_CHIP = "inline-flex items-center whitespace-nowrap rounded-[4px] bord
       <span v-else class="block" data-testid="delivery-day">{{ at.day }}</span>
       <span class="block text-[10.5px]" data-testid="delivery-offset">{{ at.offset }}</span>
     </div>
-    <div class="min-w-0">
+    <div class="min-w-0" :class="child ? 'border-l-2 border-border-strong pl-3' : ''" data-testid="delivery-body">
       <div class="flex flex-wrap items-center gap-x-[10px] gap-y-[6px] text-[13px]">
         <span :class="chipClass" data-testid="delivery-reason"><i class="h-[7px] w-[7px] flex-none rounded-full bg-current" aria-hidden="true"></i>{{ deliveryReasonLabel(delivery.reason) }}</span>
+        <span v-if="callback" :class="callbackClass" data-testid="delivery-callback">{{ callback.text }} <span v-if="callback.duration" class="font-mono font-normal" data-testid="delivery-callback-duration">{{ callback.duration }}</span></span>
         <slot />
       </div>
       <div class="mt-[5px] flex flex-wrap items-center gap-x-[10px] gap-y-[6px] text-[12px] text-ink-3" data-testid="delivery-detail">
+        <span v-if="child && retryOfClock" data-testid="delivery-retry-of">retry of the {{ retryOfClock }} call</span>
         <template v-for="(p, i) in detail.parts" :key="`p${i}`">
           <span v-if="p.style === 'note'" :class="NOTE_CHIP" data-testid="delivery-note">{{ p.text }}</span>
           <span v-else :class="p.style === 'mono' ? 'font-mono text-[11.5px] text-ink-2' : ''">{{ p.text }}</span>
@@ -68,6 +107,14 @@ const NOTE_CHIP = "inline-flex items-center whitespace-nowrap rounded-[4px] bord
           <span :class="NOTE_CHIP" data-testid="delivery-note">{{ n.code }}</span>
           <span v-if="n.label" data-testid="delivery-note-label">{{ n.label }}</span>
         </template>
+        <template v-if="ack?.kind === 'state'">
+          <span :class="NOTE_CHIP" data-testid="delivery-ack">reply code</span>
+          <span data-testid="delivery-ack-state">{{ ack.state }}</span>
+        </template>
+        <span v-else-if="ack?.kind === 'fixed'" data-testid="delivery-no-code">{{ ack.text }}</span>
+        <span v-if="retryAtClock" class="inline-flex items-center gap-[6px] text-ink-2" data-testid="delivery-retry-at"
+          ><span class="h-[11px] w-[11px] flex-none rounded-full border-2 border-border-strong border-t-accent" aria-hidden="true"></span>calling again at {{ retryAtClock }}</span
+        >
       </div>
       <p v-if="detail.why" class="mt-1 text-[12px] leading-[1.5] text-ink-3" data-testid="delivery-why">{{ detail.why }}</p>
     </div>

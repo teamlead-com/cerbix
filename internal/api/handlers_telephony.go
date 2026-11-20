@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/teamlead-com/cerbix/internal/domain"
+	"github.com/teamlead-com/cerbix/internal/store"
 	"github.com/teamlead-com/cerbix/internal/telephony"
 )
 
@@ -19,6 +20,8 @@ const (
 	reasonHeadersConflict      = "headers_conflict"
 	reasonTemplateInvalid      = "template_invalid"
 	reasonServicesWithoutRoute = "services_without_route"
+	// reasonTelephonyNotConfigured: Regenerate URLs before the group was first saved (§5.1, R39).
+	reasonTelephonyNotConfigured = "telephony_not_configured"
 )
 
 // setTelephonySettingsRequest is the PUT body (openapi SetTelephonySettings). A whole-group write:
@@ -95,11 +98,14 @@ type telephonySettingsView struct {
 	SMSEncoding             string                   `json:"sms_encoding"`
 	SMSMaxSegments          int                      `json:"sms_max_segments"`
 	Storm                   telephonyStormBody       `json:"storm"`
+	// Inbound is the state of the reply path and the three URLs to enter at the provider (§5.1).
+	Inbound domain.TelephonyInbound `json:"inbound"`
 }
 
-func telephonyView(ts domain.TelephonySettings, keyConfigured bool) telephonySettingsView {
+func telephonyView(ts domain.TelephonySettings, keyConfigured bool, inbound domain.TelephonyInbound) telephonySettingsView {
 	g := ts.GenericHTTP
 	return telephonySettingsView{
+		Inbound:    inbound,
 		Configured: ts.Configured, EncryptionKeyConfigured: keyConfigured, Enabled: ts.Enabled, Provider: ts.Provider,
 		Twilio: telephonyTwilioView{
 			AccountSID: ts.Twilio.AccountSID, AuthTokenSet: ts.AuthTokenStored(),
@@ -144,7 +150,13 @@ func (h *Handler) getTelephonySettings(w http.ResponseWriter, r *http.Request) {
 	if !h.requireGlobalAdmin(w, r) || !h.settingsReady(w) {
 		return
 	}
-	writeJSON(w, http.StatusOK, telephonyView(h.settings.Telephony(), h.settings.EncryptionKeyConfigured()))
+	// `inbound` is read from the database; the rest of the view is the settings snapshot.
+	inbound, err := h.store.TelephonyInbound(r.Context())
+	if err != nil {
+		h.serverError(w, "telephony_inbound", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, telephonyView(h.settings.Telephony(), h.settings.EncryptionKeyConfigured(), inbound))
 }
 
 func (h *Handler) putTelephonySettings(w http.ResponseWriter, r *http.Request) {
@@ -203,5 +215,34 @@ func (h *Handler) putTelephonySettings(w http.ResponseWriter, r *http.Request) {
 	}
 	h.audit(r, "", "settings.telephony.update", "telephony")
 	h.logEvent(r, "settings_saved", "group", "telephony")
-	writeJSON(w, http.StatusOK, telephonyView(h.settings.Telephony(), h.settings.EncryptionKeyConfigured()))
+	// `inbound` is read from the database; the rest of the view is the settings snapshot.
+	inbound, err := h.store.TelephonyInbound(r.Context())
+	if err != nil {
+		h.serverError(w, "telephony_inbound", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, telephonyView(h.settings.Telephony(), h.settings.EncryptionKeyConfigured(), inbound))
+}
+
+// postTelephonyRegenerateRoutes replaces the instance's route key (§5.1): the old URLs stop selecting a
+// configuration at once, and the answer is the new `inbound` object. Global admin, no body, allowed in
+// every inbound state; 501 as the settings GET and PUT answer it when the deployment has no instance settings; 409 `telephony_not_configured` only while the group was never saved. The store
+// writes the audit row in the key's own transaction (target names the instance, never a key).
+func (h *Handler) postTelephonyRegenerateRoutes(w http.ResponseWriter, r *http.Request) {
+	if !h.requireGlobalAdmin(w, r) || !h.settingsReady(w) {
+		return
+	}
+	p, _ := h.principal(r)
+	inbound, err := h.store.RegenerateTelephonyRoutes(r.Context(), auditActor(p))
+	if errors.Is(err, store.ErrTelephonyNotConfigured) {
+		writeErrorReason(w, http.StatusConflict, reasonTelephonyNotConfigured,
+			"phone alerts have not been set up yet; save the telephony settings first")
+		return
+	}
+	if err != nil {
+		h.serverError(w, "regenerate_telephony_routes", err)
+		return
+	}
+	h.logEvent(r, "telephony_routes_regenerated", "group", "telephony")
+	writeJSON(w, http.StatusOK, inbound)
 }

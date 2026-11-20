@@ -347,3 +347,13 @@ func TestMalformedChannelAndIncidentIDsAnswer404(t *testing.T) {
 		}
 	}
 }
+
+// FR-041b §5.5: an incident's phone activity on PostgreSQL carries its three keys — `actions` an array
+// and `snooze` null for an incident never snoozed — and the channel's own read stays `deliveries` only.
+func TestIncidentPhoneActivityShapeOnPostgreSQL(t *testing.T) {
+	w := newWorld(t)
+	rec := w.send(http.MethodGet, "/api/v1/incidents/"+w.incident+"/phone-activity", nil, withCookie(w.adminSess))
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"deliveries":[],"actions":[],"snooze":null}` {
+		t.Fatalf("phone-activity = %d %s", rec.Code, rec.Body.String())
+	}
+}

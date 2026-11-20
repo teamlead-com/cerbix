@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -280,7 +281,7 @@ func (s *Store) IncidentMemberSnapshot(ctx context.Context, incidentID string) (
 func (s *Store) ResolveServiceIncidentTx(
 	ctx context.Context, tx pgx.Tx, serviceID, body string,
 ) (bool, error) {
-	return resolveServiceIncidentTx(ctx, tx, serviceID, body)
+	return resolveServiceIncidentTx(ctx, tx, s.log(), serviceID, body)
 }
 
 // resolveServiceIncidentTx is the same operation without a receiver, so the lifecycle closes — which
@@ -299,17 +300,22 @@ func (s *Store) ResolveServiceIncidentTx(
 //
 // The `asOf` parameter is gone rather than ignored: a clock argument that the function overrides is
 // an invitation to believe it is being honoured.
+//
+// log (nil for none) receives the one operator hint the close of the ACK codes may leave; the
+// lifecycle closes have no store at hand and pass nil.
 func resolveServiceIncidentTx(
-	ctx context.Context, tx pgx.Tx, serviceID, body string,
+	ctx context.Context, tx pgx.Tx, log *slog.Logger, serviceID, body string,
 ) (bool, error) {
-	// Take the row FIRST and hold it, then read the clock. `FOR UPDATE` here is what makes the
+	// Take the row FIRST and hold it, then read the clock. The row lock here is what makes the
 	// timestamp below post-wait: without it the UPDATE's own lock wait happens after
-	// `statement_timestamp()` has already been read.
+	// `statement_timestamp()` has already been read. FOR NO KEY UPDATE, as the other resolve path:
+	// it excludes every other writer of the row, and lets through the foreign-key check of a phone
+	// delivery that holds a row the code closing below must lock (FR-041b §5.2).
 	var incidentID string
 	err := tx.QueryRow(ctx,
 		`SELECT id FROM incidents
 		  WHERE service_id = $1 AND source = 'auto' AND status <> 'resolved'
-		  FOR UPDATE`, serviceID).Scan(&incidentID)
+		  FOR NO KEY UPDATE`, serviceID).Scan(&incidentID)
 	if noRows(err) {
 		return false, nil
 	}
@@ -340,6 +346,18 @@ func resolveServiceIncidentTx(
 		inc.ID, body, asOf))
 	if err != nil {
 		return false, fmt.Errorf("store: resolve service incident note: %w", err)
+	}
+	// The service incident's close does not go through addIncidentUpdate, so it ends the incident's
+	// ACK codes itself (FR-041b §5.2) — in a SAVEPOINT. The evaluator runs this under REPEATABLE
+	// READ, and the close locks delivery rows that a status callback, a finish, a re-arm or the 24 h
+	// pass may have changed after the snapshot: that is 40001, and it must not abort the evaluator's
+	// whole slice, other projects included (P14) — FR-042 designed this class away for the incident
+	// row itself (raiseServiceIncidentImpactTx). Only 40001 is swallowed; the codes then stay open
+	// until the leader's 5-minute pass, which also closes every open code of a resolved or
+	// acknowledged incident (ClosePhoneAckCodes). Meanwhile a reply to such a code is answered by
+	// the incident's state ("already resolved"), which the reply path checks first (R14).
+	if err := closeIncidentAckCodesDeferrableTx(ctx, tx, log, inc, inc.ResolvedAt); err != nil {
+		return false, err
 	}
 	// The closing half of the lifecycle, for the same audience as the opening half. An ending that
 	// never reaches the people who were told about the beginning is the worse of the two omissions:

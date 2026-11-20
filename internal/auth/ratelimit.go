@@ -151,6 +151,13 @@ func (l *loginLimiter) sweep(now time.Time) {
 	}
 }
 
+// ClientIP is the caller's IP as the sign-in limiters resolve it behind this deployment's proxies
+// (server.trusted_proxy_count / trusted_proxy_cidrs; see clientIP). Exported for the telephony router's
+// failed-verification limit (FR-041b §5.1), which must budget clients, not the proxy in front of them.
+func (a *Authenticator) ClientIP(r *http.Request) string {
+	return clientIP(r, a.trustedProxies, a.trustedProxyNets)
+}
+
 // clientIP extracts the caller's IP for rate-limiting, resistant to spoofing.
 //
 // When trustedNets is non-empty (server.trusted_proxy_cidrs is set) the CIDR-trust

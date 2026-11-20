@@ -115,6 +115,19 @@ define assert_no_distributed_roles
 		}
 endef
 
+# The single-process E2E includes the phone-alert specs, which need the running cerbix to send its
+# Twilio requests to the stub: refuse to run against a stack that was not started by `make dev-up`
+# (read-only: docker inspect of the compose container's environment). ./e2e/run.sh alone has no check.
+define assert_twilio_stub_base
+	@c="$$(docker ps --filter label=com.docker.compose.project=cerbix \
+		--filter label=com.docker.compose.service=$(1) -q | head -n 1)"; \
+	if [ -z "$$c" ] || ! docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$$c" \
+		| grep -q '^CERBIX_TELEPHONY_TWILIO_API_BASE=.'; then \
+		echo "the running $(1) container lacks CERBIX_TELEPHONY_TWILIO_API_BASE (the phone-alert E2E would reach the real provider); start the stack with 'make dev-up'" >&2; \
+		exit 2; \
+	fi
+endef
+
 define wait_ready
 	@echo "waiting for $(2) readiness on Docker network $(1)"
 	@docker run --rm --network $(1) $(READY_IMAGE) sh -ec '\
@@ -345,6 +358,7 @@ geo-ready-all: geo-ready
 dev-test: dev-test-single
 
 dev-test-single: dev-ready-single
+	$(call assert_twilio_stub_base,cerbix)
 	CERBIX_TOPOLOGY=single CERBIX_URL=http://localhost:8080 \
 		CERBIX_LEDGER_CARRIER=$(DEV_LEDGER_CARRIER) ./e2e/run.sh $(DEV_E2E_ARGS)
 

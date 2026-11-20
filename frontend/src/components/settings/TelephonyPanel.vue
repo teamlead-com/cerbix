@@ -7,9 +7,14 @@
 // there is no client-side template check (8), and an answer the mock has no text for reads that
 // sentence under the action that failed (9); the test SMS names `transport_class` when the answer
 // carries one and never assumes a timeout (revision 8, §4.1).
+//
+// FR-041b §5.1 (mock §1: 1j–1n, 1k): "Replies and keypresses" sits after Messages and before Storm
+// limits, drawn by TelephonyInboundCard from the read's `inbound`; it is outside the form's fieldset
+// because Copy and Regenerate act on the SAVED configuration, never on the form.
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { api } from "@/api/client";
 import type { components } from "@/api/schema";
+import TelephonyInboundCard from "@/components/settings/TelephonyInboundCard.vue";
 import {
   type TelephonyTestSMSResult,
   type TelephonyView,
@@ -167,6 +172,16 @@ const pill = computed(() => {
 });
 
 const mailHint = computed(() => mailURL.value.trim());
+// 1l, "typed, not saved": a Public base URL typed on the card that the server has not stored yet.
+const publicUrlTyped = computed(() => {
+  const typed = form.public_base_url.trim();
+  return typed !== "" && typed !== (view.value?.public_base_url ?? "").trim();
+});
+
+/** Regenerate's answer (1k-2) replaces `inbound` alone: the form and its baseline are untouched. */
+function setInbound(inbound: components["schemas"]["TelephonyInbound"]) {
+  if (view.value) view.value = { ...view.value, inbound };
+}
 const noLinkAnywhere = computed(() => mailKnown.value && !form.public_base_url.trim() && !mailURL.value.trim());
 
 const masked = computed(() => session.phone?.number_masked ?? "");
@@ -592,9 +607,9 @@ const BTN_SEC =
       <!-- Messages (1b, 1h) -->
       <div :class="SUBHEAD">Messages</div>
       <div class="grid grid-cols-[2fr_1fr] gap-4 max-[560px]:grid-cols-1">
-        <label class="flex flex-col gap-[6px]"><span :class="LABEL">Public base URL<span class="ml-1 font-normal normal-case text-ink-3">(for the incident link)</span></span>
+        <label class="flex flex-col gap-[6px]"><span :class="LABEL">Public base URL<span class="ml-1 font-normal normal-case text-ink-3">(for the incident link and for replies)</span></span>
           <input v-model="form.public_base_url" type="text" autocomplete="off" :placeholder="mailHint || 'https://cerbix.example.com'" :class="INPUT" data-testid="telephony-public-base-url" />
-          <span :class="HINT" data-testid="telephony-public-url-hint"><template v-if="mailHint">Empty: links use <span class="font-mono">{{ mailHint }}</span> from Email settings. Set it here when the phone link must differ. </template><span class="font-mono">https</span> unless the host is loopback.</span></label>
+          <span :class="HINT" data-testid="telephony-public-url-hint"><template v-if="form.public_base_url.trim()">Your provider must be able to reach this address. <span class="font-mono">https</span> unless the host is loopback.</template><template v-else-if="mailHint">Empty: links use <span class="font-mono">{{ mailHint }}</span> from Email settings.</template><template v-else><span class="font-mono">https</span> unless the host is loopback.</template></span></label>
         <label class="flex flex-col gap-[6px]"><span :class="LABEL">Voice language</span>
           <input v-model="form.voice_language" type="text" autocomplete="off" placeholder="en-US" :class="INPUT" data-testid="telephony-voice-language" />
           <span :class="HINT">BCP-47 tag spoken in calls. A person can choose their own under Account → Phone.</span></label>
@@ -620,7 +635,15 @@ const BTN_SEC =
           </select>
           <span :class="HINT">1–4. Longer names are shortened to fit; the link is never cut.</span></label>
       </div>
+    </fieldset>
 
+    <!-- Replies and keypresses (FR-041b, 1j–1n) -->
+    <template v-if="view?.inbound">
+      <div :class="SUBHEAD">Replies and keypresses</div>
+      <TelephonyInboundCard :inbound="view.inbound" :dirty="dirty" :public-url-typed="publicUrlTyped" @update:inbound="setInbound" />
+    </template>
+
+    <fieldset :disabled="keyMissing || saving" class="flex min-w-0 flex-col gap-4">
       <!-- Storm limits -->
       <div :class="SUBHEAD">Storm limits</div>
       <p class="-mt-2 text-[12.5px] leading-[1.5] text-ink-3">A delivery past a limit is not sent; it is recorded on the incident's Phone panel and in the channel's deliveries as “Storm limit”.</p>

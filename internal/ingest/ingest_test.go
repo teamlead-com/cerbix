@@ -37,6 +37,8 @@ type fakeStore struct {
 	// (nil = success); createCalls counts how many times it was invoked.
 	createErrs  []error
 	createCalls int
+	// covered lists the open incidents CreateIncidentBySystem found instead of opening one.
+	covered []string
 }
 
 func newFakeStore() *fakeStore {
@@ -173,6 +175,13 @@ func (f *fakeStore) CreateIncidentBySystem(_ context.Context, inc domain.Inciden
 		f.createErrs = f.createErrs[1:]
 		if err != nil {
 			return domain.Incident{}, err
+		}
+	}
+	// As the store: an open auto-incident of the monitor is covered, not doubled (D32 revision 14).
+	for _, open := range f.incidents {
+		if open.MonitorID == inc.MonitorID && open.Source == domain.SourceAuto && open.Status != domain.IncidentResolved {
+			f.covered = append(f.covered, open.ID)
+			return domain.Incident{}, store.ErrAlreadyOpen
 		}
 	}
 	f.nextInc++
@@ -468,6 +477,37 @@ func TestAutoIncidentAlreadyOpenIsBenign(t *testing.T) {
 	}
 	if o, _ := fs.openAutoIncidentCount("m1"); o != 0 {
 		t.Fatalf("no incident should be recorded on ErrAlreadyOpen, got %d open", o)
+	}
+}
+
+// FR-041b §3 D32 revision 14: a monitor that falls again while its auto-incident is still open — its
+// resolve late or lost, or the monitor disabled and enabled again while failing — reaches the store's
+// opener anyway, which under the monitor's lock lets the open incident cover the new outage and opens no
+// second one. Before revision 14 the reconciler's own lookup returned first, so the opener never ran.
+func TestAutoIncidentAlreadyOpenReachesTheOpener(t *testing.T) {
+	fs := newFakeStore()
+	fs.monitors["m1"] = domain.Monitor{ID: "m1", ProjectID: "p1", Name: "api", AutoIncident: true}
+	fs.incidents["pre"] = domain.Incident{ID: "pre", MonitorID: "m1", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}
+	rec := &fakeRecorder{}
+	disp := dispatch.NewInProc(8)
+	c := New(fs, disp, rec, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.Run(ctx)
+
+	_ = disp.PublishResult(ctx, domain.Heartbeat{MonitorID: "m1", Up: false, Code: 500, Msg: "500"})
+	if !waitFor(func() bool { fs.mu.Lock(); n := len(fs.covered); fs.mu.Unlock(); return n == 1 }) {
+		t.Fatal("the opener never ran for the already-open incident")
+	}
+	time.Sleep(300 * time.Millisecond) // longer than one backoff — a retry would show here
+	fs.mu.Lock()
+	calls, covered := fs.createCalls, append([]string(nil), fs.covered...)
+	fs.mu.Unlock()
+	if calls != 1 || len(covered) != 1 || covered[0] != "pre" {
+		t.Fatalf("opener calls %d, covered %v; want one call covering pre", calls, covered)
+	}
+	if o, _ := fs.openAutoIncidentCount("m1"); o != 1 {
+		t.Fatalf("%d open auto-incidents; want the one", o)
 	}
 }
 

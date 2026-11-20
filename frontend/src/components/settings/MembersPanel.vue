@@ -174,6 +174,10 @@ const actionLabel: Record<string, string> = {
   "member.remove": "removed a member",
   "token.create": "created an API token",
   "token.delete": "revoked an API token",
+  // FR-041b, mock-phone-alerts-b §7a. A phone's acknowledgement and snooze end their target in
+  // `· via=sms|voice`, shown as it comes; an in-app acknowledgement has no suffix.
+  "incident.acknowledge": "acknowledged an incident",
+  "incident.snooze": "snoozed an incident's escalation",
 };
 
 // Invite by email — the user must have signed in at least once so it resolves to a real account.

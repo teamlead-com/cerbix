@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"time"
 
@@ -44,10 +45,24 @@ type Result struct {
 // Provider sends phone alerts (D3). Implementations never return an error: every failure is a
 // Result, classified per §4.5. The caller bounds each call with ctx (the D33 budget).
 type Provider interface {
-	SendSMS(ctx context.Context, to, text string) Result
-	PlaceCall(ctx context.Context, to, twiml string) Result
+	SendSMS(ctx context.Context, to, text string, opt SendOptions) Result
+	PlaceCall(ctx context.Context, to, twiml string, opt SendOptions) Result
 	SupportsVoice() bool
 	Name() string
+	// SupportsInbound reports whether the provider calls back (replies, keypresses, status): Twilio
+	// does, generic_http does not (§5.1).
+	SupportsInbound() bool
+	// VerifyInbound reports whether h and form are an authentic request to signedURL, the URL rebuilt
+	// from the configured public base URL (§5.1). A provider without inbound verifies nothing.
+	VerifyInbound(signedURL string, form url.Values, h http.Header) bool
+}
+
+// SendOptions carries what one request adds to the provider's defaults (R29). The zero value makes
+// the request exactly as part (a) made it.
+type SendOptions struct {
+	// StatusCallback is the URL the provider reports the message's or call's status to; empty sends
+	// none. Providers without inbound ignore it.
+	StatusCallback string
 }
 
 // Codes of refusals decided before any request is made.

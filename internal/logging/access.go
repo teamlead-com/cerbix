@@ -4,6 +4,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
+	"path"
 	"strings"
 	"time"
 )
@@ -62,11 +64,72 @@ func AccessLog(logger *slog.Logger, next http.Handler) http.Handler {
 		}
 		logger.Log(r.Context(), level, "http_request",
 			"method", r.Method,
-			"path", r.URL.Path,
+			"path", logPath(r.URL),
 			"status", rec.status,
 			"bytes", rec.bytes,
 			"dur_ms", time.Since(start).Milliseconds(),
 			"ip", ip,
 		)
 	})
+}
+
+// telephonyPrefix is the telephony router's (FR-041b §5.1): the segment after it is a route key, which
+// selects a provider configuration and is never written to a log line.
+const telephonyPrefix = "/api/v1/telephony/"
+
+// telephonyEndings are the endings of the inbound router's three routes (handlers_telephony_inbound.go);
+// they are the only part of a telephony path an access-log line keeps.
+var telephonyEndings = []string{"/sms", "/voice/gather", "/status"}
+
+// logPath is the path as the access log writes it. Under the telephony prefix everything but a KNOWN
+// ending is replaced by <redacted>, whatever the shape of the path (an empty segment, extra slashes,
+// no suffix, an unknown suffix): a path whose ending is not known logs the prefix and the placeholder
+// only, so a route key can never reach a log line.
+//
+// The prefix is judged on the DECODED path (u.Path: percent-encoded dots, slashes and letters are
+// already resolved, so %2e%2e, %2E%2E and %2f spell what they mean) in two ways, and either redacts:
+// as cleaned (repeated slashes collapsed, dot segments resolved — the application's ServeMux
+// redirects an unclean spelling to that form, and the line it logs for the redirect carries the
+// spelling as sent), and as sent, segment by segment, so a path that reaches the prefix and then
+// climbs out of it through ".." (or reaches it from outside and climbs on) never keeps the key.
+// The ending that survives is the cleaned path's, when that lies under the prefix. Any other path is
+// logged as sent.
+func logPath(u *url.URL) string {
+	p := u.Path
+	clean := path.Clean("/" + p)
+	if clean != strings.TrimSuffix(telephonyPrefix, "/") && !strings.HasPrefix(clean, telephonyPrefix) {
+		if !passesThroughTelephonyPrefix(p) {
+			return p
+		}
+		return telephonyPrefix + "<redacted>"
+	}
+	rest := strings.TrimPrefix(clean, telephonyPrefix)
+	for _, e := range telephonyEndings {
+		if strings.HasSuffix(rest, e) {
+			return telephonyPrefix + "<redacted>" + e
+		}
+	}
+	return telephonyPrefix + "<redacted>"
+}
+
+// passesThroughTelephonyPrefix reports whether walking the path's segments from the root ever stands
+// under /api/v1/telephony/ with anything (even an empty or ".." segment) left to read.
+func passesThroughTelephonyPrefix(p string) bool {
+	var stack []string
+	segs := strings.Split(p, "/")
+	for _, seg := range segs {
+		if len(stack) >= 3 && stack[0] == "api" && stack[1] == "v1" && stack[2] == "telephony" {
+			return true // a further segment follows: under the prefix
+		}
+		switch seg {
+		case "", ".":
+		case "..":
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		default:
+			stack = append(stack, seg)
+		}
+	}
+	return false
 }

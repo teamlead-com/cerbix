@@ -225,8 +225,32 @@ bounded by a storm guard per incident and per number, and recorded with the HTTP
 code and the attempts, never provider text. Operators read the record on the incident's **Phone
 panel** and in a channel's last 50 deliveries; nothing reaches the status page. Every incident gets an
 eight-character `ref`, and `/i/<ref>` — the link in an SMS — opens it, switching the workspace and
-returning there through an SSO sign-in (D-0283; operations in the runbook). FR-041b (acknowledge and
-snooze from the phone) and FR-041c (quotas, fallback, quiet hours) are not built.
+returning there through an SSO sign-in (D-0283; operations in the runbook).
+
+**Acting from the phone (FR-041b / NFR-034, iter-0218).** A
+user-bound SMS about something a person can act on (a monitor down, a service alert, an escalation
+step) ends with `ACK <code>` — and names `SNOOZE` too when the subject has an escalation ladder — while
+inbound is active; an alert call to a person then offers key 1 to acknowledge and, with a ladder, key 2
+to snooze for 30 minutes. A reply `ACK <code>` (or a bare `ACK` when every open code of the number points at one
+incident) acknowledges through the same door and permission as the page, audited
+`incident.acknowledge · via=sms|voice`; `SNOOZE [code] [minutes]` (1–120, default 30) pauses the
+ladder's clock — steps and `repeat_last` keep their spacing, at most 4 h per incident — and never
+acknowledges. Only the person's **current** verified number can act, and a number that is nobody's
+current verified number gets no reply at all.
+A code is six digits, per SMS, never on a call and never in any API response; it closes with its
+incident, with the outage it belonged to, with the acknowledgement made through it, or after 24 hours.
+A call answered `no-answer`, `busy` or `failed` for an incident is placed once more 120 s later, as its
+own delivery row, unless the incident was acknowledged or resolved meanwhile. Replies, keypresses and
+the provider's status callbacks reach three **inbound routes** under `/api/v1/telephony/{routeKey}/`,
+outside the session: the route key is opaque and replaced by Regenerate URLs, every request is
+verified by the provider's signature over a URL rebuilt from the telephony settings' own
+`public_base_url`, and an unknown key, a disabled configuration and a bad signature get the same 403;
+only the SMS address is pasted into the
+provider's console (Twilio; the generic gateway has no inbound). The incident's Phone panel lists the
+acknowledgements and snoozes made from phones beside the deliveries, the provider's report and the
+retry, and the incident header shows a running snooze; none of it reaches the timeline or the status
+page. The inbound limits are kept per process (D-0284; operations in the runbook). FR-041c (quotas,
+fallback, quiet hours, per-project provider) is not built.
 
 **Services (FR-021, phase 1).** A `Service` is the unit whose reliability is *explicitly
 declared*, and it sits BESIDE monitors rather than above them: a monitor may contribute to
@@ -592,7 +616,7 @@ One `--role=all` process + infrastructure:
 | `rabbitmq` | `${CERBIX_RABBITMQ_IMAGE:?...}` (fresh env template pins `rabbitmq:4.3-management`) | 5672 / 15672 | Broker (not used in dev with `all`) |
 | `keycloak` | `quay.io/keycloak/keycloak:18.0.0` (`start-dev`) | 8081 | OIDC IdP |
 | `cerbix` | build from the repository root | 8080 | `serve --role all` (API + SPA embed) |
-| `phonestub` | `node:22-alpine` running `docker/phone-stub/server.mjs` | 8026 | Dev/E2E only, compose profile `phone` (started by `make dev-up`): a stand-in SMS gateway for Generic HTTP that records what it receives and forwards nothing |
+| `phonestub` | `node:22-alpine` running `docker/phone-stub/server.mjs` | 8026 | Dev/E2E only, compose profile `phone` (started by `make dev-up`): a stand-in SMS gateway for Generic HTTP and a stand-in for Twilio (cerbix reaches it through `CERBIX_TELEPHONY_TWILIO_API_BASE`, set only in the dev compose); it records what it receives, sends nothing to a phone, and on command signs and sends replies, keypresses and status callbacks back to cerbix |
 
 The SPA is served by the binary itself from `embed.FS` on :8080 — no separate nginx layer is needed. **The image
 is self-contained:** `docker/Dockerfile` is a root-context multi-stage build (node builds the SPA → the Go stage

@@ -46,7 +46,7 @@ function offsetAt(d: Date, zone?: string): string {
   return "UTC" + (m ? m[1] : "+00:00");
 }
 
-function parse(iso: string | null | undefined): Date | null {
+function parse(iso: string | Date | null | undefined): Date | null {
   if (!iso) return null;
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? null : d;
@@ -116,10 +116,11 @@ export interface ClockDayLabel {
  *
  * "Yesterday" is the calendar day before `now`'s in the viewer's zone, found by calendar
  * arithmetic, not 24 hours back: a DST day has 23 or 25 hours. `now` is a parameter so the
- * branches are testable.
+ * branches are testable. An instant the caller computed (an API instant plus a length, FR-041b's
+ * snooze end) is passed as the Date itself, never re-serialised by hand.
  */
 export function instantClockDayLabel(
-  iso: string | null | undefined,
+  iso: string | Date | null | undefined,
   now: Date = new Date(),
   zone?: string,
 ): ClockDayLabel {

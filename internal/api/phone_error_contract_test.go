@@ -50,6 +50,7 @@ var phoneReasonResponses = []struct{ method, path, status string }{
 	{"put", "/api/v1/settings/telephony", "400"},
 	{"put", "/api/v1/settings/telephony", "409"},
 	{"post", "/api/v1/settings/telephony/test-sms", "409"},
+	{"post", "/api/v1/settings/telephony/regenerate-routes", "409"},
 }
 
 type openAPINode = map[string]any

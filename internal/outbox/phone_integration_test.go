@@ -277,6 +277,7 @@ func (m *countingPhoneMetrics) RecordPhoneDelivery(kind, provider, reason string
 	m.n[kind+"|"+provider+"|"+reason]++
 }
 func (m *countingPhoneMetrics) RecordPhoneQuotaEvent(string, string, string) {}
+func (m *countingPhoneMetrics) RecordPhoneVoiceRetry(string)                 {}
 
 func (m *countingPhoneMetrics) get(key string) int {
 	m.mu.Lock()

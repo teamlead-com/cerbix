@@ -35,6 +35,15 @@ const (
 	EncodingUnicode Encoding = "unicode"
 )
 
+// EncodingOf is the encoding an SMS is rendered with under ts (§4.1): unicode when set so, else
+// transliterate.
+func EncodingOf(ts domain.TelephonySettings) Encoding {
+	if ts.SMSEncoding == domain.TelephonySMSUnicode {
+		return EncodingUnicode
+	}
+	return EncodingTransliterate
+}
+
 // PhoneAlert is what an SMS or a call is rendered from (D16). It carries
 // only what a project viewer may already see (§4.4).
 type PhoneAlert struct {
@@ -55,6 +64,22 @@ type PhoneAlert struct {
 	ProjectName   string
 	IncidentRef   string // may be empty (no_incident_ref)
 	PublicBaseURL string // may be empty (no_public_url)
+
+	// AckCode, when set, ends the SMS with " ACK <code>" (§4.4); empty renders
+	// part (a)'s text unchanged. AckSnooze names SNOOZE beside ACK, and is
+	// the first thing dropped when the text does not fit.
+	AckCode   string
+	AckSnooze bool
+	// Keys, when set, makes the call ask for key 1 (and 2); nil is part (a)'s call.
+	Keys *VoiceKeys
+}
+
+// VoiceKeys makes a call ask for a keypress (§4.4, §5.1).
+type VoiceKeys struct {
+	// GatherURL is the address the keypress is posted to; it is XML-escaped.
+	GatherURL string
+	// Snooze speaks "Press 2 to snooze for 30 minutes." (the subject has a ladder).
+	Snooze bool
 }
 
 // SMS is a rendered SMS and what it costs.
@@ -64,6 +89,10 @@ type SMS struct {
 	Units    int
 	Segments int
 	Unicode  bool
+	// Subject is the monitor's or service's name exactly as Text carries it (§5.2 revision 12):
+	// normalised, transliterated or not, shortened with its "..." when the text cut it, and without
+	// the "service " prefix the frame writes before it. A reply names the subject by it.
+	Subject string
 	// Notes carries domain.PhoneNoteLinkOmitted when the link was dropped to
 	// fit; the caller adds no_public_url / no_incident_ref.
 	Notes []string
@@ -101,15 +130,21 @@ func RenderSMS(a PhoneAlert, enc Encoding, maxSegments int) (SMS, error) {
 	}
 	shortestName := min(len(f.name), nameFloor)
 
+	// The mention of SNOOZE is dropped first, so the link and the shortest
+	// names are judged without it.
+	f.mention = false
 	var notes []string
 	if f.link != "" && !fits(f.render(shortestName, -1, true)) {
 		f.link = ""
 		notes = append(notes, domain.PhoneNoteLinkOmitted)
 	}
-	text := f.fit(fits, shortestName)
+	// A message that had to lose its link has already lost the mention (§4.4).
+	f.mention = a.AckCode != "" && a.AckSnooze && notes == nil
+	text, nameLen := f.fit(fits, shortestName)
 
 	units, segments, ucs2 := smsCost(text)
-	return SMS{Text: text, Units: units, Segments: segments, Unicode: ucs2, Notes: notes}, nil
+	return SMS{Text: text, Units: units, Segments: segments, Unicode: ucs2, Subject: shorten(f.name, nameLen),
+		Notes: notes}, nil
 }
 
 // frame is an SMS split into the parts truncation may touch.
@@ -120,6 +155,8 @@ type frame struct {
 	tail    string // " - burn rate …"
 	ref     string // " - incident REF"
 	link    string // " <base>/i/REF"
+	code    string // "" or the reply code: " ACK <code>" ends the text, never cut
+	mention bool   // " ACK or SNOOZE <code>"
 }
 
 // render builds the text with the name cut to nameLen runes and the project
@@ -138,11 +175,26 @@ func (f frame) render(nameLen, projectLen int, withLink bool) string {
 	if withLink {
 		b.WriteString(f.link)
 	}
+	if f.code != "" {
+		if f.mention {
+			b.WriteString(" ACK or SNOOZE ")
+		} else {
+			b.WriteString(" ACK ")
+		}
+		b.WriteString(f.code)
+	}
 	return b.String()
 }
 
-// fit returns the longest-names text that fits, in the truncation order.
-func (f frame) fit(fits func(string) bool, shortestName int) string {
+// fit returns the longest-names text that fits, in the truncation order, and the length in runes
+// the name was cut to in it.
+func (f frame) fit(fits func(string) bool, shortestName int) (string, int) {
+	if f.mention {
+		if s := f.render(len(f.name), projectLen(f), f.link != ""); fits(s) {
+			return s, len(f.name)
+		}
+		f.mention = false
+	}
 	withLink := f.link != ""
 	fullProject := len(f.project)
 	if f.project == nil {
@@ -150,15 +202,22 @@ func (f frame) fit(fits func(string) bool, shortestName int) string {
 	}
 	for n := len(f.name); n >= shortestName; n-- {
 		if s := f.render(n, fullProject, withLink); fits(s) {
-			return s
+			return s, n
 		}
 	}
 	for p := len(f.project) - 1; p >= projectFloor; p-- {
 		if s := f.render(shortestName, p, withLink); fits(s) {
-			return s
+			return s, shortestName
 		}
 	}
-	return f.render(shortestName, -1, withLink)
+	return f.render(shortestName, -1, withLink), shortestName
+}
+
+func projectLen(f frame) int {
+	if f.project == nil {
+		return -1
+	}
+	return len(f.project)
 }
 
 // shorten cuts r to n runes, the last three of them "...".
@@ -175,6 +234,12 @@ func smsFrame(a PhoneAlert, enc Encoding) (frame, error) {
 		return frame{}, err
 	}
 	f := frame{head: "[cerbix] " + verb}
+	if a.AckCode != "" {
+		if !domain.ValidPhoneAckCode(a.AckCode) {
+			return frame{}, errors.New("telephony: malformed reply code")
+		}
+		f.code = a.AckCode
+	}
 	if isService {
 		f.head += "service "
 	}
@@ -256,6 +321,10 @@ func renderText(s string, enc Encoding) string {
 	return s
 }
 
+// RenderSubjectName is a monitor's or service's name as an SMS with encoding enc renders it, before
+// any shortening: what a reply names when the delivery recorded no name of its own (§5.2 revision 12).
+func RenderSubjectName(name string, enc Encoding) string { return displayName(name, enc) }
+
 // displayName is renderText for a name, which is never empty: a name that
 // normalises or transliterates to nothing is rendered "?".
 func displayName(s string, enc Encoding) string {
@@ -267,7 +336,7 @@ func displayName(s string, enc Encoding) string {
 
 // RenderVoice renders the TwiML of a call: the facts in words, said twice
 // (§4.4). Every user-chosen value is normalised and XML-escaped, so markup in
-// a name is spoken, never interpreted. Part (a) offers no keypress.
+// a name is spoken, never interpreted. Without Keys the call offers no keypress (part (a)).
 func RenderVoice(a PhoneAlert, language string) string {
 	isService := a.IsService
 	switch a.Kind {
@@ -309,8 +378,20 @@ func RenderVoice(a PhoneAlert, language string) string {
 		facts = subject + "."
 	}
 
-	say := `<Say language="` + xmlEscape(language) + `">` + xmlEscape("cerbix alert. "+facts) + `</Say>`
-	return "<Response>" + say + say + "</Response>"
+	say := sayTag("cerbix alert. "+facts, language)
+	if a.Keys == nil {
+		return "<Response>" + say + say + "</Response>"
+	}
+	prompt := "Press 1 to acknowledge."
+	if a.Keys.Snooze {
+		prompt += " Press 2 to snooze for 30 minutes."
+	}
+	return `<Response><Gather numDigits="1" action="` + xmlEscape(a.Keys.GatherURL) + `">` +
+		say + say + sayTag(prompt, language) + "</Gather></Response>"
+}
+
+func sayTag(text, language string) string {
+	return `<Say language="` + xmlEscape(language) + `">` + xmlEscape(text) + `</Say>`
 }
 
 func xmlEscape(s string) string {

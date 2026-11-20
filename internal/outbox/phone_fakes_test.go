@@ -33,6 +33,7 @@ type phoneFake struct {
 
 type linkCall struct {
 	subject string // "monitor:<id>" or "service:<id>"
+	seq     int64  // the outage a monitor DOWN's link must belong to; 0 for any (D32 revision 14)
 	since   time.Time
 	at      time.Time
 }
@@ -44,9 +45,9 @@ func (f *phoneFake) read(method string) {
 	f.reads[method]++
 }
 
-func (f *phoneFake) MonitorPhoneLink(_ context.Context, monitorID string, since time.Time) (store.PhoneLink, error) {
+func (f *phoneFake) MonitorPhoneLink(_ context.Context, monitorID string, seq int64, since time.Time) (store.PhoneLink, error) {
 	f.read("MonitorPhoneLink")
-	f.linkCalls = append(f.linkCalls, linkCall{subject: "monitor:" + monitorID, since: since, at: time.Now()})
+	f.linkCalls = append(f.linkCalls, linkCall{subject: "monitor:" + monitorID, seq: seq, since: since, at: time.Now()})
 	script := f.monitorLinks[monitorID]
 	if len(script) == 0 {
 		return store.PhoneLink{}, nil

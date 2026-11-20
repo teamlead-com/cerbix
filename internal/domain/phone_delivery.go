@@ -113,6 +113,10 @@ type PhoneReserveInput struct {
 	// Notes known before the call (no_incident_ref, no_public_url, link_omitted, or the cause of
 	// not_deliverable).
 	Notes []string
+	// AckEligible says the delivery may carry an ACK code (§5.2, R5): a user-bound SMS of an
+	// actionable kind (PhoneAckKind). The store mints a code only when it is set AND inbound is active
+	// as the reservation's own transaction reads it (R4); a call never carries one.
+	AckEligible bool
 	// The storm guard's bounds are not an input: the reservation reads them from instance_settings
 	// inside its own transaction, under the number's lock, so they are as current as the count (§6.2,
 	// P13).
@@ -141,6 +145,15 @@ type PhoneReservation struct {
 	Reason     string // the row's reason after the reservation
 	IncidentID string // the row's incident, "" when none (for a monitor DOWN: D32's lookup)
 	Attempts   int
+	// AckCode is the open ACK code the row carries, "" when none (§5.2): it goes into the SMS text and
+	// nowhere else — never a log line, a metric or an API response.
+	AckCode string
+	// HasLadder says the delivery's incident (or, before one exists, its subject) has an escalation
+	// ladder (R34): the SMS then names SNOOZE beside ACK, and a call offers key 2.
+	HasLadder bool
+	// Inbound is the inbound path in force for this delivery's callbacks, read in the reservation's
+	// transaction (R4); its URLs are "" when inbound is not active.
+	Inbound PhoneInboundRoute
 }
 
 // PhoneOutcome is a provider's answer as the row keeps it (D34): no response text, ever.
@@ -151,4 +164,13 @@ type PhoneOutcome struct {
 	Ref        string // "" is stored as NULL
 	Segments   int
 	Notes      []string // appended to the row's notes
+	// Subject is the monitor's or service's name exactly as the SMS carrying the row's ACK code
+	// rendered it (§5.2 revision 12; telephony.SMS.Subject), which a reply names; "" for any other
+	// message, stored as NULL. A name longer than PhoneSMSSubjectMaxRunes is not stored.
+	Subject string
 }
+
+// PhoneSMSSubjectMaxRunes bounds the subject name a delivery row records (§5.2 revision 12): no
+// SMS spans more than four segments of at most 153 characters (TelephonySettings.Validate), and the
+// name it carried is part of it.
+const PhoneSMSSubjectMaxRunes = 4 * 153

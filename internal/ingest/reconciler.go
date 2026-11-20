@@ -78,13 +78,11 @@ func (rc *Reconciler) Reconcile(ctx context.Context, hb domain.Heartbeat, prev, 
 }
 
 func (rc *Reconciler) openAutoIncident(ctx context.Context, mon domain.Monitor, hb domain.Heartbeat) {
-	// Don't double-open while one is already active.
-	if _, err := rc.store.FindOpenAutoIncidentByMonitor(ctx, hb.MonitorID); err == nil {
-		return
-	} else if !errors.Is(err, store.ErrNotFound) {
-		rc.logger.Error("find_open_auto_incident_failed", "monitor_id", hb.MonitorID, "error", err.Error())
-		return
-	}
+	// No lookup of an open incident first: the store's opener makes that check itself, under the
+	// monitor's phone lock (FR-041b §3 D32 revision 14), and answers ErrAlreadyOpen without a second
+	// incident — after letting the open one cover this outage (its monitor_seq raised, this outage's
+	// phone rows attached). A lookup here would return before the opener ran, and the rows of a monitor
+	// that fell again while its incident stayed open would never find it.
 	body := "Automatically opened: the monitor is failing its checks."
 	if hb.Msg != "" {
 		body = "Automatically opened: " + hb.Msg
@@ -99,13 +97,13 @@ func (rc *Reconciler) openAutoIncident(ctx context.Context, mon domain.Monitor, 
 	// Retry a transient failure: for an escalation-policy monitor the on-call ladder pages
 	// OVER this incident and the flat down-notify is suppressed, so a lost incident-create
 	// means the outage goes entirely unalerted. A bounded retry rides out a brief DB blip.
-	// (A concurrent create → ErrAlreadyOpen is success, not retried.)
+	// (An open incident, or a concurrent create → ErrAlreadyOpen, is success, not retried.)
 	var created domain.Incident
 	var err error
 	for attempt := 1; ; attempt++ {
 		created, err = rc.store.CreateIncidentBySystem(ctx, inc, body, autoIncidentAuthor)
 		if errors.Is(err, store.ErrAlreadyOpen) {
-			return // a concurrent down transition opened it first (unique index) — benign
+			return // already open, or a concurrent down transition opened it first — benign
 		}
 		if err == nil || attempt >= autoIncidentOpenAttempts {
 			break

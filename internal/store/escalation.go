@@ -362,7 +362,8 @@ func (p EscalationPass) Total() int { return p.MonitorSteps + p.ServiceSteps }
 // has elapsed (resolving targets — channels + whoever is on call — to concrete channel
 // ids at fire time), latching progress on the incident so a step fires once. When all
 // steps are done and the policy repeats, it re-sends the last step on the monitor's
-// renotify cadence. Acknowledgement or recovery removes an incident from the query.
+// renotify cadence. Acknowledgement or recovery removes an incident from the query; a snooze
+// (FR-041b §5.3) skips it while in force and shifts its steps and repeats by the pause.
 // Returns the number of step notifications enqueued. Leader-only.
 func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, err error) {
 	tx, err := s.pool.Begin(ctx)
@@ -378,11 +379,16 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 
 	rows, err := tx.Query(ctx,
 		`SELECT i.id, i.monitor_id, i.started_at, i.escalation_step, i.last_escalated_at,
-		        m.name, m.escalation_policy_id, m.renotify_seconds, m.project_id::text
+		        m.name, m.escalation_policy_id, m.renotify_seconds, m.project_id::text,
+		        `+escalationPauseNowSQL+`, `+escalationPausedAtStepSQL+`
 		   FROM incidents i
 		   JOIN monitors m ON m.id = i.monitor_id
 		  WHERE i.source = 'auto' AND i.status <> 'resolved' AND i.acknowledged_at IS NULL
 		    AND m.escalation_policy_id IS NOT NULL
+		    -- FR-041b §5.3: no step and no repeat while the ladder is snoozed. Like the recovery run
+		    -- below, a CONDITION: the due times move by the pause, measured from the row itself, so
+		    -- nothing is accrued at the moment the snooze ends and nothing is dumped at it either.
+		    AND `+escalationNotSnoozedSQL+`
 		    -- A disabled monitor is no longer probed, so it can never auto-recover to
 		    -- resolve the incident; without this it would page the on-call ladder
 		    -- forever. (Deletion is already handled: the JOIN drops the row.)
@@ -435,6 +441,11 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 		step            int
 		lastEscalated   *time.Time
 		renotifySeconds int
+		// pauseNow is pause(now()) of FR-041b §5.3 — every settled snooze plus the elapsed part of
+		// the current one — and pausedAtStep is the pause as it stood when last_escalated_at was last
+		// written. Both are zero for an incident nobody ever snoozed, which is what keeps that ladder
+		// the ladder it was (P14, NFR-018).
+		pauseNow, pausedAtStep time.Duration
 		// frozen is the ladder snapshotted onto the incident when it opened (FR-023 §8). Service
 		// incidents always have one — the selection below requires it — and monitor incidents never
 		// do, which is why the policy load below branches on it rather than on the anchor.
@@ -443,10 +454,13 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 	var incs []openInc
 	for rows.Next() {
 		var o openInc
-		if err := rows.Scan(&o.id, &o.monitorID, &o.startedAt, &o.step, &o.lastEscalated, &o.name, &o.policyID, &o.renotifySeconds, &o.projectID); err != nil {
+		var pauseUS, pausedAtStepUS int64
+		if err := rows.Scan(&o.id, &o.monitorID, &o.startedAt, &o.step, &o.lastEscalated, &o.name, &o.policyID, &o.renotifySeconds, &o.projectID,
+			&pauseUS, &pausedAtStepUS); err != nil {
 			rows.Close()
 			return pass, fmt.Errorf("store: scan escalating incident: %w", err)
 		}
+		o.pauseNow, o.pausedAtStep = escalationPauseFromMicros(pauseUS), escalationPauseFromMicros(pausedAtStepUS)
 		// A monitor's ladder has always measured from the incident start, and still does.
 		o.dueBase = o.startedAt
 		incs = append(incs, o)
@@ -459,8 +473,12 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 	// ── FR-023: the SERVICE candidates, in their own query ────────────────────────────────
 	// A second query rather than a generalized first one, for the reason FR-022 gave when it
 	// added the second anchor: the way to keep "a monitor's ladder is byte-identical" (NFR-018)
-	// is to add a path, not to widen the one that already works. The monitor query above is
-	// unchanged, character for character.
+	// is to add a path, not to widen the one that already works. NFR-018 is BEHAVIOURAL — the
+	// monitor ladder suite is its proof (traceability row 14) — and FR-041b's snooze is the one
+	// change both queries took (§5.3): the same predicate and the same pause. At the columns'
+	// defaults the predicate is true for every row and the pause is zero, so a ladder nobody
+	// snoozed fires the same steps at the same times (P14; the unchanged suite and the P14 golden
+	// prove it).
 	//
 	// Every predicate here is the service analogue of a monitor predicate, and the last two are
 	// where D3's FAIL-CLOSED rule lives:
@@ -489,7 +507,8 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 		// the NEXT incident's ladder.
 		`SELECT i.id, i.service_id, i.started_at, i.escalation_step, i.last_escalated_at,
 		        s.name, COALESCE(esc.policy_id::text, ''), esc.policy_name, esc.repeat_last, esc.steps,
-		        esc.due_base, s.renotify_seconds, s.project_id::text
+		        esc.due_base, s.renotify_seconds, s.project_id::text,
+		        `+escalationPauseNowSQL+`, `+escalationPausedAtStepSQL+`
 		   FROM incidents i
 		   JOIN services s ON s.id = i.service_id
 		   JOIN service_alert_state st ON st.service_id = s.id
@@ -504,6 +523,8 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 		    AND s.owns_paging
 		    AND st.live_firing
 		    AND st.lease_until > now()
+		    -- FR-041b §5.3, as in the monitor query: skipped while snoozed, measured through the pause.
+		    AND `+escalationNotSnoozedSQL+`
 		  FOR UPDATE OF i`)
 	if err != nil {
 		return pass, fmt.Errorf("store: select escalating service incidents: %w", err)
@@ -512,12 +533,14 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 		var o openInc
 		var frozen domain.EscalationPolicy
 		var rawSteps []byte
+		var pauseUS, pausedAtStepUS int64
 		if err := srows.Scan(&o.id, &o.serviceID, &o.startedAt, &o.step, &o.lastEscalated,
 			&o.name, &o.policyID, &frozen.Name, &frozen.RepeatLast, &rawSteps, &o.dueBase,
-			&o.renotifySeconds, &o.projectID); err != nil {
+			&o.renotifySeconds, &o.projectID, &pauseUS, &pausedAtStepUS); err != nil {
 			srows.Close()
 			return pass, fmt.Errorf("store: scan escalating service incident: %w", err)
 		}
+		o.pauseNow, o.pausedAtStep = escalationPauseFromMicros(pauseUS), escalationPauseFromMicros(pausedAtStepUS)
 		if err := json.Unmarshal(rawSteps, &frozen.Steps); err != nil {
 			srows.Close()
 			return pass, fmt.Errorf("store: decode frozen escalation ladder: %w", err)
@@ -668,11 +691,18 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 		step := inc.step
 		changed := false
 		lastEsc := inc.lastEscalated
+		// moved is "last_escalated_at := now in this pass"; pausedAtStep follows it (§5.3: written
+		// whenever, and only when, last_escalated_at is), so a step that resolved no target moves
+		// neither and the pause since the last real page is still counted by the next repeat.
+		moved := false
+		pausedAtStep := inc.pausedAtStep
 		// Fire every step whose offset from the incident's base has elapsed. Every elapsed step fires
 		// in THIS pass, which is why `dueBase` matters so much for a carried-over ladder: measured
 		// from a two-hour-old outage, a three-step ladder empties itself into the rotation at once.
+		// The offset is measured from `dueBase + pause(now())` (FR-041b §5.3): a snoozed ladder keeps
+		// its spacing, shifted by the pause, instead of dumping every step that fell inside it.
 		for step < len(p.Steps) {
-			due := inc.dueBase.Add(time.Duration(p.Steps[step].AfterSeconds) * time.Second)
+			due := inc.dueBase.Add(time.Duration(p.Steps[step].AfterSeconds)*time.Second + inc.pauseNow)
 			if now.Before(due) {
 				break
 			}
@@ -687,13 +717,18 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 				pass.count(inc.serviceID)
 				t := now
 				lastEsc = &t
+				moved, pausedAtStep = true, inc.pauseNow
 			}
 			step++
 			changed = true
 		}
-		// All steps done: optionally repeat the last on the renotify cadence.
+		// All steps done: optionally repeat the last on the renotify cadence. A repeat is measured
+		// from last_escalated_at, not from dueBase, so it is held by the pause that accrued SINCE that
+		// write — `pause(now()) - escalation_paused_at_step` — and a pause is counted once, however
+		// many repeats follow it (§5.3).
 		if step >= len(p.Steps) && p.RepeatLast && inc.renotifySeconds > 0 && len(p.Steps) > 0 {
-			ready := lastEsc == nil || !now.Before(lastEsc.Add(time.Duration(inc.renotifySeconds)*time.Second))
+			ready := lastEsc == nil ||
+				!now.Before(lastEsc.Add(time.Duration(inc.renotifySeconds)*time.Second+(inc.pauseNow-pausedAtStep)))
 			if ready {
 				last := len(p.Steps) - 1
 				targets, err := resolveTargets(inc.projectID, p.Steps[last])
@@ -707,14 +742,19 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 					pass.count(inc.serviceID)
 					t := now
 					lastEsc = &t
+					moved, pausedAtStep = true, inc.pauseNow
 					changed = true
 				}
 			}
 		}
 		if changed {
 			if _, err := tx.Exec(ctx,
-				`UPDATE incidents SET escalation_step = $2, last_escalated_at = $3 WHERE id = $1`,
-				inc.id, step, lastEsc); err != nil {
+				`UPDATE incidents SET escalation_step = $2, last_escalated_at = $3,
+				        escalation_paused_at_step = CASE WHEN $4::boolean
+				            THEN $5::bigint * interval '1 microsecond'
+				            ELSE escalation_paused_at_step END
+				  WHERE id = $1`,
+				inc.id, step, lastEsc, moved, pausedAtStep.Microseconds()); err != nil {
 				return pass, fmt.Errorf("store: latch escalation state: %w", err)
 			}
 		}
@@ -725,6 +765,24 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 	}
 	return pass, nil
 }
+
+// FR-041b §5.3. The pause in force at an instant T is a pure function of the incident's row:
+//
+//	pause(T) = escalation_paused_total + (snoozed_at IS NULL ? 0 : min(T, snoozed_until) - snoozed_at)
+//
+// Both candidate queries read it at now() — the pass's own instant — and read
+// escalation_paused_at_step beside it, both as whole microseconds (R11). An expired snooze stays in
+// its two columns and keeps counting through pause, so nothing is accrued "on the first pass after
+// the snooze ends", which an incident unselectable at that moment would have missed.
+const (
+	escalationPauseNowSQL = `(EXTRACT(EPOCH FROM (i.escalation_paused_total + CASE
+		            WHEN i.escalation_snoozed_at IS NULL THEN interval '0'
+		            ELSE LEAST(now(), i.escalation_snoozed_until) - i.escalation_snoozed_at END)) * 1000000)::bigint`
+	escalationPausedAtStepSQL = `(EXTRACT(EPOCH FROM i.escalation_paused_at_step) * 1000000)::bigint`
+	escalationNotSnoozedSQL   = `(i.escalation_snoozed_until IS NULL OR i.escalation_snoozed_until <= now())`
+)
+
+func escalationPauseFromMicros(us int64) time.Duration { return time.Duration(us) * time.Microsecond }
 
 // count attributes one enqueued step to its subject. Taking the SERVICE id rather than a boolean is
 // deliberate: the anchors are exclusive at the schema, so the id's emptiness is the same fact the

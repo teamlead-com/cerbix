@@ -294,3 +294,26 @@ func TestBackfillPushTokenEnc(t *testing.T) {
 		t.Fatalf("lookup after backfill: %+v err=%v", got, err)
 	}
 }
+
+// D35: `cerbix reencrypt` closes every open ACK code in the same run — a code hashed under the old
+// key could not be matched once that key is removed. The codes stay on their rows (ack: closed).
+func TestReencryptClosesOpenAckCodes(t *testing.T) {
+	w := newAckWorld(t)
+	inc := w.manual(t, "")
+	a := w.seed(t, ackSeed{incidentID: inc.ID, alertKind: domain.PhoneAlertEscalationStep})
+	b := w.seed(t, ackSeed{monitorID: w.monitor(t, "reencrypt-down"), monitorSeq: 1})
+	call := w.seed(t, ackSeed{incidentID: inc.ID, alertKind: domain.PhoneAlertEscalationStep, voice: true})
+
+	// The run under the world's own key: the codes close whatever the keyring holds.
+	if _, err := w.st.ReencryptSecrets(w.ctx); err != nil {
+		t.Fatal(err)
+	}
+	w.wantOpen(t, "an incident's code", a, false)
+	w.wantOpen(t, "a DOWN row's code", b, false)
+	if hasCode, open := w.ackOf(t, call); hasCode || open {
+		t.Fatalf("a call row: code %v open %v", hasCode, open)
+	}
+	if n := w.count(t, `SELECT count(*) FROM phone_deliveries WHERE ack_open`); n != 0 {
+		t.Fatalf("%d codes left open", n)
+	}
+}

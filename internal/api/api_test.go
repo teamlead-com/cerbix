@@ -163,6 +163,14 @@ type fakeStore struct {
 	telephonyNoKey     bool                              // EncryptionKeyConfigured reports false
 	telephonyRefusal   *domain.ServicesWithoutRouteError // SaveTelephonySettings answers it unless confirmed
 	telephonySaves     []domain.TelephonySaveOptions     // every SaveTelephonySettings call
+	// FR-041b: the instance route key (created by the first save, replaced by a regenerate), a phone
+	// action list and a snooze per incident id, and the count of regenerates.
+	telephonyRouteKey string
+	phoneActions      map[string][]domain.PhoneActionView
+	snoozes           map[string]*domain.IncidentSnoozeView
+	// FR-041b §5.1–§5.3: the inbound half — senders, open codes, action targets, the doors' outcomes —
+	// and every read and write the telephony router made (telephony_inbound_test.go).
+	inb *fakeInbound
 	// FR-041a §4.2 — a person's own number. The fake keeps the plaintext so a test can prove the
 	// handlers never echo it; the store's own tests cover the code machinery.
 	telephonyOn      bool                           // TelephonyEnabled reports it
@@ -984,7 +992,37 @@ func (f *fakeStore) SaveTelephonySettings(_ context.Context, ts domain.Telephony
 	}
 	ts.Configured = true
 	f.instanceSettings.Telephony = ts
+	if f.telephonyRouteKey == "" { // R2: the first save creates the instance's key
+		f.telephonyRouteKey = "AbCdEfGhIjKlMnOpQrStUv"
+	}
 	return nil
+}
+
+// TelephonyInbound models the store's contract (§5.1): the state and URLs of the stored group under
+// the instance's key — none before the first save.
+func (f *fakeStore) TelephonyInbound(_ context.Context) (domain.TelephonyInbound, error) {
+	return domain.NewTelephonyInbound(f.instanceSettings.Telephony, f.telephonyRouteKey), nil
+}
+
+// RegenerateTelephonyRoutes replaces the key; ErrTelephonyNotConfigured while there is none (R39).
+func (f *fakeStore) RegenerateTelephonyRoutes(ctx context.Context, actor store.AuditActor) (domain.TelephonyInbound, error) {
+	if f.telephonyRouteKey == "" {
+		return domain.TelephonyInbound{}, store.ErrTelephonyNotConfigured
+	}
+	f.telephonyRouteKey = "ZyXwVuTsRqPoNmLkJiHgFe"
+	// The real store audits in the same transaction (§5.1).
+	_ = f.RecordAudit(ctx, domain.AuditEntry{ActorUserID: actor.ActorUserID, ViaToken: actor.ViaToken,
+		Action: "telephony.routes.regenerate", Target: "telephony routes · instance"})
+	return f.TelephonyInbound(ctx)
+}
+
+func (f *fakeStore) ListIncidentPhoneActions(_ context.Context, incidentID string) ([]domain.PhoneActionView, error) {
+	out := []domain.PhoneActionView{}
+	return append(out, f.phoneActions[incidentID]...), nil
+}
+
+func (f *fakeStore) IncidentSnooze(_ context.Context, incidentID string) (*domain.IncidentSnoozeView, error) {
+	return f.snoozes[incidentID], nil
 }
 func (f *fakeStore) UpsertOIDCSettings(_ context.Context, s domain.OIDCSettings) error {
 	cp := s

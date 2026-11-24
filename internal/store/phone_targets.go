@@ -12,9 +12,11 @@ import (
 // channel types, disabled channels — skipped at send as any disabled channel is — and unknown ids are
 // left out.
 //
-// The verdict is phoneRouteReasonSQL, the fragment the route predicates and the channel DTO embed,
-// never a Go re-implementation; it and the numbers come from one statement, so they describe the same
-// moment. A number is opened only when it is verified: the user's CURRENT verified number in `user`
+// The verdict is phoneRouteReasonSQL with phoneRouteViaFallbackSQL (FR-041c: a channel that fails only
+// the telephony clause and names a live fallback is a route, ViaFallback, its reason kept), the
+// fragments the route predicates and the channel DTO embed, never a Go re-implementation; they, the
+// fallback the channel names with whether it is live, and the numbers come from one statement, so
+// they describe the same moment. A number is opened only when it is verified: the user's CURRENT verified number in `user`
 // mode (P4), the channel's own in `number` mode. It is opened into memory for this send and never
 // stored or returned anywhere else; a non-route keeps it only so that its row can carry the mask. A
 // number that cannot be opened leaves its target without one and with NumberErr; the read succeeds.
@@ -24,6 +26,7 @@ func (s *Store) PhoneTargets(ctx context.Context, ids []string) ([]domain.PhoneT
 	}
 	rows, err := s.pool.Query(ctx, `SELECT c.id::text, c.project_id::text, c.type, COALESCE(c.recipient, ''),
 		       COALESCE(c.recipient_user_id::text, ''), COALESCE(`+phoneRouteReasonSQL("c")+`, ''),
+		       `+phoneRouteViaFallbackSQL("c")+`, COALESCE(c.fallback_channel_id::text, ''), `+phoneFallbackLiveSQL("c")+`,
 		       COALESCE(up.language, ''),
 		       CASE WHEN c.recipient = 'number' AND c.number_verified_at IS NOT NULL THEN c.number_enc
 		            WHEN c.recipient = 'user' AND up.verified_at IS NOT NULL THEN up.number_enc END
@@ -43,7 +46,7 @@ func (s *Store) PhoneTargets(ctx context.Context, ids []string) ([]domain.PhoneT
 	for rows.Next() {
 		var r sealed
 		if err := rows.Scan(&r.t.ChannelID, &r.t.ProjectID, &r.t.Kind, &r.t.Recipient, &r.t.UserID,
-			&r.t.NotRouteReason, &r.t.Language, &r.enc); err != nil {
+			&r.t.NotRouteReason, &r.t.ViaFallback, &r.t.FallbackChannelID, &r.t.FallbackLive, &r.t.Language, &r.enc); err != nil {
 			return nil, fmt.Errorf("store: scan phone target: %w", err)
 		}
 		found = append(found, r)

@@ -112,3 +112,35 @@ describe("MembersPanel audit trail · phone actions (FR-041b)", () => {
     for (const r of w.findAll('[data-testid="audit-row"]')) expect(r.html()).toContain("bg-accent");
   });
 });
+
+// FR-041c §6.5, mock §7c: a project's own provider block is a project audit row in the org trail,
+// with the approved words; its removal carries the destructive dot, its change and its regenerate
+// do not. The targets are the server's, shown as they come.
+describe("MembersPanel audit trail · a project's own provider (FR-041c)", () => {
+  it("words project.telephony.update, .delete and .routes.regenerate; only the removal is destructive", async () => {
+    const now = new Date().toISOString();
+    const rows = [
+      { id: "t1", org_id: "o1", action: "project.telephony.routes.regenerate", target: "telephony routes · project prod", actor_name: "Dara Okafor", via_token: false, created_at: now },
+      { id: "t2", org_id: "o1", action: "project.telephony.delete", target: "telephony · project staging", actor_name: "Dara Okafor", via_token: false, created_at: now },
+      { id: "t3", org_id: "o1", action: "project.telephony.update", target: "telephony · project prod", actor_name: "Dara Okafor", via_token: false, created_at: now },
+    ];
+    apiMock.GET.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/organizations") return { data: [{ id: "o1", slug: "acme", name: "Acme" }] };
+      if (path === "/api/v1/organizations/{orgID}/projects") return { data: [{ id: "p1", slug: "api", name: "API" }] };
+      if (path === "/api/v1/organizations/{orgID}/audit") return { data: rows };
+      return { data: [] };
+    });
+    const w = mount(MembersPanel);
+    await flushPromises();
+
+    const found = w.findAll('[data-testid="audit-row"]');
+    const got = found.map((r) => r.text().replace(/\s+/g, " "));
+    expect(got).toHaveLength(3);
+    expect(got[0]).toContain("Dara Okafor regenerated a project's inbound phone URLs · telephony routes · project prod");
+    expect(got[1]).toContain("Dara Okafor removed a project's own telephony settings · telephony · project staging");
+    expect(got[2]).toContain("Dara Okafor changed a project's telephony settings · telephony · project prod");
+    expect(found[0].html()).toContain("bg-accent");
+    expect(found[1].html()).toContain("bg-down");
+    expect(found[2].html()).toContain("bg-accent");
+  });
+});

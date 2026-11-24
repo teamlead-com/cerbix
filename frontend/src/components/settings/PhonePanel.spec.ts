@@ -13,7 +13,12 @@ import PhonePanel from "@/components/settings/PhonePanel.vue";
 const apiMock = vi.hoisted(() => ({ GET: vi.fn(), POST: vi.fn(), PUT: vi.fn(), PATCH: vi.fn(), DELETE: vi.fn() }));
 vi.mock("@/api/client", () => ({ api: apiMock }));
 
-type Phone = { number_masked: string; verified: boolean; language: string | null };
+type Phone = {
+  number_masked: string;
+  verified: boolean;
+  language: string | null;
+  quiet_hours?: { tz: string; start: string; end: string; active: boolean } | null;
+};
 interface FakeSession {
   isGlobalAdmin: boolean;
   user: { id: string; email: string };
@@ -224,7 +229,7 @@ describe("PhonePanel · states from GET /api/v1/me alone (no request on mount)",
     noRequests();
     expect(text(w, "phone-pill")).toBe("Verified");
     expect(text(w, "phone-off-kept")).toBe(
-      "Phone alerts are switched off on this instance, so nothing is sent to this number for now. It stays verified.",
+      "Phone alerts are switched off on this instance, so nothing is sent to this number for now — by any project, with its own provider account or not. It stays verified.",
     );
     expect(disabled(w, "phone-replace")).toBe(true);
     expect(text(w, "phone-replace-reason")).toContain("Replacing needs a code, and no SMS can be sent, so Replace is disabled.");
@@ -1030,5 +1035,296 @@ describe("PhonePanel · revision 9 review fixes", () => {
     release(ok(undefined, 204));
     await flushPromises();
     expect(text(w, "phone-resend-call")).toBe("Call me with a new code");
+  });
+});
+
+// ── FR-041c §6.4, mock c 2k–2v: quiet hours ─────────────────────────────────────────────────────
+describe("PhonePanel · quiet hours (FR-041c 2k–2u)", () => {
+  const QH = { tz: "Europe/Istanbul", start: "23:00", end: "07:00", active: false };
+
+  it("2k — no number: no quiet-hours block", async () => {
+    await seed({ phone: null });
+    const w = await mountPanel();
+    expect(has(w, "quiet-hours")).toBe(false);
+  });
+
+  it("2l — a number, none set: Off, the sentence, Set quiet hours; nothing requested", async () => {
+    await seed({ phone: verified({ quiet_hours: null }) });
+    const w = await mountPanel();
+    noRequests();
+    expect(text(w, "quiet-pill")).toBe("Off");
+    expect(text(w, "quiet-none")).toContain("Phone channels that alert you may ring at any hour.");
+    expect(has(w, "quiet-set")).toBe(true);
+    expect(has(w, "quiet-explain-body"), "2u is closed by default").toBe(false);
+  });
+
+  it("2l — a fixture without the field reads as none", async () => {
+    await seed({ phone: verified() });
+    const w = await mountPanel();
+    expect(has(w, "quiet-none")).toBe(true);
+  });
+
+  it("2m — editing: the browser's zone, the hints, nothing stored until Save; Cancel stores nothing", async () => {
+    await seed({ phone: verified({ quiet_hours: null }) });
+    const w = await mountPanel();
+    await click(w, "quiet-set");
+    const tz = tid(w, "quiet-tz").element as HTMLSelectElement;
+    expect(tz.value).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
+    expect([...tz.options].map((o) => o.value)).toContain("Europe/Berlin");
+    expect(text(w, "quiet-tz-hint")).toBe("Taken from this browser. Every IANA zone can be chosen.");
+    expect(text(w, "quiet-clock-hint")).toBe(
+      "24-hour clock, in the zone above. Wall-clock time: on the night the clocks change, the window is an hour longer or shorter, as your own clock is.",
+    );
+    expect(text(w, "quiet-explain")).toBe("During these hours a phone channel that alerts you rings only for what must wake you. What still rings.");
+    noRequests();
+    await click(w, "quiet-cancel");
+    noRequests();
+    expect(has(w, "quiet-none")).toBe(true);
+  });
+
+  it("2n — Until before From: “the next morning” under Until; not refused, not reordered; Save sends exactly that", async () => {
+    const s = await seed({ phone: verified({ quiet_hours: null }) });
+    const w = await mountPanel();
+    await click(w, "quiet-set");
+    await tid(w, "quiet-tz").setValue("Europe/Istanbul");
+    await tid(w, "quiet-start").setValue("23:00");
+    expect(has(w, "quiet-next-morning")).toBe(false);
+    await tid(w, "quiet-end").setValue("07:00");
+    expect(text(w, "quiet-next-morning")).toBe("the next morning");
+    await tid(w, "quiet-end").setValue("7:00");
+    expect(has(w, "quiet-next-morning"), "a one-digit hour is not HH:MM, which the server requires").toBe(false);
+    await tid(w, "quiet-end").setValue("07:00");
+    apiMock.PATCH.mockResolvedValueOnce(ok(verified({ quiet_hours: { ...QH, active: true } })));
+    await click(w, "quiet-save");
+    expect(apiMock.PATCH).toHaveBeenCalledWith("/api/v1/me/phone/preferences", {
+      body: { quiet_hours: { tz: "Europe/Istanbul", start: "23:00", end: "07:00" } },
+    });
+    expect(s.setPhone).toHaveBeenCalled();
+    expect(text(w, "quiet-pill")).toBe("On");
+    expect(text(w, "quiet-window")).toBe("23:00 – 07:00 the next morning");
+    expect(text(w, "quiet-zone")).toBe("Europe/Istanbul");
+    expect(text(w, "quiet-active"), "the PATCH answer's `active`").toBe("In force now");
+    expect(has(w, "quiet-saved-mark")).toBe(true);
+  });
+
+  it("2o — set, not in force: the window and zone, no “In force now” — from the server's `active`, not the clock", async () => {
+    await seed({ phone: verified({ quiet_hours: { tz: "UTC", start: "00:00", end: "23:59", active: false } }) });
+    const w = await mountPanel();
+    expect(text(w, "quiet-window")).toBe("00:00 – 23:59");
+    expect(text(w, "quiet-zone")).toBe("UTC");
+    expect(has(w, "quiet-active"), "a window covering any clock still reads the server's false").toBe(false);
+    expect(has(w, "quiet-change") && has(w, "quiet-off")).toBe(true);
+  });
+
+  it("2o — set and in force by the server's word", async () => {
+    await seed({ phone: verified({ quiet_hours: { ...QH, active: true } }) });
+    const w = await mountPanel();
+    expect(text(w, "quiet-active")).toBe("In force now");
+    expect(text(w, "quiet-pill")).toBe("On");
+  });
+
+  it("Change opens the form on the stored window, not the browser's zone", async () => {
+    await seed({ phone: verified({ quiet_hours: QH }) });
+    const w = await mountPanel();
+    await click(w, "quiet-change");
+    expect((tid(w, "quiet-tz").element as HTMLSelectElement).value).toBe("Europe/Istanbul");
+    expect((tid(w, "quiet-start").element as HTMLInputElement).value).toBe("23:00");
+    expect((tid(w, "quiet-end").element as HTMLInputElement).value).toBe("07:00");
+    expect(text(w, "quiet-tz-hint")).toBe("Every IANA zone can be chosen.");
+  });
+
+  it("2p — Turn off: one click, PATCH {quiet_hours: null} and nothing else, then Off with ✓ Saved", async () => {
+    await seed({ phone: verified({ language: "de-DE", quiet_hours: QH }) });
+    const w = await mountPanel();
+    apiMock.PATCH.mockResolvedValueOnce(ok(verified({ language: "de-DE", quiet_hours: null })));
+    await click(w, "quiet-off");
+    expect(apiMock.PATCH).toHaveBeenCalledTimes(1);
+    expect(apiMock.PATCH).toHaveBeenCalledWith("/api/v1/me/phone/preferences", { body: { quiet_hours: null } });
+    expect(has(w, "quiet-none")).toBe(true);
+    expect(has(w, "quiet-saved-mark")).toBe(true);
+  });
+
+  it("2q — start = end is refused here in the mock's words; nothing is sent; the form keeps what was typed", async () => {
+    await seed({ phone: verified({ quiet_hours: null }) });
+    const w = await mountPanel();
+    await click(w, "quiet-set");
+    await tid(w, "quiet-start").setValue("07:00");
+    await tid(w, "quiet-end").setValue("07:00");
+    await click(w, "quiet-save");
+    noRequests();
+    expect(text(w, "quiet-error")).toBe("Not saved: quiet hours cannot start and end at the same time.");
+    expect((tid(w, "quiet-start").element as HTMLInputElement).value).toBe("07:00");
+    expect((tid(w, "quiet-end").element as HTMLInputElement).value).toBe("07:00");
+    expect(has(w, "quiet-save"), "the form stays open").toBe(true);
+    // the same window with blanks around it is the same window, as sent
+    await tid(w, "quiet-end").setValue(" 07:00 ");
+    await click(w, "quiet-save");
+    noRequests();
+    expect(text(w, "quiet-error")).toBe("Not saved: quiet hours cannot start and end at the same time.");
+  });
+
+  it("2q — a time the server's HH:MM rule refuses is refused here, From before Until; nothing is sent", async () => {
+    await seed({ phone: verified({ quiet_hours: null }) });
+    const w = await mountPanel();
+    await click(w, "quiet-set");
+    for (const bad of ["", "7:00", "24:00", "23:60", "2300", "ab:cd"]) {
+      await tid(w, "quiet-start").setValue(bad);
+      await tid(w, "quiet-end").setValue("07:00");
+      await click(w, "quiet-save");
+      expect(text(w, "quiet-error"), bad).toBe("Not saved: “From” must be a time from 00:00 to 23:59, written HH:MM.");
+      await tid(w, "quiet-start").setValue("23:00");
+      await tid(w, "quiet-end").setValue(bad);
+      await click(w, "quiet-save");
+      expect(text(w, "quiet-error"), bad).toBe("Not saved: “Until” must be a time from 00:00 to 23:59, written HH:MM.");
+    }
+    noRequests();
+    // the edges the server accepts are sent
+    await tid(w, "quiet-start").setValue("00:00");
+    await tid(w, "quiet-end").setValue("23:59");
+    apiMock.PATCH.mockResolvedValueOnce(ok(verified({ quiet_hours: { tz: "UTC", start: "00:00", end: "23:59", active: false } })));
+    await click(w, "quiet-save");
+    expect(apiMock.PATCH).toHaveBeenCalledTimes(1);
+  });
+
+  it("2q — an empty zone, or one outside this browser's list, is refused here; nothing is sent", async () => {
+    await seed({ phone: verified({ quiet_hours: null }) });
+    const w = await mountPanel();
+    await click(w, "quiet-set");
+    await tid(w, "quiet-start").setValue("23:00");
+    await tid(w, "quiet-end").setValue("07:00");
+    // no option selected: the select hands back no zone
+    await tid(w, "quiet-tz").setValue("");
+    await click(w, "quiet-save");
+    expect(text(w, "quiet-error")).toBe("Not saved: choose a time zone for your quiet hours.");
+    // a zone this browser's list lacks (only a script can put one there; the select shows it to say so)
+    (w.vm as unknown as { quietTz: string }).quietTz = "Mars/Olympus_Mons";
+    await flushPromises();
+    await click(w, "quiet-save");
+    expect(text(w, "quiet-error")).toBe("Not saved: this browser does not know the time zone Mars/Olympus_Mons. Choose one from the list.");
+    noRequests();
+  });
+
+  it("2q — a zone the browser knows and the server does not: sent, and the server's sentence after “Not saved:”", async () => {
+    await seed({ phone: verified({ quiet_hours: null }) });
+    const w = await mountPanel();
+    await click(w, "quiet-set");
+    await tid(w, "quiet-tz").setValue("Europe/Berlin");
+    await tid(w, "quiet-start").setValue("23:00");
+    await tid(w, "quiet-end").setValue("07:00");
+    apiMock.PATCH.mockResolvedValueOnce(fail(400, { error: "quiet_hours.tz must be an IANA time zone name such as Europe/Berlin" }));
+    await click(w, "quiet-save");
+    expect(apiMock.PATCH).toHaveBeenCalledWith("/api/v1/me/phone/preferences", {
+      body: { quiet_hours: { tz: "Europe/Berlin", start: "23:00", end: "07:00" } },
+    });
+    expect(text(w, "quiet-error")).toBe("Not saved: quiet_hours.tz must be an IANA time zone name such as Europe/Berlin");
+    expect((tid(w, "quiet-tz").element as HTMLSelectElement).value).toBe("Europe/Berlin");
+  });
+
+  it("2q — the stored zone is kept as a choice and saves even when this browser's list lacks it", async () => {
+    await seed({ phone: verified({ quiet_hours: { tz: "Mars/Olympus_Mons", start: "23:00", end: "07:00", active: false } }) });
+    const w = await mountPanel();
+    await click(w, "quiet-change");
+    await tid(w, "quiet-end").setValue("06:00");
+    apiMock.PATCH.mockResolvedValueOnce(ok(verified({ quiet_hours: { tz: "Mars/Olympus_Mons", start: "23:00", end: "06:00", active: false } })));
+    await click(w, "quiet-save");
+    expect(apiMock.PATCH).toHaveBeenCalledWith("/api/v1/me/phone/preferences", {
+      body: { quiet_hours: { tz: "Mars/Olympus_Mons", start: "23:00", end: "06:00" } },
+    });
+  });
+
+  it("2q — a 5xx with no sentence, or no answer: the SPA's own line; the stored window unchanged", async () => {
+    const s = await seed({ phone: verified({ quiet_hours: QH }) });
+    const w = await mountPanel();
+    await click(w, "quiet-change");
+    apiMock.PATCH.mockResolvedValueOnce(fail(502, undefined));
+    await click(w, "quiet-save");
+    expect(text(w, "quiet-error")).toBe("Not saved: the server did not answer. Your quiet hours are unchanged.");
+    apiMock.PATCH.mockRejectedValueOnce(new Error("network"));
+    await click(w, "quiet-save");
+    expect(text(w, "quiet-error")).toBe("Not saved: the server did not answer. Your quiet hours are unchanged.");
+    expect(s.setPhone).not.toHaveBeenCalled();
+  });
+
+  it("2p — a refused Turn off reads under it", async () => {
+    await seed({ phone: verified({ quiet_hours: QH }) });
+    const w = await mountPanel();
+    apiMock.PATCH.mockResolvedValueOnce(fail(500, { error: "internal error" }));
+    await click(w, "quiet-off");
+    expect(text(w, "quiet-error")).toBe("Not saved: internal error");
+    expect(has(w, "quiet-saved")).toBe(true);
+  });
+
+  it("2r — number not verified: the block is there, with the line about confirming", async () => {
+    await seed({ phone: unverified({ quiet_hours: QH }) });
+    const w = await mountPanel();
+    expect(has(w, "quiet-hours")).toBe(true);
+    expect(text(w, "quiet-unverified")).toBe("Nothing rings this number until you confirm it. Your quiet hours are kept and apply from then on.");
+  });
+
+  it("2s — phone alerts off on the instance: the new sentence, quiet hours still editable", async () => {
+    await seed({ phone: verified({ quiet_hours: QH }), telephonyEnabled: false });
+    const w = await mountPanel();
+    expect(text(w, "phone-off-kept")).toBe(
+      "Phone alerts are switched off on this instance, so nothing is sent to this number for now — by any project, with its own provider account or not. It stays verified.",
+    );
+    expect(disabled(w, "quiet-change")).toBe(false);
+    expect(disabled(w, "quiet-off")).toBe(false);
+  });
+
+  it("2t — the remove warning says the quiet hours go with the number, only while they are set", async () => {
+    await seed({ phone: verified({ quiet_hours: QH }) });
+    let w = await mountPanel();
+    await click(w, "phone-remove");
+    expect(text(w, "phone-remove-warning")).toBe(
+      "Remove this number? Phone channels that alert you stay, but they are not routes until you add and confirm a number again. Your quiet hours are removed with it.",
+    );
+    expect(has(w, "quiet-hours")).toBe(false);
+    w.unmount();
+    await seed({ phone: verified({ quiet_hours: null }) });
+    w = await mountPanel();
+    await click(w, "phone-remove");
+    expect(text(w, "phone-remove-warning")).not.toContain("quiet hours");
+  });
+
+  it("2u — “What still rings” opens and closes; its link goes to the channels tab", async () => {
+    await seed({ phone: verified({ quiet_hours: QH }) });
+    const w = await mountPanel();
+    await click(w, "quiet-explain-toggle");
+    const body = text(w, "quiet-explain-body");
+    expect(body).toContain("Rings anyway");
+    expect(body).toContain("Does not ring");
+    expect(body).toContain("A shared duty phone is never quiet.");
+    expect(body).not.toMatch(/§|G\d/);
+    await click(w, "quiet-channels-link");
+    expect(w.emitted("open-tab")?.at(-1)).toEqual(["channels"]);
+    await click(w, "quiet-explain-toggle");
+    expect(has(w, "quiet-explain-body")).toBe(false);
+  });
+});
+
+describe("PhonePanel · a code refused by the instance's monthly quota (FR-041c 2v)", () => {
+  it("2v-1 / 2v-2 — “Not sent:” / “Not called:” and the server's sentence; both actions stay enabled", async () => {
+    await seed({ phone: unverified(), telephonyCanCall: true, phoneCodeSend: "sms" });
+    const w = await mountPanel();
+    const sms = "this instance's monthly SMS limit is reached. Codes can be texted again from 1 December, 00:00 UTC, or once an administrator raises the limit.";
+    apiMock.POST.mockResolvedValueOnce(fail(409, { error: sms, reason: "quota_exceeded" }));
+    await click(w, "phone-resend");
+    expect(text(w, "phone-send-error")).toBe(`Not sent: ${sms}`);
+    const call = "this instance's monthly call-minute limit is reached. Codes can be spoken again from 1 December, 00:00 UTC, or once an administrator raises the limit.";
+    apiMock.POST.mockResolvedValueOnce(fail(409, { error: call, reason: "quota_exceeded" }));
+    await click(w, "phone-resend-call");
+    expect(text(w, "phone-send-error")).toBe(`Not called: ${call}`);
+    expect(disabled(w, "phone-resend")).toBe(false);
+    expect(disabled(w, "phone-resend-call")).toBe(false);
+  });
+
+  it("2v on the first send (PUT /me/phone)", async () => {
+    await seed({ phone: null });
+    const w = await mountPanel();
+    await tid(w, "phone-number-input").setValue(TYPED);
+    const sms = "this instance's monthly SMS limit is reached. Codes can be texted again from 1 December, 00:00 UTC, or once an administrator raises the limit.";
+    apiMock.PUT.mockResolvedValueOnce(fail(409, { error: sms, reason: "quota_exceeded" }));
+    await click(w, "phone-send");
+    expect(text(w, "phone-send-error")).toBe(`Not sent: ${sms}`);
   });
 });

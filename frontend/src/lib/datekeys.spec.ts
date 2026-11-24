@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { isoInstant, localDatetimeInputValue, utcDayBefore, utcDayKey, utcDayStart } from "./datekeys";
+import { browserTimeZone, isoInstant, localDatetimeInputValue, utcDayBefore, utcDayKey, utcDayStart } from "./datekeys";
 
 // `func-truthful-rendering.md` §9 (AC-NFR-025c). Everything in this module is a VALUE — a map key,
 // a comparison, a wire string, an HTML control value — and the point of these tests is the
@@ -43,5 +43,13 @@ describe("date keys and control values", () => {
 
   it("pads every field, so the control never receives a value it would reject", () => {
     expect(localDatetimeInputValue(new Date(2026, 0, 2, 3, 4))).toBe("2026-01-02T03:04");
+  });
+});
+
+describe("browserTimeZone — the default value of the quiet-hours zone select (FR-041c §6.4, 2m)", () => {
+  it("is the IANA name the engine resolves, a control value and nothing more", () => {
+    const z = browserTimeZone();
+    expect(typeof z).toBe("string");
+    expect(z).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone ?? "");
   });
 });

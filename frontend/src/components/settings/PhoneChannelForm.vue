@@ -33,9 +33,20 @@
 // The row's "Verify" (mock 3e, 3b-2 note: "the row offers Verify again") opens this form with
 // `verify` on an existing number channel: it starts at 3b-2 on that channel, with the same steps.
 //
+// FR-041c (mock c 3j–3l, 3q, 3r): the "Fallback channel (optional)" picker, last in the phone part,
+// in both recipient modes, on create and edit (§6.3). It lists "None" and the project's ENABLED
+// non-phone channels from the view's list (`channels`); a stored fallback switched off since stays
+// selected and marked, with the 3k″ warning. On edit the field is sent only when it was changed —
+// absent keeps — so a stored disabled fallback never makes an unrelated Save fail with 400
+// `fallback_disabled` (the API refuses it at write, which the mock's 3l row did not foresee). The
+// 400s read the server's sentence under the action; `fallback_not_found` also asks the view to
+// re-read its list (`stale`). Whether a code can be spoken by a call follows the project's effective
+// settings (`canCall`, from GET …/telephony — G29, 3r-3), else /me. A code refused by a monthly
+// quota reads "Not sent:" / "Not called:" before the server's sentence (3q).
+//
 // Emits: `created` (a channel now exists — add its row), `saved` (a row changed — replace it),
-// `cancel` (close the form). A person channel emits `created` then `cancel`; a number channel emits
-// `created` and stays open.
+// `cancel` (close the form), `stale` (the list is out of date — re-read it). A person channel emits
+// `created` then `cancel`; a number channel emits `created` and stays open.
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api } from "@/api/client";
 import type { components } from "@/api/schema";
@@ -49,7 +60,9 @@ import {
   codeAnswer,
   phoneErrorMessage,
   phoneErrorReason,
+  sendRefusalMessage,
 } from "@/lib/phone";
+import { fallbackHint, fallbackPicker, fallbackWarning } from "@/lib/phoneFallbackPicker";
 import { useSession } from "@/stores/session";
 
 type Channel = components["schemas"]["NotificationChannel"];
@@ -57,7 +70,7 @@ type CreateBody = components["schemas"]["CreateNotificationChannel"];
 type UpdateBody = components["schemas"]["UpdateNotificationChannel"];
 type Recipient = components["schemas"]["PhoneRecipient"];
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   orgId: string;
   projectId: string;
   type: PhoneChannelType;
@@ -67,8 +80,13 @@ const props = defineProps<{
   channel: Channel | null;
   /** Open on the 3b-2 steps of an existing number channel — the row's "Verify" (mock 3e). */
   verify?: boolean;
-}>();
-const emit = defineEmits<{ created: [ch: Channel]; saved: [ch: Channel]; cancel: [] }>();
+  /** The project's channels, as the view's list holds them — the fallback picker's source (3j). */
+  channels?: Channel[];
+  /** The project's effective `can_call` (G29); null while unknown — then /me decides. (Not
+   *  `undefined`: Vue reads an absent boolean prop as false.) */
+  canCall?: boolean | null;
+}>(), { verify: false, channels: () => [], canCall: null });
+const emit = defineEmits<{ created: [ch: Channel]; saved: [ch: Channel]; cancel: []; stale: [] }>();
 
 const session = useSession();
 
@@ -76,9 +94,9 @@ const session = useSession();
 // Fallbacks only: the server's `error` is shown when it sent one (§14 point 9; for voice, the owner's
 // point that Twilio with a Messaging Service cannot place calls either — the 3f′ line names only
 // the generic gateway).
-const OFF_CREATE = "Not created: phone alerts are not enabled on this instance.";
-const VOICE_CREATE =
-  "Not created: this instance sends SMS through a generic HTTP gateway, which cannot place calls. Create an SMS channel instead.";
+// FR-041c (G31): the obstacle may be the project's own settings, so the fallbacks name no scope.
+const OFF_CREATE = "Not created: phone alerts are off for this project.";
+const VOICE_CREATE = "Not created: the provider this project uses cannot place calls. Create an SMS channel instead.";
 const CREATE_FAILED = "Could not create the channel.";
 const SAVE_FAILED = "Could not save the channel.";
 const RECIPIENTS_FAILED = "The people who can be alerted could not be read.";
@@ -105,6 +123,20 @@ const recipientId = ref(props.channel?.recipient_user_id ?? "");
 const busy = ref(false);
 const error = ref("");
 
+// ── FR-041c: the fallback channel (3j–3k″) ──────────────────────────────────────────────────────
+/** The stored fallback's id, "" for none. */
+const storedFallback = props.channel?.fallback_channel_id ?? "";
+/** The picker's value: "" is "None". */
+const fallbackId = ref(storedFallback);
+const picker = computed(() => fallbackPicker(props.channels, storedFallback || null));
+const fallbackHintText = computed(() => fallbackHint(props.type, mode.value, picker.value.state));
+/** 3k″: the stored fallback is not live and still selected — alerts this channel does not phone go nowhere. */
+const storedFallbackWarning = computed(() => {
+  const ch = props.channel;
+  if (!ch || !storedFallback || fallbackId.value !== storedFallback) return null;
+  return fallbackWarning(ch, props.channels);
+});
+
 /** The row's Verify on an existing number channel: the steps, without "Created". */
 const verifyExisting = !!props.verify && props.channel?.recipient === "number";
 /** "form" (3a–3d), then for a new number channel "verify" (3b-2) and "verified" (3b-3). */
@@ -112,8 +144,9 @@ const stage = ref<"form" | "verify" | "verified">(verifyExisting ? "verify" : "f
 /** The number channel being verified (3b-2 / 3b-3). */
 const target = ref<Channel | null>(verifyExisting ? props.channel : null);
 const codeSent = ref(false);
-/** Revision 9: the instance can speak a code by a call — "Call with the code" is offered only then. */
-const canCall = computed(() => session.telephonyCanCall === true);
+/** Revision 9: a code can be spoken by a call — "Call with the code" is offered only then. FR-041c
+ *  (3r-3): by the project's effective settings when the view read them, else by /me. */
+const canCall = computed(() => (props.canCall === null ? session.telephonyCanCall === true : props.canCall));
 /** The way the last code sent from this form went (a code is only verified here after one is sent). */
 const sentVia = ref<CodeVia>("sms");
 /** The way of the send in flight, for its button's label. */
@@ -166,11 +199,16 @@ const canSubmit = computed(() => {
   return mode.value === "user" ? effectiveRecipient.value !== "" : typed.value.trim() !== "";
 });
 
+// Review P2-2: the recipients are one project's people. An answer (or a failure) that comes back after
+// the form was closed or now shows another project is dropped — never offered as this project's.
+let alive = true;
 async function loadRecipients() {
   if (recipientsLoaded.value) return;
+  const pid = props.projectId;
   recipientsError.value = "";
   try {
-    const res = await api.GET("/api/v1/projects/{projectID}/phone-recipients", { params: { path: { projectID: props.projectId } } });
+    const res = await api.GET("/api/v1/projects/{projectID}/phone-recipients", { params: { path: { projectID: pid } } });
+    if (!alive || pid !== props.projectId) return;
     if (res.error || !res.data) {
       recipientsError.value = phoneErrorMessage(res.error, RECIPIENTS_FAILED);
       return;
@@ -180,7 +218,7 @@ async function loadRecipients() {
     // A new channel starts on the first eligible person, as the mock draws it (3a).
     if (!isEdit.value && isAdmin.value && recipientId.value === "" && res.data.length > 0) recipientId.value = res.data[0].user_id;
   } catch {
-    recipientsError.value = RECIPIENTS_FAILED;
+    if (alive && pid === props.projectId) recipientsError.value = RECIPIENTS_FAILED;
   }
 }
 
@@ -191,7 +229,20 @@ watch(mode, (m) => {
   error.value = "";
   if (m === "user") void loadRecipients();
 });
+// The view keys this form by project, so a switch remounts it; should the same form ever be handed
+// another project, the previous project's people are dropped at once and read again.
+watch(
+  () => props.projectId,
+  () => {
+    recipients.value = [];
+    recipientsLoaded.value = false;
+    recipientsError.value = "";
+    if (!isEdit.value) recipientId.value = "";
+    if (mode.value === "user") void loadRecipients();
+  },
+);
 onBeforeUnmount(() => {
+  alive = false;
   typed.value = "";
   code.value = "";
 });
@@ -199,6 +250,20 @@ onBeforeUnmount(() => {
 /** A refusal that says phone alerts are off: every surface re-reads /me (Task 1's rule). */
 async function refused(err: unknown, fallback: string): Promise<string> {
   const reason = phoneErrorReason(err);
+  // 3l: a refused fallback. The server's sentence starts lower-case and carries no lead; a channel
+  // deleted meanwhile (`fallback_not_found`) also means the view's list is stale.
+  if (reason === "fallback_not_found" || reason === "fallback_is_phone" || reason === "fallback_disabled") {
+    if (reason !== "fallback_is_phone") {
+      // The view re-reads its list, where the refused pick is no longer offered: go back to what
+      // is stored (edit) or None (create), so a second Create does not re-send the same id.
+      fallbackId.value = isEdit.value ? storedFallback : "";
+      emit("stale");
+    }
+    const sentence = phoneErrorMessage(err, "");
+    return sentence ? `${isEdit.value ? "Not saved" : "Not created"}: ${sentence}` : fallback;
+  }
+  // The project's effective settings changed under the form (3r): the view re-reads them with its list.
+  if (reason === "telephony_disabled" || reason === "voice_unsupported_by_provider") emit("stale");
   if (reason === "telephony_disabled") {
     void session.fetchMe();
     return phoneErrorMessage(err, isEdit.value ? fallback : OFF_CREATE);
@@ -213,6 +278,8 @@ async function create() {
     mode.value === "user"
       ? { type: props.type, name: props.name.trim(), recipient: "user", recipient_user_id: effectiveRecipient.value }
       : { type: props.type, name: props.name.trim(), recipient: "number", number: typed.value.trim() };
+  // "None" is the default of a new channel, so it is left out (§6.3: absent = none).
+  if (fallbackId.value !== "") body.fallback_channel_id = fallbackId.value;
   // `enabled` is left out on purpose: the schema marks it required only because it has a default,
   // which the server applies to a person channel and ignores for a number channel (§4.2).
   const res = await api.POST("/api/v1/projects/{projectID}/notification-channels", {
@@ -244,6 +311,9 @@ async function save() {
   if (mode.value === "user" && isAdmin.value && recipientId.value !== "" && recipientId.value !== ch.recipient_user_id) {
     body.recipient_user_id = recipientId.value;
   }
+  // FR-041c: only a changed fallback is sent — absent keeps, null clears. Re-sending a stored one
+  // that was switched off since would be refused (400 `fallback_disabled`) and fail the whole Save.
+  if (canHold.value && fallbackId.value !== storedFallback) body.fallback_channel_id = fallbackId.value === "" ? null : fallbackId.value;
   const res = await api.PATCH("/api/v1/notification-channels/{channelID}", { params: { path: { channelID: ch.id } }, body });
   if (res.error || !res.data) {
     error.value = await refused(res.error, SAVE_FAILED);
@@ -284,13 +354,17 @@ async function sendCode(via: CodeVia) {
     if (res.error || !res.response.ok) {
       const reason = phoneErrorReason(res.error);
       // telephony off, or a call refused while /me said one could be made: re-read /me.
-      if (reason === "telephony_disabled" || reason === "voice_unsupported_by_provider") void session.fetchMe();
+      if (reason === "telephony_disabled" || reason === "voice_unsupported_by_provider") {
+        void session.fetchMe();
+        // "Call with the code" follows the project's effective `can_call`: the view re-reads it.
+        emit("stale");
+      }
       if (reason === "provider_rejected" || reason === "provider_unreachable") {
         codeSent.value = false;
         code.value = "";
         codeIncorrect.value = false;
       }
-      sendError.value = phoneErrorMessage(res.error, reason === "send_limited" ? CODE_SEND_LIMITED : SEND_FAILED);
+      sendError.value = sendRefusalMessage(res.error, reason === "send_limited" ? CODE_SEND_LIMITED : SEND_FAILED, via);
       return;
     }
     sentVia.value = via;
@@ -444,6 +518,26 @@ const SEG = "relative cursor-pointer border-r border-border px-3 py-[7px] text-[
           A fixed-number channel is created <b class="font-semibold text-ink">disabled</b>. Confirm the number with a code to enable it. A shared phone receives the incident link only — it can never acknowledge, because it names nobody.
         </div>
       </template>
+
+      <!-- FR-041c 3j–3k″: the fallback channel, last in the phone part -->
+      <label class="flex flex-col gap-[6px]">
+        <span :class="LABEL">Fallback channel <span class="normal-case text-ink-3/70">(optional)</span></span>
+        <select
+          v-model="fallbackId"
+          :disabled="!canHold || !picker.usable"
+          :class="[FIELD, 'max-w-[480px]']"
+          aria-label="Fallback channel"
+          data-testid="phone-fallback-select"
+        >
+          <option v-for="o in picker.options" :key="o.value" :value="o.value" :disabled="o.disabled">{{ o.label }}</option>
+        </select>
+        <span :class="HINT" data-testid="phone-fallback-hint">{{ fallbackHintText }}</span>
+      </label>
+      <div v-if="storedFallbackWarning" :class="WARN" data-testid="phone-fallback-warning">
+        <b class="font-semibold text-degraded">{{ storedFallbackWarning.head }}.</b> {{ storedFallbackWarning.text }}
+        <template v-if="storedFallbackWarning.head === 'Fallback disabled'">Enable {{ storedFallbackWarning.name }} or pick another fallback.</template>
+        <template v-else>Pick another fallback.</template>
+      </div>
 
       <div v-if="!canHold" :class="HINT" data-testid="phone-edit-forbidden">As an editor you can edit only your own phone channels.</div>
       <div v-if="error" :class="ERR" data-testid="phone-channel-error">{{ error }}</div>

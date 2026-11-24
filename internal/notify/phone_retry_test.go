@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/telephony"
@@ -33,7 +34,7 @@ func TestRetryDuePhoneCallsPlacesOneCall(t *testing.T) {
 		{ParentID: "p-settled", ChannelID: "v2"},
 		{ParentID: "p-taken", ChannelID: "v3"},
 		{ParentID: "p-noinc", ChannelID: "v3"},
-		{ParentID: "p-off", ChannelID: "v-disabled"}, // PhoneTargets no longer lists it
+		{ParentID: "p-off", ChannelID: "v-disabled", ProjectID: "p1"}, // PhoneTargets no longer lists it
 	}
 	st.claims["p-proceed"] = proceedClaim("child-1")
 	st.claims["p-settled"] = domain.PhoneRetryClaim{Status: domain.PhoneRetryClosed, ChildID: "child-2",
@@ -266,5 +267,46 @@ func TestRetryDuePhoneCallsAbandonedPlacesNoCall(t *testing.T) {
 		if strings.Contains(out, secret) {
 			t.Fatalf("the abandon line carries %q, more than the delivery id:\n%s", secret, out)
 		}
+	}
+}
+
+// FR-041c code review P3-4: a parent is claimed only while the pass has the time its call needs — the
+// claim, then a call of phoneCallTimeout. A Proceed claim committed with less would have its call cut
+// short, provider_unreachable, final for a retry: no second call and no fallback. Without that time
+// the pass claims nothing and the parents stay due (DuePhoneRetries is a read; nothing marks them) for
+// the next pass; with it, they are claimed and called.
+func TestRetryDuePhoneCallsClaimsOnlyWithTheTimeOfACall(t *testing.T) {
+	need := phoneCallTimeout + phoneRecordTimeout
+	for _, c := range []struct {
+		name  string
+		left  time.Duration
+		claim bool
+	}{
+		{"too little left", need - time.Second, false},
+		{"enough left", need + 2*time.Second, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			st := newPhoneStore(voiceTarget("v1", "u1", numA), voiceTarget("v2", "u2", numB))
+			st.due = []domain.PhoneRetryDue{{ParentID: "p1", ChannelID: "v1"}, {ParentID: "p2", ChannelID: "v2"}}
+			st.claims["p1"] = proceedClaim("child-1")
+			st.claims["p2"] = proceedClaim("child-2")
+			p := telephony.NewFakeProvider()
+			d := New(st, nil).WithPhone(st, enabledTelephony(p), nil, discardLogger())
+			ctx, cancel := context.WithTimeout(context.Background(), c.left)
+			defer cancel()
+			n, err := d.RetryDuePhoneCalls(ctx)
+			if err != nil {
+				t.Fatalf("retry pass: %v", err)
+			}
+			if !c.claim {
+				if n != 0 || len(st.claimed) != 0 || len(p.Calls()) != 0 {
+					t.Fatalf("%s: %d children, claims %+v, %d calls; want nothing claimed", c.name, n, st.claimed, len(p.Calls()))
+				}
+				return
+			}
+			if n != 2 || len(st.claimed) != 2 || len(p.Calls()) != 2 {
+				t.Fatalf("%s: %d children, claims %+v, %d calls; want both claimed and called", c.name, n, st.claimed, len(p.Calls()))
+			}
+		})
 	}
 }

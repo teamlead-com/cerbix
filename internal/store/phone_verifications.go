@@ -67,7 +67,15 @@ func (s *Store) phoneNumberHashes(number string) (normalized string, hashes []st
 // Three advisory locks, always in this order, make the counts exact under concurrency: the
 // subject's, the requester's, then the number's (every hash, sorted). ErrPhoneSendLimited aborts
 // nothing by itself; the caller rolls back.
-func (s *Store) issuePhoneCodeTx(ctx context.Context, tx pgx.Tx, subjectKind, subjectID, requester string, numberHashes []string) (string, error) {
+//
+// FR-041c §6.1: charge (nil: none) is the code's cost in the quotas — the instance's for a person's
+// number, the project's (and the instance's through the instance's provider, O3) for a channel's — in
+// SMS segments, or one call minute for a code spoken by a call. It is reserved after the limits above
+// and before the code is stored, as the last lock of the transaction; a spent quota is a
+// *domain.PhoneQuotaExceededError, and the caller rolls back, so the refused code is not stored and
+// spends no allowance (afterPhoneCodeError records the refusal).
+func (s *Store) issuePhoneCodeTx(ctx context.Context, tx pgx.Tx, subjectKind, subjectID, requester string, numberHashes []string,
+	charge *domain.PhoneQuotaCharge) (string, error) {
 	if err := lockPhoneSubjectTx(ctx, tx, subjectKind, subjectID); err != nil {
 		return "", err
 	}
@@ -86,6 +94,12 @@ func (s *Store) issuePhoneCodeTx(ctx context.Context, tx pgx.Tx, subjectKind, su
 	}
 	if spent || perNumber >= domain.PhoneCodesPerNumberPerDay {
 		return "", domain.ErrPhoneSendLimited
+	}
+	if qe, err := chargePhoneQuotaTx(ctx, tx, charge); err != nil || qe != nil {
+		if qe != nil {
+			return "", qe
+		}
+		return "", err
 	}
 	if err := expirePhoneCodesTx(ctx, tx, subjectKind, subjectID); err != nil {
 		return "", err

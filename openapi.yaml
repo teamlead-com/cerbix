@@ -217,7 +217,9 @@ paths:
         the instance's telephony is on (a fact about the instance, not about any project),
         `telephony_can_call`, whether a verification code can be spoken by a call (telephony on and
         a provider that places calls), and `telephony_voice_language`, the instance's voice
-        language — what a person's "instance default" language means. When a read of the phone part
+        language — what a person's "instance default" language means. The phone carries the person's
+        own quiet hours (FR-041c §6.4) with `active`, judged by the server; they are returned to that
+        person only. When a read of the phone part
         fails, the answer is still 200 with `phone: null`, `telephony_enabled: false`,
         `telephony_can_call: false` and `telephony_voice_language: null`.
       responses:
@@ -267,7 +269,11 @@ paths:
           content: { application/json: { schema: { $ref: '#/components/schemas/ReasonError' } } }
         '403': { $ref: '#/components/responses/Forbidden' }
         '409':
-          description: Nothing was stored — `telephony_disabled`, `encryption_key_missing` or `number_in_use`.
+          description: >-
+            Nothing was stored — `telephony_disabled`, `encryption_key_missing` or `number_in_use`; or,
+            from FR-041c, `quota_exceeded`: the instance's monthly SMS quota (a call minute for `via:
+            voice`) cannot take the code, nothing stored or sent, and `error` is the sentence to show
+            (§6.1).
           content: { application/json: { schema: { $ref: '#/components/schemas/ReasonError' } } }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '429':
@@ -341,7 +347,10 @@ paths:
           content: { application/json: { schema: { $ref: '#/components/schemas/ReasonError' } } }
         '403': { $ref: '#/components/responses/Forbidden' }
         '409':
-          description: Nothing was sent — `no_number`, `number_already_verified`, `telephony_disabled` or `encryption_key_missing`.
+          description: >-
+            Nothing was sent — `no_number`, `number_already_verified`, `telephony_disabled`,
+            `encryption_key_missing`, or `quota_exceeded`: the instance's monthly quota cannot take the
+            code (FR-041c §6.1; `error` is the sentence to show).
           content: { application/json: { schema: { $ref: '#/components/schemas/ReasonError' } } }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '429':
@@ -359,8 +368,12 @@ paths:
       summary: Change the preferences of the current user's phone alerts
       description: >-
         Never touches the number or its verification (§4.2). An omitted field is unchanged;
-        `language: null` returns to the instance's voice language. 404 without a stored number; 403 for
-        a token principal and a machine user.
+        `language: null` returns to the instance's voice language and `quiet_hours: null` removes the
+        quiet hours (FR-041c §6.4). Both fields are written together or not at all. 400 for a language
+        that is not a BCP-47 tag, for quiet hours whose `start` equals their `end` or whose times are
+        not `HH:MM` from 00:00 to 23:59, and for a `tz` that is not an IANA zone name the server's
+        database can load (spelled as it lists it). 404 without a stored number — quiet hours live with
+        the number; 403 for a token principal and a machine user. Not audited.
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/SetUserPhonePreferences' } } } }
       responses:
         '200': { description: The phone (masked)., content: { application/json: { schema: { $ref: '#/components/schemas/UserPhone' } } } }
@@ -3847,7 +3860,12 @@ paths:
         says, and is verified through `/verify/send` and `/verify`; nothing is sent on create. Refused
         while telephony is off (409 `telephony_disabled`, D27), for `voice` while the provider in force
         places no calls (400 `voice_unsupported_by_provider`, D3), and without the at-rest key (409
-        `encryption_key_missing`, D29). A phone channel's create is audited as
+        `encryption_key_missing`, D29). Under a project's own telephony block (FR-041c §6.5) the two
+        refusals the block decides — the block switched off, its provider without calls — are worded
+        "for this project" and "the provider in use", never whose switch or provider; the reasons are
+        the same. A phone channel may name `fallback_channel_id` (FR-041c §6.3): an enabled non-phone
+        channel of the same project — 400 `fallback_not_found` (none in the project), `fallback_is_phone`
+        or `fallback_disabled` otherwise. A phone channel's create is audited as
         `notification_channel.create` (target `channel <id> · <type>`, never a number); the four other
         types are not audited.
       requestBody:
@@ -3865,7 +3883,8 @@ paths:
           description: >-
             Invalid. For a phone channel `reason` is `number_invalid`, `recipient_not_eligible`,
             `recipient_fixed` (a `number` on a `user` channel or a `recipient_user_id` on a `number`
-            one — present, even empty) or `voice_unsupported_by_provider` when it is one of those.
+            one — present, even empty), `voice_unsupported_by_provider`, `fallback_not_found`,
+            `fallback_is_phone` or `fallback_disabled` when it is one of those.
           content: { application/json: { schema: { $ref: '#/components/schemas/ReasonError' } } }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -3897,7 +3916,11 @@ paths:
         number clears the verification and disables the channel in the same write. Switching a
         channel on is refused while telephony is off (409 `telephony_disabled`), for `voice` under a
         provider without calls (400 `voice_unsupported_by_provider`) and for an unverified number (409
-        `number_unverified`). Audited as `notification_channel.update`.
+        `number_unverified`). `fallback_channel_id` (FR-041c §6.3) is set by whoever may edit the
+        channel, to an enabled non-phone channel of the same project (400 `fallback_not_found`,
+        `fallback_is_phone` — the channel itself included — or `fallback_disabled` otherwise); an
+        explicit null clears it and an absent field keeps it; setting it needs no telephony. Audited as
+        `notification_channel.update`.
       requestBody:
         required: true
         content:
@@ -3908,7 +3931,8 @@ paths:
         '400':
           description: >-
             Invalid. For a phone channel `reason` is `number_invalid`, `recipient_not_eligible`,
-            `recipient_fixed` or `voice_unsupported_by_provider` when it is one of those.
+            `recipient_fixed`, `voice_unsupported_by_provider`, `fallback_not_found`, `fallback_is_phone`
+            or `fallback_disabled` when it is one of those.
           content: { application/json: { schema: { $ref: '#/components/schemas/ReasonError' } } }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -3921,11 +3945,16 @@ paths:
       summary: Delete a notification channel (editor+)
       description: >-
         An `sms` or `voice` channel follows D28 as an edit does, and its delete is audited as
-        `notification_channel.delete`. A malformed id is a 404, as an unknown one.
+        `notification_channel.delete`. A malformed id is a 404, as an unknown one. A channel that phone
+        channels name as their fallback (FR-041c §6.3) is not deleted: 409 `fallback_in_use` with those
+        phone channels, and nothing changes. Deleting the project is not refused.
       responses:
         '204': { description: Deleted. }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Nothing was deleted — the channel is the fallback of the phone channels listed.
+          content: { application/json: { schema: { $ref: '#/components/schemas/FallbackInUseError' } } }
 
   /api/v1/notification-channels/{channelID}/verify/send:
     parameters:
@@ -3938,8 +3967,11 @@ paths:
       summary: Send a verification code to a number channel's number (project:manage)
       description: >-
         FR-041a §4.2. The body is empty or `{ "via" }`. Sends a six-digit code to the `number`
-        channel's number — by SMS, or with `via: voice` spoken by a call in the instance's voice
-        language — the only thing cerbix delivers to an unverified number (P1). The code lives 10
+        channel's number — by SMS, or with `via: voice` spoken by a call in the voice language of the
+        project's effective configuration (FR-041c §6.5: its own block's when it has one, else the
+        instance's), through that configuration's account — the only thing cerbix delivers to an
+        unverified number (P1). Refused with 409 `telephony_disabled` while the instance's switch is off
+        (the master switch) or the project's own block switches it off. The code lives 10
         minutes and allows 5 attempts; at most 3 codes per hour are sent at the request of one
         caller — a person across their own number and every `number` channel they verify, an API
         token as itself — and 10 per number per day, by SMS and by call together; a new code ends
@@ -3958,7 +3990,11 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
-          description: Nothing was sent — `number_already_verified`, `telephony_disabled` or `encryption_key_missing`.
+          description: >-
+            Nothing was sent — `number_already_verified`, `telephony_disabled`, `encryption_key_missing`,
+            or `quota_exceeded`: the project's monthly quota — or, for a project on the instance's
+            provider, the instance's — cannot take the code (FR-041c §6.1, both scopes counted; `error`
+            is the sentence to show, with the project's figures when the project's refused).
           content: { application/json: { schema: { $ref: '#/components/schemas/ReasonError' } } }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '429':
@@ -4294,7 +4330,10 @@ paths:
         and answers 409 with reason `services_without_route`, the services (at most 50, ordered by
         project name then slug) and their total; the same request with `confirm_unroutable: true` is
         saved. The list is computed in the transaction that would write the settings. A successful save
-        writes the instance-level audit row `settings.telephony.update` (target `telephony`).
+        writes the instance-level audit row `settings.telephony.update` (target `telephony`). The four
+        quota limits (FR-041c §4.1) are each a whole number from 1 to 1,000,000,000, `null` for no
+        limit; a key the request leaves out keeps the stored limit, and 0 or a larger number is a 400.
+        A limit that changes judges this month's counters of its scope and kind anew (§6.1).
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/SetTelephonySettings' } } } }
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/TelephonySettingsView' } } } }
@@ -4335,7 +4374,11 @@ paths:
         '200': { description: The provider's answer., content: { application/json: { schema: { $ref: '#/components/schemas/TelephonyTestSMSResult' } } } }
         '403': { $ref: '#/components/responses/Forbidden' }
         '409':
-          description: Nothing was sent — `telephony_disabled`, `no_verified_number` or `encryption_key_missing`.
+          description: >-
+            Nothing was sent — `telephony_disabled`, `no_verified_number`, `encryption_key_missing`, or
+            `quota_exceeded`: the instance's monthly SMS quota cannot take it (FR-041c §6.1; `error` is
+            the sentence to show, with the figures). The test SMS counts its segments in the instance's
+            SMS quota; one the provider rejects or never answers gives them back.
           content: { application/json: { schema: { $ref: '#/components/schemas/ReasonError' } } }
         '501': { description: Phone alerts are not available on this server. }
         '503': { description: The telephony provider's secret cannot be decrypted with the configured keys. }
@@ -4359,6 +4402,158 @@ paths:
           content: { application/json: { schema: { $ref: '#/components/schemas/ReasonError' } } }
         '501': { description: Instance settings are not configurable in this deployment. }
 
+  /api/v1/settings/telephony/usage:
+    get:
+      tags: [admin]
+      summary: This month's phone quota usage of the instance (global admin only)
+      description: >-
+        FR-041c §6.1, §9. The instance's SMS segments and call minutes this UTC month against its own
+        limits (`limit` null for none), with the highest warning sent (`warned`: null, 80 or 100), and
+        `own_provider_projects`: every project that sends through its own provider account — not in the
+        instance's count — with its usage against its own limits. Usage is counted whether or not a
+        limit is set, and may read above the limit (a lowered limit, a call's minutes adjusted after it
+        ended).
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/InstancePhoneQuotaUsage' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/projects/{projectID}/telephony/usage:
+    parameters: [ { $ref: '#/components/parameters/ProjectID' } ]
+    get:
+      tags: [notifications]
+      summary: This month's phone quota usage of a project (project:read)
+      description: >-
+        FR-041c §6.1, §9. The project's SMS segments and call minutes this UTC month against its limits:
+        its own block's pair when it has one, else the pair the instance sets for every project on its
+        provider. Nothing of the instance's own usage or limits.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/PhoneQuotaUsage' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/projects/{projectID}/telephony:
+    parameters: [ { $ref: '#/components/parameters/ProjectID' } ]
+    get:
+      tags: [notifications]
+      summary: A project's telephony — effective, and its own block (project:write; the block for project:manage)
+      description: >-
+        FR-041c §6.5. `effective` is what a channel editor needs — whether the project's phones ring and
+        call, its inbound state, whether it has a block of its own, whether the instance's at-rest key is
+        configured — and nothing of the instance's secrets or figures; it is returned to `project:write`. `own` is the project's own block in the
+        shape of the instance's read (secrets as `*_set`, `encryption_key_configured`, and `inbound` with
+        its state and three URLs under the project's route key) for `project:manage`, and null for
+        anyone else or when the project has no block — `effective.own_block` tells the two apart. The
+        instance's switch is the master switch: no project's telephony is in effect while it is off.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ProjectTelephonyRead' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [notifications]
+      summary: Save the project's own telephony block (project:manage)
+      description: >-
+        FR-041c §6.5. The instance's fields minus `public_base_url` — the inbound URL is the instance's —
+        with the instance's rules: a whole-block write; a blank or omitted secret keeps what is stored;
+        `generic_http.headers_clear`; refused without the at-rest key (409 `encryption_key_missing`). The
+        block's own quota pair is each a whole number from 1 to 1,000,000,000, `null` for no limit; a
+        key the request leaves out keeps the stored limit, and 0 or a larger number is a 400; a limit
+        that changes judges this month's counters of the project anew (§6.1). A write that leaves one of the project's
+        paging services without a route changes nothing and answers 409 `services_without_route`
+        unless `confirm_unroutable`. A block whose provider receives replies (Twilio) gets the project's
+        own route key; one switched to a provider without inbound loses it and closes the open reply
+        codes issued through it. Audited `project.telephony.update`, target `telephony · project <name>`.
+        Answers the read.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/SetProjectTelephony' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ProjectTelephonyRead' } } } }
+        '400':
+          description: Invalid settings; `reason` is `headers_conflict` or `template_invalid` when it is one of those.
+          content: { application/json: { schema: { $ref: '#/components/schemas/ReasonError' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: >-
+            Nothing was saved: `encryption_key_missing`, or `services_without_route` (a
+            `ServicesWithoutRouteError` listing the project's services).
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - { $ref: '#/components/schemas/EncryptionKeyMissingError' }
+                  - { $ref: '#/components/schemas/ServicesWithoutRouteError' }
+                discriminator:
+                  propertyName: reason
+                  mapping:
+                    encryption_key_missing: '#/components/schemas/EncryptionKeyMissingError'
+                    services_without_route: '#/components/schemas/ServicesWithoutRouteError'
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+    delete:
+      tags: [notifications]
+      summary: Remove the project's own telephony block (project:manage)
+      description: >-
+        FR-041c §6.5. The project returns to the instance's configuration. Its route key goes with the
+        block — a request on it then gets the 403 of an unknown key — and the open reply codes issued
+        through the block close, in the same transaction. A removal that leaves one of the project's
+        paging services without a route changes nothing and answers 409 `services_without_route`
+        unless `confirm_unroutable=true`. Audited `project.telephony.delete`. 404 when the project has
+        no block of its own.
+      parameters:
+        - in: query
+          name: confirm_unroutable
+          required: false
+          schema: { type: boolean }
+          description: Remove even though the removal leaves paging services without a route.
+      responses:
+        '204': { description: Removed. }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Nothing was removed (`services_without_route`).
+          content: { application/json: { schema: { $ref: '#/components/schemas/ServicesWithoutRouteError' } } }
+
+  /api/v1/projects/{projectID}/telephony/test-sms:
+    parameters: [ { $ref: '#/components/parameters/ProjectID' } ]
+    post:
+      tags: [notifications]
+      summary: Send the test SMS through the project's own account to the caller's verified number (project:manage)
+      description: >-
+        FR-041c §6.5. As the instance's test SMS, through the project's OWN block's account, only to the
+        calling admin's own VERIFIED number; not an alert, no delivery row. A project on the instance's
+        provider has no test SMS of its own (409 `telephony_not_configured`). Refused with 409
+        `telephony_disabled` while the instance's switch is off (the master switch) or the block's own
+        switch is.
+      responses:
+        '200': { description: The provider's answer., content: { application/json: { schema: { $ref: '#/components/schemas/TelephonyTestSMSResult' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: >-
+            Nothing was sent — `telephony_not_configured`, `telephony_disabled`, `no_verified_number`,
+            `encryption_key_missing`, or `quota_exceeded`: the project's monthly SMS quota cannot take it
+            (FR-041c §6.1; the project's scope only; `error` is the sentence to show, with the figures).
+          content: { application/json: { schema: { $ref: '#/components/schemas/ReasonError' } } }
+        '501': { description: Phone alerts are not available on this server. }
+        '503': { description: The block's secret cannot be decrypted with the configured keys. }
+
+  /api/v1/projects/{projectID}/telephony/regenerate-routes:
+    parameters: [ { $ref: '#/components/parameters/ProjectID' } ]
+    post:
+      tags: [notifications]
+      summary: Regenerate the project's own inbound URLs (project:manage)
+      description: >-
+        FR-041c §6.5. Replaces the project's route key in one step and answers its new `inbound` object;
+        the URLs that carried the old key select nothing from that moment. 409 `telephony_not_configured`
+        when the project has no key — no block of its own, or a block whose provider receives no
+        replies. Audited `project.telephony.routes.regenerate` (target `telephony routes · project
+        <name>`); a key is never an audit target.
+      responses:
+        '200': { description: The new inbound object., content: { application/json: { schema: { $ref: '#/components/schemas/TelephonyInbound' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: '`telephony_not_configured`: the project has no route key of its own.'
+          content: { application/json: { schema: { $ref: '#/components/schemas/ReasonError' } } }
+
   /api/v1/telephony/{routeKey}/sms:
     parameters: [ { $ref: '#/components/parameters/TelephonyRouteKey' } ]
     post:
@@ -4367,7 +4562,9 @@ paths:
       security: []
       description: >-
         FR-041b §5.1, §5.2. Called by the provider, never by a browser: authenticated by the provider's
-        signature over the URL and the form, and by the route key in the path. The body is at most
+        signature over the URL and the form, and by the route key in the path — the instance's, or a
+        project's own block's (FR-041c §6.5), which verifies with that block's credentials and answers
+        only the codes issued through that block. The body is at most
         64 KiB. A reply is `ACK`, `ACK <code>`, `SNOOZE [<code>] [<minutes>]` or anything else, which
         answers help. Every answer is 200 `text/xml` TwiML. An unknown key, an inactive configuration
         and a bad signature are the same 403, with no row touched; a verified request past the per-key
@@ -4429,7 +4626,8 @@ paths:
       security: []
       description: >-
         FR-041b §5.1, §5.4. The provider's status callback for the delivery `d`: it stores the status
-        as the provider spelled it, a call's duration, and may schedule the one voice retry. Answers
+        as the provider spelled it, a call's duration, and may schedule the one voice retry — on a
+        delivery sent through the account the route key belongs to (FR-041c), and on no other. Answers
         200 `text/xml` with an empty `<Response/>`. An unknown key, an inactive configuration and a bad
         signature are the same 403, with no row touched; a verified request past the per-key limit is
         429.
@@ -5058,7 +5256,7 @@ components:
     PhoneDelivery:
       type: object
       additionalProperties: false
-      required: [id, channel_id, channel_name, kind, alert_kind, number_masked, reason, notes, provider_status, provider_code, provider_ref, segments, attempts, created_at, updated_at, callback_status, duration_s, retry_at, retry_of, ack, subject, service_state, escalation_step, recipient_display_name, recipient_kind]
+      required: [id, channel_id, channel_name, kind, alert_kind, number_masked, reason, notes, provider_status, provider_code, provider_ref, segments, attempts, created_at, updated_at, callback_status, duration_s, retry_at, retry_of, ack, subject, service_state, escalation_step, recipient_display_name, recipient_kind, fallback_status, fallback_channel_name]
       properties:
         id: { type: string, format: uuid }
         channel_id: { type: string, format: uuid }
@@ -5068,7 +5266,7 @@ components:
         kind: { type: string, enum: [sms, voice] }
         alert_kind: { type: string }
         number_masked: { type: string, nullable: true, description: 'The mask; null for a delivery that had no number (`not_deliverable`). Never the number.' }
-        reason: { type: string, enum: [sending, sent, provider_unreachable, provider_rejected, outcome_unknown, not_deliverable, voice_unsupported_by_provider, telephony_disabled, storm_limited, incident_settled] }
+        reason: { type: string, enum: [sending, sent, provider_unreachable, provider_rejected, outcome_unknown, not_deliverable, voice_unsupported_by_provider, telephony_disabled, storm_limited, incident_settled, quiet_hours_deferred, quota_exceeded] }
         notes:
           type: array
           items: { type: string }
@@ -5077,7 +5275,12 @@ components:
             `no_verified_number`, `recipient_not_eligible`, and on a `storm_limited` row the limit
             that refused it — `storm_per_incident` (its monitor-counted form, and the service-counted
             form of a service's health or recovery alert whose incident was not found, included) or
-            `storm_per_number`. The limit's value is never recorded.
+            `storm_per_number`. The limit's value is never recorded. From FR-041c, a call or an SMS
+            that rang through the recipient's quiet hours names the rule that let it (§6.4):
+            `quiet_hours_broken:critical`, `quiet_hours_broken:escalation_step` or
+            `quiet_hours_broken:unknown_critical`. A `quiet_hours_deferred` row names no window and no
+            time zone. A `quota_exceeded` row names the monthly quota that refused it (§6.1):
+            `quota_project` or `quota_instance` — never a figure.
         provider_status: { type: integer, nullable: true, description: 'HTTP status of the provider''s answer.' }
         provider_code: { type: string, nullable: true, description: 'A code of the provider''s, never its text (D34).' }
         provider_ref: { type: string, nullable: true }
@@ -5125,6 +5328,26 @@ components:
             or `number` — a fixed number, such as a shared duty phone, which names nobody and so never
             carries a reply code (D13). It is the channel's recipient mode, fixed when the channel was
             created, so it stays the same after the person is deleted.
+        fallback_status:
+          type: string
+          nullable: true
+          enum: [none, delivered, failed, unavailable]
+          readOnly: true
+          description: >-
+            From FR-041c (§6.3): what came of handing a delivery that was not phoned to its channel's
+            fallback — on a row whose reason is `telephony_disabled`, `voice_unsupported_by_provider`,
+            `storm_limited`, `quota_exceeded`, `quiet_hours_deferred`, `provider_rejected` or
+            `outcome_unknown`: `none` (the channel names no fallback), `delivered` (the fallback took
+            it), `failed` (its delivery failed; the alert is retried for it) or `unavailable` (the
+            fallback was deleted, disabled or a phone channel). Null on every other row — a row that was
+            phoned has no fallback outcome — and on a handed row not judged yet.
+        fallback_channel_name:
+          type: string
+          nullable: true
+          readOnly: true
+          description: >-
+            From FR-041c: the name, as it is now, of the channel that took the fallback; null when none
+            did or that channel was deleted since.
     PhoneDeliverySubject:
       type: object
       additionalProperties: false
@@ -7201,6 +7424,31 @@ components:
             - provider_rejected
             - provider_unreachable
             - via_invalid
+            - fallback_not_found
+            - fallback_is_phone
+            - fallback_disabled
+            - quota_exceeded
+    FallbackInUseError:
+      type: object
+      additionalProperties: false
+      description: >-
+        The 409 of a channel's DELETE while phone channels name it as their fallback (FR-041c §6.3).
+        Nothing was changed; choose another fallback on each of them, or clear it, first.
+      required: [error, reason, phone_channels]
+      properties:
+        error: { type: string }
+        reason: { type: string, enum: [fallback_in_use] }
+        phone_channels:
+          type: array
+          items: { $ref: '#/components/schemas/ChannelRef' }
+          description: The phone channels the channel backs, by name.
+    ChannelRef:
+      type: object
+      additionalProperties: false
+      required: [id, name]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
     EncryptionKeyMissingError:
       type: object
       description: The 409 of a telephony write refused while `security.encryption_key` is unset (D29). Nothing was saved.
@@ -7213,8 +7461,8 @@ components:
       additionalProperties: false
       description: >-
         A person's phone as everyone sees it, the owner included (FR-041a D35): the mask, never the
-        number.
-      required: [number_masked, verified, language]
+        number. Answered only to its owner (GET /api/v1/me and the owner's phone writes).
+      required: [number_masked, verified, language, quiet_hours]
       properties:
         number_masked: { type: string, example: '+90•••••6869' }
         verified: { type: boolean }
@@ -7222,6 +7470,24 @@ components:
           type: string
           nullable: true
           description: BCP-47 tag of the person's alerts; null means the instance's voice language.
+        quiet_hours: { $ref: '#/components/schemas/UserQuietHours' }
+    UserQuietHours:
+      type: object
+      nullable: true
+      additionalProperties: false
+      description: >-
+        FR-041c §6.4. The person's quiet hours, null without. During them a `user` channel delivers only
+        what D17 lets through. Wall-clock times in `tz`, the start inclusive and the end exclusive; a
+        window whose start is after its end crosses midnight, and on a daylight-saving change it is an
+        hour longer or shorter, as the clock on the wall is.
+      required: [tz, start, end, active]
+      properties:
+        tz: { type: string, example: Europe/Berlin }
+        start: { type: string, pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$', example: '23:00' }
+        end: { type: string, pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$', example: '07:00' }
+        active:
+          type: boolean
+          description: Whether the window is in force now, judged by the server at the read (not by the reader's clock).
     SetUserPhone:
       type: object
       additionalProperties: false
@@ -7261,6 +7527,61 @@ components:
           type: string
           nullable: true
           description: BCP-47 tag such as `en-US`; null clears it.
+        quiet_hours: { $ref: '#/components/schemas/SetQuietHours' }
+    SetQuietHours:
+      type: object
+      nullable: true
+      additionalProperties: false
+      description: >-
+        FR-041c §6.4. Quiet hours, or null to remove them. `start` and `end` must differ: equal would
+        mean "never" or "always".
+      required: [tz, start, end]
+      properties:
+        tz: { type: string, maxLength: 64, description: 'An IANA time zone name the server can load, spelled as it lists it.', example: Europe/Berlin }
+        start: { type: string, pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$', example: '23:00' }
+        end: { type: string, pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$', example: '07:00' }
+    PhoneQuotaCounter:
+      type: object
+      additionalProperties: false
+      description: One kind's monthly counter (FR-041c §6.1).
+      required: [used, limit, warned]
+      properties:
+        used: { type: integer, format: int64, minimum: 0, description: 'Used this month; may exceed the limit.' }
+        limit: { type: integer, format: int64, nullable: true, minimum: 1, maximum: 1000000000, description: 'The limit in force; null for none.' }
+        warned: { type: integer, nullable: true, enum: [80, 100], description: 'The highest warning mailed this month; null for none.' }
+    PhoneQuotaUsage:
+      type: object
+      additionalProperties: false
+      description: A scope's phone quota usage this month (FR-041c §6.1 "The read-out").
+      required: [month, resets_at, sms_segments, call_minutes]
+      properties:
+        month: { type: string, pattern: '^[0-9]{4}-[0-9]{2}$', description: 'The UTC month, YYYY-MM.', example: '2026-11' }
+        resets_at: { type: string, format: date-time, description: 'The first instant of the next UTC month.' }
+        sms_segments: { $ref: '#/components/schemas/PhoneQuotaCounter' }
+        call_minutes: { $ref: '#/components/schemas/PhoneQuotaCounter' }
+    OwnProviderProjectUsage:
+      type: object
+      additionalProperties: false
+      description: A project on its own provider account, with its usage against its own limits (FR-041c §6.1).
+      required: [project, slug, sms_segments, call_minutes]
+      properties:
+        project: { type: string, description: The project's name. }
+        slug: { type: string }
+        sms_segments: { $ref: '#/components/schemas/PhoneQuotaCounter' }
+        call_minutes: { $ref: '#/components/schemas/PhoneQuotaCounter' }
+    InstancePhoneQuotaUsage:
+      type: object
+      additionalProperties: false
+      description: The instance's phone quota usage this month, and the projects on their own account (FR-041c §6.1).
+      required: [month, resets_at, sms_segments, call_minutes, own_provider_projects]
+      properties:
+        month: { type: string, pattern: '^[0-9]{4}-[0-9]{2}$', description: 'The UTC month, YYYY-MM.', example: '2026-11' }
+        resets_at: { type: string, format: date-time, description: 'The first instant of the next UTC month.' }
+        sms_segments: { $ref: '#/components/schemas/PhoneQuotaCounter' }
+        call_minutes: { $ref: '#/components/schemas/PhoneQuotaCounter' }
+        own_provider_projects:
+          type: array
+          items: { $ref: '#/components/schemas/OwnProviderProjectUsage' }
     TelephonyTestSMSResult:
       type: object
       additionalProperties: false
@@ -7289,10 +7610,13 @@ components:
     TelephonyStorm:
       type: object
       additionalProperties: false
-      description: The storm guard's per-hour bounds (§6.2). Zero or omitted in a write means the default.
+      description: >-
+        The storm guard's per-hour bounds (§6.2). What 0 or an omitted bound means is said where the object
+        is used: the instance's default for the instance's settings, the instance's limit for a project's
+        own block.
       properties:
-        per_incident_per_hour: { type: integer, minimum: 0, description: 'Default 5.' }
-        per_number_per_hour: { type: integer, minimum: 0, description: 'Default 20.' }
+        per_incident_per_hour: { type: integer, minimum: 0, description: 'Messages to one number for one incident per hour.' }
+        per_number_per_hour: { type: integer, minimum: 0, description: 'Messages to one number per hour.' }
     TelephonyTwilioView:
       type: object
       additionalProperties: false
@@ -7328,7 +7652,16 @@ components:
         voice_language: { type: string }
         sms_encoding: { type: string, enum: [transliterate, unicode] }
         sms_max_segments: { type: integer, minimum: 1, maximum: 4 }
-        storm: { $ref: '#/components/schemas/TelephonyStorm' }
+        storm:
+          allOf: [ { $ref: '#/components/schemas/TelephonyStorm' } ]
+          description: >-
+            The instance's storm limits (§6.2). Each bound on its own: 0 or omitted in a write is the
+            default — 5 per number per incident per hour, 20 per number per hour; a read answers the bound
+            in force.
+        quota_sms_segments: { type: integer, nullable: true, minimum: 1, maximum: 1000000000, description: 'FR-041c §6.1: the instance''s monthly SMS segments; null for no limit.' }
+        quota_call_minutes: { type: integer, nullable: true, minimum: 1, maximum: 1000000000, description: 'The instance''s monthly call minutes; null for no limit.' }
+        project_quota_sms_segments: { type: integer, nullable: true, minimum: 1, maximum: 1000000000, description: 'The SMS segments of every project on the instance''s provider (one pair for all, not per project); null for no limit.' }
+        project_quota_call_minutes: { type: integer, nullable: true, minimum: 1, maximum: 1000000000, description: 'The call minutes of every project on the instance''s provider; null for no limit.' }
         inbound: { $ref: '#/components/schemas/TelephonyInbound' }
     SetTelephonyTwilio:
       type: object
@@ -7369,8 +7702,92 @@ components:
         voice_language: { type: string, description: 'A language tag; default en-US.' }
         sms_encoding: { type: string, enum: ['', transliterate, unicode], description: 'Default transliterate.' }
         sms_max_segments: { type: integer, minimum: 0, maximum: 4, description: '1..4; 0 or omitted means the default 2.' }
-        storm: { $ref: '#/components/schemas/TelephonyStorm' }
+        storm:
+          allOf: [ { $ref: '#/components/schemas/TelephonyStorm' } ]
+          description: >-
+            The instance's storm limits (§6.2). Each bound on its own: 0 or omitted in a write is the
+            default — 5 per number per incident per hour, 20 per number per hour; a read answers the bound
+            in force.
         confirm_unroutable: { type: boolean, description: 'Save even though the write leaves paging services without a route.' }
+        quota_sms_segments: { type: integer, nullable: true, minimum: 1, maximum: 1000000000, description: 'FR-041c §6.1. A whole number from 1 to 1,000,000,000, null for no limit; omitted keeps the stored limit; 0 or a larger number is a 400.' }
+        quota_call_minutes: { type: integer, nullable: true, minimum: 1, maximum: 1000000000, description: 'As quota_sms_segments.' }
+        project_quota_sms_segments: { type: integer, nullable: true, minimum: 1, maximum: 1000000000, description: 'The pair every project on the instance''s provider gets. As quota_sms_segments.' }
+        project_quota_call_minutes: { type: integer, nullable: true, minimum: 1, maximum: 1000000000, description: 'As project_quota_sms_segments.' }
+    SetProjectTelephony:
+      type: object
+      additionalProperties: false
+      description: >-
+        A project's own telephony block (FR-041c §6.5): SetTelephonySettings minus public_base_url, with
+        the block's own quota pair. A whole-block write; secrets blank keep.
+      required: [enabled]
+      properties:
+        enabled: { type: boolean, description: 'The block''s own switch. The instance''s switch stays the master switch.' }
+        provider: { type: string, enum: ['', twilio, generic_http], description: 'Required when enabled.' }
+        twilio: { $ref: '#/components/schemas/SetTelephonyTwilio' }
+        generic_http: { $ref: '#/components/schemas/SetTelephonyGenericHTTP' }
+        voice_language: { type: string, description: 'A language tag; default en-US.' }
+        sms_encoding: { type: string, enum: ['', transliterate, unicode], description: 'Default transliterate.' }
+        sms_max_segments: { type: integer, minimum: 0, maximum: 4, description: '1..4; 0 or omitted means the default 2.' }
+        storm:
+          allOf: [ { $ref: '#/components/schemas/TelephonyStorm' } ]
+          description: >-
+            The block's own storm limits (§6.2, §6.5). Each bound on its own: 0 or omitted is empty — the
+            instance's limit, read at delivery (so a change of the instance's limit applies to this project
+            at its next delivery, without saving the block again), never a default of the block's own; or
+            a whole number from 1. A negative bound is a 400.
+        quota_sms_segments: { type: integer, nullable: true, minimum: 1, maximum: 1000000000, description: 'The project''s monthly SMS segments. A whole number from 1 to 1,000,000,000, null for no limit; omitted keeps the stored limit; 0 or a larger number is a 400.' }
+        quota_call_minutes: { type: integer, nullable: true, minimum: 1, maximum: 1000000000, description: 'The project''s monthly call minutes. As quota_sms_segments.' }
+        confirm_unroutable: { type: boolean, description: 'Save even though the write leaves the project''s paging services without a route.' }
+    ProjectTelephonyView:
+      type: object
+      additionalProperties: false
+      description: A project's own block as its admin reads it (FR-041c §6.5). Never carries a secret.
+      required: [encryption_key_configured, enabled, provider, twilio, generic_http, voice_language, sms_encoding, sms_max_segments, storm, quota_sms_segments, quota_call_minutes, inbound]
+      properties:
+        encryption_key_configured: { type: boolean, readOnly: true }
+        enabled: { type: boolean, description: 'The block''s own switch, not the effective one.' }
+        provider: { type: string, enum: ['', twilio, generic_http] }
+        twilio: { $ref: '#/components/schemas/TelephonyTwilioView' }
+        generic_http: { $ref: '#/components/schemas/TelephonyGenericHTTPView' }
+        voice_language: { type: string }
+        sms_encoding: { type: string, enum: [transliterate, unicode] }
+        sms_max_segments: { type: integer, minimum: 1, maximum: 4 }
+        storm:
+          allOf: [ { $ref: '#/components/schemas/TelephonyStorm' } ]
+          description: >-
+            The block's own storm limits (§6.2, §6.5), as saved. Each bound on its own: 0 is empty — the
+            instance's limit applies, read at delivery — never a default of the block's own; else a whole
+            number from 1.
+        quota_sms_segments: { type: integer, nullable: true, minimum: 1, maximum: 1000000000 }
+        quota_call_minutes: { type: integer, nullable: true, minimum: 1, maximum: 1000000000 }
+        inbound: { $ref: '#/components/schemas/TelephonyInbound' }
+    ProjectTelephonyEffective:
+      type: object
+      additionalProperties: false
+      description: >-
+        A project's effective telephony (FR-041c §6.5): the instance's switch AND the block's when it
+        has one; whether a voice channel can be phoned; the inbound state of the configuration in force.
+      required: [enabled, can_call, inbound_state, own_block, encryption_key_configured]
+      properties:
+        enabled: { type: boolean }
+        can_call: { type: boolean }
+        inbound_state: { type: string, enum: [active, unsupported_by_provider, no_public_url, telephony_disabled] }
+        own_block: { type: boolean, description: 'The project has a telephony block of its own.' }
+        encryption_key_configured:
+          type: boolean
+          description: >-
+            The instance's at-rest key is configured (D29); without it no block can be saved, so a first
+            block's form can say so before anything is typed.
+    ProjectTelephonyRead:
+      type: object
+      additionalProperties: false
+      required: [own, effective]
+      properties:
+        own:
+          nullable: true
+          allOf: [ { $ref: '#/components/schemas/ProjectTelephonyView' } ]
+          description: The project's own block for project:manage; null for anyone else or when there is none.
+        effective: { $ref: '#/components/schemas/ProjectTelephonyEffective' }
     ServiceWithoutRoute:
       type: object
       additionalProperties: false
@@ -7894,19 +8311,40 @@ components:
             it and not without it, by the route predicate of D31 — at most 50, ordered by project
             name then slug. Empty when it is nobody's only route (FR-041a §4.3).
         only_route_for_total: { type: integer, description: 'How many services `only_route_for` would list without its bound.' }
+        fallback_channel_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: >-
+            The phone channel's fallback (FR-041c §6.3), as written: a non-phone channel of the same
+            project its alerts go to when they are not phoned; null when none is named.
+        fallback_live:
+          type: boolean
+          description: >-
+            Whether the named fallback is live — exists, is enabled and is not a phone channel; false
+            when none is named (FR-041c §6.3). A phone channel that fails only the telephony clause of
+            D31 rule 1 is a route while it is true (`deliverable.via`).
     ChannelDeliverable:
       type: object
       additionalProperties: false
       description: >-
         Whether a phone channel is a route now (D31 rule 1): enabled, its recipient present, eligible
-        and verified, telephony on, and not `voice` under a provider without calls. `reason` is the
-        first of those that fails, absent for a route.
+        and verified, telephony in effect for its project (the instance's switch and the project's own
+        block's), and not `voice` under a provider without calls (the block's provider when the project
+        has one). `reason` is the first of those that fails, absent for a route. A channel that fails
+        ONLY the telephony clause and names a live fallback is a route through it (FR-041c §6.3):
+        `route` true, `via: fallback`, and `reason` the telephony clause that would otherwise
+        disqualify it.
       required: [route]
       properties:
         route: { type: boolean }
         reason:
           type: string
           enum: [disabled, telephony_disabled, voice_unsupported_by_provider, number_unverified, no_verified_number, recipient_not_eligible, recipient_deleted]
+        via:
+          type: string
+          enum: [fallback]
+          description: 'Present only on a channel that is a route through its live fallback; `reason` is then telephony_disabled or voice_unsupported_by_provider.'
     PhoneRecipient:
       type: object
       additionalProperties: false
@@ -7928,6 +8366,7 @@ components:
         recipient: { type: string, enum: [user, number], description: sms and voice only. }
         recipient_user_id: { type: string, format: uuid, description: 'sms and voice, `user` mode only.' }
         number: { type: string, writeOnly: true, description: 'sms and voice, `number` mode only: E.164; spaces, dashes, dots and parentheses are removed.' }
+        fallback_channel_id: { type: string, format: uuid, nullable: true, description: 'sms and voice only (FR-041c §6.3): an enabled non-phone channel of the same project; null or absent names none.' }
     UpdateNotificationChannel:
       type: object
       additionalProperties: false
@@ -7946,6 +8385,7 @@ components:
         recipient: { type: string, enum: [user, number], description: 'sms and voice: accepted only when it is the stored mode (`recipient_fixed`).' }
         recipient_user_id: { type: string, format: uuid, description: 'sms and voice, `user` mode: retarget the channel.' }
         number: { type: string, writeOnly: true, description: 'sms and voice, `number` mode: replace the number; clears the verification and disables the channel.' }
+        fallback_channel_id: { type: string, format: uuid, nullable: true, description: 'sms and voice (FR-041c §6.3): an enabled non-phone channel of the same project; an explicit null clears it, an absent field keeps it.' }
     OutboxEvent:
       type: object
       description: A durably-queued outbound event (dead-letter view).

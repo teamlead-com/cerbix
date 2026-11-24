@@ -331,9 +331,10 @@ dev-ready-single: dev-compose-check
 # The dedicated local account e2e/tests/mail.spec.ts resets (sec-hardening-2 H-5): a reset ends
 # every session, so the suite never resets the shared admin. Idempotent; dev database only.
 	$(DEV_DC) exec -T postgres psql -U cerbix -d cerbix -v ON_ERROR_STOP=1 -q < e2e/seed/e2e-reset-user.sql
-# The phone-alert spec's code budget (FR-041a): 3 codes per requester an hour, so without this a
-# second run within the hour meets send_limited. Removes the bootstrap admin's phone and code rows,
-# and the code rows of deleted channels. Idempotent; dev database only; a no-op before migration 00120.
+# The phone-alert specs' code budget (FR-041a–c): 3 codes per requester an hour, so without this a
+# second run within the hour meets send_limited. Removes the phone and code rows of the bootstrap admin
+# and of the Keycloak fixture user (testuser@example.com), and the code rows of deleted channels.
+# Idempotent; dev database only; a no-op before migration 00120.
 	$(DEV_DC) exec -T postgres psql -U cerbix -d cerbix -v ON_ERROR_STOP=1 -q < e2e/seed/e2e-phone-reset.sql
 
 dev-ready-distributed: dev-compose-check

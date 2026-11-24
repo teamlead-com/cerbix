@@ -81,7 +81,7 @@ func TestMonitorDownWaitsForItsIncidentRef(t *testing.T) {
 			t.Fatalf("alert = %+v", c.alert)
 		}
 		wantEv := domain.PhoneEventRef{OutboxEventID: "e1", MonitorID: "m1", MonitorSeq: 7,
-			Notes: []string{domain.PhoneNoteNoIncidentRef}}
+			Notes: []string{domain.PhoneNoteNoIncidentRef}, Message: domain.TransitionMessage(nf.monitor, false, nil)}
 		if !reflect.DeepEqual(c.ev, wantEv) {
 			t.Fatalf("event ref = %+v; want %+v", c.ev, wantEv)
 		}
@@ -316,6 +316,18 @@ func TestPhoneAlertFacts(t *testing.T) {
 			if got.alert != c.alert {
 				t.Fatalf("alert = %+v\nwant    %+v", got.alert, c.alert)
 			}
+			// FR-041c §6.3: the message a fallback repeats is the one the text half was sent.
+			wantMsg := domain.AlertMessage(nf.text)
+			switch c.event.Topic {
+			case domain.TopicMonitorTransition:
+				wantMsg = domain.TransitionMessage(nf.monitor, nf.up, nf.recovery)
+			case domain.TopicSLOBurnAlert:
+				wantMsg = domain.MonitorAlertMessage(nf.monitor, nf.text)
+			}
+			if !reflect.DeepEqual(got.ev.Message, wantMsg) {
+				t.Fatalf("message = %+v; want the text half's %+v", got.ev.Message, wantMsg)
+			}
+			got.ev.Message = nil
 			if !reflect.DeepEqual(got.ev, c.ev) {
 				t.Fatalf("event ref = %+v; want %+v", got.ev, c.ev)
 			}

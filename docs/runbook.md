@@ -541,8 +541,8 @@ surface.
 ### PostgreSQL 15 is a hard requirement (learned in production)
 
 An upgrade to `v0.1.5-beta.1` on **PostgreSQL 14** applies migrations `00061`…`00069` and then dies on
-`00070` with `syntax error at or near "("` — six migrations (`00070`, `00080`, `00081`, `00082`, `00084`,
-`00093`)
+`00070` with `syntax error at or near "("` — seven migrations (`00070`, `00080`, `00081`, `00082`, `00084`,
+`00093`, `00122`)
 use the column-list `ON DELETE SET NULL (col)` form that arrived in PostgreSQL 15. The plain form cannot
 substitute: on a composite FK it nulls EVERY referencing column including the NOT NULL `project_id`,
 which is the bug `00070` exists to fix.
@@ -563,7 +563,7 @@ requirement and the fact that nothing was applied. Upgrade the server to 15+ (16
 CI job here) rather than working around the syntax.
 
 Supporting 14 was considered and **declined** (D-0183, owner, 2026-08-27): the compatibility path means
-emulating column-list `ON DELETE SET NULL` with triggers across six migrations and maintaining them
+emulating column-list `ON DELETE SET NULL` with triggers across seven migrations and maintaining them
 indefinitely, inside the code path whose correctness the composite foreign keys exist to guarantee. 15
 is the floor and there is no plan to lower it, so an operator reading this should budget the server
 upgrade rather than wait for a release that removes the requirement.
@@ -1641,14 +1641,15 @@ event. A rise that loses a race with an operator's write on the same incident fa
 (`service_alert_eval_failed`, SQLSTATE 40001) and lands on the next evaluation tick; one such line
 during an acknowledge is expected, repeated ones for the same services are not.
 
-## Phone alerts (FR-041a, FR-041b / NFR-034)
+## Phone alerts (FR-041a, FR-041b, FR-041c / NFR-034)
 
 Since iter-0216 an alert can ring a phone. The contract is
-[`func-phone-alerts.md`](specs/func-phone-alerts.md) (D-0283, D-0284). Part (a) is built: the `sms` and
+[`func-phone-alerts.md`](specs/func-phone-alerts.md) (D-0283, D-0284, D-0285). Part (a) is built: the `sms` and
 `voice` channel types, verified numbers, one instance-wide provider, the delivery record, the incident
 short reference `/i/<ref>` and the storm guard. Part (b) — replies and keypresses that acknowledge or
-snooze, the provider's status callbacks and the voice retry — is built in iter-0218.
-Quotas, fallback and quiet hours (FR-041c) are not built.
+snooze, the provider's status callbacks and the voice retry — is built in iter-0218. Part (c) —
+monthly quotas, the fallback channel, quiet hours and a project's own provider account — is built in
+iter-0219.
 
 Phone channels receive only the alerts that ask a person to act (spec D18): a monitor down or
 recovered, a service alert or recovery, an escalation step, a burn alert. Manual and Alertmanager
@@ -1677,6 +1678,19 @@ incidents do not phone (D30).
   migration **refuses** while a `phone_actions` row, a snooze, an accumulated pause or an
   `incident_settled` delivery row exists, and its error says what to delete; deleting
   them drops what people did from their phones and lets a snoozed ladder fire the steps it was holding.
+- **Migration 00122** (part c) adds a phone channel's `fallback_channel_id`, the fallback columns of
+  `phone_deliveries` (`fallback_status`, `fallback_channel_id`, `fallback_claimed_at`), the account a
+  row went through (`provider_scope`, `instance` for every older row) and what it holds in the quota
+  counters (`quota_reserved`), the reasons `quota_exceeded` and `quiet_hours_deferred`, and the tables
+  `project_telephony` and `phone_quota_usage`. With no fallback, no project block, no limit and no
+  quiet hours, phone channels deliver as before; usage is counted from the first delivery whether or
+  not a limit is set. **A binary without part (c) on this schema** ignores fallbacks, project blocks,
+  quota limits and quiet hours: a phone alert it sends is not handed to a fallback, not counted, and
+  rings through quiet hours; a project with its own account silently alerts through — and is billed
+  to — the instance's provider; and its first save of the telephony settings erases the four quota
+  limits. So **set limits, project blocks, fallbacks and quiet hours only after every `all`, `api` and
+  `scheduler` process runs this release.** As for 00120 and 00121, the down migration is not needed
+  for a rollback; it refuses while anything of part (c) exists — see "Rolling back 00122" below.
 - **A database that applied an earlier 00121** (development and test databases that ran the branch
   `phone-alerts-b` before `71cf1b2`, 2026-11-19; never a release) must be recreated. 00121 was changed
   in place on the branch twice (`870bf2a` added `phone_deliveries.sms_subject_name`, `71cf1b2`
@@ -1761,6 +1775,8 @@ status page. Rows are kept 90 days.
 | `telephony_disabled` | telephony was off | turn it on, or remove the channel |
 | `storm_limited` | the storm guard refused it; `notes` names the limit (`storm_per_incident` or `storm_per_number`) | a flapping monitor; fix it, or raise the limit |
 | `incident_settled` | (part b) a voice retry whose incident was acknowledged or resolved before it was due; no call | nothing — the retry was no longer needed |
+| `quota_exceeded` | (part c) a monthly quota could not take it; `notes` says whose: `quota_project` or `quota_instance` | "Monthly quotas" below: raise the limit, or wait for the month's end |
+| `quiet_hours_deferred` | (part c) the recipient's quiet hours, and none of D17's rules let it through | nothing — it went to the channel's fallback, if it has one |
 
 A row shows the HTTP status, the provider code and the number of attempts — never provider text, and
 never whether the outbox will try again. The link notes say why an SMS carried no link:
@@ -1777,6 +1793,12 @@ are rows of the same panel, and a running snooze shows in the incident header an
 top of the panel. Snooze has no button in the web app: a snooze taken by mistake is replaced by a
 shorter one from the phone, or ended by acknowledging.
 
+From part (c) a row whose reason is handed to the fallback (the seven of "The fallback channel" below)
+shows a second chip, **"Fallback · delivered · <channel>"** (or `failed`, `unavailable`, `none`), from
+`fallback_status` and `fallback_channel_name`; a row that was phoned has none. A call or an SMS that
+rang through the recipient's quiet hours carries `quiet_hours_broken:critical`, `…:escalation_step` or
+`…:unknown_critical` in `notes`.
+
 ### A phone channel that is "Not a route"
 
 A phone channel counts as a route — for service coverage, escalation steps and the "pages for" checks —
@@ -1785,6 +1807,13 @@ was deleted, its number is not confirmed, it is disabled, phone alerts are off, 
 place calls, its recipient can no longer open the project, or its recipient has no verified number
 (`deliverable.reason`). A channel that is the only route of a paging service shows "Only route for"
 with the services (`only_route_for`).
+
+From part (c), a phone channel that fails **only** because phone alerts are off for its project or the
+provider in use cannot place calls stays a route while its fallback channel is **live** — it exists, is
+enabled and is not a phone channel: the list shows "Route via fallback" (`deliverable.via:
+"fallback"`, `fallback_live: true`), and its alerts go to the fallback. **The instance's switch is the
+master switch:** with telephony off in Settings → Administration → Telephony no project's telephony is
+in effect, its own block included.
 
 ### Replies and keypresses (FR-041b)
 
@@ -1860,9 +1889,193 @@ minutes after it fell due is **abandoned**: no row, no call, one WARN line
 metric below. One accepted remainder: a late report of an earlier attempt of a re-sent call can leave
 it reading "Answered 0:00" (D-0284).
 
+### Monthly quotas (FR-041c)
+
+**Where they are set.** Settings → Administration → Telephony (global admin; `PUT
+/api/v1/settings/telephony`), four optional limits per calendar month in **UTC**:
+- `quota_sms_segments`, `quota_call_minutes` — the instance's own;
+- `project_quota_sms_segments`, `project_quota_call_minutes` — **one pair that every project on the
+  instance's provider gets**, not a pair per project.
+
+A project on its own provider account sets its own pair in its block (Settings → Project → Telephony,
+`PUT /api/v1/projects/{projectID}/telephony`), and its deliveries count in its own quota only. Each
+limit is a whole number from 1 to 1,000,000,000; empty (`null`) is no limit; `0` and larger numbers
+are refused with 400; a save that leaves a limit out keeps it. A limit may be set below what the month
+has used: delivery stops at once and the usage reads above 100 %. Changing a limit judges this month
+anew: the refusal mark and a warning the usage no longer reaches under the new limit are cleared, so a
+raised limit warns again when it is reached.
+
+**What counts.** Usage is counted with or without a limit. Through the instance's provider an alert
+counts in the project's quota **and** the instance's, and must fit both. An SMS counts its segments,
+reserved before the provider is called; a refused or unreachable message gives them back. A call counts
+one minute when placed, and its status callback adjusts it to the minutes spoken — unconditionally,
+since they were spoken, so `used` can pass the limit. Without inbound (no Public base URL), a call
+counts one minute. Verification codes of people and the instance's test SMS count in the instance's
+quota; a fixed number's code in the project's (and, through the instance's provider, the instance's
+too); a project's test SMS in the project's. A reply to an inbound SMS counts on the scope of the route key it came
+in on.
+
+**What a refusal looks like.**
+- An alert: a delivery row `quota_exceeded` with `quota_project` or `quota_instance` in `notes` ("Quota
+  spent" on the incident's Phone panel), handed to the channel's fallback. Delivery can stop below
+  100 %: a two-segment SMS with one segment left is refused.
+- A verification code or a test SMS: 409 `quota_exceeded` with a sentence that says which limit and
+  when it resets ("Not sent: …" in the SPA).
+- A reply to an `ACK` or `SNOOZE`: not sent. **The acknowledgement or snooze is still made**; only the
+  confirming SMS is missing.
+
+**Warnings by mail.** At **80 %**, and at **100 % or the first refusal**, whichever comes first, once
+per month per scope and kind: to the members with the project-admin role on that project for a
+project's quota, to the global admins for the instance's; whatever their quiet hours. The scheduler
+leader checks every minute. It needs mail (Settings → Mail): without it nothing is claimed, and the
+warning goes once mail works. A warning is claimed before it is mailed, so a failed send
+(`phone_quota_warning_not_sent`) is not retried; that month's usage reads and the "Quota spent" rows
+remain.
+
+**Reading usage.** Settings → Administration → Telephony shows this month's bars (amber from 80 %, red
+at or over the limit), the reset, the warnings sent, and the projects on their own account with their
+usage — those are not in the instance's count. API: `GET /api/v1/settings/telephony/usage` (global
+admin) and `GET /api/v1/projects/{projectID}/telephony/usage` (`project:read`). A deleted project's
+counters are purged by the leader within the hour.
+
+### The fallback channel (FR-041c)
+
+A phone channel may name a **fallback**: an enabled Slack, email, Telegram or webhook channel of the
+same project (channel form, or `fallback_channel_id`), set by whoever may edit the phone channel. It
+receives every alert of that phone channel that was **not phoned** — `telephony_disabled`,
+`voice_unsupported_by_provider`, `storm_limited`, `quota_exceeded`, `quiet_hours_deferred` — or **not
+confirmed**: `provider_rejected`, `outcome_unknown`. Not `provider_unreachable` (the outbox retries
+the phone) nor `not_deliverable` (the channel was never a route).
+
+- **One message per event and fallback channel**: five phone channels sharing a team channel make one
+  post. It is the reason lines — at most ten, then "📵 … and N more phone channels were not phoned." —
+  then the channel's ordinary text of the alert. A name longer than 60 characters is cut with "…". The
+  quiet-hours line ("📵 Not phoned: quiet hours. Sent here as a fallback.") comes first and names
+  nobody. A webhook keeps its JSON keys (the lines are inside `text`); an email keeps its subject.
+- **Outcome**: `fallback_status` `delivered` (counts the alert as delivered), `failed` (the event fails
+  and the outbox retries only the fallback), `unavailable` (the fallback is deleted, disabled or a phone
+  channel), `none` (no fallback named).
+- **From the scheduler.** A second call closed by an obstacle, or refused by the provider, is handed
+  over as its own message, rendered from the original alert (or the incident's link when that alert is
+  gone); its outcome is final. **The sweep**: every 30 s the leader hands over, once and finally, every
+  row no outbox attempt will come back to — its event delivered, dead-lettered or purged, or a row the
+  stale pass closed — after it has been unchanged for 2 minutes and while it is younger than **6
+  hours**; about 50 rows a pass (a pass that reaches 50 also takes the rest of its last event's rows,
+  so that one event's message is not split). A row older than that keeps its reason on the Phone panel and gets
+  no fallback. Log lines: `phone_fallbacks_swept` (count), `sweep_phone_fallbacks_failed`, and the WARN
+  "phone fallback not delivered" with the channel and the rows.
+- **Deleting a channel that is a fallback** is refused: 409 `fallback_in_use` with the phone channels
+  it backs; choose another fallback on each, or clear it, first. Deleting the project is not refused.
+  **Disabling** it is allowed: the phone channels show it is no longer live, and with telephony off
+  they stop being routes.
+- **A long alert** can still exceed a chat's limit (4096 characters in Telegram): the lines are bounded,
+  but the alert's own text carries the monitor's or service's name, which has no limit. Such a message
+  fails on every attempt, as the ordinary alert would; keep names short.
+
+### Quiet hours (FR-041c)
+
+A person sets them under Settings → Account → Phone (`PATCH /api/v1/me/phone/preferences`
+`quiet_hours: { tz, start, end }`; `null` removes them): an IANA zone the database knows, two `HH:MM`
+times, possibly across midnight; `start = end` is refused. They exist only while the person has a
+stored number, survive a change of number and go with its removal. Whether they are in force now
+(`active`) is computed by the server. They are returned to that person only and not audited.
+
+During them **that person's own phone** (`user`-mode channels; a fixed number has none) rings only for:
+an alert of an **open incident whose impact is `critical`** (for a monitor, the project's impact of
+monitor incidents when `auto_incident` is on); an **escalation step**; a service alert for **`unknown`**
+when the mapping frozen on the service's **open** incident (`impact_basis`) grades `down` as
+`critical` — an incident without `impact_basis` (opened before FR-042) never breaks quiet hours this
+way. Recoveries and burn alerts never ring. Everything else is
+`quiet_hours_deferred`: no SMS, no call, no storm slot, no quota, no code, and the alert goes to the
+fallback. Nothing is replayed in the morning. A call or SMS that rang through says by which rule
+(`quiet_hours_broken:<rule>`). A zone the database cannot load counts as not in force: the phone rings.
+An operator learns of someone's quiet hours only through a "Quiet hours" row on an incident.
+
+### A project's own telephony account (FR-041c)
+
+A project admin may give a project its own provider account: Settings → Project → Telephony, "Use
+this project's own provider account", then "Save project phone settings" (API: `GET /api/v1/projects/{projectID}/telephony` needs
+`project:write` and returns the block itself, `own`, only to `project:manage`; `PUT` and `DELETE` need
+`project:manage`). On that tab a viewer
+sees only "Usage this month", an editor also what is in effect (whether the project can text, call and
+receive replies), a project admin the block as well. The block has the instance's fields except the
+Public base URL: provider and its credentials, voice language, SMS encoding and length, its own storm
+limits and its own quota pair. "Enable phone alerts for this project" is unticked until the admin ticks
+it; credentials are never shown back ("✓ stored").
+- **The instance stays the master switch.** With the instance's telephony off, no project rings, its own
+  block included; a person's number is still verified through the instance's provider, so an instance
+  whose projects all bring their own accounts still needs one of its own.
+- **Secrets.** Encrypted with the at-rest key, bound to the project (refused with 409
+  `encryption_key_missing` without it), write-only (a blank field keeps the stored value), covered by
+  `cerbix reencrypt`.
+- **Test SMS.** "Send test SMS to <your masked number>" on the tab
+  (`POST /api/v1/projects/{projectID}/telephony/test-sms`), to the calling admin's own verified number,
+  counted in the project's quota ("Not sent: …" when it is spent); a project on the instance's provider
+  has none.
+- **Inbound.** The block has its own route key and its own three addresses, under "Replies and
+  keypresses" on the tab with Copy; paste its SMS address into that account's console. "Regenerate URLs"
+  (`POST /api/v1/projects/{projectID}/telephony/regenerate-routes`) replaces it (audit
+  `project.telephony.routes.regenerate`); the old key answers 403 at once. A status callback on another
+  account's route is answered and writes nothing. Changing the account inside the block keeps the key
+  and its open codes.
+- **Removal.** "Remove this project's provider", confirmed on the tab
+  (`DELETE /api/v1/projects/{projectID}/telephony`; audit `project.telephony.delete`)
+  returns the project to the instance's provider, deletes its route key and closes the reply codes
+  issued through it; switching the block to the generic gateway does the same. A save or a removal that
+  leaves the project's paging services without a route answers 409 `services_without_route` with the
+  list; the tab shows it and asks again ("Switch anyway", "Turn off anyway", "Remove anyway"); the API
+  takes `confirm_unroutable` (body on `PUT`, `?confirm_unroutable=true` on `DELETE`).
+- **Storm limits.** The count is per number across all projects; the limit applied is the reserving
+  project's. **A storm limit the block leaves empty is the instance's, read at each delivery**: the
+  tab shows such a field empty with "the instance's limit", the API reads and takes it as `0` (omitted
+  is the same; a negative bound is a 400), and changing the instance's storm limits in Settings →
+  Administration → Telephony changes every such project at its next delivery, without its block
+  being saved. With the instance's empty too, §6.2's 5 and 20 apply.
+- **Saving it** (or the instance's settings) waits briefly for phone deliveries in flight, which hold
+  the limits they judged by until they commit.
+
+### Rolling back 00122
+
+As for 00120 and 00121, **the down migration is not needed for a rollback**: an older binary runs on
+this schema (see "Migration 00122" above for what it ignores and what it erases). cerbix has no command
+that runs a down migration — `cerbix migrate` and every role's start only apply migrations up. Run the
+Down only when the schema itself must go back.
+
+The Down of `00122_phone_alerts_c.sql` refuses while anything of part (c) exists, and checks all of it
+before dropping anything; each refusal names what to delete. Everything below is lost. In this order:
+
+1. **Optional, while the instance still runs**, through the API or the SPA: remove each project's own
+   block (Settings → Project → Telephony, "Remove this project's provider", or
+   `DELETE /api/v1/projects/{projectID}/telephony`, with `?confirm_unroutable=true` where the removal
+   would leave services without a route) — unlike the SQL of step 3, this also closes the reply codes
+   issued through it; clear each phone channel's fallback; empty the four quota limits in Settings →
+   Administration → Telephony.
+2. **Stop every `all`, `api` and `scheduler` process.** Usage is counted on every send, and a running
+   process can write new delivery rows, blocks, fallbacks or quiet hours, so anything deleted below
+   while one runs can come back before the Down.
+3. On the database:
+   1. `DELETE FROM phone_deliveries WHERE reason IN ('quota_exceeded', 'quiet_hours_deferred');`
+   2. `DELETE FROM phone_deliveries WHERE provider_scope = 'project';` — rows sent through a project's
+      own account (step 1 does not remove them); after a rollback they would read as the instance's.
+   3. `UPDATE phone_deliveries SET fallback_channel_id = NULL, fallback_status = NULL, fallback_claimed_at = NULL WHERE fallback_status IS NOT NULL OR fallback_channel_id IS NOT NULL OR fallback_claimed_at IS NOT NULL;`
+   4. `UPDATE notification_channels SET fallback_channel_id = NULL WHERE fallback_channel_id IS NOT NULL;`
+   5. `DELETE FROM project_telephony;` — every block step 1 did not remove.
+   6. `DELETE FROM phone_quota_usage;` — every counter that counted, warned or refused.
+   7. `UPDATE user_phones SET quiet_hours = NULL WHERE quiet_hours IS NOT NULL;` — everyone's quiet
+      hours.
+   8. `UPDATE instance_settings SET telephony = telephony - 'quota_sms_segments' - 'quota_call_minutes' - 'project_quota_sms_segments' - 'project_quota_call_minutes';`
+      — the four quota limits, unless step 1 emptied them. An older binary does not read them, and its
+      first save of the telephony settings would erase them.
+4. **Run the Down** of version 122, one step down from it, with a goose tool of your own (for example
+   `goose -dir internal/store/migrations postgres "<dsn>" down`); it runs in one transaction. Once every
+   refusal passes, **the Down deletes every project route key** (`telephony_routes` rows of scope
+   `project`) itself, so a key removed with its block cannot answer again after the Up is re-run; the
+   instance's key stays.
+5. **Start the older binary.** A later upgrade re-applies 00122 with every project without a block.
+
 ### Key rotation
 
-`cerbix reencrypt` covers the telephony secrets and every stored number, and recomputes the numbers'
+`cerbix reencrypt` covers the telephony secrets, every project's own telephony block and every stored number, and recomputes the numbers'
 keyed hashes; see "Rotate the at-rest master" above. **Exit `3`** means the run completed but skipped a
 phone number it could not settle while its row was in use (`user_phone_rehash_skipped`): keep the
 previous key in `security.previous_keys` and run the command again. Automation that treats every
@@ -1873,7 +2086,14 @@ lookups match a number under every configured key.
 
 - `cerbix_phone_deliveries_total{kind,provider,reason}` — finished phone deliveries; the leader's stale
   sweep counts the rows it closes as `outcome_unknown`.
-- `cerbix_phone_quota_events_total{scope,kind,event}` — in part (a), the storm guard's `exceeded`.
+- `cerbix_phone_quota_events_total{scope,kind,event}` — the storm guard's `exceeded` (`scope="storm"`,
+  from part a); from part (c) also `scope="instance"` or `"project"` with `event="exceeded"` (a
+  refusal by a monthly quota: an alert, a code, a test SMS or a reply) and `event="warn_80"` (an 80 %
+  warning, counted when the leader claims it, before and whatever the mail's outcome).
+- `cerbix_phone_instance_quota_used{kind}` (part c) — the instance's counters this UTC month
+  (`sms_segments`, `call_minutes`), exported by the scheduler leader every minute and cleared when it
+  steps down. Per-project usage is an API read, never a metric. Alert on it against your own limit if
+  you want a warning sooner than 80 %.
 - `cerbix_phone_inbound_total{kind,result}` (part b) — every inbound request, by route (`kind`: `sms`,
   `gather`, `status`) and what it came to (`result`). Read it by result:
   - `forbidden` — failed verification (unknown key, disabled configuration, bad signature, malformed
@@ -1895,6 +2115,11 @@ lookups match a number under every configured key.
   `phone_retry_rows_written`, `retry_phone_calls_failed`, `close_phone_ack_codes_failed`,
   `telephony_inbound_failed`. No line carries a code, a number, the auth token or the route key; the
   access log redacts the key from every telephony path.
+- Part (c) log lines: `phone_quota_warning_sent` (scope, project, kind, level, recipients),
+  `phone_quota_warning_not_sent`, `phone_quota_gauge_failed`, `phone_quota_warnings_failed`,
+  `phone_quota_counters_purged`, `purge_phone_quota_failed`, `phone_quota_release_failed`,
+  `phone_reply_quota_failed`, `phone_fallbacks_swept`, `sweep_phone_fallbacks_failed`, "phone fallback
+  not delivered".
 - Leader log lines: `stale_phone_deliveries_closed`, `phone_verifications_purged`,
   `phone_deliveries_purged`. A failed code send logs `phone_code_send_failed` with the way and the
   outcome, never the number.
@@ -1937,14 +2162,29 @@ outbox for every project, outside FR-041a.
   API, where the made-up account is refused and nothing is sent. The run leaves its token stored in
   the settings (no field clears a stored secret) with the Account SID restored, so it is inert.
 - **The reset seed.** `e2e/seed/e2e-phone-reset.sql` runs from `dev-ready-single`, so on **every**
-  `make dev-up` and before every `make dev-test` (targeted runs included): it removes the bootstrap
-  admin's own phone number and code rows (by subject and by requester) and the code rows of deleted
-  channels, on the dev database only. A number the dev admin added by hand is deleted each time. Without it a second run
-  within the hour meets 429 `send_limited`, because the hourly code limit counts the requester. A
-  direct `./e2e/run.sh tests/phone-alerts.spec.ts` skips it.
+  `make dev-up` and before every `make dev-test` (targeted runs included): it removes the phone number
+  and code rows (by subject and by requester) of the bootstrap admin **and of the Keycloak fixture user
+  `testuser@example.com`** (part c), and the code rows of deleted channels, on the dev database only. A
+  number either of them was given by hand is deleted each time. Without it a second run within the
+  hour meets 429 `send_limited`, because the hourly code limit counts the requester: per suite the
+  admin asks for three codes (part (a) two, part (b) one) and the fixture user one (part c). A direct
+  `./e2e/run.sh tests/phone-alerts.spec.ts` skips it.
+- **The second person (part c).** `e2e/tests/phone-alerts-c.spec.ts` uses the fixture user as the
+  person on call: `e2e/tests/auth.setup.ts` stores the session of the Keycloak sign-in it already makes
+  — it writes .auth/oidc-user.json, a gitignored file made at run time; no login is added, and nothing
+  calls `/auth/logout` — and the spec verifies that
+  user's number and sets its quiet hours through that session. The spec points the instance's
+  telephony at the stub as a generic gateway (`/sms`), gives one project its own gateway at another
+  stub path and uses a third as the webhook fallback; read them all at `GET /_stub/messages`. The three
+  phone specs share the stub and run serially.
 - **What the E2E leaves.** `phone-alerts.spec.ts` turns telephony off again at the end, so the stack is
   left `configured: true, enabled: false` ("never configured" cannot be restored through the API). It
   refuses to run, writing nothing, when the stack's telephony names any gateway other than the stub.
+  `phone-alerts-c.spec.ts` also refuses to start while an instance quota is set (a killed run's
+  leftover: clear the four limits in Settings → Administration → Telephony), and at the end puts the
+  telephony settings back as it found them with all four limits empty, and deletes the `e2e-phonec-`
+  projects it created (their channels and blocks go with them; their quota counters are purged by the
+  leader within the hour).
 
 ## Service reliability operations (FR-021)
 

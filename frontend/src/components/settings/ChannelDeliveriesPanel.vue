@@ -22,6 +22,9 @@
 // again" or "Not called again" in place of the alert; one closed without a call shows no number, as
 // nothing was dialled. No reply code's state and no phone action is drawn here: an action belongs to
 // an incident and is read there (§4.5).
+//
+// Part (c) (mock phone-alerts-c 3o, 3o′): no change here — the shared row draws the two new reasons and
+// the fallback outcome, with the same why sentences as on the incident.
 import { computed, onMounted, ref } from "vue";
 import { RouterLink } from "vue-router";
 import { api } from "@/api/client";

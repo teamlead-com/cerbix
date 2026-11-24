@@ -150,7 +150,7 @@ the binary serves the SPA; put Traefik / your ingress in front for TLS.
 ## Quickstart
 
 Everything app-side is in the binary. **PostgreSQL 15+ is required. Repository images use
-PostgreSQL 16.** The schema itself needs 15: six migrations use the column-list
+PostgreSQL 16.** The schema itself needs 15: seven migrations use the column-list
 `ON DELETE SET NULL (col)` form introduced in that release, and on 14 they are a syntax error.
 `cerbix migrate` checks the server version before applying anything and refuses with that
 explanation rather than dying halfway through.

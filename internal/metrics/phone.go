@@ -13,12 +13,12 @@ import (
 var (
 	phoneKinds     = map[string]bool{"sms": true, "voice": true}
 	phoneProviders = map[string]bool{"twilio": true, "generic_http": true, "none": true}
-	// phoneDeliveryReasons are the FINAL reasons of parts (a) and (b) (§4.5): a finished row. `sending`
-	// is not one; the reasons of part (c) join with them.
+	// phoneDeliveryReasons are the FINAL reasons of parts (a), (b) and (c) (§4.5): a finished row.
+	// `sending` is not one.
 	phoneDeliveryReasons = map[string]bool{
 		"sent": true, "provider_unreachable": true, "provider_rejected": true, "outcome_unknown": true,
 		"not_deliverable": true, "voice_unsupported_by_provider": true, "telephony_disabled": true,
-		"storm_limited": true, "incident_settled": true,
+		"storm_limited": true, "incident_settled": true, "quota_exceeded": true, "quiet_hours_deferred": true,
 	}
 	// phoneInboundKinds are the three inbound routes (§5.1): a reply SMS, a keypress, a status callback.
 	phoneInboundKinds = map[string]bool{"sms": true, "gather": true, "status": true}
@@ -50,6 +50,9 @@ type phoneMetrics struct {
 	inbound    map[phoneInboundKey]uint64
 	quota      map[phoneQuotaKey]uint64
 	retries    map[string]uint64 // by result
+	// instanceQuota is the leader's gauge of the instance's counters (sms segments, call minutes); nil
+	// until published and after leadership is lost (phone_quota.go).
+	instanceQuota *[2]int64
 }
 
 // RecordPhoneDelivery counts one finished phone delivery row:
@@ -111,8 +114,13 @@ func (r *Registry) RecordPhoneVoiceRetry(result string) {
 }
 
 func (p phoneMetrics) snapshot() phoneMetrics {
-	return phoneMetrics{deliveries: maps.Clone(p.deliveries), inbound: maps.Clone(p.inbound), quota: maps.Clone(p.quota),
+	cp := phoneMetrics{deliveries: maps.Clone(p.deliveries), inbound: maps.Clone(p.inbound), quota: maps.Clone(p.quota),
 		retries: maps.Clone(p.retries)}
+	if p.instanceQuota != nil {
+		q := *p.instanceQuota
+		cp.instanceQuota = &q
+	}
+	return cp
 }
 
 func (p phoneMetrics) write(w *prometheusWriter) {
@@ -137,6 +145,7 @@ func (p phoneMetrics) write(w *prometheusWriter) {
 			w.printf("cerbix_phone_quota_events_total{scope=%q,kind=%q,event=%q} %d\n", k.scope, k.kind, k.event, p.quota[k])
 		}
 	}
+	p.writeInstanceQuota(w)
 	if len(p.retries) > 0 {
 		w.println("# HELP cerbix_phone_voice_retries_total Voice retries by what came of them; abandoned: not placed 10 minutes after their retry time.")
 		w.println("# TYPE cerbix_phone_voice_retries_total counter")

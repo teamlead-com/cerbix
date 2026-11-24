@@ -54,6 +54,13 @@ type PhoneDeliveryView struct {
 	RetryAt        *time.Time `json:"retry_at"`
 	RetryOf        *string    `json:"retry_of"`
 	Ack            string     `json:"ack"`
+
+	// Part (c) (§4.5, §6.3): the outcome of a row handed to its fallback — PhoneFallbackNone,
+	// PhoneFallbackDelivered, PhoneFallbackFailed or PhoneFallbackUnavailable — null on every other row
+	// (a phoned row has none, and a handed row whose fallback has not been judged yet neither); and the
+	// name, as it is at the read, of the channel that took it — null when none did or it is gone.
+	FallbackStatus      *string `json:"fallback_status"`
+	FallbackChannelName *string `json:"fallback_channel_name"`
 }
 
 // PhoneActionView is one acknowledgement or snooze made from a phone (§5.5): who, when, by SMS or a

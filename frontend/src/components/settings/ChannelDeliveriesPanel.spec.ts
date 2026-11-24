@@ -52,6 +52,8 @@ function delivery(over: Partial<PhoneDelivery>): PhoneDelivery {
     retry_of: null,
     ack: "none",
     recipient_kind: "user",
+    fallback_status: null,
+    fallback_channel_name: null,
     ...over,
   };
 }
@@ -460,5 +462,68 @@ describe("ChannelDeliveriesPanel — part (b): 3h, 3i", () => {
     const w = await mountPanel(ok(leaky));
     expect(w.html()).not.toContain("482193");
     expect(w.html()).not.toContain("5551236869");
+  });
+});
+
+// FR-041c (spec revision 15 §4.5, §6.3), mock phone-alerts-c 3o / 3o′: the same row as the incident's
+// Phone panel, so the same square fallback chip and the same why sentences — one "unavailable"
+// sentence for both lists (§6.3's, mock 4s), not 3o′'s narrower "disabled when this alert came".
+describe("ChannelDeliveriesPanel — part (c): 3o, 3o′", () => {
+  const MOCK_3O: PhoneDelivery[] = [
+    delivery({ id: "o1", incident_id: "inc-9", incident_ref: "P8XH3C2N", subject: { kind: "monitor", name: "search" }, callback_status: "delivered", created_at: TODAY("08:02:10") }),
+    delivery({ id: "o2", incident_id: "inc-1", incident_ref: "X7K2P9QM", alert_kind: "monitor_recovered", reason: "quiet_hours_deferred", provider_status: null, segments: 0, attempts: 0, fallback_status: "delivered", fallback_channel_name: "oncall-slack", created_at: TODAY("03:40:55") }),
+    delivery({ id: "o3", alert_kind: "monitor_burn", reason: "quiet_hours_deferred", provider_status: null, segments: 0, attempts: 0, fallback_status: "delivered", fallback_channel_name: "oncall-slack", created_at: TODAY("02:30:00") }),
+    delivery({ id: "o4", incident_id: "inc-2", incident_ref: "7MQ4H2ZD", alert_kind: "escalation_step", escalation_step: 2, subject: null, reason: "quota_exceeded", notes: ["quota_project"], provider_status: null, segments: 0, attempts: 0, fallback_status: "failed", fallback_channel_name: "oncall-slack", created_at: YESTERDAY("21:15:09") }),
+    delivery({ id: "o5", incident_id: "inc-9", incident_ref: "P8XH3C2N", subject: { kind: "monitor", name: "search" }, reason: "provider_rejected", provider_status: 400, provider_code: "21610", segments: 0, fallback_status: "delivered", fallback_channel_name: "oncall-slack", created_at: YESTERDAY("17:44:02") }),
+  ];
+
+  it("3o: the phoned row has no mark; each handed row has its mark after the reason, before the alert", async () => {
+    const w = await mountPanel(ok(MOCK_3O));
+    const [sent, quiet, burn, quota, rejected] = rows(w);
+    expect(sent.find('[data-testid="delivery-fallback"]').exists()).toBe(false);
+    expect(sent.find('[data-testid="delivery-why"]').exists()).toBe(false);
+
+    expect(part(quiet, "delivery-reason")).toBe("Quiet hours");
+    expect(part(quiet, "delivery-fallback")).toBe("Fallback · delivered · oncall-slack");
+    expect(part(quiet, "delivery-alert")).toBe("Monitor recovery · payments-api");
+    expect(detail(quiet)).toBe("Not phoned: the recipient's quiet hours.");
+
+    expect(part(burn, "delivery-fallback")).toBe("Fallback · delivered · oncall-slack");
+    expect(part(burn, "delivery-no-incident")).toBe("no incident");
+
+    expect(part(quota, "delivery-reason")).toBe("Quota spent");
+    expect(part(quota, "delivery-fallback")).toBe("Fallback · failed");
+    expect(detail(quota)).toBe("Not phoned: this project's monthly SMS quota is spent.");
+    expect(part(quota, "delivery-why")).toBe(
+      "The fallback's own delivery failed. Nothing says whether it will be tried again; if it is and the fallback takes it, this row changes to “delivered”, and the phone is not rung again.",
+    );
+
+    expect(part(rejected, "delivery-reason")).toBe("Rejected by provider");
+    expect(part(rejected, "delivery-fallback")).toBe("Fallback · delivered · oncall-slack");
+    expect(detail(rejected)).toBe("HTTP 400 · code 21610 1 attempt");
+    expect(rejected.find('[data-testid="delivery-why"]').exists()).toBe(false);
+  });
+
+  it("3o′: unavailable reads §6.3's sentence, none its own; the switched-off rows carry no mask", async () => {
+    const w = await mountPanel(
+      ok([
+        delivery({ id: "p1", kind: "voice", channel_name: "Call — Ada", number_masked: null, reason: "telephony_disabled", provider_status: null, segments: 0, attempts: 0, fallback_status: "delivered", fallback_channel_name: "oncall-slack" }),
+        delivery({ id: "p2", kind: "voice", channel_name: "Call — Ada", reason: "quota_exceeded", notes: ["quota_instance"], provider_status: null, segments: 0, attempts: 0, fallback_status: "unavailable" }),
+        delivery({ id: "p3", channel_name: "NOC duty phone", recipient_kind: "number", recipient_display_name: null, number_masked: "+44•••••0199", reason: "quota_exceeded", notes: ["quota_project"], provider_status: null, segments: 0, attempts: 0, fallback_status: "none" }),
+      ]),
+    );
+    const [off, unav, none] = rows(w);
+    expect(part(off, "delivery-fallback")).toBe("Fallback · delivered · oncall-slack");
+    expect(off.find('[data-testid="delivery-mask"]').exists()).toBe(false);
+    expect(part(unav, "delivery-fallback")).toBe("Fallback · unavailable");
+    expect(detail(unav)).toBe("Not phoned: the instance's monthly call-minute quota is spent.");
+    expect(part(unav, "delivery-why")).toBe("Its fallback channel was disabled, deleted or is itself a phone channel, so the alert went nowhere.");
+    expect(part(none, "delivery-fallback")).toBe("Fallback · none");
+    expect(part(none, "delivery-why")).toBe("The channel names no fallback. Recorded, and nothing else.");
+  });
+
+  it("a channel's list draws no reply code next to the mark (the incident's panel alone does)", async () => {
+    const w = await mountPanel(ok([MOCK_3O[1]]));
+    expect(w.find('[data-testid="delivery-ack"]').exists()).toBe(false);
   });
 });

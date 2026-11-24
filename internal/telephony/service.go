@@ -34,6 +34,7 @@ type SettingsSource interface {
 // (Provider), or at once (CurrentProvider).
 type Service struct {
 	settings SettingsSource
+	projects ProjectSource // nil until WithProjects: every project call then refuses
 	client   *http.Client
 }
 

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"testing"
@@ -21,6 +22,12 @@ type fixedTelephony struct {
 
 func (f fixedTelephony) Settings() domain.TelephonySettings    { return f.ts }
 func (f fixedTelephony) Provider() (telephony.Provider, error) { return f.provider, nil }
+func (f fixedTelephony) ProjectEffective(context.Context, string) (domain.EffectiveTelephony, error) {
+	return domain.EffectiveTelephonyFor(f.ts, nil), nil
+}
+func (f fixedTelephony) ProjectProvider(context.Context, string) (telephony.Provider, domain.EffectiveTelephony, error) {
+	return f.provider, domain.EffectiveTelephonyFor(f.ts, nil), nil
+}
 
 func TestDeliverPhoneOnPostgres(t *testing.T) {
 	w := newPhoneChannelWorld(t)

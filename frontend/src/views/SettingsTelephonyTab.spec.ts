@@ -48,6 +48,10 @@ function as(globalAdmin: boolean) {
   s.user = { id: "u", email: "u@example.com", is_global_admin: globalAdmin } as never;
   s.memberships = [{ org_id: "o1", project_id: null, role: "org_admin" }] as never;
 }
+function projectTabs(w: ReturnType<typeof mount>): string[] {
+  const group = w.findAll("nav > div").find((g) => g.text().startsWith("Project"));
+  return group ? group.findAll("button").map((b) => b.text()) : [];
+}
 function adminTabs(w: ReturnType<typeof mount>): string[] {
   const group = w.findAll("nav > div").find((g) => g.text().startsWith("Administration"));
   return group ? group.findAll("button").map((b) => b.text()) : [];
@@ -80,7 +84,35 @@ describe("Settings → Administration → Telephony", () => {
     const w = mountView();
     await flushPromises();
     expect(adminTabs(w)).not.toContain("Telephony");
-    expect(w.text()).not.toContain("Telephony");
+    // FR-041c §6.5: the only "Telephony" a non-admin sees is the PROJECT's tab (mock §10).
+    const telephonyButtons = w.findAll("nav button").filter((b) => b.text() === "Telephony");
+    expect(telephonyButtons).toHaveLength(1);
+    expect(projectTabs(w)).toContain("Telephony");
+    // On the default tab the instance's panel is not drawn and the instance's settings are not read.
+    expect(w.find('[data-testid="telephony-panel"]').exists()).toBe(false);
+    expect(apiMock.GET.mock.calls.map((c) => c[0])).not.toContain("/api/v1/settings/telephony");
+  });
+
+  it("FR-041c: the project's Telephony tab sits directly after Notification channels, for every reader", async () => {
+    as(false);
+    useSession().memberships = [{ org_id: "o1", project_id: "p1", role: "viewer" }] as never;
+    const w = mountView();
+    await flushPromises();
+    const tabs = projectTabs(w);
+    expect(tabs[tabs.indexOf("Notification channels") + 1]).toBe("Telephony");
+  });
+
+  it("FR-041c: ?tab=projecttelephony opens the project's panel, which reads the project's telephony, never the instance's", async () => {
+    routeState.query = { tab: "projecttelephony" };
+    as(false);
+    useSession().memberships = [{ org_id: "o1", project_id: "p1", role: "project_admin" }] as never;
+    const w = mountView();
+    await flushPromises();
+    expect(w.find('[data-testid="project-telephony-panel"]').exists()).toBe(true);
+    const paths = apiMock.GET.mock.calls.map((c) => c[0]);
+    expect(paths).toContain("/api/v1/projects/{projectID}/telephony");
+    expect(paths).toContain("/api/v1/projects/{projectID}/telephony/usage");
+    expect(paths).not.toContain("/api/v1/settings/telephony");
   });
 
   it("a non-admin's deep link ?tab=telephony opens no panel and reads nothing", async () => {

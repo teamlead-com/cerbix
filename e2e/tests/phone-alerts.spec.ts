@@ -596,7 +596,7 @@ test.describe.serial("phone alerts (FR-041a) — through the provider stub", () 
     // 3e′: the channel stays, and says why it is not a route. From here the workspace is the
     // route-loss project.
     await openChannels(page, phoneProjectID);
-    await expect(channelRow(page, ROUTE_NAME).getByTestId("channel-route-chip")).toHaveText("Not a route · phone alerts are off on this instance");
+    await expect(channelRow(page, ROUTE_NAME).getByTestId("channel-route-chip")).toHaveText("Not a route · phone alerts are off for this project");
 
     // 4g-1: no deliveries and telephony off — no panel at all.
     const inc = await asend("POST", `/api/v1/projects/${phoneProjectID}/incidents`, { title: NOPANEL_TITLE, impact: "minor", body: "e2e" });

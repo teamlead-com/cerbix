@@ -9,6 +9,10 @@ import (
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
 
+// instanceRoute is the instance's inbound route: a callback on it records the rows sent through the
+// instance's account (FR-041c, domain.TelephonyRoute.Covers).
+var instanceRoute = domain.TelephonyRoute{Scope: domain.TelephonyRouteScopeInstance}
+
 // FR-041b §5.1, §5.4, P8, R22–R24, R38 — the provider's status callback on its row, and the voice
 // retry: scheduled by the callback, claimed by the leader and committed before the call, checked
 // again at claim time in the spec's order. DB-gated; the concurrency cases run real transactions on
@@ -63,7 +67,7 @@ func (w rtWorld) placed(t *testing.T, in domain.PhoneReserveInput) string {
 
 func (w rtWorld) callback(t *testing.T, id, status, errorCode string, dur *int) domain.PhoneCallbackResult {
 	t.Helper()
-	res, err := w.st.RecordPhoneCallback(w.ctx, id, domain.PhoneCallback{Status: status, ErrorCode: errorCode, DurationS: dur})
+	res, err := w.st.RecordPhoneCallback(w.ctx, id, instanceRoute, domain.PhoneCallback{Status: status, ErrorCode: errorCode, DurationS: dur})
 	if err != nil {
 		t.Fatalf("callback %s: %v", status, err)
 	}
@@ -102,7 +106,7 @@ func (w rtWorld) target(t *testing.T) domain.PhoneTarget {
 
 func (w rtWorld) claim(t *testing.T, parentID string) domain.PhoneRetryClaim {
 	t.Helper()
-	c, err := w.st.ClaimPhoneRetry(w.ctx, parentID, w.target(t))
+	c, err := w.st.ClaimPhoneRetry(w.ctx, parentID, w.target(t), domain.PhoneProviderUsed{})
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
@@ -216,7 +220,7 @@ func TestRecordPhoneCallbackNeverChangesReason(t *testing.T) {
 	}
 
 	for _, id := range []string{w.uuid(t), "not-a-uuid", ""} {
-		res, err := w.st.RecordPhoneCallback(w.ctx, id, domain.PhoneCallback{Status: "delivered"})
+		res, err := w.st.RecordPhoneCallback(w.ctx, id, instanceRoute, domain.PhoneCallback{Status: "delivered"})
 		if err != nil || res.Found {
 			t.Fatalf("d %q: %+v %v; want not found, no error", id, res, err)
 		}
@@ -250,7 +254,7 @@ func TestRecordPhoneCallbackRepeatedIsNoOp(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			results[i], errs[i] = w.st.RecordPhoneCallback(w.ctx, fresh, domain.PhoneCallback{Status: "completed", DurationS: intp(7)})
+			results[i], errs[i] = w.st.RecordPhoneCallback(w.ctx, fresh, instanceRoute, domain.PhoneCallback{Status: "completed", DurationS: intp(7)})
 		}(i)
 	}
 	wg.Wait()
@@ -391,7 +395,7 @@ func TestPhoneRetryClaimOnce(t *testing.T) {
 			wg.Add(1)
 			go func(i int) {
 				defer wg.Done()
-				claims[i], errs[i] = w.st.ClaimPhoneRetry(w.ctx, parent, target)
+				claims[i], errs[i] = w.st.ClaimPhoneRetry(w.ctx, parent, target, domain.PhoneProviderUsed{})
 			}(i)
 		}
 		wg.Wait()
@@ -636,7 +640,7 @@ func TestPhoneRetryClaimTakesLocksInFileOrder(t *testing.T) {
 			}()
 		}
 		run(func() (err error) {
-			claim, err = w.st.ClaimPhoneRetry(w.ctx, parent, target)
+			claim, err = w.st.ClaimPhoneRetry(w.ctx, parent, target, domain.PhoneProviderUsed{})
 			return err
 		})
 		run(func() error {
@@ -647,7 +651,7 @@ func TestPhoneRetryClaimTakesLocksInFileOrder(t *testing.T) {
 			return err
 		})
 		run(func() error {
-			_, err := w.st.RecordPhoneCallback(w.ctx, parent, domain.PhoneCallback{Status: "no-answer", DurationS: intp(0)})
+			_, err := w.st.RecordPhoneCallback(w.ctx, parent, instanceRoute, domain.PhoneCallback{Status: "no-answer", DurationS: intp(0)})
 			return err
 		})
 		switch {
@@ -723,7 +727,7 @@ func TestPhoneRetryClaimAgainstADeleteOfItsReferences(t *testing.T) {
 				w.waitStatementBlocked(t, stmt)
 			}
 			t.Cleanup(func() { phoneRetryClaimStep = nil })
-			c, err := w.st.ClaimPhoneRetry(w.ctx, parent, target)
+			c, err := w.st.ClaimPhoneRetry(w.ctx, parent, target, domain.PhoneProviderUsed{})
 			phoneRetryClaimStep = nil
 			if err != nil {
 				t.Fatalf("claim: %v", err)
@@ -794,7 +798,7 @@ func TestPhoneRetryClaimWaitsForAnAcknowledgementInFlight(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		c, err := w.st.ClaimPhoneRetry(w.ctx, parent, target)
+		c, err := w.st.ClaimPhoneRetry(w.ctx, parent, target, domain.PhoneProviderUsed{})
 		done <- result{c, err}
 	}()
 

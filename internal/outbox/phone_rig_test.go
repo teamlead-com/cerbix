@@ -36,12 +36,17 @@ type phoneRig struct {
 	slackDelay atomic.Int64
 	metrics    *fakeMetrics
 	w          *Worker
+	// fallback counts the posts to rigFallback, a Slack channel no event names: only a phone channel's
+	// fallback reaches it (FR-041c §6.3); fallbackFail makes it answer 500.
+	fallback     atomic.Int32
+	fallbackFail atomic.Bool
 }
 
 const (
-	rigSlack = "slack1"
-	rigSMS   = "sms1"
-	rigVoice = "voice1"
+	rigFallback = "fallback1"
+	rigSlack    = "slack1"
+	rigSMS      = "sms1"
+	rigVoice    = "voice1"
 )
 
 func newPhoneRig(t *testing.T) *phoneRig {
@@ -59,6 +64,15 @@ func newPhoneRig(t *testing.T) *phoneRig {
 	}))
 	t.Cleanup(srv.Close)
 	r.slackURL = srv.URL
+	fbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		r.fallback.Add(1)
+		if r.fallbackFail.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(fbSrv.Close)
 	r.ps.targets[rigSMS] = domain.PhoneTarget{ChannelID: rigSMS, ProjectID: "p1", Kind: domain.ChannelSMS,
 		Recipient: domain.PhoneRecipientNumber, Number: "+905551236869"}
 	r.ps.targets[rigVoice] = domain.PhoneTarget{ChannelID: rigVoice, ProjectID: "p1", Kind: domain.ChannelVoice,
@@ -82,6 +96,8 @@ func newPhoneRig(t *testing.T) *phoneRig {
 		{ID: rigSlack, Type: domain.ChannelSlack, Enabled: true, Config: map[string]string{"url": r.slackURL}},
 		{ID: rigSMS, Type: domain.ChannelSMS, Enabled: true},
 		{ID: rigVoice, Type: domain.ChannelVoice, Enabled: true},
+	}, byIDOnly: []domain.NotificationChannel{
+		{ID: rigFallback, ProjectID: "p1", Type: domain.ChannelSlack, Enabled: true, Config: map[string]string{"url": fbSrv.URL}},
 	}}
 	tel := &rigTelephony{provider: r.provider}
 	tel.ts = domain.TelephonySettings{Configured: true, Enabled: true, Provider: domain.TelephonyProviderTwilio}
@@ -112,8 +128,9 @@ func (r *phoneRig) run(e domain.OutboxEvent) (slack, sms, calls int) {
 }
 
 // rigChannels is notify.Store over the rig's channels: a monitor and a project hold all of them (the
-// dispatcher's text paths drop the phone ones), and a snapshot resolves the ids that exist.
-type rigChannels struct{ channels []domain.NotificationChannel }
+// dispatcher's text paths drop the phone ones), and a snapshot resolves the ids that exist — byIDOnly's
+// too, which no monitor or project lists (a fallback, read by its id).
+type rigChannels struct{ channels, byIDOnly []domain.NotificationChannel }
 
 func (c rigChannels) ListEnabledChannelsForMonitor(context.Context, string) ([]domain.NotificationChannel, error) {
 	return c.channels, nil
@@ -124,7 +141,7 @@ func (c rigChannels) ListEnabledChannelsByProject(context.Context, string) ([]do
 func (c rigChannels) EnabledChannelsByIDs(_ context.Context, ids []string) ([]domain.NotificationChannel, error) {
 	var out []domain.NotificationChannel
 	for _, id := range ids {
-		for _, ch := range c.channels {
+		for _, ch := range append(append([]domain.NotificationChannel(nil), c.channels...), c.byIDOnly...) {
 			if ch.ID == id {
 				out = append(out, ch)
 			}
@@ -141,6 +158,16 @@ type rigTelephony struct {
 
 func (r *rigTelephony) Settings() domain.TelephonySettings    { return r.ts }
 func (r *rigTelephony) Provider() (telephony.Provider, error) { return r.provider, nil }
+
+// ProjectEffective: no project of the rig has a block of its own (FR-041c §6.5).
+func (r *rigTelephony) ProjectEffective(context.Context, string) (domain.EffectiveTelephony, error) {
+	return domain.EffectiveTelephonyFor(r.ts, nil), nil
+}
+
+func (r *rigTelephony) ProjectProvider(ctx context.Context, projectID string) (telephony.Provider, domain.EffectiveTelephony, error) {
+	eff, _ := r.ProjectEffective(ctx, projectID)
+	return r.provider, eff, nil
+}
 
 // memPhoneStore is notify.PhoneStore in memory with D33's shape: one row per (event, channel); a
 // retry meets an existing row — `sending` is in flight, `provider_unreachable` is re-armed, anything
@@ -163,6 +190,7 @@ type memPhoneStore struct {
 type memRow struct {
 	channel, reason string
 	in              domain.PhoneReserveInput
+	fallback        string // fallback_status: "" while none was judged (FR-041c §6.3)
 }
 
 func newMemPhoneStore() *memPhoneStore {
@@ -226,6 +254,8 @@ func (s *memPhoneStore) RecordUnsentPhoneDelivery(_ context.Context, in domain.P
 	}
 	row := &memRow{channel: in.ChannelID, in: in}
 	s.rows[key] = row
+	s.nextID++
+	s.byID[fmt.Sprintf("d%d", s.nextID)] = row
 	s.end(row, reason)
 	return true, reason, nil
 }
@@ -248,8 +278,66 @@ func (s *memPhoneStore) DuePhoneRetries(context.Context, int) ([]domain.PhoneRet
 }
 
 // ClaimPhoneRetry: nothing is due in the rig, so nothing is claimed.
-func (s *memPhoneStore) ClaimPhoneRetry(context.Context, string, domain.PhoneTarget) (domain.PhoneRetryClaim, error) {
+func (s *memPhoneStore) ClaimPhoneRetry(context.Context, string, domain.PhoneTarget, domain.PhoneProviderUsed) (domain.PhoneRetryClaim, error) {
 	return domain.PhoneRetryClaim{Status: domain.PhoneRetryNotClaimed}, nil
+}
+
+// ClaimPhoneFallback is the store's claim in memory (FR-041c §6.3): the event's handed rows of the
+// channels asked for that are still owed a message become none or unavailable, or are claimed and
+// returned; a delivered one is reported. One sender at a time (the rig has no lease overlap).
+func (s *memPhoneStore) ClaimPhoneFallback(_ context.Context, in domain.PhoneFallbackClaimInput) (domain.PhoneFallbackClaim, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := domain.PhoneFallbackClaim{ProjectID: in.ProjectID, FallbackChannelID: in.FallbackChannelID}
+	for _, ch := range in.ChannelIDs {
+		row, ok := s.rows[in.OutboxEventID+"|"+ch]
+		if !ok || !domain.IsPhoneFallbackReason(row.reason) {
+			continue
+		}
+		r := domain.PhoneFallbackRow{ID: s.idOf(row), ChannelID: ch, ChannelName: ch, Reason: row.reason, Status: row.fallback}
+		if r.Status == "" || r.Status == domain.PhoneFallbackFailed {
+			switch {
+			case in.FallbackChannelID == "":
+				r.Status = domain.PhoneFallbackNone
+			case !in.FallbackLive:
+				r.Status = domain.PhoneFallbackUnavailable
+			default:
+				r.Status = ""
+				out.Claimed = append(out.Claimed, r)
+				out.ClaimedAt = time.Now()
+			}
+			row.fallback = r.Status
+		}
+		out.Rows = append(out.Rows, r)
+	}
+	return out, nil
+}
+
+// FinishPhoneFallback records the outcome on the rows the claim holds.
+func (s *memPhoneStore) FinishPhoneFallback(_ context.Context, claim domain.PhoneFallbackClaim, delivered bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range claim.Claimed {
+		if row, ok := s.byID[r.ID]; ok {
+			row.fallback = map[bool]string{true: domain.PhoneFallbackDelivered, false: domain.PhoneFallbackFailed}[delivered]
+		}
+	}
+	return nil
+}
+
+// ReleasePhoneFallback: the rig's claims are never final.
+func (s *memPhoneStore) ReleasePhoneFallback(context.Context, domain.PhoneFallbackClaim) error {
+	return nil
+}
+
+// DuePhoneFallbacks: the rig runs no leader sweep.
+func (s *memPhoneStore) DuePhoneFallbacks(context.Context, int) ([]domain.PhoneFallbackDue, error) {
+	return nil, nil
+}
+
+// PhoneFallbackSource: the rig's rows are all the outbox's own.
+func (s *memPhoneStore) PhoneFallbackSource(context.Context, string) (domain.PhoneFallbackSource, error) {
+	return domain.PhoneFallbackSource{}, nil
 }
 
 // end settles a row; called with s.mu held.

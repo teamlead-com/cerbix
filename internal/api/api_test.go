@@ -166,6 +166,9 @@ type fakeStore struct {
 	// FR-041b: the instance route key (created by the first save, replaced by a regenerate), a phone
 	// action list and a snooze per incident id, and the count of regenerates.
 	telephonyRouteKey string
+	// FR-041c §6.5: the projects' own blocks (by project id) and every block write's options.
+	projectBlocks     map[string]domain.ProjectTelephony
+	projectBlockSaves []domain.TelephonySaveOptions
 	phoneActions      map[string][]domain.PhoneActionView
 	snoozes           map[string]*domain.IncidentSnoozeView
 	// FR-041b §5.1–§5.3: the inbound half — senders, open codes, action targets, the doors' outcomes —
@@ -857,16 +860,22 @@ type fakePhone struct {
 	number   string
 	verified bool
 	language *string
+	quiet    *domain.QuietHours
 	code     string
 }
 
+// view is the phone as its owner reads it; the fake does not judge `active` (the store's SQL does).
 func (p *fakePhone) view() domain.UserPhone {
-	return domain.UserPhone{NumberMasked: domain.MaskPhone(p.number), Verified: p.verified, Language: p.language}
+	v := domain.UserPhone{NumberMasked: domain.MaskPhone(p.number), Verified: p.verified, Language: p.language}
+	if p.quiet != nil {
+		v.QuietHours = &domain.UserQuietHours{QuietHours: *p.quiet}
+	}
+	return v
 }
 
 // SetUserPhone models the store's contract: key, E.164, a person, one number per person, the
 // verified re-PUT no-op, replacing clears verification and keeps the language.
-func (f *fakeStore) SetUserPhone(_ context.Context, userID, number string) (domain.UserPhone, string, error) {
+func (f *fakeStore) SetUserPhone(_ context.Context, userID, number string, _ ...*domain.PhoneQuotaCharge) (domain.UserPhone, string, error) {
 	if f.phoneSetErr != nil {
 		return domain.UserPhone{}, "", f.phoneSetErr
 	}
@@ -934,12 +943,22 @@ func (f *fakeStore) DeleteUserPhone(_ context.Context, userID string) error {
 	return nil
 }
 
-func (f *fakeStore) SetUserPhoneLanguage(_ context.Context, userID string, language *string) (domain.UserPhone, error) {
+// SetUserPhonePreferences models the store: ErrNotFound without a number; a zone under "Mars/" is one
+// the database does not know (the real check is PostgreSQL's, PLAN L9).
+func (f *fakeStore) SetUserPhonePreferences(_ context.Context, userID string, prefs domain.UserPhonePreferences) (domain.UserPhone, error) {
 	p := f.phones[userID]
 	if p == nil {
 		return domain.UserPhone{}, store.ErrNotFound
 	}
-	p.language = language
+	if prefs.SetQuietHours && prefs.QuietHours != nil && strings.HasPrefix(prefs.QuietHours.TZ, "Mars/") {
+		return domain.UserPhone{}, domain.ErrQuietHoursUnknownZone
+	}
+	if prefs.SetLanguage {
+		p.language = prefs.Language
+	}
+	if prefs.SetQuietHours {
+		p.quiet = prefs.QuietHours
+	}
 	return p.view(), nil
 }
 
@@ -990,6 +1009,19 @@ func (f *fakeStore) SaveTelephonySettings(_ context.Context, ts domain.Telephony
 	case len(ts.GenericHTTP.Headers) == 0:
 		ts.GenericHTTP.Headers, ts.HeadersUnreadable = stored.GenericHTTP.Headers, stored.HeadersUnreadable
 	}
+	// PLAN L14: a limit the request did not name keeps the stored one.
+	if opts.KeepQuota.SMSSegments {
+		ts.QuotaSMSSegments = stored.QuotaSMSSegments
+	}
+	if opts.KeepQuota.CallMinutes {
+		ts.QuotaCallMinutes = stored.QuotaCallMinutes
+	}
+	if opts.KeepQuota.ProjectSMSSegments {
+		ts.ProjectQuotaSMSSegments = stored.ProjectQuotaSMSSegments
+	}
+	if opts.KeepQuota.ProjectCallMinutes {
+		ts.ProjectQuotaCallMinutes = stored.ProjectQuotaCallMinutes
+	}
 	ts.Configured = true
 	f.instanceSettings.Telephony = ts
 	if f.telephonyRouteKey == "" { // R2: the first save creates the instance's key
@@ -1014,6 +1046,103 @@ func (f *fakeStore) RegenerateTelephonyRoutes(ctx context.Context, actor store.A
 	_ = f.RecordAudit(ctx, domain.AuditEntry{ActorUserID: actor.ActorUserID, ViaToken: actor.ViaToken,
 		Action: "telephony.routes.regenerate", Target: "telephony routes · instance"})
 	return f.TelephonyInbound(ctx)
+}
+
+// ProjectTelephonyEffective models the store's effective configuration (§6.5) over the instance's
+// stored group and the project's block in projectBlocks.
+func (f *fakeStore) ProjectTelephonyEffective(_ context.Context, projectID string) (domain.EffectiveTelephony, error) {
+	if _, ok := f.projects[projectID]; !ok {
+		return domain.EffectiveTelephony{}, store.ErrNotFound
+	}
+	inst := f.instanceSettings.Telephony
+	inst.Enabled = inst.Enabled || f.telephonyOn
+	if b, ok := f.projectBlocks[projectID]; ok {
+		return domain.EffectiveTelephonyFor(inst, &b), nil
+	}
+	return domain.EffectiveTelephonyFor(inst, nil), nil
+}
+
+func (f *fakeStore) GetProjectTelephony(_ context.Context, projectID string) (domain.ProjectTelephony, bool, error) {
+	b, ok := f.projectBlocks[projectID]
+	return b, ok, nil
+}
+
+func (f *fakeStore) ProjectTelephonyInbound(ctx context.Context, projectID string) (domain.TelephonyInbound, error) {
+	eff, err := f.ProjectTelephonyEffective(ctx, projectID)
+	if err != nil {
+		return domain.TelephonyInbound{}, err
+	}
+	if !eff.OwnBlock {
+		return domain.TelephonyInbound{}, store.ErrNotFound
+	}
+	return domain.NewTelephonyInbound(eff.Settings, "PrOjEcTkEy0123456789ab"), nil
+}
+
+// SaveProjectTelephony keeps the block (blank secrets and absent quotas keep what is stored) and audits
+// it as the store does, in the same step.
+func (f *fakeStore) SaveProjectTelephony(ctx context.Context, projectID string, pt domain.ProjectTelephony,
+	opts domain.TelephonySaveOptions, actor store.AuditActor) error {
+	f.projectBlockSaves = append(f.projectBlockSaves, opts)
+	proj, ok := f.projects[projectID]
+	if !ok {
+		return store.ErrNotFound
+	}
+	if f.telephonyNoKey {
+		return domain.ErrEncryptionKeyMissing
+	}
+	if f.telephonyRefusal != nil && !opts.ConfirmUnroutable {
+		return f.telephonyRefusal
+	}
+	stored := f.projectBlocks[projectID]
+	if pt.Twilio.AuthToken == "" {
+		pt.Twilio.AuthToken = stored.Twilio.AuthToken
+	}
+	if opts.HeadersClear {
+		pt.GenericHTTP.Headers = nil
+	} else if len(pt.GenericHTTP.Headers) == 0 {
+		pt.GenericHTTP.Headers = stored.GenericHTTP.Headers
+	}
+	if opts.KeepQuota.SMSSegments {
+		pt.QuotaSMSSegments = stored.QuotaSMSSegments
+	}
+	if opts.KeepQuota.CallMinutes {
+		pt.QuotaCallMinutes = stored.QuotaCallMinutes
+	}
+	if f.projectBlocks == nil {
+		f.projectBlocks = map[string]domain.ProjectTelephony{}
+	}
+	f.projectBlocks[projectID] = pt
+	return f.RecordAudit(ctx, domain.AuditEntry{OrgID: proj.OrgID, ActorUserID: actor.ActorUserID,
+		ViaToken: actor.ViaToken, Action: "project.telephony.update", Target: "telephony · project " + proj.Name})
+}
+
+func (f *fakeStore) DeleteProjectTelephony(ctx context.Context, projectID string, opts domain.TelephonySaveOptions,
+	actor store.AuditActor) error {
+	f.projectBlockSaves = append(f.projectBlockSaves, opts)
+	proj, ok := f.projects[projectID]
+	if _, has := f.projectBlocks[projectID]; !ok || !has {
+		return store.ErrNotFound
+	}
+	if f.telephonyRefusal != nil && !opts.ConfirmUnroutable {
+		return f.telephonyRefusal
+	}
+	delete(f.projectBlocks, projectID)
+	return f.RecordAudit(ctx, domain.AuditEntry{OrgID: proj.OrgID, ActorUserID: actor.ActorUserID,
+		ViaToken: actor.ViaToken, Action: "project.telephony.delete", Target: "telephony · project " + proj.Name})
+}
+
+func (f *fakeStore) RegenerateProjectTelephonyRoutes(ctx context.Context, projectID string, actor store.AuditActor) (domain.TelephonyInbound, error) {
+	proj, ok := f.projects[projectID]
+	if !ok {
+		return domain.TelephonyInbound{}, store.ErrNotFound
+	}
+	b, has := f.projectBlocks[projectID]
+	if !has || !domain.TelephonyProviderSupportsInbound(b.Provider) {
+		return domain.TelephonyInbound{}, store.ErrTelephonyNotConfigured
+	}
+	_ = f.RecordAudit(ctx, domain.AuditEntry{OrgID: proj.OrgID, ActorUserID: actor.ActorUserID,
+		ViaToken: actor.ViaToken, Action: "project.telephony.routes.regenerate", Target: "telephony routes · project " + proj.Name})
+	return f.ProjectTelephonyInbound(ctx, projectID)
 }
 
 func (f *fakeStore) ListIncidentPhoneActions(_ context.Context, incidentID string) ([]domain.PhoneActionView, error) {
@@ -2291,6 +2420,17 @@ func (f *fakeStore) ListChannelsByProject(_ context.Context, projectID string) (
 func (f *fakeStore) DeleteNotificationChannel(_ context.Context, id string) error {
 	if _, ok := f.channels[id]; !ok {
 		return store.ErrNotFound
+	}
+	// FR-041c §6.3: a channel phone channels name as their fallback is not deleted.
+	var backed []domain.ChannelRef
+	for _, ch := range f.channels {
+		if ch.FallbackChannelID.ID == id {
+			backed = append(backed, domain.ChannelRef{ID: ch.ID, Name: ch.Name})
+		}
+	}
+	if len(backed) > 0 {
+		sort.Slice(backed, func(i, j int) bool { return backed[i].Name < backed[j].Name })
+		return &domain.FallbackInUseError{PhoneChannels: backed}
 	}
 	delete(f.channels, id)
 	return nil

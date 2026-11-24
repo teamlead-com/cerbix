@@ -21,6 +21,10 @@ import (
 	"github.com/teamlead-com/cerbix/internal/store"
 )
 
+// instanceRoute is the instance's inbound route: a callback on it records the rows sent through the
+// instance's account (FR-041c, domain.TelephonyRoute.Covers).
+var instanceRoute = domain.TelephonyRoute{Scope: domain.TelephonyRouteScopeInstance}
+
 // FR-041b §5.2, §5.4, R16, R25: the leader's voice-retry pass (every 5 s) and the pass that closes
 // ACK codes past 24 hours (every 5 minutes).
 
@@ -216,7 +220,7 @@ func (l *leaderRetrier) RetryDuePhoneCalls(ctx context.Context) (int, error) {
 		if err != nil || len(ts) != 1 {
 			return 0, errors.New("targets")
 		}
-		c, err := l.st.ClaimPhoneRetry(ctx, d.ParentID, ts[0])
+		c, err := l.st.ClaimPhoneRetry(ctx, d.ParentID, ts[0], domain.PhoneProviderUsed{})
 		if err != nil {
 			return 0, err
 		}
@@ -336,7 +340,7 @@ func TestPhoneRetryOnLeaderChange(t *testing.T) {
 		Ref: "callref-" + parent[:8]}); err != nil {
 		t.Fatal(err)
 	}
-	cb, err := st.RecordPhoneCallback(ctx, parent, domain.PhoneCallback{Status: "no-answer"})
+	cb, err := st.RecordPhoneCallback(ctx, parent, instanceRoute, domain.PhoneCallback{Status: "no-answer"})
 	if err != nil || !cb.RetryScheduled {
 		t.Fatalf("no-answer callback: %+v %v", cb, err)
 	}
@@ -372,7 +376,7 @@ func TestPhoneRetryOnLeaderChange(t *testing.T) {
 	if err != nil || len(ts) != 1 {
 		t.Fatalf("targets: %v %v", ts, err)
 	}
-	if again, err := st.ClaimPhoneRetry(ctx, parent, ts[0]); err != nil || again.Status != domain.PhoneRetryNotClaimed {
+	if again, err := st.ClaimPhoneRetry(ctx, parent, ts[0], domain.PhoneProviderUsed{}); err != nil || again.Status != domain.PhoneRetryNotClaimed {
 		t.Fatalf("B claiming the parent again = %+v %v; want NotClaimed", again, err)
 	}
 	var kids int
@@ -419,4 +423,30 @@ func probeDatabase(ctx context.Context, t *testing.T, gate string) string {
 	})
 	u.Path = "/" + name
 	return u.String()
+}
+
+// FR-041c code review P2-3: each pass of the retry loop is bounded by domain.PhoneRetryPassTimeout —
+// the time a retry closed in the pass needs to hand its row to an email fallback — not by a database
+// sub-cadence. The bubble's clock stands still, so the deadline the pass sees is the bound exactly.
+func TestPhoneRetryLoopBoundIsTheRetryPassTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var left time.Duration
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		r := retrierFunc(func(pass context.Context) (int, error) {
+			deadline, ok := pass.Deadline()
+			if !ok {
+				t.Error("the retry pass has no deadline")
+			}
+			left = time.Until(deadline)
+			cancel()
+			return 0, nil
+		})
+		s := New(&fakeStore{}, nil, testLogger()).WithPhoneRetry(r)
+		s.phoneRetryTicks = make(chan time.Time)
+		s.phoneRetryLoop(ctx)
+		if left != domain.PhoneRetryPassTimeout {
+			t.Fatalf("the retry pass had %s; want domain.PhoneRetryPassTimeout (%s)", left, domain.PhoneRetryPassTimeout)
+		}
+	})
 }

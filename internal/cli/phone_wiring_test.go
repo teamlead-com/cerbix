@@ -93,7 +93,7 @@ func TestServeWiresPhoneDelivery(t *testing.T) {
 	}
 	text := string(src)
 	for _, want := range []string{
-		"telSvc = newTelephonyService(settingsSvc, egress)",
+		"telSvc = newTelephonyService(settingsSvc, egress).WithProjects(st)",
 		".WithPhone(st, telSvc, registry, logger)",
 		"WithPhoneLinks(phoneLinkBases(settingsSvc))",
 		"apiHandler.WithTelephony(telSvc)",
@@ -146,5 +146,82 @@ func TestEveryLeaderConstructionWiresThePhoneRetry(t *testing.T) {
 	}
 	if got := strings.Count(text, "WithPhoneRetry("); got != len(sites) {
 		t.Errorf("WithPhoneRetry( appears %d time(s) against %d scheduler construction(s)", got, len(sites))
+	}
+}
+
+// FR-041c §6.1, §9: every scheduler construction wires the quota pass — the warning mails and the
+// instance's quota gauge — or a leader of that role would warn nobody and export no gauge.
+func TestEveryLeaderConstructionWiresThePhoneQuotaPass(t *testing.T) {
+	src, err := os.ReadFile("cli.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sites := regexp.MustCompile(`scheduler\.New\(`).FindAllStringIndex(string(src), -1)
+	if len(sites) == 0 {
+		t.Fatal("no scheduler construction found")
+	}
+	for i, at := range sites {
+		end := len(src)
+		if i+1 < len(sites) {
+			end = sites[i+1][0]
+		}
+		if !strings.Contains(string(src[at[0]:end]), "WithPhoneQuota(phoneQuotaMailer(mail), registry)") {
+			t.Errorf("scheduler construction #%d does not wire the phone quota pass", i+1)
+		}
+	}
+	if got := strings.Count(string(src), "WithPhoneQuota("); got != len(sites) {
+		t.Errorf("WithPhoneQuota( appears %d times against %d constructions", got, len(sites))
+	}
+	if phoneQuotaMailer(nil) != nil {
+		t.Error("a role without a mailer must wire none, not a nil *mailer.Mailer")
+	}
+}
+
+// FR-041c PLAN L15, owner answers O1 and O2: every scheduler construction wires the leader's fallback
+// sweep through the notifier, which links an incident under the base the alert texts use when the event
+// a fallback would repeat is gone — the telephony public_base_url, else mail's, read at each message.
+func TestEveryLeaderConstructionWiresThePhoneFallbackSweep(t *testing.T) {
+	src, err := os.ReadFile("cli.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(src)
+	if !strings.Contains(text, "WithPhoneFallbackLinks(phoneFallbackLinkBase(settingsSvc))") {
+		t.Error("cli.go does not give the notifier the fallback's link base")
+	}
+	sites := regexp.MustCompile(`scheduler\.New\(`).FindAllStringIndex(text, -1)
+	if len(sites) == 0 {
+		t.Fatal("no scheduler construction found")
+	}
+	for i, at := range sites {
+		end := len(text)
+		if i+1 < len(sites) {
+			end = sites[i+1][0]
+		}
+		if !strings.Contains(text[at[0]:end], "WithPhoneFallbackSweep(phoneFallbacks)") {
+			t.Errorf("scheduler construction #%d does not wire the fallback sweep: a voice retry's row and a "+
+				"dead-lettered event's would be told to nobody", i+1)
+		}
+	}
+	if got := strings.Count(text, "WithPhoneFallbackSweep("); got != len(sites) {
+		t.Errorf("WithPhoneFallbackSweep( appears %d times against %d constructions", got, len(sites))
+	}
+
+	live := &liveTelephony{}
+	base := phoneFallbackLinkBase(live)
+	if base() != "" {
+		t.Fatalf("nothing stored: %q", base())
+	}
+	live.mail.PublicBaseURL = "https://mail.example"
+	if base() != "https://mail.example" {
+		t.Fatalf("mail's only: %q", base())
+	}
+	live.ts.PublicBaseURL = " https://phone.example "
+	if base() != "https://phone.example" {
+		t.Fatalf("telephony's first: %q", base())
+	}
+	live.ts.PublicBaseURL = "https://phone .example"
+	if base() != "https://mail.example" {
+		t.Fatalf("a telephony base that cannot carry a link: %q; want mail's", base())
 	}
 }

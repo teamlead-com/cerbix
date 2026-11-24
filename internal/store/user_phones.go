@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -39,7 +40,7 @@ func userPhoneAAD(userID string) []byte { return secret.CanonicalAAD("user_phone
 // domain.ErrPhoneNumberInUse. None writes anything but number_in_use, which spends one of the
 // person's codes of the hour (recordPhoneRefusalTx, M-9): who holds a number cannot be asked
 // without limit. A person whose hour is spent is told send_limited before the number is looked at.
-func (s *Store) SetUserPhone(ctx context.Context, userID, number string) (domain.UserPhone, string, error) {
+func (s *Store) SetUserPhone(ctx context.Context, userID, number string, charge ...*domain.PhoneQuotaCharge) (domain.UserPhone, string, error) {
 	normalized, hashes, err := s.phoneNumberHashes(number)
 	if err != nil {
 		return domain.UserPhone{}, "", err
@@ -74,14 +75,19 @@ func (s *Store) SetUserPhone(ctx context.Context, userID, number string) (domain
 		sameNumber, verified bool
 		current              domain.UserPhone
 	)
-	err = tx.QueryRow(ctx, `SELECT number_hash = ANY($2), verified_at IS NOT NULL, number_masked, language
-		  FROM user_phones WHERE user_id = $1 FOR UPDATE`, userID, hashes).
-		Scan(&sameNumber, &verified, &current.NumberMasked, &current.Language)
+	err = tx.QueryRow(ctx, `SELECT number_hash = ANY($2) FROM user_phones WHERE user_id = $1 FOR UPDATE`, userID, hashes).
+		Scan(&sameNumber)
 	if err != nil && !noRows(err) {
 		return domain.UserPhone{}, "", fmt.Errorf("store: read user phone: %w", err)
 	}
-	if err == nil && sameNumber && verified {
-		current.Verified = true
+	if err == nil && sameNumber {
+		if current, err = scanUserPhone(tx.QueryRow(ctx, `SELECT `+userPhoneColumns("$2")+` FROM user_phones WHERE user_id = $1`,
+			userID, quietHoursAt())); err != nil {
+			return domain.UserPhone{}, "", fmt.Errorf("store: read user phone: %w", err)
+		}
+		verified = current.Verified
+	}
+	if verified {
 		return current, "", nil
 	}
 
@@ -120,13 +126,12 @@ func (s *Store) SetUserPhone(ctx context.Context, userID, number string) (domain
 	if err != nil {
 		return domain.UserPhone{}, "", fmt.Errorf("store: encrypt phone number: %w", err)
 	}
-	var phone domain.UserPhone
-	err = tx.QueryRow(ctx, `INSERT INTO user_phones (user_id, number_enc, number_hash, number_masked, verified_at, updated_at)
+	phone, err := scanUserPhone(tx.QueryRow(ctx, `INSERT INTO user_phones (user_id, number_enc, number_hash, number_masked, verified_at, updated_at)
 		VALUES ($1, $2, $3, $4, NULL, now())
 		ON CONFLICT (user_id) DO UPDATE SET number_enc = EXCLUDED.number_enc, number_hash = EXCLUDED.number_hash,
 		    number_masked = EXCLUDED.number_masked, verified_at = NULL, updated_at = now()
-		RETURNING number_masked, language`,
-		userID, enc, hashes[0], domain.MaskPhone(normalized)).Scan(&phone.NumberMasked, &phone.Language)
+		RETURNING `+userPhoneColumns("$5"),
+		userID, enc, hashes[0], domain.MaskPhone(normalized), quietHoursAt()))
 	if isUniqueViolation(err) {
 		// A row under the same hash that the claim above did not judge. Not expected under the
 		// number's lock; the number was contested, and the answer is the one the claimant can act on.
@@ -144,9 +149,10 @@ func (s *Store) SetUserPhone(ctx context.Context, userID, number string) (domain
 	if err != nil {
 		return domain.UserPhone{}, "", fmt.Errorf("store: write user phone: %w", err)
 	}
-	code, err := s.issuePhoneCodeTx(ctx, tx, domain.PhoneSubjectUser, userID, userID, hashes)
+	quota := firstCharge(charge)
+	code, err := s.issuePhoneCodeTx(ctx, tx, domain.PhoneSubjectUser, userID, userID, hashes, quota)
 	if err != nil {
-		return domain.UserPhone{}, "", err
+		return domain.UserPhone{}, "", s.afterPhoneCodeError(ctx, tx, quota, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.UserPhone{}, "", fmt.Errorf("store: commit set user phone: %w", err)
@@ -240,7 +246,7 @@ func (s *Store) claimUserPhoneNumberTx(ctx context.Context, tx pgx.Tx, userID st
 // key change and `cerbix reencrypt` — so the verification's comparison of the two (VerifyUserPhone)
 // holds; the per-number count matches, and the number's lock covers, the number under every
 // configured key and the stored hash either way (carried M-6).
-func (s *Store) SendUserPhoneCode(ctx context.Context, userID string) (number, code string, err error) {
+func (s *Store) SendUserPhoneCode(ctx context.Context, userID string, charge ...*domain.PhoneQuotaCharge) (number, code string, err error) {
 	if s.cipher == nil {
 		return "", "", domain.ErrPhoneKeyMissing
 	}
@@ -285,8 +291,9 @@ func (s *Store) SendUserPhoneCode(ctx context.Context, userID string) (number, c
 			ordered = append(ordered, h)
 		}
 	}
-	if code, err = s.issuePhoneCodeTx(ctx, tx, domain.PhoneSubjectUser, userID, userID, ordered); err != nil {
-		return "", "", err
+	quota := firstCharge(charge)
+	if code, err = s.issuePhoneCodeTx(ctx, tx, domain.PhoneSubjectUser, userID, userID, ordered, quota); err != nil {
+		return "", "", s.afterPhoneCodeError(ctx, tx, quota, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", "", fmt.Errorf("store: commit send user phone code: %w", err)
@@ -332,7 +339,7 @@ func (s *Store) VerifyUserPhone(ctx context.Context, userID, code string) (domai
 	// so the hashes agree; the comparison keeps that true even if a future writer forgets to.
 	phone, err := scanUserPhone(tx.QueryRow(ctx, `UPDATE user_phones SET verified_at = now(), updated_at = now()
 		 WHERE user_id = $1 AND number_hash = $2
-		RETURNING number_masked, verified_at IS NOT NULL, language`, userID, numberHash))
+		RETURNING `+userPhoneColumns("$3"), userID, numberHash, quietHoursAt()))
 	if noRows(err) {
 		return domain.UserPhone{}, domain.ErrPhoneCodeExpired
 	}
@@ -375,13 +382,55 @@ func (s *Store) DeleteUserPhone(ctx context.Context, userID string) error {
 // touches the number or its verification (§4.2). The caller validates the tag. ErrNotFound without a
 // stored number.
 func (s *Store) SetUserPhoneLanguage(ctx context.Context, userID string, language *string) (domain.UserPhone, error) {
-	phone, err := scanUserPhone(s.pool.QueryRow(ctx, `UPDATE user_phones SET language = $2, updated_at = now()
-		 WHERE user_id = $1 RETURNING number_masked, verified_at IS NOT NULL, language`, userID, language))
+	return s.SetUserPhonePreferences(ctx, userID, domain.UserPhonePreferences{SetLanguage: true, Language: language})
+}
+
+// SetUserPhonePreferences writes the preferences of the user's phone alerts that p sets (§4.2, §6.4) —
+// the language, the quiet hours, or both in one statement — and never the number or its verification.
+// A field p does not set is unchanged; a set nil clears it. The caller validates the language tag and
+// the window's shape (domain.QuietHours.Validate); whether the window's zone is one the database can
+// load is judged here, by the engine that evaluates the window (PLAN L9): a name pg_timezone_names
+// lists, spelled as it lists it — not an abbreviation's POSIX reading, not another spelling —
+// domain.ErrQuietHoursUnknownZone otherwise. ErrNotFound without a stored number: quiet hours live
+// with the number (§6.4). Not audited: it is a person's own preference (§6.4).
+func (s *Store) SetUserPhonePreferences(ctx context.Context, userID string, p domain.UserPhonePreferences) (domain.UserPhone, error) {
+	if !p.SetLanguage && !p.SetQuietHours {
+		got, err := s.GetUserPhone(ctx, userID)
+		if err != nil {
+			return domain.UserPhone{}, err
+		}
+		if got == nil {
+			return domain.UserPhone{}, ErrNotFound
+		}
+		return *got, nil
+	}
+	var quiet []byte
+	if p.SetQuietHours && p.QuietHours != nil {
+		var known bool
+		if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)`,
+			p.QuietHours.TZ).Scan(&known); err != nil {
+			return domain.UserPhone{}, fmt.Errorf("store: look the quiet hours' time zone up: %w", err)
+		}
+		if !known {
+			return domain.UserPhone{}, domain.ErrQuietHoursUnknownZone
+		}
+		var err error
+		if quiet, err = json.Marshal(p.QuietHours); err != nil {
+			return domain.UserPhone{}, fmt.Errorf("store: encode quiet hours: %w", err)
+		}
+	}
+	phone, err := scanUserPhone(s.pool.QueryRow(ctx, `UPDATE user_phones
+		   SET language = CASE WHEN $2 THEN $3 ELSE language END,
+		       quiet_hours = CASE WHEN $4 THEN $5::jsonb ELSE quiet_hours END,
+		       updated_at = now()
+		 WHERE user_id = $1
+		RETURNING `+userPhoneColumns("$6"),
+		userID, p.SetLanguage, p.Language, p.SetQuietHours, quiet, quietHoursAt()))
 	if noRows(err) {
 		return domain.UserPhone{}, ErrNotFound
 	}
 	if err != nil {
-		return domain.UserPhone{}, fmt.Errorf("store: set user phone language: %w", err)
+		return domain.UserPhone{}, fmt.Errorf("store: set user phone preferences: %w", err)
 	}
 	return phone, nil
 }
@@ -389,7 +438,7 @@ func (s *Store) SetUserPhoneLanguage(ctx context.Context, userID string, languag
 // GetUserPhone returns the user's phone as GET /api/v1/me shows it, or nil without one.
 func (s *Store) GetUserPhone(ctx context.Context, userID string) (*domain.UserPhone, error) {
 	phone, err := scanUserPhone(s.pool.QueryRow(ctx,
-		`SELECT number_masked, verified_at IS NOT NULL, language FROM user_phones WHERE user_id = $1`, userID))
+		`SELECT `+userPhoneColumns("$2")+` FROM user_phones WHERE user_id = $1`, userID, quietHoursAt()))
 	if noRows(err) {
 		return nil, nil
 	}
@@ -421,10 +470,31 @@ func (s *Store) VerifiedUserPhoneNumber(ctx context.Context, userID string) (str
 	return string(pt), nil
 }
 
+// userPhoneColumns is a person's phone as its owner reads it (domain.UserPhone): the mask, whether it
+// is verified, the language, and the quiet hours with whether they are in force at the instant the
+// parameter at names (quietHoursAtSQL) — read with scanUserPhone.
+func userPhoneColumns(at string) string {
+	return `number_masked, verified_at IS NOT NULL, language, quiet_hours,
+	        COALESCE(` + quietHoursActiveSQL("quiet_hours", quietHoursAtSQL(at)) + `, false)`
+}
+
 func scanUserPhone(row pgx.Row) (domain.UserPhone, error) {
-	var p domain.UserPhone
-	err := row.Scan(&p.NumberMasked, &p.Verified, &p.Language)
-	return p, err
+	var (
+		p      domain.UserPhone
+		quiet  []byte
+		active bool
+	)
+	if err := row.Scan(&p.NumberMasked, &p.Verified, &p.Language, &quiet, &active); err != nil {
+		return p, err
+	}
+	if len(quiet) > 0 {
+		qh := domain.UserQuietHours{Active: active}
+		if err := json.Unmarshal(quiet, &qh.QuietHours); err != nil {
+			return p, fmt.Errorf("store: decode quiet hours: %w", err)
+		}
+		p.QuietHours = &qh
+	}
+	return p, nil
 }
 
 // reencryptUserPhones rewrites every user's number under the primary key and recomputes its hash

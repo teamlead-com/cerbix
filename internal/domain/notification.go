@@ -30,14 +30,13 @@ func (t ChannelType) Valid() bool {
 	}
 }
 
-// NotificationChannel is a per-project delivery target that monitors can be
-// linked to. Config holds the type-specific settings (a URL, or bot_token +
-// chat_id for Telegram).
+// NotificationChannel is a per-project delivery target that monitors can be linked to. Config holds
+// the type-specific settings (a URL, or bot_token + chat_id for Telegram).
 //
-// The fields after CreatedAt belong to the phone types (sms, voice; FR-041a §4.3) and are typed
-// columns, not config keys. Every one is omitempty, so the JSON of the four other types is byte for
-// byte what it was. A phone channel's number is never a field here: the store keeps its ciphertext,
-// and a reader sees the mask (D35).
+// The fields after CreatedAt belong to the phone types (sms, voice; FR-041a §4.3, FR-041c §6.3) and
+// are typed columns, not config keys. Every one is omitempty, so the JSON of the four other types is
+// byte for byte what it was. A phone channel's number is never a field here: the store keeps its
+// ciphertext, and a reader sees the mask (D35).
 type NotificationChannel struct {
 	ID        string            `json:"id"`
 	ProjectID string            `json:"project_id"`
@@ -62,11 +61,12 @@ type NotificationChannel struct {
 	// RecipientDisplayName is a `user` channel's recipient by display name, never an email: null
 	// once the user is deleted, absent for a `number` channel and the four other types (§4.3).
 	RecipientDisplayName RecipientName `json:"recipient_display_name,omitzero"`
-	// OnlyRouteFor and OnlyRouteForTotal are the paging services for which this phone channel is
-	// the only route (§4.3), at most 50 of them, and how many there are. Set by the API on the
-	// channels it answers with; nil — absent — on the four other types.
+	// OnlyRouteFor and OnlyRouteForTotal are the paging services for which this phone channel is the
+	// only route (§4.3), at most 50, and how many there are; set by the API, nil on the other types.
 	OnlyRouteFor      *[]ServiceWithoutRoute `json:"only_route_for,omitempty"`
 	OnlyRouteForTotal *int                   `json:"only_route_for_total,omitempty"`
+	FallbackChannelID NullableID             `json:"fallback_channel_id,omitzero"` // §6.3; null when none
+	FallbackLive      *bool                  `json:"fallback_live,omitempty"`      // §6.3, server only
 }
 
 // SecretChannelConfigKeys are the channel config values that carry a credential

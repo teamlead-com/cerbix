@@ -147,7 +147,7 @@ func newVoiceCodeDB(t *testing.T) *voiceCodeDB {
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 
 	d := &voiceCodeDB{t: t, ctx: ctx, st: st, conn: conn, tr: &recordingTransport{}}
-	svc := telephony.NewService(storeSettings{st}, &http.Client{Transport: d.tr})
+	svc := telephony.NewService(storeSettings{st}, &http.Client{Transport: d.tr}).WithProjects(st)
 	d.h = api.New(st, slog.New(slog.NewTextHandler(io.Discard, nil)), 8).WithTelephony(svc).Router()
 	ga, err := st.CreateLocalUser(ctx, "ga@example.com", "Global Admin", "x", true)
 	if err != nil {

@@ -162,6 +162,9 @@ func (s *Store) decodeTelephony(raw []byte) (domain.TelephonySettings, error) {
 //   - The paging services that are routable before the write and are not after it are computed in
 //     the write's own transaction; unless opts.ConfirmUnroutable, a non-empty list rolls the write
 //     back and is returned as *domain.ServicesWithoutRouteError.
+//   - A quota limit that differs from the stored one judges this month's counters of its scope and
+//     kind anew in the same transaction (§6.1, rejudgePhoneQuotaTx): the instance's pair the
+//     instance's counter, the per-project pair every project without a block of its own.
 func (s *Store) SaveTelephonySettings(ctx context.Context, ts domain.TelephonySettings, opts domain.TelephonySaveOptions) error {
 	if s.cipher == nil {
 		return domain.ErrEncryptionKeyMissing
@@ -198,6 +201,21 @@ func (s *Store) SaveTelephonySettings(ctx context.Context, ts domain.TelephonySe
 	// then never writes back a ciphertext only a previous key opens, whatever `cerbix reencrypt` is
 	// doing meanwhile. One no configured key opens is kept as it is — it cannot be re-encrypted, and
 	// dropping it would lose it; the view reports it unreadable.
+	// PLAN L14: a quota limit the request did not name keeps what this transaction locked.
+	if k := opts.KeepQuota; stored.Configured {
+		if k.SMSSegments {
+			ts.QuotaSMSSegments = stored.QuotaSMSSegments
+		}
+		if k.CallMinutes {
+			ts.QuotaCallMinutes = stored.QuotaCallMinutes
+		}
+		if k.ProjectSMSSegments {
+			ts.ProjectQuotaSMSSegments = stored.ProjectQuotaSMSSegments
+		}
+		if k.ProjectCallMinutes {
+			ts.ProjectQuotaCallMinutes = stored.ProjectQuotaCallMinutes
+		}
+	}
 	rec := telephonyRecord{TelephonySettings: ts}
 	if rec.AuthTokenEnc, err = s.reencryptKeptSecret(stored.AuthTokenEnc, telephonyFieldAuthToken); err != nil {
 		return err
@@ -257,6 +275,22 @@ func (s *Store) SaveTelephonySettings(ctx context.Context, ts domain.TelephonySe
 	if list, total := servicesLosingRoute(before, after); total > 0 && !opts.ConfirmUnroutable {
 		return &domain.ServicesWithoutRouteError{Services: list, Total: total}
 	}
+	// §6.1 "A changed limit is judged anew": the counters last (phone_quota.go), the projects' before the
+	// instance's. A group never saved had no limits (readInstanceTelephonyDoc).
+	var was domain.TelephonySettings
+	if stored.Configured {
+		was = stored.TelephonySettings
+	}
+	if err := rejudgeChangedPhoneQuotaTx(ctx, tx, rejudgeProjectsOnInstance, "",
+		domain.TelephonyQuotaLimits{SMSSegments: was.ProjectQuotaSMSSegments, CallMinutes: was.ProjectQuotaCallMinutes},
+		domain.TelephonyQuotaLimits{SMSSegments: ts.ProjectQuotaSMSSegments, CallMinutes: ts.ProjectQuotaCallMinutes}); err != nil {
+		return err
+	}
+	if err := rejudgeChangedPhoneQuotaTx(ctx, tx, rejudgeInstance, "",
+		domain.TelephonyQuotaLimits{SMSSegments: was.QuotaSMSSegments, CallMinutes: was.QuotaCallMinutes},
+		domain.TelephonyQuotaLimits{SMSSegments: ts.QuotaSMSSegments, CallMinutes: ts.QuotaCallMinutes}); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("store: commit telephony settings: %w", err)
 	}
@@ -266,10 +300,15 @@ func (s *Store) SaveTelephonySettings(ctx context.Context, ts domain.TelephonySe
 // reencryptKeptSecret is a stored ciphertext of field re-encrypted under the primary key, or the
 // ciphertext as it is when no configured key opens it (or it is empty).
 func (s *Store) reencryptKeptSecret(enc, field string) (string, error) {
+	return s.reencryptKeptSecretAAD(enc, telephonyAAD(field), field)
+}
+
+// reencryptKeptSecretAAD is reencryptKeptSecret under the binding aad — the instance's field, or a
+// project block's (project, field).
+func (s *Store) reencryptKeptSecretAAD(enc string, aad []byte, field string) (string, error) {
 	if enc == "" {
 		return "", nil
 	}
-	aad := telephonyAAD(field)
 	pt, err := s.cipher.DecryptBytes(enc, aad)
 	if err != nil {
 		return enc, nil
@@ -286,11 +325,22 @@ func (s *Store) reencryptKeptSecret(enc, field string) (string, error) {
 // reads the telephony columns through D31 rule 1 — as the transaction sees it, keyed by service id.
 // Asked after the UPDATE in the same transaction, it judges the PROPOSED settings.
 func ownsPagingRoutableTx(ctx context.Context, tx pgx.Tx) (map[string]domain.ServiceWithoutRoute, error) {
+	return ownsPagingRoutableWhereTx(ctx, tx, "")
+}
+
+// ownsPagingRoutableProjectTx is ownsPagingRoutableTx restricted to one project's services — what a
+// project's own telephony block can change (§6.5) — judged by the same predicate.
+func ownsPagingRoutableProjectTx(ctx context.Context, tx pgx.Tx, projectID string) (map[string]domain.ServiceWithoutRoute, error) {
+	return ownsPagingRoutableWhereTx(ctx, tx, projectID)
+}
+
+// ownsPagingRoutableWhereTx is the routable paging services, of projectID only when it is not "".
+func ownsPagingRoutableWhereTx(ctx context.Context, tx pgx.Tx, projectID string) (map[string]domain.ServiceWithoutRoute, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT s.id::text, p.name, s.name, s.slug
 		  FROM services s
 		  JOIN projects p ON p.id = s.project_id
-		 WHERE s.owns_paging AND `+routablePredicate)
+		 WHERE s.owns_paging AND ($1 = '' OR s.project_id = NULLIF($1, '')::uuid) AND `+routablePredicate, projectID)
 	if err != nil {
 		return nil, fmt.Errorf("store: routable paging services: %w", err)
 	}

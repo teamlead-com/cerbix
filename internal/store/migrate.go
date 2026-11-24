@@ -38,7 +38,7 @@ const minServerVersionNum = 150000
 // with no database and no I/O — and because a list this short is checked against the tree by
 // `make docs-check`, which derives the true set from the migration bodies and fails on any site
 // that states a different one, whatever words it uses around it.
-var pg15Migrations = []string{"00070", "00080", "00081", "00082", "00084", "00093"}
+var pg15Migrations = []string{"00070", "00080", "00081", "00082", "00084", "00093", "00122"}
 
 func Migrate(ctx context.Context, dsn string) error {
 	db, err := sql.Open("pgx", dsn)
@@ -55,8 +55,8 @@ func Migrate(ctx context.Context, dsn string) error {
 	}
 	defer func() { _ = conn.Close() }()
 	// The server VERSION is checked before the lock is even taken, and the reason is a
-	// production failure rather than a precaution: six migrations use PostgreSQL 15's
-	// column-list `ON DELETE SET NULL (col)` form (00070, 00080, 00081, 00082, 00084, 00093),
+	// production failure rather than a precaution: seven migrations use PostgreSQL 15's
+	// column-list `ON DELETE SET NULL (col)` form (00070, 00080, 00081, 00082, 00084, 00093, 00122),
 	// which is
 	// a SYNTAX error on 14 and below.
 	//

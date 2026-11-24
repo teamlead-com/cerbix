@@ -95,9 +95,9 @@ describe("ChannelRouteChip — 3e (project admin)", () => {
 
 describe("ChannelRouteChip — 3e′ (instance-wide reasons)", () => {
   it.each([
-    ["phone alerts off, sms", { type: "sms", deliverable: { route: false, reason: "telephony_disabled" } }, "Not a route · phone alerts are off on this instance"],
-    ["phone alerts off, voice", { type: "voice", deliverable: { route: false, reason: "telephony_disabled" } }, "Not a route · phone alerts are off on this instance"],
-    ["generic HTTP, voice", { type: "voice", deliverable: { route: false, reason: "voice_unsupported_by_provider" } }, "Not a route · the instance's provider cannot place calls"],
+    ["phone alerts off, sms", { type: "sms", deliverable: { route: false, reason: "telephony_disabled" } }, "Not a route · phone alerts are off for this project"],
+    ["phone alerts off, voice", { type: "voice", deliverable: { route: false, reason: "telephony_disabled" } }, "Not a route · phone alerts are off for this project"],
+    ["generic HTTP, voice", { type: "voice", deliverable: { route: false, reason: "voice_unsupported_by_provider" } }, "Not a route · the provider in use cannot place calls"],
   ])("%s", (_l, ch, want) => {
     const { el } = chip(ch);
     expect(norm(el.text())).toBe(want);
@@ -127,5 +127,25 @@ describe("ChannelRouteChip — 3e‴ (the editor's own channel)", () => {
     const { el } = chip(own, "u-admin");
     expect(norm(el.text())).toBe("Not a route · Bo Lindqvist has no verified number");
     expect(el.find('[data-testid="channel-route-add-number"]').exists()).toBe(false);
+  });
+});
+
+describe("ChannelRouteChip — a route through the live fallback (FR-041c mock 3m′, 3m″)", () => {
+  it.each([
+    ["phone alerts off for the project", { type: "sms", deliverable: { route: true, via: "fallback", reason: "telephony_disabled" } }, "Route via fallback · phone alerts are off — alerts go to oncall-slack"],
+    [
+      "a provider that cannot place calls",
+      { type: "voice", deliverable: { route: true, via: "fallback", reason: "voice_unsupported_by_provider" } },
+      "Route via fallback · the provider cannot place calls — alerts go to oncall-slack",
+    ],
+  ])("%s: the dashed chip with an INK head, naming the fallback", (_l, ch, want) => {
+    const w = mount(ChannelRouteChip, { props: { channel: { ...base, ...ch } as never, selfUserId: "u-admin", fallbackName: "oncall-slack" } });
+    const el = w.find('[data-testid="channel-route-chip"]');
+    expect(norm(el.text())).toBe(want);
+    expect(el.attributes("data-kind")).toBe("via");
+    expect(el.classes()).toContain("border-dashed");
+    expect(el.find("b").text()).toBe("Route via fallback");
+    expect(el.find("b").classes(), "the channel IS a route: no degraded head").toContain("text-ink");
+    expect(el.find("b").classes()).not.toContain("text-degraded");
   });
 });

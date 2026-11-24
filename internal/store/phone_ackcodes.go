@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -98,40 +97,4 @@ func phoneAckCodeTakenTx(ctx context.Context, tx pgx.Tx, hashes []string, code, 
 		return false, fmt.Errorf("store: check ACK code: %w", err)
 	}
 	return taken, nil
-}
-
-// phoneInboundRouteTx is the inbound path in force, as tx reads the database (R4): the stored
-// telephony group's inbound state (§5.1) and the instance's route key (R2, R3). Active only when the
-// state is active AND a key exists. The zero route when not active: its URLs are "" and nothing of the
-// key travels further than it must. The stored document is read as stored — no secret is opened.
-func phoneInboundRouteTx(ctx context.Context, tx pgx.Tx) (domain.PhoneInboundRoute, error) {
-	var raw []byte
-	err := tx.QueryRow(ctx, `SELECT telephony FROM instance_settings WHERE id = true`).Scan(&raw)
-	if noRows(err) {
-		return domain.PhoneInboundRoute{}, nil
-	}
-	if err != nil {
-		return domain.PhoneInboundRoute{}, fmt.Errorf("store: read telephony for the inbound route: %w", err)
-	}
-	ts := domain.DefaultTelephonySettings()
-	if len(raw) > 0 {
-		var stored domain.TelephonySettings
-		if err := json.Unmarshal(raw, &stored); err != nil {
-			return domain.PhoneInboundRoute{}, fmt.Errorf("store: decode telephony for the inbound route: %w", err)
-		}
-		if stored.Configured {
-			ts = stored
-		}
-	}
-	if domain.TelephonyInboundState(ts) != domain.TelephonyInboundActive {
-		return domain.PhoneInboundRoute{}, nil
-	}
-	key, err := instanceRouteKeyTx(ctx, tx)
-	if err != nil {
-		return domain.PhoneInboundRoute{}, err
-	}
-	if key == "" {
-		return domain.PhoneInboundRoute{}, nil
-	}
-	return domain.PhoneInboundRoute{Active: true, BaseURL: ts.PublicBaseURL, RouteKey: key}, nil
 }

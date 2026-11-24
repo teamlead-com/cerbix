@@ -71,7 +71,7 @@ func TestPhoneRetryWhoseNumberNeverReadsIsAbandoned(t *testing.T) {
 
 			// 9 min 50 s late: still today's behaviour — the target's error, nothing written, still due.
 			w.lateBy(t, parent, "9 minutes 50 seconds")
-			if c, err := w.st.ClaimPhoneRetry(w.ctx, parent, target()); err == nil {
+			if c, err := w.st.ClaimPhoneRetry(w.ctx, parent, target(), domain.PhoneProviderUsed{}); err == nil {
 				t.Fatalf("before the bound: %+v; want the target's error", c)
 			}
 			if kids := w.children(t, parent); len(kids) != 0 {
@@ -83,7 +83,7 @@ func TestPhoneRetryWhoseNumberNeverReadsIsAbandoned(t *testing.T) {
 
 			// 10 minutes and a second late: abandoned, no error.
 			w.lateBy(t, parent, "10 minutes 1 second")
-			c, err := w.st.ClaimPhoneRetry(w.ctx, parent, target())
+			c, err := w.st.ClaimPhoneRetry(w.ctx, parent, target(), domain.PhoneProviderUsed{})
 			w.abandoned(t, "late", parent, c, err)
 		})
 	}
@@ -98,7 +98,7 @@ func TestPhoneRetryLateWithAReadableNumberIsAbandoned(t *testing.T) {
 
 	parent, _ := w.scheduledCall(t, mon)
 	w.lateBy(t, parent, "10 minutes")
-	c, err := w.st.ClaimPhoneRetry(w.ctx, parent, w.target(t))
+	c, err := w.st.ClaimPhoneRetry(w.ctx, parent, w.target(t), domain.PhoneProviderUsed{})
 	w.abandoned(t, "10 minutes late", parent, c, err)
 
 	fresh, _ := w.scheduledCall(t, mon)
@@ -130,7 +130,7 @@ func TestPhoneRetryLateJudgesTheIncidentBeforeTheBound(t *testing.T) {
 				parent, _ := w.scheduledCall(t, mon)
 				settle(inc.ID, parent)
 				w.lateBy(t, parent, "11 minutes")
-				c, err := w.st.ClaimPhoneRetry(w.ctx, parent, target())
+				c, err := w.st.ClaimPhoneRetry(w.ctx, parent, target(), domain.PhoneProviderUsed{})
 				if err != nil || c.Status != domain.PhoneRetryClosed || c.Reason != domain.PhoneReasonIncidentSettled || c.ChildID == "" {
 					t.Fatalf("%s, late: %+v %v; want closed incident_settled", label, c, err)
 				}
@@ -160,7 +160,7 @@ func TestPhoneRetryLateJudgesTheIncidentBeforeTheBound(t *testing.T) {
 			mon := w.autoMonitor(t, name+"-never-opened")
 			parent, _ := w.scheduledCall(t, mon)
 			w.lateBy(t, parent, "11 minutes")
-			c, err := w.st.ClaimPhoneRetry(w.ctx, parent, target())
+			c, err := w.st.ClaimPhoneRetry(w.ctx, parent, target(), domain.PhoneProviderUsed{})
 			if err != nil || c.Status != domain.PhoneRetryNoIncident || c.ChildID != "" {
 				t.Fatalf("no incident, late: %+v %v; want NoIncident", c, err)
 			}
@@ -176,7 +176,7 @@ func TestPhoneRetryLateJudgesTheIncidentBeforeTheBound(t *testing.T) {
 			w.openAuto(t, mon2)
 			open, _ := w.scheduledCall(t, mon2)
 			w.lateBy(t, open, "11 minutes")
-			c, err = w.st.ClaimPhoneRetry(w.ctx, open, target())
+			c, err = w.st.ClaimPhoneRetry(w.ctx, open, target(), domain.PhoneProviderUsed{})
 			w.abandoned(t, "open, late", open, c, err)
 		})
 	}

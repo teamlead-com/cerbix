@@ -10,6 +10,11 @@
 //   * names come from `recipient_display_name`; without one the text is neutral (points 1, 2);
 //   * a monitor's recovery has ONE label in every list ("Monitor recovery");
 //   * the test SMS alone shows the class of a transport failure (`transport_class`, revision 8).
+//
+// FR-041c (spec revision 15, mock phone-alerts-c 3m′, 3o, 4r, 4w): the reasons `quota_exceeded` and
+// `quiet_hours_deferred`, the notes naming a quota's scope and the rule a phone rang through quiet
+// hours by, and the words of `telephony_disabled` / `voice_unsupported_by_provider`, which no longer
+// say whose switch or provider it is (§6.5 "Words": a project's own block may be the one).
 
 import type { components } from "@/api/schema";
 import { CHIP_DORM, CHIP_DOWN, CHIP_WARN } from "@/lib/gate";
@@ -51,7 +56,7 @@ export function kindLabel(kind: PhoneDelivery["kind"]): string {
   return kind === "voice" ? "Call" : "SMS";
 }
 
-// ── Delivery reasons (§4.5, parts a and b: the whole closed set, P6) ────────────────────────────
+// ── Delivery reasons (§4.5, parts a, b and c: the whole closed set, P6) ─────────────────────────
 
 export type DeliveryTone = "ok" | "warn" | "bad" | "config" | "pending";
 
@@ -66,10 +71,13 @@ const REASON_LABEL: Record<PhoneDeliveryReason, string> = {
   telephony_disabled: "Phone alerts off",
   storm_limited: "Storm limit",
   incident_settled: "Incident settled",
+  quota_exceeded: "Quota spent",
+  quiet_hours_deferred: "Quiet hours",
 };
 
-/** The nine reasons of part (a) and part (b)'s `incident_settled`, in the order of §4.5's table — a
- *  literal list, held equal to the schema enum by the type below. */
+/** The nine reasons of part (a), part (b)'s `incident_settled` and part (c)'s `quota_exceeded` and
+ *  `quiet_hours_deferred`, in the order of §4.5's table — a literal list, held equal to the schema
+ *  enum by the type below. */
 export const DELIVERY_REASONS = [
   "sending",
   "sent",
@@ -81,6 +89,8 @@ export const DELIVERY_REASONS = [
   "telephony_disabled",
   "storm_limited",
   "incident_settled",
+  "quota_exceeded",
+  "quiet_hours_deferred",
 ] as const;
 const deliveryReasonsComplete: Same<(typeof DELIVERY_REASONS)[number], PhoneDeliveryReason> = true;
 void deliveryReasonsComplete;
@@ -90,8 +100,9 @@ export function deliveryReasonLabel(reason: PhoneDeliveryReason): string {
   return REASON_LABEL[reason] ?? String(reason);
 }
 
-/** The chip's hue (mock 4 note): green sent; amber unreachable / unknown / storm; red rejected;
- *  grey the configuration reasons; dashed while sending. */
+/** The chip's hue (mock 4 note; mock c 4r): green sent; amber unreachable / unknown / storm / a spent
+ *  quota (a bound was hit); red rejected; grey the configuration reasons and quiet hours (a person's
+ *  setting doing what it was set to do); dashed while sending. */
 export function deliveryReasonTone(reason: PhoneDeliveryReason): DeliveryTone {
   switch (reason) {
     case "sent":
@@ -99,6 +110,7 @@ export function deliveryReasonTone(reason: PhoneDeliveryReason): DeliveryTone {
     case "provider_unreachable":
     case "outcome_unknown":
     case "storm_limited":
+    case "quota_exceeded":
       return "warn";
     case "provider_rejected":
       return "bad";
@@ -106,6 +118,7 @@ export function deliveryReasonTone(reason: PhoneDeliveryReason): DeliveryTone {
     case "voice_unsupported_by_provider":
     case "telephony_disabled":
     case "incident_settled":
+    case "quiet_hours_deferred":
       return "config";
     case "sending":
       return "pending";
@@ -173,10 +186,21 @@ function attemptsPart(d: PhoneDelivery): DeliveryLinePart[] {
 export const LINK_NOTES = ["no_incident_ref", "no_public_url", "link_omitted"] as const;
 export const CAUSE_NOTES = ["no_verified_number", "recipient_not_eligible"] as const;
 export const STORM_NOTES = ["storm_per_incident", "storm_per_number"] as const;
-export const PHONE_NOTES = [...LINK_NOTES, ...CAUSE_NOTES, ...STORM_NOTES] as const;
+/** FR-041c (§4.5, §6.1): which monthly quota refused a `quota_exceeded` row (`domain.PhoneNoteQuota*`). */
+export const QUOTA_NOTES = ["quota_project", "quota_instance"] as const;
+/** FR-041c (§6.4): a call or an SMS that rang through quiet hours, by the rule that let it
+ *  (`domain.PhoneNoteQuietHoursBroken` with `QuietHoursRule*`). */
+export const QUIET_HOURS_BROKEN_NOTES = [
+  "quiet_hours_broken:critical",
+  "quiet_hours_broken:escalation_step",
+  "quiet_hours_broken:unknown_critical",
+] as const;
+export const PHONE_NOTES = [...LINK_NOTES, ...CAUSE_NOTES, ...STORM_NOTES, ...QUOTA_NOTES, ...QUIET_HOURS_BROKEN_NOTES] as const;
 export type LinkNote = (typeof LINK_NOTES)[number];
 export type CauseNote = (typeof CAUSE_NOTES)[number];
 export type StormNote = (typeof STORM_NOTES)[number];
+export type QuotaNote = (typeof QUOTA_NOTES)[number];
+export type QuietHoursBrokenNote = (typeof QUIET_HOURS_BROKEN_NOTES)[number];
 export type PhoneNote = (typeof PHONE_NOTES)[number];
 
 const CAUSE_TEXT: Record<CauseNote, string> = {
@@ -188,6 +212,25 @@ const STORM_TEXT: Record<StormNote, string> = {
   storm_per_incident: "too many messages to this number for this incident in the last hour",
   storm_per_number: "too many messages to this number in the last hour",
 };
+
+/** Mock c 3o, 4r (G45): the scope of the quota from `notes`, the kind from the row's `kind`; never a
+ *  figure. Without a scope note (not expected) the line names none rather than guess. */
+const QUOTA_SCOPE_TEXT: Record<QuotaNote, string> = {
+  quota_project: "this project's",
+  quota_instance: "the instance's",
+};
+
+/** Mock c 4w: the rule a call or an SMS rang through quiet hours by (§6.4, D17, D23). The page
+ *  computes nothing — the rule is the row's, written at the send. */
+export const QUIET_HOURS_BROKEN_TEXT: Record<QuietHoursBrokenNote, string> = {
+  "quiet_hours_broken:critical": "Rang through quiet hours: the incident is critical.",
+  "quiet_hours_broken:escalation_step": "Rang through quiet hours: an escalation step.",
+  "quiet_hours_broken:unknown_critical":
+    "Rang through quiet hours: the service lost sight of its checks and grades an outage as critical.",
+};
+
+/** Mock c 3o, 4r, 4s (G17): whose quiet hours is the channel beside it; never the window. */
+const QUIET_HOURS_DEFERRED_TEXT = "Not phoned: the recipient's quiet hours.";
 
 function firstOf<T extends string>(notes: string[], set: readonly T[]): T | null {
   return (notes.find((n) => (set as readonly string[]).includes(n)) as T | undefined) ?? null;
@@ -207,8 +250,27 @@ function stormText(d: PhoneDelivery): string {
   return limit ? STORM_TEXT[limit] : "refused by the storm limit";
 }
 
-/** The second line of a delivery row, as parts (for rendering) and its one sentence of why. */
+function quotaText(d: Pick<PhoneDelivery, "kind" | "notes">): string {
+  const scope = firstOf(d.notes, QUOTA_NOTES);
+  const what = d.kind === "voice" ? "monthly call-minute quota" : "monthly SMS quota";
+  return `Not phoned: ${scope ? `${QUOTA_SCOPE_TEXT[scope]} ` : "the "}${what} is spent.`;
+}
+
+/** The words of a `quiet_hours_broken:<rule>` note, beside any reason (§6.4: a call or an SMS). */
+function quietHoursBrokenParts(d: Pick<PhoneDelivery, "notes">): DeliveryLinePart[] {
+  const note = firstOf(d.notes, QUIET_HOURS_BROKEN_NOTES);
+  return note ? [{ text: QUIET_HOURS_BROKEN_TEXT[note], style: "plain" }] : [];
+}
+
+/** The second line of a delivery row, as parts (for rendering) and its one sentence of why. A
+ *  `quiet_hours_broken:<rule>` note ends the parts, on whatever reason carries it (mock c 4w). */
 export function deliveryDetail(d: PhoneDelivery): DeliveryDetail {
+  const det = reasonDetail(d);
+  const quiet = quietHoursBrokenParts(d);
+  return quiet.length ? { parts: [...det.parts, ...quiet], why: det.why } : det;
+}
+
+function reasonDetail(d: PhoneDelivery): DeliveryDetail {
   switch (d.reason) {
     case "sent": {
       const parts: DeliveryLinePart[] = [];
@@ -234,16 +296,22 @@ export function deliveryDetail(d: PhoneDelivery): DeliveryDetail {
       return { parts: attemptsPart(d), why: OUTCOME_UNKNOWN_WHY };
     case "not_deliverable":
       return { parts: notDeliverableParts(d), why: null };
+    // §6.5 "Words", mock c 4r (G31): neither says whose switch or whose provider it is — a project's
+    // own block may be the one, and the row stores no scope.
     case "voice_unsupported_by_provider":
-      return { parts: [{ text: "The instance's provider cannot place calls.", style: "plain" }], why: null };
+      return { parts: [{ text: "The provider in use cannot place calls.", style: "plain" }], why: null };
     case "telephony_disabled":
-      return { parts: [{ text: "Phone alerts were switched off on this instance.", style: "plain" }], why: null };
+      return { parts: [{ text: "Phone alerts were switched off for this project.", style: "plain" }], why: null };
     case "storm_limited":
       return { parts: [{ text: stormText(d), style: "plain" }], why: null };
     case "sending":
       return { parts: [{ text: "waiting for the provider's answer", style: "plain" }], why: null };
     case "incident_settled":
       return { parts: [], why: INCIDENT_SETTLED_WHY };
+    case "quota_exceeded":
+      return { parts: [{ text: quotaText(d), style: "plain" }], why: null };
+    case "quiet_hours_deferred":
+      return { parts: [{ text: QUIET_HOURS_DEFERRED_TEXT, style: "plain" }], why: null };
     default: {
       const unreachable: never = d.reason;
       return { parts: [{ text: String(unreachable), style: "mono" }], why: null };
@@ -261,8 +329,8 @@ export function deliverySecondLine(d: PhoneDelivery): string {
 
 // ── Notes (mock 4b "Notes, beside any reason") ──────────────────────────────────────────────────
 
-/** The link notes and their words. The causes of `not_deliverable` and the storm limits are part of
- *  the second line (deliveryDetail), not separate notes. */
+/** The link notes and their words. The causes of `not_deliverable`, the storm limits, the quota's
+ *  scope and the quiet-hours rule are part of the second line (deliveryDetail), not separate notes. */
 export const NOTE_LABEL: Record<LinkNote, string> = {
   no_incident_ref: "sent before the incident opened — no link",
   no_public_url: "sent without a link",
@@ -270,10 +338,11 @@ export const NOTE_LABEL: Record<LinkNote, string> = {
 };
 
 /** A delivery's notes as chips, in stored order: the mono chip (`code`) and its words (`label`).
- *  Cause and storm notes are left out — the second line says them. A note outside the closed set
- *  is shown raw with no words rather than dropped: a trace is never hidden (P7). */
+ *  Cause, storm, quota and quiet-hours notes are left out — the second line says them. A note
+ *  outside the closed set (a quiet-hours rule this SPA does not know included) is shown raw with no
+ *  words rather than dropped: a trace is never hidden (P7). */
 export function deliveryNotes(d: Pick<PhoneDelivery, "notes">): { code: string; label: string }[] {
-  const consumed: readonly string[] = [...CAUSE_NOTES, ...STORM_NOTES];
+  const consumed: readonly string[] = [...CAUSE_NOTES, ...STORM_NOTES, ...QUOTA_NOTES, ...QUIET_HOURS_BROKEN_NOTES];
   return d.notes
     .filter((n) => !consumed.includes(n))
     .map((n) => ({ code: n, label: Object.hasOwn(NOTE_LABEL, n) ? NOTE_LABEL[n as LinkNote] : "" }));
@@ -345,14 +414,23 @@ export type RouteChip =
   /** Solid chip; the toggle is locked and `unlock` is its tooltip. */
   | { kind: "disabled"; text: string; unlock: string }
   /** Dashed chip; the channel keeps its own switch. */
-  | { kind: "notRoute"; text: string };
+  | { kind: "notRoute"; text: string }
+  /** FR-041c mock 3m′ / 3m″: dashed chip with an ink head — the channel IS a route, through its
+   *  live fallback (`deliverable.via: "fallback"`, §6.3). */
+  | { kind: "via"; text: string };
 
 /**
- * The chip under a channel's name. `disabled_reason` wins; then a `deliverable.route === false`
- * whose reason is not the channel's own switch (`disabled` needs no mark, ruling 9); else none.
- * `selfUserId` is the signed-in user, whose own channel reads "you … — add one".
+ * The chip under a channel's name. `disabled_reason` wins; then a route through the channel's live
+ * fallback (`deliverable.via`, FR-041c §6.3 — read from the server, never inferred); then a
+ * `deliverable.route === false` whose reason is not the channel's own switch (`disabled` needs no
+ * mark, ruling 9); else none. `selfUserId` is the signed-in user, whose own channel reads "you … —
+ * add one". `fallbackName` is the name of the channel `fallback_channel_id` names, looked up in the
+ * same project's list (the read carries only the id); without it the chip says "its fallback".
  */
-export function routeChip(ch: RouteChannel, ctx: { selfUserId: string | null | undefined }): RouteChip {
+export function routeChip(
+  ch: RouteChannel,
+  ctx: { selfUserId: string | null | undefined; fallbackName?: string | null },
+): RouteChip {
   if (!isPhoneChannel(ch.type)) return { kind: "none" };
   if (ch.disabled_reason === "number_unverified") {
     return { kind: "disabled", text: "Disabled · number not confirmed", unlock: "Confirm the number to enable this channel" };
@@ -365,6 +443,17 @@ export function routeChip(ch: RouteChannel, ctx: { selfUserId: string | null | u
     };
   }
   const dv = ch.deliverable;
+  if (dv?.route === true && dv.via === "fallback") {
+    const to = ctx.fallbackName ? `alerts go to ${ctx.fallbackName}` : "alerts go to its fallback channel";
+    // Mock 3m′ / 3m″: the obstacle the fallback stands in for, then where the alerts go.
+    const why =
+      dv.reason === "telephony_disabled"
+        ? "phone alerts are off — "
+        : dv.reason === "voice_unsupported_by_provider"
+          ? "the provider cannot place calls — "
+          : "";
+    return { kind: "via", text: `Route via fallback · ${why}${to}` };
+  }
   if (!dv || dv.route !== false || dv.reason === "disabled") return { kind: "none" };
   const self = ch.recipient === "user" && !!ctx.selfUserId && ch.recipient_user_id === ctx.selfUserId;
   const name = ch.recipient_display_name || "";
@@ -372,10 +461,11 @@ export function routeChip(ch: RouteChannel, ctx: { selfUserId: string | null | u
   const why = ((): string => {
     if (reason === undefined) return "";
     switch (reason) {
+      // §6.5 "Words", mock c 3m′/3m″ (G31): the obstacle may be the project's own block.
       case "telephony_disabled":
-        return "phone alerts are off on this instance";
+        return "phone alerts are off for this project";
       case "voice_unsupported_by_provider":
-        return "the instance's provider cannot place calls";
+        return "the provider in use cannot place calls";
       case "no_verified_number":
         if (self) return "you have no verified number — add one";
         return name ? `${name} has no verified number` : "the recipient has no verified number";
@@ -536,6 +626,18 @@ export function phoneErrorMessage(err: unknown, fallback: string): string {
     if (typeof e === "string" && e !== "") return e;
   }
   return fallback;
+}
+
+/**
+ * A send refused by a monthly quota (FR-041c §6.1, mock 2v-1 / 2v-2 / 3q): the server's sentence
+ * starts lower-case and carries no lead ("this instance's monthly SMS limit is reached. …"), so the
+ * SPA puts "Not sent: " — or "Not called: " for a code spoken by a call — before it. Any other
+ * refusal reads `phoneErrorMessage` as before.
+ */
+export function sendRefusalMessage(err: unknown, fallback: string, via: "sms" | "voice" = "sms"): string {
+  const sentence = phoneErrorMessage(err, fallback);
+  if (phoneErrorReason(err) !== "quota_exceeded" || sentence === fallback) return sentence;
+  return `${via === "voice" ? "Not called" : "Not sent"}: ${sentence}`;
 }
 
 // ── Code states (mock §2, 2c–2f) — Account → Phone and a number channel's verification (3b-2) ────
@@ -729,7 +831,7 @@ export function deliveryAck(d: Pick<PhoneDelivery, "kind" | "ack" | "recipient_k
  * What a retry row says in place of the alert (4n): "Called again" when the provider was asked —
  * sending, sent, rejected, and the two outcomes of an attempt that got no usable answer — and "Not
  * called again" when a check at retry time closed it (§5.4: `incident_settled` and the ordinary
- * reasons of §4.5).
+ * reasons of §4.5, part (c)'s quiet hours and quota included — mock c 4r, 4v).
  */
 export function retryOutcome(reason: PhoneDeliveryReason): "Called again" | "Not called again" {
   switch (reason) {
@@ -744,6 +846,8 @@ export function retryOutcome(reason: PhoneDeliveryReason): "Called again" | "Not
     case "not_deliverable":
     case "telephony_disabled":
     case "voice_unsupported_by_provider":
+    case "quota_exceeded":
+    case "quiet_hours_deferred":
       return "Not called again";
     default: {
       const unreachable: never = reason;

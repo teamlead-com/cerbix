@@ -88,7 +88,7 @@ func TestNoCodeOrNumberInLogsAuditOrMetrics(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	reg := metrics.New(buildinfo.Info{}, "all")
 	tr := &scriptedTransport{}
-	svc := telephony.NewService(storeSettings{d.st}, &http.Client{Transport: tr})
+	svc := telephony.NewService(storeSettings{d.st}, &http.Client{Transport: tr}).WithProjects(d.st)
 	h := api.New(d.st, logger, 8).WithMetrics(reg).WithTelephony(svc).
 		WithSettings(settings.New(d.st, settings.Bootstrap{MinPasswordLen: 8, SessionTTLSeconds: 3600}, logger))
 	d.h, d.app = logging.AccessLog(logger, h.TelephonyRouter()), logging.AccessLog(logger, h.Router())

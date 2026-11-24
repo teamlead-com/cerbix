@@ -3,16 +3,23 @@
 // Read from the channel's own `only_route_for` / `only_route_for_total` (§14 SPA point 5) — computed
 // by the server's route predicate, never recomputed here. Shown at the top of the channel's edit
 // form (Task 4) and under its row in the list (Task 5).
+// FR-041c (mock c 3n): the callers show it only while the channel's `fallback_live` is false — a live
+// fallback catches what is not phoned (§6.3, G43) — and the sentence names part (c)'s reasons and the
+// fallback as the first remedy; "the person's quiet hours" is left out for a fixed number (§6.4).
 import { computed } from "vue";
 import type { components } from "@/api/schema";
+import { onlyRouteSentence } from "@/lib/phoneFallbackPicker";
 
 const props = defineProps<{
   services: components["schemas"]["ServiceWithoutRoute"][];
   total?: number;
+  /** The channel's recipient mode: a fixed number has no quiet hours. */
+  mode?: "user" | "number";
 }>();
 
 /** Services past the server's bound of 50, which it counts but does not list. */
 const more = computed(() => Math.max(0, (props.total ?? props.services.length) - props.services.length));
+const sentence = computed(() => onlyRouteSentence(props.mode ?? "user", props.total ?? props.services.length));
 </script>
 
 <template>
@@ -28,6 +35,6 @@ const more = computed(() => Math.max(0, (props.total ?? props.services.length) -
       ><span class="text-[10px] font-semibold uppercase tracking-[0.05em] text-ink-3">service</span> <span>{{ s.slug }}</span></span>
       <span v-if="more > 0" class="font-medium text-ink-2" data-testid="phone-only-route-more">… and {{ more }} more.</span>
     </div>
-    <p class="mt-[6px]">If a message to it is not sent — storm limit, refused by the provider, outcome unknown — nobody hears about those services' incidents, and their members' own alerts stay held. Add a second channel, or set re-notify on the members.</p>
+    <p class="mt-[6px]" data-testid="phone-only-route-text">{{ sentence }}</p>
   </div>
 </template>

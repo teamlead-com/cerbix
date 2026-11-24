@@ -36,7 +36,7 @@ func newReviewRig(t *testing.T) *reviewRig {
 	d := newInDB(t)
 	r := &reviewRig{inDB: d, tr: &scriptedTransport{}, reg: metrics.New(buildinfo.Info{}, "all"), logs: &syncBuffer{}}
 	logger := slog.New(slog.NewTextHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	svc := telephony.NewService(storeSettings{d.st}, &http.Client{Transport: r.tr})
+	svc := telephony.NewService(storeSettings{d.st}, &http.Client{Transport: r.tr}).WithProjects(d.st)
 	r.dispatcher = notify.New(d.st, nil).WithPhone(d.st, svc, r.reg, logger)
 	return r
 }

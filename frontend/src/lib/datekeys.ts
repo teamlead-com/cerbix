@@ -66,3 +66,17 @@ export function localDatetimeInputValue(d: Date): string {
   const p = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 }
+
+/**
+ * The IANA zone this browser runs in — the DEFAULT VALUE of Account → Phone's quiet-hours zone
+ * select (FR-041c §6.4, mock 2m: "Taken from this browser"), and nothing else. A control value, not
+ * a rendering and not a judgement: what the window means and whether it is in force now is the
+ * server's (`quiet_hours.active`). "" when the engine names none.
+ */
+export function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone ?? "";
+  } catch {
+    return "";
+  }
+}

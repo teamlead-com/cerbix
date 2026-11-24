@@ -691,12 +691,15 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 				return nil
 			}
 		}
+		// The event's ordinary message, built once by the function a fallback sent from outside the
+		// outbox rebuilds it with (FR-041c O1): the text half sends it, the phone half's fallback repeats it.
+		msg := domain.TransitionEventMessage(mt, monitor)
 		var phoneErr error
 		textErr := w.alongside(ctx, e, func(textCtx context.Context) error {
-			return w.notifs.Deliver(textCtx, monitor, mt.Cur == domain.StatusUp, mt.Recovery())
+			return w.notifs.Deliver(textCtx, msg.Monitor, msg.Up, msg.Recovery)
 		}, w.monitorPhoneIDs(monitor.ID), func(ids []string, _ bool) {
 			ps, perr := w.monitorPhone(ctx, e, monitor, ids)
-			_, phoneErr = w.sendPhone(ctx, ps, perr)
+			_, phoneErr = w.sendPhone(ctx, ps, perr, msg)
 		})
 		return joinPhone(textErr, phoneErr)
 
@@ -730,12 +733,13 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		if a.Firing && w.dependencySuppressed(ctx, monitor) {
 			return nil
 		}
+		msg := domain.BurnEventMessage(a, monitor) // the text half's and the fallback's (FR-041c O1)
 		var phoneErr error
 		textErr := w.alongside(ctx, e, func(textCtx context.Context) error {
-			return w.notifs.DeliverText(textCtx, monitor, a.Message(monitor.Name))
+			return w.notifs.DeliverText(textCtx, msg.Monitor, msg.Text)
 		}, w.monitorPhoneIDs(monitor.ID), func(ids []string, _ bool) {
 			ps, perr := w.monitorPhone(ctx, e, monitor, ids)
-			_, phoneErr = w.sendPhone(ctx, ps, perr)
+			_, phoneErr = w.sendPhone(ctx, ps, perr, msg)
 		})
 		return joinPhone(textErr, phoneErr)
 
@@ -795,9 +799,10 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		var phoneErr error
 		countsKnown := true
 		var textRead bool
+		msg := domain.ServiceAlertEventMessage(a) // the text half's and the fallback's (FR-041c O1)
 		textRead, err = w.alongsideRead(ctx, e, func(textCtx context.Context) error {
 			var terr error
-			res, terr = w.notifs.DeliverChannelsReporting(textCtx, a.Recipients, a.Message())
+			res, terr = w.notifs.DeliverChannelsReporting(textCtx, a.Recipients, msg.Text)
 			return terr
 		}, w.phoneIDsAmong(a.Recipients), func(ids []string, known bool) {
 			countsKnown = known
@@ -806,7 +811,7 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 			}
 			if _, phoned := telephony.PhoneKindFor(e.Topic, e.Payload); phoned {
 				ps, prepErr := w.servicePhone(ctx, e, a, ids)
-				phoneRes, phoneErr = w.sendPhone(ctx, ps, prepErr)
+				phoneRes, phoneErr = w.sendPhone(ctx, ps, prepErr, msg)
 				if prepErr != nil || errors.Is(phoneErr, domain.ErrPhoneRoutesUncounted) {
 					countsKnown = false
 				}
@@ -921,12 +926,13 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		if w.notifs == nil {
 			return errors.New("no notification deliverer configured")
 		}
+		msg := domain.EscalationStepEventMessage(a) // the text half's and the fallback's (FR-041c O1)
 		var phoneErr error
 		textErr := w.alongside(ctx, e, func(textCtx context.Context) error {
-			return w.notifs.DeliverChannels(textCtx, a.ChannelIDs, a.Message())
+			return w.notifs.DeliverChannels(textCtx, a.ChannelIDs, msg.Text)
 		}, w.phoneIDsAmong(a.ChannelIDs), func(ids []string, _ bool) {
 			ps, perr := w.stepPhone(ctx, e, a, ids)
-			_, phoneErr = w.sendPhone(ctx, ps, perr)
+			_, phoneErr = w.sendPhone(ctx, ps, perr, msg)
 		})
 		return joinPhone(textErr, phoneErr)
 

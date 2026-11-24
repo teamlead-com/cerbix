@@ -14,18 +14,23 @@ import (
 )
 
 // channelBaseColumns are a channel's stored columns: the original seven, then the typed phone
-// columns of FR-041a (§4.3), appended at the END so every scan reads them in this order.
+// columns of FR-041a (§4.3), then FR-041c's fallback (§6.3), each appended at the END so every scan
+// reads them in this order.
 const channelBaseColumns = "id, project_id, type, name, config, enabled, created_at, " +
-	"recipient, recipient_user_id, number_masked, number_verified_at, disabled_reason"
+	"recipient, recipient_user_id, number_masked, number_verified_at, disabled_reason, " +
+	"fallback_channel_id"
 
 // channelColumns lists a channel's columns for a row aliased alias, ending with the computed reason
-// it is not a route (D31 rule 1, phoneroute.go) — the source of the DTO's `deliverable` — and the
-// display name of a `user` channel's recipient (§4.3: a name, never the email; NULL once the user is
-// deleted). The number's ciphertext and hash are never read here: every channel read is
-// decrypt-free for the number. The name is recipientNameSQL's.
+// it is not phoned (D31 rule 1, phoneroute.go) — the source of the DTO's `deliverable` — the display
+// name of a `user` channel's recipient (§4.3: a name, never the email; NULL once the user is deleted),
+// and FR-041c's two computed facts: whether the channel is a route only through its fallback
+// (`deliverable.via`) and whether the fallback it names is live (`fallback_live`, §6.3). The number's
+// ciphertext and hash are never read here: every channel read is decrypt-free for the number. The
+// name is recipientNameSQL's.
 func channelColumns(alias string) string {
 	return prefixed(channelBaseColumns, alias) + ", " + phoneRouteReasonSQL(alias) +
-		", (SELECT " + recipientNameSQL(alias+"_rn") + " FROM users " + alias + "_rn WHERE " + alias + "_rn.id = " + alias + ".recipient_user_id)"
+		", (SELECT " + recipientNameSQL(alias+"_rn") + " FROM users " + alias + "_rn WHERE " + alias + "_rn.id = " + alias + ".recipient_user_id)" +
+		", " + phoneRouteViaFallbackSQL(alias) + ", " + phoneFallbackLiveSQL(alias)
 }
 
 // recipientNameSQL is how every phone surface names a recipient — a `user` channel's
@@ -46,11 +51,13 @@ func (s *Store) scanChannel(row pgx.Row) (domain.NotificationChannel, error) {
 		ch                                                   domain.NotificationChannel
 		config                                               []byte
 		recipient, recipientUser, masked, disabled, notRoute *string
-		recipientName                                        *string
+		recipientName, fallback                              *string
 		verifiedAt                                           *time.Time
+		viaFallback, fallbackLive                            bool
 	)
 	if err := row.Scan(&ch.ID, &ch.ProjectID, &ch.Type, &ch.Name, &config, &ch.Enabled, &ch.CreatedAt,
-		&recipient, &recipientUser, &masked, &verifiedAt, &disabled, &notRoute, &recipientName); err != nil {
+		&recipient, &recipientUser, &masked, &verifiedAt, &disabled, &fallback, &notRoute, &recipientName,
+		&viaFallback, &fallbackLive); err != nil {
 		return domain.NotificationChannel{}, err
 	}
 	ch.Config = map[string]string{}
@@ -79,6 +86,11 @@ func (s *Store) scanChannel(row pgx.Row) (domain.NotificationChannel, error) {
 			ch.RecipientDisplayName = domain.RecipientName{Present: true, Name: recipientName}
 		}
 		ch.Deliverable = &domain.ChannelDeliverable{Route: notRoute == nil, Reason: deref(notRoute)}
+		if viaFallback {
+			ch.Deliverable.Route, ch.Deliverable.Via = true, domain.DeliverableViaFallback
+		}
+		ch.FallbackChannelID = domain.NullableID{Present: true, ID: deref(fallback)}
+		ch.FallbackLive = &fallbackLive
 	}
 	return ch, nil
 }
@@ -248,13 +260,64 @@ func (s *Store) collectChannels(rows pgx.Rows) ([]domain.NotificationChannel, er
 
 // DeleteNotificationChannel removes a channel (and its monitor links via cascade). An sms or voice
 // channel is refused (errPhoneChannelWriter): DeletePhoneChannel ends its codes and audits it.
+//
+// A channel that phone channels name as their fallback is not deleted (FR-041c §6.3): the answer is
+// *domain.FallbackInUseError with those channels, by name, and nothing changes. The locks: the
+// project FOR KEY SHARE (DeleteProject waits for this deletion rather than meeting its cascade
+// halfway), the channel FOR UPDATE — which waits for every write that is naming it a fallback, since
+// those hold it FOR KEY SHARE — and only then a fresh read of who names it, then the delivery rows
+// whose fallback it took, in id order, before the DELETE's SET NULL reaches them. Phone channel rows
+// are never locked here: a write naming this channel holds its own phone row while it waits for this
+// one.
+//
+// Binding for the fallback-outcome writer (FR-041c T7): it takes the fallback channel FOR KEY SHARE
+// before it locks any delivery row. Otherwise it could hold delivery rows this deletion is about to
+// lock while waiting for the channel this deletion holds FOR UPDATE.
 func (s *Store) DeleteNotificationChannel(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM notification_channels WHERE id = $1 AND type NOT IN ('sms', 'voice')`, id)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
+		return fmt.Errorf("store: begin delete channel: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := keyShareChannelProjectTx(ctx, tx, id); err != nil {
+		return err
+	}
+	var one int
+	err = tx.QueryRow(ctx, `SELECT 1 FROM notification_channels WHERE id = $1 AND type NOT IN ('sms', 'voice') FOR UPDATE`,
+		id).Scan(&one)
+	if noRows(err) || isInvalidTextRepresentation(err) {
+		_ = tx.Rollback(ctx)
+		return s.phoneChannelOrNotFound(ctx, id)
+	}
+	if err != nil {
+		return fmt.Errorf("store: lock channel for delete: %w", err)
+	}
+	rows, err := tx.Query(ctx, `SELECT id::text, name FROM notification_channels
+		 WHERE fallback_channel_id = $1 ORDER BY name COLLATE "C", id`, id)
+	if err != nil {
+		return fmt.Errorf("store: read the channels it backs: %w", err)
+	}
+	backed, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (domain.ChannelRef, error) {
+		var r domain.ChannelRef
+		err := row.Scan(&r.ID, &r.Name)
+		return r, err
+	})
+	if err != nil {
+		return fmt.Errorf("store: read the channels it backs: %w", err)
+	}
+	if len(backed) > 0 {
+		return &domain.FallbackInUseError{PhoneChannels: backed}
+	}
+	// The delivery rows whose fallback this channel took: the key's SET NULL would update them in scan
+	// order, and every multi-row writer of phone_deliveries locks them in id order (R15).
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM phone_deliveries WHERE fallback_channel_id = $1 ORDER BY id FOR UPDATE`, id); err != nil {
+		return fmt.Errorf("store: lock the deliveries it took: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM notification_channels WHERE id = $1`, id); err != nil {
 		return fmt.Errorf("store: delete channel: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return s.phoneChannelOrNotFound(ctx, id)
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("store: commit delete channel: %w", err)
 	}
 	return nil
 }

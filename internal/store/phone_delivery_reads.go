@@ -27,6 +27,10 @@ import (
 // keeps the 0 of a call nobody answered (§5.1, §6.1 — it gives the reserved minute back), and that
 // is not the length of a conversation.
 //
+// FR-041c (§4.5, §6.3) ends it: the fallback's outcome — NULL on a row that was phoned, or not handed
+// over — and the name of the channel that took it as it is now, NULL when none did or it was deleted
+// (the row stores its id, L3; the key's SET NULL forgets a deleted one).
+//
 // The recipient kind (owner ruling 2026-11-20) is the channel's `recipient`, not the row's user_id. The
 // column cannot decide it: a voice retry claimed while its `user` channel is switched off is written
 // with the target the pass read — none, a disabled channel is not a target — so it names nobody
@@ -51,7 +55,8 @@ var phoneDeliveryViewColumns = `d.id::text, d.channel_id::text, c.name, d.kind, 
 	CASE WHEN d.ack_code IS NULL THEN '` + domain.PhoneAckNone + `'
 	     WHEN d.ack_open AND d.created_at > now() - interval '24 hours' THEN '` + domain.PhoneAckOpen + `'
 	     ELSE '` + domain.PhoneAckClosed + `' END,
-	c.recipient`
+	c.recipient,
+	d.fallback_status, (SELECT fc.name FROM notification_channels fc WHERE fc.id = d.fallback_channel_id)`
 
 // ListIncidentPhoneDeliveries returns every phone delivery of an incident, oldest first — the order of
 // the incident's timeline it is shown under (FR-041a review P3-2). An incident with none (or none at
@@ -96,7 +101,8 @@ func scanPhoneDeliveryViews(rows pgx.Rows, withIncident bool) ([]domain.PhoneDel
 		dest := []any{&v.ID, &v.ChannelID, &v.ChannelName, &v.Kind, &v.AlertKind, &v.NumberMasked, &v.Reason,
 			&v.Notes, &v.ProviderStatus, &v.ProviderCode, &v.ProviderRef, &v.Segments, &v.Attempts,
 			&v.CreatedAt, &v.UpdatedAt, &subjectKind, &subjectName, &v.ServiceState, &v.EscalationStep,
-			&v.RecipientDisplayName, &v.CallbackStatus, &v.DurationS, &v.RetryAt, &v.RetryOf, &v.Ack, &v.RecipientKind}
+			&v.RecipientDisplayName, &v.CallbackStatus, &v.DurationS, &v.RetryAt, &v.RetryOf, &v.Ack, &v.RecipientKind,
+			&v.FallbackStatus, &v.FallbackChannelName}
 		var incID, incRef *string
 		if withIncident {
 			dest = append(dest, &incID, &incRef)

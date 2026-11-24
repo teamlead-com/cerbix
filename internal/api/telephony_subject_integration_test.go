@@ -72,7 +72,7 @@ func newSubjectRig(t *testing.T, encoding string, segments int) *subjectRig {
 		t.Fatalf("save telephony settings: %v", err)
 	}
 	c := &smsCapture{}
-	svc := telephony.NewService(storeSettings{d.st}, &http.Client{Transport: c})
+	svc := telephony.NewService(storeSettings{d.st}, &http.Client{Transport: c}).WithProjects(d.st)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	d.h = api.New(d.st, logger, 8).WithMetrics(d.m).WithTelephony(svc).TelephonyRouter()
 	d.key = d.routeKey()

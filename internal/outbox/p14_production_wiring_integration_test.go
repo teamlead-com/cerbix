@@ -43,6 +43,19 @@ func (p *p14ProductionTelephony) Provider() (telephony.Provider, error) {
 	return p.provider, nil
 }
 
+// ProjectEffective and ProjectProvider are production's per-project reads (FR-041c §6.5), counted and
+// then answered by the production service itself (wired WithProjects, as cli.serveRuntime wires it): a
+// project without phone channels must reach neither.
+func (p *p14ProductionTelephony) ProjectEffective(ctx context.Context, projectID string) (domain.EffectiveTelephony, error) {
+	p.builds.Add(1)
+	return p.svc.ProjectEffective(ctx, projectID)
+}
+
+func (p *p14ProductionTelephony) ProjectProvider(ctx context.Context, projectID string) (telephony.Provider, domain.EffectiveTelephony, error) {
+	p.builds.Add(1)
+	return p.svc.ProjectProvider(ctx, projectID)
+}
+
 // refuseRoundTrip fails every request the telephony service's client would make.
 type refuseRoundTrip struct{ used *atomic.Int32 }
 
@@ -85,7 +98,7 @@ func TestP14NoPhoneProjectGoldenProductionWiring(t *testing.T) {
 			if ts := settingsSvc.Telephony(); !ts.Enabled || ts.Provider != domain.TelephonyProviderTwilio {
 				t.Fatalf("telephony in force: %+v; want it enabled with twilio", ts)
 			}
-			tel.svc = telephony.NewService(settingsSvc, &http.Client{Transport: refuseRoundTrip{used: &network}})
+			tel.svc = telephony.NewService(settingsSvc, &http.Client{Transport: refuseRoundTrip{used: &network}}).WithProjects(st)
 		},
 		worker: func(st *store.Store, logger *slog.Logger) *Worker {
 			notifier := notify.New(st, nil).WithPhone(st, tel, registry, logger)

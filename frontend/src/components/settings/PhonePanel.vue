@@ -28,7 +28,16 @@
 // - Remove (2i) is offered for any stored number: verified (2g, 2j′) and, by the owner's decision of
 //   2026-11-18 (a deviation from the mock), unverified (2b) with phone alerts on or off — the same
 //   DELETE, confirmation and wording. It ends the running code and forgets the way it went.
-// - Quiet hours belong to FR-041c and are not drawn.
+// - FR-041c §6.4 (mock c 2k–2u): "Quiet hours" under the voice language, while a number is stored
+//   (verified or not; they live with the number). The form saves only `quiet_hours` through
+//   PATCH /me/phone/preferences, never with the number; the zone select offers the IANA names this
+//   browser knows (`Intl.supportedValuesOf`, the list only) and starts on the browser's own zone;
+//   nothing is stored until Save. "In force now" is the server's `quiet_hours.active` from the last
+//   read or PATCH answer — never the reader's clock. Spec revision 15: start = end, a time the
+//   server's HH:MM rule refuses, and an empty zone or one outside this browser's list are refused
+//   here, in 2q's grammar, and nothing is sent (a 400 on quiet hours carries no `reason`); a zone
+//   the browser knows and the server cannot load still reads the server's sentence after
+//   "Not saved:" (2q), and a 5xx or no answer the SPA's own line.
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { api } from "@/api/client";
 import {
@@ -41,7 +50,10 @@ import {
   codeAnswer,
   phoneErrorMessage,
   phoneErrorReason,
+  sendRefusalMessage,
 } from "@/lib/phone";
+import { browserTimeZone } from "@/lib/datekeys";
+import { crossesMidnight, quietHoursRefusal, quietHoursSaveError, quietWindowLabel, timeZoneChoices } from "@/lib/quietHours";
 import { useSession } from "@/stores/session";
 
 const emit = defineEmits<{ (e: "open-tab", key: string): void }>();
@@ -138,6 +150,7 @@ watch(
     if (mode.value === "another" && session.phone?.verified !== false) mode.value = "idle";
     if (mode.value === "replace" && session.phone?.verified !== true) mode.value = "idle";
     if (mode.value === "remove" && !session.phone) mode.value = "idle";
+    if (!session.phone) quietEditing.value = false;
   },
 );
 watch(telephonyOn, (on) => {
@@ -153,7 +166,7 @@ onBeforeUnmount(() => {
 });
 
 /** A code send refused: the line under it, and a re-read of /me when the answer changes the state. */
-async function sendRefused(error: unknown) {
+async function sendRefused(error: unknown, via: CodeVia) {
   const reason = phoneErrorReason(error);
   if (reason === "telephony_disabled") {
     sendError.value = phoneErrorMessage(error, SWITCHED_OFF);
@@ -161,7 +174,7 @@ async function sendRefused(error: unknown) {
     await session.fetchMe();
     return;
   }
-  sendError.value = reason === "send_limited" ? phoneErrorMessage(error, SEND_LIMITED) : phoneErrorMessage(error, SEND_FAILED);
+  sendError.value = reason === "send_limited" ? phoneErrorMessage(error, SEND_LIMITED) : sendRefusalMessage(error, SEND_FAILED, via);
   // A call refused while /me said one could be made: the page's state is stale, so re-read /me
   // (the call action goes when it says so). Nothing was stored; the typed number stays.
   if (reason === "voice_unsupported_by_provider") {
@@ -191,7 +204,7 @@ async function sendCode(via: CodeVia) {
     const body = via === "voice" ? { number: typed.value, via } : { number: typed.value };
     const res = await api.PUT("/api/v1/me/phone", { body });
     if (res.error || !res.data) {
-      await sendRefused(res.error);
+      await sendRefused(res.error, via);
       return;
     }
     typed.value = "";
@@ -221,7 +234,7 @@ async function resendCode(via: CodeVia) {
         ? await api.POST("/api/v1/me/phone/verify/send", { body: { via } })
         : await api.POST("/api/v1/me/phone/verify/send");
     if (res.error || !res.response.ok) {
-      await sendRefused(res.error);
+      await sendRefused(res.error, via);
       return;
     }
     code.value = "";
@@ -337,6 +350,95 @@ function openTelephony() {
   emit("open-tab", "telephony");
 }
 
+// ── FR-041c §6.4: Quiet hours (PATCH /me/phone/preferences { quiet_hours }) ─────────────────────
+const quiet = computed(() => session.phone?.quiet_hours ?? null);
+/** 2m: the form is open — on "Set quiet hours" or "Change". */
+const quietEditing = ref(false);
+const quietTz = ref("");
+const quietStart = ref("");
+const quietEnd = ref("");
+/** Whether the zone came from this browser (2m's hint), not from the stored window. */
+const quietTzFromBrowser = ref(false);
+const quietBusy = ref(false);
+const quietError = ref("");
+/** Where the last refusal belongs: under Save (2q) or under Turn off (2p). */
+const quietErrorAt = ref<"save" | "off">("save");
+const quietSaved = ref(false);
+/** 2u: "What still rings", closed by default. */
+const quietExplainOpen = ref(false);
+const zoneChoices = computed(() => timeZoneChoices(quietTz.value, quiet.value?.tz, browserTimeZone()));
+const quietNextMorning = computed(() => crossesMidnight(quietStart.value, quietEnd.value));
+const quietLabel = computed(() => (quiet.value ? quietWindowLabel(quiet.value) : ""));
+
+function startQuiet() {
+  const q = quiet.value;
+  quietError.value = "";
+  quietSaved.value = false;
+  if (q) {
+    quietTz.value = q.tz;
+    quietStart.value = q.start;
+    quietEnd.value = q.end;
+    quietTzFromBrowser.value = false;
+  } else {
+    quietTz.value = browserTimeZone() || "UTC";
+    quietStart.value = "";
+    quietEnd.value = "";
+    quietTzFromBrowser.value = true;
+  }
+  quietEditing.value = true;
+}
+function cancelQuiet() {
+  quietEditing.value = false;
+  quietError.value = "";
+}
+
+async function writeQuiet(body: { tz: string; start: string; end: string } | null) {
+  if (quietBusy.value) return;
+  quietBusy.value = true;
+  quietError.value = "";
+  quietErrorAt.value = body ? "save" : "off";
+  quietSaved.value = false;
+  try {
+    const res = await api.PATCH("/api/v1/me/phone/preferences", { body: { quiet_hours: body } });
+    if (res.error || !res.data) {
+      // The form keeps what was typed; the stored window is unchanged (2q).
+      quietError.value = quietHoursSaveError(res.error);
+      if (res.response?.status === 404) await session.fetchMe();
+      return;
+    }
+    session.setPhone(res.data);
+    quietEditing.value = false;
+    quietSaved.value = true;
+  } catch {
+    quietError.value = quietHoursSaveError(null);
+  } finally {
+    quietBusy.value = false;
+  }
+}
+function saveQuiet() {
+  if (quietBusy.value) return;
+  // Refused here, in 2q's grammar, before anything is sent (spec revision 15): a 400 on quiet hours
+  // carries no `reason`. The list judged is the browser's — the select's options without the value
+  // being judged — so a zone the server cannot load still reads the server's sentence.
+  const refusal = quietHoursRefusal(
+    { tz: quietTz.value, start: quietStart.value, end: quietEnd.value },
+    timeZoneChoices(quiet.value?.tz, browserTimeZone()),
+  );
+  if (refusal) {
+    quietErrorAt.value = "save";
+    quietSaved.value = false;
+    quietError.value = refusal;
+    return;
+  }
+  return writeQuiet({ tz: quietTz.value.trim(), start: quietStart.value.trim(), end: quietEnd.value.trim() });
+}
+function turnOffQuiet() {
+  return writeQuiet(null);
+}
+function openChannels() {
+  emit("open-tab", "channels");
+}
+
 // ── Classes (the Security tab's and the Email card's) ───────────────────────────────────────────
 const LABEL = "text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3";
 const INPUT =
@@ -352,6 +454,10 @@ const BTN_DANGER = "h-[32px] rounded-sm bg-down px-[13px] text-[13px] font-mediu
 const QUIET = "rounded border border-border bg-surface-2 px-3 py-[9px] text-[12.5px] leading-[1.55] text-ink-2";
 const WARN = "rounded border border-degraded/40 bg-degraded-weak px-3 py-[9px] text-[12.5px] leading-[1.55] text-ink-2";
 const PILL = "inline-flex items-center rounded-full px-[10px] py-[3px] text-[11.5px] font-medium";
+const SELECT =
+  "h-10 max-w-[320px] rounded-sm border border-border bg-surface-2 px-3 text-[13px] outline-none focus:border-accent disabled:opacity-55";
+const TIME =
+  "h-10 w-[110px] rounded-sm border border-border bg-surface-2 px-3 font-mono text-[13px] outline-none focus:border-accent disabled:opacity-55";
 const ERR = "text-[12.5px] leading-[1.5] text-down";
 </script>
 
@@ -386,7 +492,7 @@ const ERR = "text-[12.5px] leading-[1.5] text-down";
 
       <!-- 2i: removing the number (from 2g/2j′, and from 2b by the owner's decision of 2026-11-18) -->
       <template v-if="mode === 'remove'">
-        <div :class="WARN" data-testid="phone-remove-warning"><b class="font-semibold text-degraded">Remove this number?</b> Phone channels that alert you stay, but they are not routes until you add and confirm a number again.</div>
+        <div :class="WARN" data-testid="phone-remove-warning"><b class="font-semibold text-degraded">Remove this number?</b> Phone channels that alert you stay, but they are not routes until you add and confirm a number again.<template v-if="quiet"> Your quiet hours are removed with it.</template></div>
         <div class="flex flex-wrap items-center gap-2">
           <button type="button" :disabled="busy" :class="BTN_DANGER" data-testid="phone-remove-confirm" @click="removeNumber">{{ busy ? "Removing…" : "Remove number" }}</button>
           <button type="button" :disabled="busy" :class="BTN_SEC" data-testid="phone-remove-cancel" @click="cancel">Cancel</button>
@@ -469,7 +575,7 @@ const ERR = "text-[12.5px] leading-[1.5] text-down";
 
         <!-- 2g / 2j′ -->
         <template v-else>
-          <div v-if="!telephonyOn" :class="QUIET" data-testid="phone-off-kept">Phone alerts are switched off on this instance, so nothing is sent to this number for now. It stays verified.</div>
+          <div v-if="!telephonyOn" :class="QUIET" data-testid="phone-off-kept">Phone alerts are switched off on this instance, so nothing is sent to this number for now — by any project, with its own provider account or not. It stays verified.</div>
           <div class="flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -499,6 +605,90 @@ const ERR = "text-[12.5px] leading-[1.5] text-down";
           <div v-if="languageError" :class="ERR" data-testid="phone-language-error">{{ languageError }}</div>
         </template>
       </template>
+
+      <!-- FR-041c §6.4, mock c 2l–2u: quiet hours, with the number (verified or not) -->
+      <div v-if="mode !== 'remove'" class="flex flex-col gap-3 border-t border-border pt-4" data-testid="quiet-hours">
+        <span :class="LABEL">Quiet hours</span>
+
+        <!-- 2m / 2n: editing — nothing is stored until Save -->
+        <template v-if="quietEditing">
+          <label class="flex flex-col gap-[6px]"><span :class="LABEL">Time zone</span>
+            <select v-model="quietTz" :disabled="quietBusy" :class="SELECT" data-testid="quiet-tz">
+              <option v-for="z in zoneChoices" :key="z" :value="z">{{ z }}</option>
+            </select>
+            <span :class="HINT" data-testid="quiet-tz-hint">{{ quietTzFromBrowser ? "Taken from this browser. Every IANA zone can be chosen." : "Every IANA zone can be chosen." }}</span></label>
+          <div class="flex flex-wrap items-start gap-3">
+            <label class="flex flex-col gap-[6px]"><span :class="LABEL">From</span>
+              <input v-model="quietStart" type="text" inputmode="numeric" autocomplete="off" maxlength="5" placeholder="23:00" :disabled="quietBusy" :class="TIME" data-testid="quiet-start" /></label>
+            <label class="flex flex-col gap-[6px]"><span :class="LABEL">Until</span>
+              <input v-model="quietEnd" type="text" inputmode="numeric" autocomplete="off" maxlength="5" placeholder="07:00" :disabled="quietBusy" :class="TIME" data-testid="quiet-end" />
+              <span v-if="quietNextMorning" :class="HINT" data-testid="quiet-next-morning">the next morning</span></label>
+          </div>
+          <p :class="HINT" data-testid="quiet-clock-hint">24-hour clock, in the zone above. Wall-clock time: on the night the clocks change, the window is an hour longer or shorter, as your own clock is.</p>
+          <p class="text-[12.5px] leading-[1.5] text-ink-2" data-testid="quiet-explain">During these hours a phone channel that alerts you rings only for what must wake you. <a href="#" class="text-accent hover:underline" data-testid="quiet-explain-link" @click.prevent="quietExplainOpen = !quietExplainOpen">What still rings</a>.</p>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" :disabled="quietBusy" :class="BTN_PRI" data-testid="quiet-save" @click="saveQuiet">{{ quietBusy ? "Saving…" : "Save" }}</button>
+            <button type="button" :disabled="quietBusy" :class="BTN_SEC" data-testid="quiet-cancel" @click="cancelQuiet">Cancel</button>
+          </div>
+          <div v-if="quietError && quietErrorAt === 'save'" :class="ERR" data-testid="quiet-error">{{ quietError }}</div>
+        </template>
+
+        <!-- 2o / 2r / 2s: saved -->
+        <template v-else-if="quiet">
+          <div class="flex flex-wrap items-center gap-[10px]" data-testid="quiet-saved">
+            <span :class="[PILL, 'bg-up-weak text-up']" data-testid="quiet-pill">On</span>
+            <span class="text-[13px] font-medium text-ink" data-testid="quiet-window">{{ quietLabel }}</span>
+            <span class="font-mono text-[12px] text-ink-3" data-testid="quiet-zone">{{ quiet.tz }}</span>
+            <span v-if="quiet.active" :class="[PILL, 'bg-maint-weak text-maint']" data-testid="quiet-active">In force now</span>
+          </div>
+          <p v-if="!phone.verified" :class="HINT" data-testid="quiet-unverified">Nothing rings this number until you confirm it. Your quiet hours are kept and apply from then on.</p>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" :disabled="quietBusy" :class="BTN_SEC" data-testid="quiet-change" @click="startQuiet">Change</button>
+            <button type="button" :disabled="quietBusy" :class="BTN_DANGERLINE" data-testid="quiet-off" @click="turnOffQuiet">{{ quietBusy ? "Turning off…" : "Turn off" }}</button>
+            <span v-if="quietSaved" class="text-[12.5px] text-up" data-testid="quiet-saved-mark">✓ Saved</span>
+          </div>
+          <div v-if="quietError && quietErrorAt === 'off'" :class="ERR" data-testid="quiet-error">{{ quietError }}</div>
+        </template>
+
+        <!-- 2l / 2p: none -->
+        <template v-else>
+          <div class="flex flex-wrap items-center gap-[10px]" data-testid="quiet-none">
+            <span :class="[PILL, 'bg-inset text-ink-3']" data-testid="quiet-pill">Off</span>
+            <span class="text-[12.5px] text-ink-2">Phone channels that alert you may ring at any hour.</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" :class="BTN_SEC" data-testid="quiet-set" @click="startQuiet">Set quiet hours</button>
+            <span v-if="quietSaved" class="text-[12.5px] text-up" data-testid="quiet-saved-mark">✓ Saved</span>
+          </div>
+        </template>
+
+        <!-- 2u: what still rings — closed by default -->
+        <a v-if="!quietEditing" href="#" class="w-fit text-[12.5px] text-accent hover:underline" data-testid="quiet-explain-toggle" @click.prevent="quietExplainOpen = !quietExplainOpen">{{ quietExplainOpen ? "Hide what still rings" : "What still rings during quiet hours" }}</a>
+        <div v-if="quietExplainOpen" :class="[QUIET, 'flex flex-col gap-2']" data-testid="quiet-explain-body">
+          <div>
+            <b class="font-semibold text-ink">Rings anyway</b>
+            <ul class="mt-1 list-disc pl-5">
+              <li>An alert of an incident whose impact, as shown on the incident page, is <b class="font-semibold text-ink">critical</b>. For a service, that is the impact its incident shows — the service may grade any paging state as critical, degraded included, and an incident's impact only rises while it is open. For a monitor that opens its own incident, it is the project's default incident impact (Settings → Incidents), read even before the incident exists.</li>
+              <li>Every <b class="font-semibold text-ink">escalation step</b>, whatever the impact: a ladder exists to wake the next person when nobody answered.</li>
+              <li>A service that has lost sight of its checks (state <i>unknown</i>) and pages for it — when that same service grades a full outage as critical. Not for an incident opened before cerbix recorded what an incident is classified under (its page says the classification was not recorded): that one never rings for unknown.</li>
+            </ul>
+          </div>
+          <div>
+            <b class="font-semibold text-ink">Does not ring</b>
+            <ul class="mt-1 list-disc pl-5">
+              <li>Everything else — a DOWN of a monitor whose incident is not critical, a monitor that opens no incident, a service alert whose incident is not critical.</li>
+              <li>A <b class="font-semibold text-ink">recovery</b>, even of a critical incident: good news does not need to wake you.</li>
+              <li>A <b class="font-semibold text-ink">budget-burn alert</b>: it opens no incident and has no ladder.</li>
+            </ul>
+          </div>
+          <p>What does not ring is <b class="font-semibold text-ink">not sent in the morning</b>. It goes to the phone channel's fallback channel, if the channel has one — a Slack, email, Telegram or webhook channel of the project — with one line saying it was not phoned for quiet hours. That line names no channel and nobody, so the team reading it does not learn whose night it is. Without a fallback it is only recorded, in the channel's deliveries and on the incident's Phone panel. <a href="/settings?tab=channels" class="text-accent hover:underline" data-testid="quiet-channels-link" @click.prevent="openChannels">Give your phone channels a fallback</a>: you can set it on your own channel; a project admin can set it on any.</p>
+          <ul class="list-disc pl-5">
+            <li><b class="font-semibold text-ink">A shared duty phone is never quiet.</b> A channel that rings a fixed number belongs to whoever is on shift and has no quiet hours.</li>
+            <li><b class="font-semibold text-ink">Clock changes.</b> The window follows the wall clock of its zone: on the night the clocks change it is an hour longer or shorter.</li>
+            <li><b class="font-semibold text-ink">Who sees your hours.</b> Only you, here. An operator sees that an alert was “not phoned: quiet hours” on the incident and in the channel's deliveries, never your window.</li>
+          </ul>
+        </div>
+      </div>
     </template>
   </section>
 </template>

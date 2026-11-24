@@ -40,6 +40,14 @@ type TelephonyInboundSource interface {
 	CurrentInbound(ctx context.Context) (telephony.Provider, domain.TelephonySettings, error)
 }
 
+// TelephonyProjectInboundSource is a project's own inbound configuration as stored NOW (FR-041c §6.5):
+// the provider of its block — its credentials, the instance's public_base_url — while the effective
+// switch is on, the block's provider has inbound and the instance has its own public_base_url. Any
+// error is a refusal. *telephony.Service implements it.
+type TelephonyProjectInboundSource interface {
+	CurrentProjectInbound(ctx context.Context, projectID string) (telephony.Provider, domain.EffectiveTelephony, error)
+}
+
 // PhoneInboundMetrics counts inbound telephony requests (R30): cerbix_phone_inbound_total{kind,result}.
 // *metrics.Registry implements it; the router reads it from the Metrics wired with WithMetrics.
 type PhoneInboundMetrics interface {
@@ -197,17 +205,30 @@ func (h *Handler) verifyInbound(r *http.Request) (inboundRequest, bool) {
 	return inboundRequest{route: route, settings: ts, form: form}, true
 }
 
-// inboundConfiguration is the configuration a route selects. In FR-041b only the instance has one; a
-// project route (FR-041c's override) selects nothing until its configuration exists.
+// inboundConfiguration is the configuration a route selects: the instance's for the instance's key, and
+// a project's own block for its key (FR-041c §6.5) — that block's credentials verify the request, under
+// the instance's public_base_url. A block switched off, whose provider has no inbound, or under the
+// instance's switch off, selects nothing: the same 403 as an unknown key (P10).
 func (h *Handler) inboundConfiguration(ctx context.Context, route domain.TelephonyRoute) (telephony.Provider, domain.TelephonySettings, error) {
-	if route.Scope != domain.TelephonyRouteScopeInstance {
-		return nil, domain.TelephonySettings{}, errors.New("telephony: no configuration for a project route")
+	switch route.Scope {
+	case domain.TelephonyRouteScopeInstance:
+		src, ok := h.phones.(TelephonyInboundSource)
+		if !ok {
+			return nil, domain.TelephonySettings{}, errors.New("telephony: inbound is not wired")
+		}
+		return src.CurrentInbound(ctx)
+	case domain.TelephonyRouteScopeProject:
+		src, ok := h.phones.(TelephonyProjectInboundSource)
+		if !ok || route.ProjectID == "" {
+			return nil, domain.TelephonySettings{}, errors.New("telephony: project inbound is not wired")
+		}
+		p, eff, err := src.CurrentProjectInbound(ctx, route.ProjectID)
+		if err != nil {
+			return nil, domain.TelephonySettings{}, err
+		}
+		return p, eff.Settings, nil
 	}
-	src, ok := h.phones.(TelephonyInboundSource)
-	if !ok {
-		return nil, domain.TelephonySettings{}, errors.New("telephony: inbound is not wired")
-	}
-	return src.CurrentInbound(ctx)
+	return nil, domain.TelephonySettings{}, errors.New("telephony: a route of no known scope")
 }
 
 // signedInboundURL is the URL the provider signed (R19): the configuration's public base URL without
@@ -221,10 +242,11 @@ func signedInboundURL(base string, r *http.Request) string {
 	return u
 }
 
-// routeCoversDelivery is R21: whether a route may act on a delivery of projectID. The instance route
-// covers every project in FR-041b; FR-041c narrows a project route to its project.
-func routeCoversDelivery(route domain.TelephonyRoute, projectID string) bool {
-	return route.Scope == domain.TelephonyRouteScopeInstance || (route.ProjectID != "" && route.ProjectID == projectID)
+// routeCoversDelivery is R21 as FR-041c narrows it (domain.TelephonyRoute.Covers): whether a route may
+// act on a delivery of projectID sent through the account providerScope names — the instance's route
+// on the instance's rows, a project's route on its own project's rows sent through its block.
+func routeCoversDelivery(route domain.TelephonyRoute, projectID, providerScope string) bool {
+	return route.Covers(projectID, providerScope)
 }
 
 func (h *Handler) inboundAddress(r *http.Request) string {
@@ -339,7 +361,10 @@ func (h *Handler) inboundSMS(w http.ResponseWriter, r *http.Request, req inbound
 	ctx := r.Context()
 	reply := func(result, text string) {
 		h.recordInbound(inboundSMS, result)
-		if text == "" {
+		// FR-041c §6.1: a reply is a message the instance — or the project's own account — pays for,
+		// counted in its route key's scope after the act it confirms committed; one that does not fit
+		// is not sent, and the act stands.
+		if text == "" || !h.replyFits(r, req.route, text) {
 			writeTwiML(w, http.StatusOK, telephony.EmptyTwiML)
 			return
 		}
@@ -432,7 +457,7 @@ func (h *Handler) inboundSMS(w http.ResponseWriter, r *http.Request, req inbound
 	}
 	// The code was looked up for this sender on this number; the row is read again now. It must still
 	// be the sender's, to the number they hold now (P11), of a project the route covers.
-	if !t.UserBound || t.UserID != sender.UserID || !t.NumberCurrent || !routeCoversDelivery(req.route, t.ProjectID) {
+	if !t.UserBound || t.UserID != sender.UserID || !t.NumberCurrent || !routeCoversDelivery(req.route, t.ProjectID, t.ProviderScope) {
 		reply(inStranger, "")
 		return
 	}
@@ -568,7 +593,7 @@ func openCodesFor(route domain.TelephonyRoute, all []domain.PhoneOpenCode) []dom
 	seen := map[string]bool{}
 	out := make([]domain.PhoneOpenCode, 0, len(all))
 	for _, c := range all {
-		if seen[c.Code] || !routeCoversDelivery(route, c.ProjectID) {
+		if seen[c.Code] || !routeCoversDelivery(route, c.ProjectID, c.ProviderScope) {
 			continue
 		}
 		seen[c.Code] = true
@@ -620,7 +645,7 @@ func (h *Handler) inboundGather(w http.ResponseWriter, r *http.Request, req inbo
 		h.recordInbound(inboundGather, result)
 		writeTwiML(w, http.StatusOK, telephony.GatherAnswer(text, lang))
 	}
-	if err != nil || !t.KeysOffered || !routeCoversDelivery(req.route, t.ProjectID) {
+	if err != nil || !t.KeysOffered || !routeCoversDelivery(req.route, t.ProjectID, t.ProviderScope) {
 		answer(inGoodbye, telephony.VoiceGoodbye)
 		return
 	}
@@ -719,9 +744,9 @@ func inboundLanguage(t domain.PhoneActionTarget, ts domain.TelephonySettings) st
 // ── Status (§5.1, §5.4) ───────────────────────────────────────────────────────────────────────────
 
 // inboundStatus stores a message's or a call's status on the row `d` names (R22) and answers an empty
-// response; it never changes the row's reason. A `d` that names no row writes nothing (R31). The route
-// covers every delivery in FR-041b (routeCoversDelivery: only the instance route reaches here); FR-041c
-// must read the row's project before it records, when a project route can.
+// response; it never changes the row's reason. A `d` that names no row writes nothing (R31), and
+// neither does one the route does not cover (FR-041c: the store checks the row's project and account
+// against req.route under the row's lock, domain.TelephonyRoute.Covers).
 func (h *Handler) inboundStatus(w http.ResponseWriter, r *http.Request, req inboundRequest) {
 	status := req.form.Get("MessageStatus")
 	if status == "" {
@@ -733,7 +758,7 @@ func (h *Handler) inboundStatus(w http.ResponseWriter, r *http.Request, req inbo
 			cb.DurationS = &n
 		}
 	}
-	res, err := h.store.RecordPhoneCallback(r.Context(), r.URL.Query().Get("d"), cb)
+	res, err := h.store.RecordPhoneCallback(r.Context(), r.URL.Query().Get("d"), req.route, cb)
 	if err != nil {
 		h.inboundFailed(w, inboundStatus, "record_phone_callback", err)
 		return

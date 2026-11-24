@@ -44,6 +44,10 @@ setup("authenticate as the bootstrap admin", async ({ page, browser }) => {
       await oidcPage.waitForURL((url) => !url.href.includes("realms"), { timeout: 15_000 });
       const me = await oidcPage.request.get("/api/v1/me");
       expect(me.ok(), "OIDC fixture user JIT provisioning").toBeTruthy();
+      // The fixture user's session is kept for the specs that need a second person (FR-041c: the
+      // phone spec's verified number and quiet hours are the fixture user's, so the admin's hourly
+      // code budget stays with parts (a) and (b)). No login is added; nothing calls /auth/logout.
+      await context.storageState({ path: ".auth/oidc-user.json" });
     } finally {
       await context.close();
     }

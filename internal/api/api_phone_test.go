@@ -52,6 +52,14 @@ func (f *fakeProviderSource) CurrentProvider(context.Context) (telephony.Provide
 	return f.p, nil
 }
 
+// CurrentProjectProvider is the instance's provider for every project (no project here has a block of
+// its own: the project's own accounts are exercised on PostgreSQL, project_telephony_integration_test.go).
+func (f *fakeProviderSource) CurrentProjectProvider(ctx context.Context, _ string) (telephony.Provider, domain.EffectiveTelephony, error) {
+	eff := domain.EffectiveTelephony{Enabled: f.err == nil, ProviderScope: domain.PhoneProviderScopeInstance}
+	p, err := f.CurrentProvider(ctx)
+	return p, eff, err
+}
+
 func phoneFixture() (*fakeStore, *fakeProviderSource, http.Handler) {
 	fs := seededStore()
 	fs.users["u-phone"] = domain.User{ID: "u-phone", Email: "person@x", Kind: domain.UserKindHuman}
@@ -169,8 +177,10 @@ func TestMeCarriesPhoneAndTelephonyEnabled(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if !got.TelephonyEnabled || len(got.Phone) != 3 || string(got.Phone["number_masked"]) != `"+90•••••6869"` ||
-		string(got.Phone["verified"]) != "false" || string(got.Phone["language"]) != "null" {
+	// FR-041c §6.4 adds quiet_hours, null without them.
+	if !got.TelephonyEnabled || len(got.Phone) != 4 || string(got.Phone["number_masked"]) != `"+90•••••6869"` ||
+		string(got.Phone["verified"]) != "false" || string(got.Phone["language"]) != "null" ||
+		string(got.Phone["quiet_hours"]) != "null" {
 		t.Fatalf("me with a phone: %s", rec.Body.String())
 	}
 }
@@ -499,6 +509,95 @@ func TestTelephonyTestSMSTransportClass(t *testing.T) {
 	} {
 		if out := send(res); out["transport_class"] != nil {
 			t.Fatalf("answer for %+v carries transport_class %s", res, out["transport_class"])
+		}
+	}
+}
+
+// FR-041c §6.4, §4.2: quiet hours on PATCH /api/v1/me/phone/preferences — set only while a number is
+// stored (404 otherwise), the window's shape refused with 400 before anything is written (start = end,
+// a time that is not HH:MM, a missing field, an unknown key), a zone the store refuses is 400, null
+// clears, an absent key keeps them, and the language and the quiet hours are written independently.
+// The answer and GET /api/v1/me carry them with `active`.
+func TestPatchMyPhoneQuietHours(t *testing.T) {
+	fs, _, h := phoneFixture()
+	night := `{"quiet_hours":{"tz":"Europe/Berlin","start":"23:00","end":"07:00"}}`
+	if rec := do(h, phonePerson, http.MethodPatch, mePhonePrefsPath, night); rec.Code != http.StatusNotFound {
+		t.Fatalf("quiet hours without a number = %d %s, want 404", rec.Code, rec.Body.String())
+	}
+	do(h, phonePerson, http.MethodPut, mePhonePath, myNumberBody)
+
+	patch := func(body string) domain.UserPhone {
+		t.Helper()
+		rec := do(h, phonePerson, http.MethodPatch, mePhonePrefsPath, body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("patch %s = %d %s", body, rec.Code, rec.Body.String())
+		}
+		assertNoNumber(t, rec.Body.String())
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := raw["quiet_hours"]; !ok {
+			t.Fatalf("the answer has no quiet_hours key: %s", rec.Body.String())
+		}
+		return decodePhone(t, rec.Body.String())
+	}
+	berlin := domain.QuietHours{TZ: "Europe/Berlin", Start: "23:00", End: "07:00"}
+	if p := patch(night); p.QuietHours == nil || p.QuietHours.QuietHours != berlin {
+		t.Fatalf("set: %+v", p.QuietHours)
+	}
+	if p := patch(`{"language":"tr-TR"}`); p.QuietHours == nil || p.QuietHours.QuietHours != berlin ||
+		p.Language == nil || *p.Language != "tr-TR" {
+		t.Fatalf("a language write: %+v %v", p.QuietHours, p.Language)
+	}
+	if p := patch(`{}`); p.QuietHours == nil || p.QuietHours.QuietHours != berlin {
+		t.Fatalf("an empty write: %+v", p.QuietHours)
+	}
+
+	rec := do(h, phonePerson, http.MethodGet, "/api/v1/me", "")
+	var me struct {
+		Phone *struct {
+			QuietHours *struct {
+				TZ, Start, End string
+				Active         *bool `json:"active"`
+			} `json:"quiet_hours"`
+		} `json:"phone"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil || me.Phone == nil || me.Phone.QuietHours == nil ||
+		me.Phone.QuietHours.TZ != "Europe/Berlin" || me.Phone.QuietHours.Active == nil {
+		t.Fatalf("GET /me: %s %v", rec.Body.String(), err)
+	}
+
+	for _, body := range []string{
+		`{"quiet_hours":{"tz":"Europe/Berlin","start":"22:00","end":"22:00"}}`,
+		`{"quiet_hours":{"tz":"Europe/Berlin","start":"24:00","end":"07:00"}}`,
+		`{"quiet_hours":{"tz":"Europe/Berlin","start":"7:00","end":"08:00"}}`,
+		`{"quiet_hours":{"tz":"Europe/Berlin","start":"22:00"}}`,
+		`{"quiet_hours":{"start":"22:00","end":"07:00"}}`,
+		`{"quiet_hours":{"tz":"","start":"22:00","end":"07:00"}}`,
+		`{"quiet_hours":{"tz":"Europe/Berlin","start":"22:00","end":"07:00","days":"weekdays"}}`,
+		`{"quiet_hours":"22:00-07:00"}`,
+		`{"quiet_hours":{"tz":"Mars/Olympus_Mons","start":"22:00","end":"07:00"}}`,
+		`{"language":"tr-TR","quiet_hours":{"tz":"Europe/Berlin","start":"22:00","end":"22:00"}}`,
+	} {
+		if rec := do(h, phonePerson, http.MethodPatch, mePhonePrefsPath, body); rec.Code != http.StatusBadRequest {
+			t.Fatalf("patch %s = %d %s, want 400", body, rec.Code, rec.Body.String())
+		}
+	}
+	if p := patch(`{}`); p.QuietHours == nil || p.QuietHours.QuietHours != berlin || *p.Language != "tr-TR" {
+		t.Fatalf("a refused write changed something: %+v %v", p.QuietHours, p.Language)
+	}
+
+	if p := patch(`{"quiet_hours":null}`); p.QuietHours != nil || p.Language == nil || *p.Language != "tr-TR" {
+		t.Fatalf("null: %+v %v", p.QuietHours, p.Language)
+	}
+	if p := patch(`{"language":null,"quiet_hours":{"tz":"UTC","start":"01:00","end":"05:30"}}`); p.Language != nil ||
+		p.QuietHours == nil || p.QuietHours.QuietHours != (domain.QuietHours{TZ: "UTC", Start: "01:00", End: "05:30"}) {
+		t.Fatalf("both in one write: %+v %v", p.QuietHours, p.Language)
+	}
+	for _, e := range fs.audit {
+		if strings.Contains(e.Action, "quiet") || strings.Contains(e.Action, "preference") {
+			t.Fatalf("a preference write was audited: %+v", e)
 		}
 	}
 }

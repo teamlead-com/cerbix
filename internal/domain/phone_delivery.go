@@ -50,6 +50,38 @@ var ErrPhoneDeliveryClosed = errors.New("the phone delivery was closed before it
 // the event; it must not be reported as delivered (D33).
 var ErrPhoneDeliveryInFlight = errors.New("a phone delivery of this event is still in flight")
 
+// ErrPhoneProviderChanged: the configuration a delivery's provider was built from (PhoneProviderUsed)
+// is not the one its reservation — or a voice retry's claim — reads under its locks (FR-041c §6.5): a
+// project gained, lost or changed its own block between the two. Nothing was written and nothing may
+// be sent through the stale account; the caller retries (the event, or the next retry pass) and builds
+// its provider again.
+var ErrPhoneProviderChanged = errors.New("the telephony configuration of the delivery's project changed while it was being reserved")
+
+// PhoneProviderUsed names the configuration a delivery's provider was built from (FR-041c §6.5, PLAN
+// L1): the account's scope — the instance's, or the project's own block — and, for a block, the block's
+// updated_at as it was read. A reservation compares it with the block it reads under its locks before
+// a row may send. The zero value is the instance's.
+type PhoneProviderUsed struct {
+	Scope          string
+	BlockUpdatedAt time.Time
+}
+
+// ScopeOrInstance is Scope, PhoneProviderScopeInstance when empty.
+func (u PhoneProviderUsed) ScopeOrInstance() string {
+	if u.Scope == "" {
+		return PhoneProviderScopeInstance
+	}
+	return u.Scope
+}
+
+// Same reports whether u and v name one configuration: the same scope and, for a block, the same save.
+func (u PhoneProviderUsed) Same(v PhoneProviderUsed) bool {
+	if u.ScopeOrInstance() != v.ScopeOrInstance() {
+		return false
+	}
+	return u.ScopeOrInstance() == PhoneProviderScopeInstance || u.BlockUpdatedAt.Equal(v.BlockUpdatedAt)
+}
+
 // ErrPhoneChannelGone: the channel of a delivery — or its project — was deleted after the delivery's
 // targets were read, so no row can be written for it (FR-041a review P3-4). The delivery to that
 // channel ends there: no row, not counted, logged; the event does not fail for it.
@@ -117,9 +149,20 @@ type PhoneReserveInput struct {
 	// actionable kind (PhoneAckKind). The store mints a code only when it is set AND inbound is active
 	// as the reservation's own transaction reads it (R4); a call never carries one.
 	AckEligible bool
-	// The storm guard's bounds are not an input: the reservation reads them from instance_settings
-	// inside its own transaction, under the number's lock, so they are as current as the count (§6.2,
-	// P13).
+	// Provider is the configuration the caller built its provider from (FR-041c §6.5). A row that is
+	// about to send (Proceed) is refused with ErrPhoneProviderChanged when the project's block the
+	// reservation reads under its locks is another; every row records the scope the reservation read
+	// (`provider_scope`, PLAN L1). The zero value is the instance's.
+	Provider PhoneProviderUsed
+	// Segments is the SMS's segments as rendered without a code, SegmentsWithCode with the code's
+	// placeholder and SNOOZE beside it (R9's probe; 0 when the SMS may carry none): the quota reserves
+	// the second when the reservation issues a code, else the first (FR-041c §6.1) — at least one
+	// either way — and the finish corrects the count to what was sent. A call reserves one minute.
+	Segments         int
+	SegmentsWithCode int
+	// The storm guard's bounds are not an input: the reservation reads them from the project's
+	// effective configuration — its own block's when it has one (§6.2, §6.5), else the instance's —
+	// inside its own transaction, under the number's lock, so they are as current as the count (P13).
 }
 
 // PhoneReservationStatus is what a reservation decided.
@@ -131,6 +174,14 @@ const (
 	// PhoneReservationStormLimited: the storm guard refused the delivery; the row is final
 	// (`storm_limited`) and was written by this reservation.
 	PhoneReservationStormLimited PhoneReservationStatus = "storm_limited"
+	// PhoneReservationQuietHoursDeferred: the recipient's quiet hours are in force and the alert is
+	// not one D17 lets through (FR-041c §6.4); the row is final (`quiet_hours_deferred`), written by
+	// this reservation before the storm guard, so it holds no storm slot and no quota (§6.3).
+	PhoneReservationQuietHoursDeferred PhoneReservationStatus = "quiet_hours_deferred"
+	// PhoneReservationQuotaExceeded: a monthly quota cannot take the message (FR-041c §6.1); the row
+	// is final (`quota_exceeded`, its notes naming quota_project or quota_instance), written by this
+	// reservation after the storm guard, so it reserves nothing and carries no code.
+	PhoneReservationQuotaExceeded PhoneReservationStatus = "quota_exceeded"
 	// PhoneReservationClosedStale: a retry met a `sending` row older than PhoneDeliveryStaleAfter and
 	// closed it as `outcome_unknown` (final). No call is made.
 	PhoneReservationClosedStale PhoneReservationStatus = "closed_stale"
@@ -154,6 +205,9 @@ type PhoneReservation struct {
 	// Inbound is the inbound path in force for this delivery's callbacks, read in the reservation's
 	// transaction (R4); its URLs are "" when inbound is not active.
 	Inbound PhoneInboundRoute
+	// QuotaScope is the scope that refused a QuotaExceeded reservation (PhoneQuotaScopeProject or
+	// PhoneQuotaScopeInstance); "" otherwise.
+	QuotaScope string
 }
 
 // PhoneOutcome is a provider's answer as the row keeps it (D34): no response text, ever.

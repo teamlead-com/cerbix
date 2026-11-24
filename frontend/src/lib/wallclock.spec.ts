@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import {
   instantClockDayLabel, instantLabel, instantLabelShort, instantRangeLabel,
   utcCellExtentLabel, utcClockLabel, utcClockRangeLabel,
-  utcCompactInstantLabel, utcDayClockLabel, utcDayLabel, utcDayRangeLabel,
+  utcCompactInstantLabel, utcDayClockLabel, utcDayLabel, utcDayMonthClockLabel, utcDayRangeLabel,
   localInputRangeZoneHint, localInputZoneHint, utcDayInputHint,
   utcExtentLabel, utcInstantLabel, utcMillisLabel, utcMonthLabel, utcSecondsLabel,
 } from "./wallclock";
@@ -109,6 +109,15 @@ describe("the UTC line", () => {
       "2026-09-01T00:00:00Z → 2026-09-02T00:00:00Z",
     );
     expect(utcExtentLabel("2026-09-01T00:00:00Z", null)).toBe("—");
+  });
+
+  // FR-041c §6.1: a monthly quota resets at the first instant of the next UTC month, and says so
+  // in UTC whatever the viewer's zone — an instant just before midnight UTC stays on its UTC day.
+  it("names a quota's reset as a UTC day of the month and clock", () => {
+    expect(utcDayMonthClockLabel("2026-12-01T00:00:00Z")).toBe("1 December, 00:00 UTC");
+    expect(utcDayMonthClockLabel("2027-01-01T00:00:00+00:00")).toBe("1 January, 00:00 UTC");
+    expect(utcDayMonthClockLabel("2026-11-30T23:59:00-05:00")).toBe("1 December, 04:59 UTC");
+    expect(utcDayMonthClockLabel("not a time")).toBe("—");
   });
 });
 
@@ -236,21 +245,22 @@ describe("the mechanism's shape", () => {
       "localInputRangeZoneHint", "localInputValue", "localInputZoneHint",
       "utcCellExtentLabel", "utcClockLabel", "utcClockRangeLabel",
       "utcCompactInstantLabel", "utcDayClockLabel", "utcDayInputHint", "utcDayLabel",
-      "utcDayRangeLabel", "utcExtentLabel", "utcInstantLabel", "utcMillisLabel",
+      "utcDayMonthClockLabel", "utcDayRangeLabel", "utcExtentLabel", "utcInstantLabel", "utcMillisLabel",
       "utcMonthLabel", "utcSecondsLabel",
     ]);
     // Every one of them has a caller. `clockSecondsLabel` in `lib/changes.ts` was exported,
     // documented as the honest one because it ended in ` Z`, and called by nothing in the
     // repository; its replacement here was deleted rather than kept for symmetry.
+    // Each product file is read and stripped ONCE, not once per export: the per-export walk made
+    // this test's cost grow with exports × files and time out under a loaded machine.
+    // Import statements are stripped FIRST. Matching the bare name counted an unused import
+    // as a caller, which is exactly the state a dropped call site leaves behind — the
+    // mutation that removed `utcMillisLabel`'s only call survived on its own import line.
+    const texts = walk(SRC)
+      .filter((f) => !(f.endsWith("wallclock.ts") || f.endsWith(".spec.ts")))
+      .map((f) => stripComments(readFileSync(f, "utf8")).replace(/import[\s\S]*?from\s*["'][^"']*["'];/g, ""));
     for (const fn of exported) {
-      const callers = walk(SRC).filter((f) => {
-        if (f.endsWith("wallclock.ts") || f.endsWith(".spec.ts")) return false;
-        // Import statements are stripped FIRST. Matching the bare name counted an unused import
-        // as a caller, which is exactly the state a dropped call site leaves behind — the
-        // mutation that removed `utcMillisLabel`'s only call survived on its own import line.
-        const text = stripComments(readFileSync(f, "utf8")).replace(/import[\s\S]*?from\s*["'][^"']*["'];/g, "");
-        return new RegExp(`\\b${fn}\\s*\\(`).test(text);
-      });
+      const callers = texts.filter((text) => new RegExp(`\\b${fn}\\s*\\(`).test(text));
       expect(callers.length, `${fn} is exported and nothing calls it`).toBeGreaterThan(0);
     }
     // A name like formatDate / formatTime is exactly what a caller reaches for when it has a
@@ -474,6 +484,7 @@ describe("the mechanism's shape", () => {
       utcCompactInstantLabel: () => utcCompactInstantLabel(A, new Date(B)),
       utcDayClockLabel: () => utcDayClockLabel(A),
       utcDayLabel: () => utcDayLabel(A),
+      utcDayMonthClockLabel: () => utcDayMonthClockLabel(A),
       utcDayRangeLabel: () => utcDayRangeLabel(A, B),
       utcMonthLabel: () => utcMonthLabel("2026-08"),
     };

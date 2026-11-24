@@ -538,7 +538,7 @@ describe("PhoneChannelForm — refusals of Create (3f, 3f′, ruling 9)", () => 
     const w = await mountForm();
     apiMock.POST.mockResolvedValue(fail(409, { reason: "telephony_disabled" }));
     await click(w, "phone-channel-submit");
-    expect(text(w, "phone-channel-error")).toBe("Not created: phone alerts are not enabled on this instance.");
+    expect(text(w, "phone-channel-error")).toBe("Not created: phone alerts are off for this project.");
   });
 
   it("a voice channel the provider cannot place: the server's sentence (generic HTTP, or Twilio with a Messaging Service)", async () => {
@@ -560,7 +560,7 @@ describe("PhoneChannelForm — refusals of Create (3f, 3f′, ruling 9)", () => 
     apiMock.POST.mockResolvedValue(fail(400, { reason: "voice_unsupported_by_provider" }));
     await click(w, "phone-channel-submit");
     expect(text(w, "phone-channel-error")).toBe(
-      "Not created: this instance sends SMS through a generic HTTP gateway, which cannot place calls. Create an SMS channel instead.",
+      "Not created: the provider this project uses cannot place calls. Create an SMS channel instead.",
     );
   });
 
@@ -696,5 +696,304 @@ describe("PhoneChannelForm — editing (3d)", () => {
     await click(w, "phone-channel-submit");
     expect(text(w, "phone-channel-error")).toBe("the recipient must be a person with access to the channel's project");
     expect(w.emitted("cancel")).toBeFalsy();
+  });
+});
+
+// ── FR-041c §6.3, mock c 3j–3l, 3q, 3r-3 ───────────────────────────────────────────────────────
+describe("PhoneChannelForm — the fallback channel (FR-041c 3j–3l)", () => {
+  const ch = (id: string, type: string, name: string, enabled = true) => ({ id, project_id: "p1", type, name, enabled, config: {} });
+  const SLACK = ch("nc-slack", "slack", "oncall-slack");
+  const TG = ch("nc-tg", "telegram", "team-telegram");
+  const MAIL_OFF = ch("nc-mail", "email", "ops-mail", false);
+  const PERSON = {
+    id: "nc-sms-ada",
+    project_id: "p1",
+    type: "sms",
+    name: "SMS — Ada",
+    config: {},
+    enabled: true,
+    recipient: "user",
+    recipient_user_id: "u-ada",
+    recipient_display_name: "Ada Park",
+    deliverable: { route: true },
+  };
+  const LIST = [SLACK, PERSON, TG, MAIL_OFF];
+
+  it("3j: offers None and the enabled non-phone channels, with the person hint; Create sends the pick", async () => {
+    await seed();
+    const w = await mountForm({ channels: LIST });
+    expect(optionTexts(w, "phone-fallback-select")).toEqual(["None", "oncall-slack · Slack", "team-telegram · Telegram"]);
+    expect(text(w, "phone-fallback-hint")).toContain("or it is the person's quiet hours — and when the provider refused the message");
+    await tid(w, "phone-fallback-select").setValue("nc-tg");
+    apiMock.POST.mockResolvedValueOnce(ok({ ...PERSON, fallback_channel_id: "nc-tg", fallback_live: true }, 201));
+    await click(w, "phone-channel-submit");
+    expect(lastCall(apiMock.POST)[1].body).toEqual({
+      type: "sms",
+      name: "SMS — Ada",
+      recipient: "user",
+      recipient_user_id: "u-ada",
+      fallback_channel_id: "nc-tg",
+    });
+  });
+
+  it("3j: “None” on Create leaves the field out (absent = none)", async () => {
+    await seed();
+    const w = await mountForm({ channels: LIST });
+    apiMock.POST.mockResolvedValueOnce(ok(PERSON, 201));
+    await click(w, "phone-channel-submit");
+    expect(Object.hasOwn(lastCall(apiMock.POST)[1].body as object, "fallback_channel_id")).toBe(false);
+  });
+
+  it("3j″: a fixed number's hint has no quiet hours; a Voice call's names the provider", async () => {
+    await seed();
+    let w = await mountForm({ channels: LIST });
+    await tid(w, "phone-send-to-number").setValue(true);
+    expect(text(w, "phone-fallback-hint")).not.toContain("quiet hours");
+    w.unmount();
+    w = await mountForm({ type: "voice", channels: LIST });
+    expect(text(w, "phone-fallback-hint")).toContain("the provider cannot place calls");
+  });
+
+  it("3k / 3k′: nothing to pick — the select is disabled on None, with its own line", async () => {
+    await seed();
+    let w = await mountForm({ channels: [PERSON] });
+    expect((tid(w, "phone-fallback-select").element as HTMLSelectElement).disabled).toBe(true);
+    expect(text(w, "phone-fallback-hint")).toBe(
+      "This project has no Slack, email, Telegram or webhook channel to fall back to. Add one first; it can then be picked here.",
+    );
+    w.unmount();
+    w = await mountForm({ channels: [PERSON, MAIL_OFF] });
+    expect((tid(w, "phone-fallback-select").element as HTMLSelectElement).disabled).toBe(true);
+    expect(text(w, "phone-fallback-hint")).toBe(
+      "This project's other channels are disabled. A disabled channel cannot catch an alert, so it is not offered; enable it first.",
+    );
+  });
+
+  it("editing, fallback none → live: only the changed field is sent; back to None sends null", async () => {
+    await seed();
+    const w = await mountForm({ channel: PERSON, channels: LIST });
+    expect((tid(w, "phone-fallback-select").element as HTMLSelectElement).value).toBe("");
+    await tid(w, "phone-fallback-select").setValue("nc-slack");
+    apiMock.PATCH.mockResolvedValueOnce(ok({ ...PERSON, fallback_channel_id: "nc-slack", fallback_live: true }));
+    await click(w, "phone-channel-submit");
+    expect(lastCall(apiMock.PATCH)[1].body).toEqual({ name: "SMS — Ada", fallback_channel_id: "nc-slack" });
+
+    const w2 = await mountForm({ channel: { ...PERSON, fallback_channel_id: "nc-slack", fallback_live: true }, channels: LIST });
+    expect((tid(w2, "phone-fallback-select").element as HTMLSelectElement).value).toBe("nc-slack");
+    expect(has(w2, "phone-fallback-warning"), "a live fallback needs no warning").toBe(false);
+    await tid(w2, "phone-fallback-select").setValue("");
+    apiMock.PATCH.mockResolvedValueOnce(ok(PERSON));
+    await click(w2, "phone-channel-submit");
+    expect(lastCall(apiMock.PATCH)[1].body).toEqual({ name: "SMS — Ada", fallback_channel_id: null });
+  });
+
+  it("3k″: a stored fallback switched off since stays selected and marked, warns, and an unrelated Save does not send it", async () => {
+    await seed();
+    const stored = { ...PERSON, fallback_channel_id: "nc-mail", fallback_live: false };
+    const w = await mountForm({ channel: stored, channels: LIST, name: "SMS — Ada (renamed)" });
+    const sel = tid(w, "phone-fallback-select").element as HTMLSelectElement;
+    expect(sel.value).toBe("nc-mail");
+    expect(norm(sel.selectedOptions[0].text)).toBe("ops-mail (disabled)");
+    expect(sel.selectedOptions[0].disabled).toBe(true);
+    expect(text(w, "phone-fallback-warning")).toBe(
+      "Fallback disabled. ops-mail is switched off, so alerts this channel does not phone go nowhere. Enable ops-mail or pick another fallback.",
+    );
+    apiMock.PATCH.mockResolvedValueOnce(ok({ ...stored, name: "SMS — Ada (renamed)" }));
+    await click(w, "phone-channel-submit");
+    expect(lastCall(apiMock.PATCH)[1].body, "absent keeps — never a 400 fallback_disabled for a rename").toEqual({ name: "SMS — Ada (renamed)" });
+  });
+
+  it("3k″: picking another fallback drops the warning", async () => {
+    await seed();
+    const w = await mountForm({ channel: { ...PERSON, fallback_channel_id: "nc-mail", fallback_live: false }, channels: LIST });
+    await tid(w, "phone-fallback-select").setValue("nc-slack");
+    expect(has(w, "phone-fallback-warning")).toBe(false);
+  });
+
+  it("a stored fallback the list no longer holds: kept as itself, warned as unavailable", async () => {
+    await seed();
+    const w = await mountForm({ channel: { ...PERSON, fallback_channel_id: "nc-gone", fallback_live: false }, channels: LIST });
+    expect(norm((tid(w, "phone-fallback-select").element as HTMLSelectElement).selectedOptions[0].text)).toBe("A channel no longer listed");
+    expect(text(w, "phone-fallback-warning")).toBe(
+      "Fallback unavailable. The channel it names is gone, so alerts this channel does not phone go nowhere. Pick another fallback.",
+    );
+  });
+
+  it("an editor on someone else's channel sees the field locked", async () => {
+    await seed({ admin: false, user: { id: "u-bo", email: "bo@example.com" } });
+    const w = await mountForm({ channel: { ...PERSON, fallback_channel_id: "nc-slack", fallback_live: true }, channels: LIST });
+    expect((tid(w, "phone-fallback-select").element as HTMLSelectElement).disabled).toBe(true);
+  });
+
+  it.each([
+    ["fallback_not_found", "the fallback must be a channel of the same project", true],
+    ["fallback_is_phone", "the fallback cannot be an SMS or voice channel", false],
+    ["fallback_disabled", "the fallback channel is disabled; enable it first", true],
+  ])("3l: %s reads “Not saved:” and the server's sentence under Save; a stale list is re-read", async (reason, sentence, stale) => {
+    await seed();
+    const w = await mountForm({ channel: PERSON, channels: LIST });
+    await tid(w, "phone-fallback-select").setValue("nc-slack");
+    apiMock.PATCH.mockResolvedValueOnce(fail(400, { error: sentence, reason }));
+    await click(w, "phone-channel-submit");
+    expect(text(w, "phone-channel-error")).toBe(`Not saved: ${sentence}`);
+    expect(!!w.emitted("stale")).toBe(stale);
+    expect(w.emitted("saved")).toBeFalsy();
+  });
+
+  it.each(["fallback_not_found", "fallback_disabled"])("3l: after %s the pick goes back to what is stored — None on Create, the stored one on Save", async (reason) => {
+    await seed();
+    const w = await mountForm({ channels: LIST });
+    await tid(w, "phone-fallback-select").setValue("nc-tg");
+    apiMock.POST.mockResolvedValueOnce(fail(400, { error: "refused", reason }));
+    await click(w, "phone-channel-submit");
+    // The view re-reads its list without the refused channel.
+    await w.setProps({ channels: [SLACK, PERSON, MAIL_OFF] });
+    expect((tid(w, "phone-fallback-select").element as HTMLSelectElement).value).toBe("");
+    apiMock.POST.mockResolvedValueOnce(ok(PERSON, 201));
+    await click(w, "phone-channel-submit");
+    expect(Object.hasOwn(lastCall(apiMock.POST)[1].body as object, "fallback_channel_id"), "the refused id is not sent again").toBe(false);
+
+    const e = await mountForm({ channel: { ...PERSON, fallback_channel_id: "nc-slack", fallback_live: true }, channels: LIST });
+    await tid(e, "phone-fallback-select").setValue("nc-tg");
+    apiMock.PATCH.mockResolvedValueOnce(fail(400, { error: "refused", reason }));
+    await click(e, "phone-channel-submit");
+    await e.setProps({ channels: [SLACK, PERSON, MAIL_OFF] });
+    expect((tid(e, "phone-fallback-select").element as HTMLSelectElement).value).toBe("nc-slack");
+    apiMock.PATCH.mockResolvedValueOnce(ok(PERSON));
+    await click(e, "phone-channel-submit");
+    expect(lastCall(apiMock.PATCH)[1].body).toEqual({ name: "SMS — Ada" });
+  });
+
+  it("3l on Create reads “Not created:”", async () => {
+    await seed();
+    const w = await mountForm({ channels: LIST });
+    await tid(w, "phone-fallback-select").setValue("nc-slack");
+    apiMock.POST.mockResolvedValueOnce(fail(400, { error: "the fallback must be a channel of the same project", reason: "fallback_not_found" }));
+    await click(w, "phone-channel-submit");
+    expect(text(w, "phone-channel-error")).toBe("Not created: the fallback must be a channel of the same project");
+  });
+});
+
+describe("PhoneChannelForm — the project's effective settings and quotas (FR-041c 3q, 3r-3)", () => {
+  async function toVerify(props: Record<string, unknown>, over: Partial<FakeSession> = {}) {
+    await seed(over);
+    const w = await mountForm({ name: "NOC duty phone", ...props });
+    await tid(w, "phone-send-to-number").setValue(true);
+    await tid(w, "phone-number-input").setValue(TYPED);
+    apiMock.POST.mockResolvedValueOnce(ok(created(), 201));
+    await click(w, "phone-channel-submit");
+    return w;
+  }
+
+  it("3r-3: “Call with the code” follows the project's can_call when the view read it, over /me", async () => {
+    let w = await toVerify({ canCall: true }, { telephonyCanCall: false });
+    expect(has(w, "phone-verify-call")).toBe(true);
+    w.unmount();
+    w = await toVerify({ canCall: false }, { telephonyCanCall: true });
+    expect(has(w, "phone-verify-call")).toBe(false);
+    w.unmount();
+    w = await toVerify({}, { telephonyCanCall: true });
+    expect(has(w, "phone-verify-call"), "unknown: /me decides").toBe(true);
+  });
+
+  it("3r-3: a spoken code refused with voice_unsupported_by_provider asks the view to re-read the project's settings", async () => {
+    const s = await (async () => {
+      const w = await toVerify({ canCall: true });
+      apiMock.POST.mockResolvedValueOnce(fail(400, { error: "the provider in use cannot place calls", reason: "voice_unsupported_by_provider" }));
+      await click(w, "phone-verify-call");
+      expect(w.emitted("stale"), "the effective can_call is re-read").toBeTruthy();
+      await w.setProps({ canCall: false });
+      expect(has(w, "phone-verify-call"), "the re-read takes the action away").toBe(false);
+      expect(text(w, "phone-verify-send-error")).toBe("the provider in use cannot place calls");
+      return sessionState.value as unknown as FakeSession;
+    })();
+    expect(s.fetchMe).toHaveBeenCalled();
+  });
+
+  it("3q: a code refused by the project's quota reads “Not sent:” / “Not called:” and the server's sentence", async () => {
+    const w = await toVerify({ canCall: true });
+    const sms = "this project's SMS limit for November is reached (200 of 200 segments). It resets on 1 December, 00:00 UTC.";
+    apiMock.POST.mockResolvedValueOnce(fail(409, { error: sms, reason: "quota_exceeded" }));
+    await click(w, "phone-verify-send");
+    expect(text(w, "phone-verify-send-error")).toBe(`Not sent: ${sms}`);
+    const minutes = "this project's call-minute limit for November is reached (50 of 50 minutes). It resets on 1 December, 00:00 UTC.";
+    apiMock.POST.mockResolvedValueOnce(fail(409, { error: minutes, reason: "quota_exceeded" }));
+    await click(w, "phone-verify-call");
+    expect(text(w, "phone-verify-send-error")).toBe(`Not called: ${minutes}`);
+    expect((tid(w, "phone-verify-send").element as HTMLButtonElement).disabled, "both stay usable").toBe(false);
+  });
+});
+
+// Review P2-2 of FR-041c: the people a form offers are one project's. An answer or a failure of
+// the recipients read that comes back after the form shows another project, or after it is gone,
+// is dropped — never offered as this project's.
+describe("PhoneChannelForm — the recipients read of a previous project", () => {
+  const PEOPLE_P1 = [{ user_id: "u-p1", display_name: "Pia One", email: "pia@example.com", phone_verified: true }];
+  const PEOPLE_P2 = [{ user_id: "u-p2", display_name: "Paz Two", email: "paz@example.com", phone_verified: false }];
+  type Hand = { pid: string; resolve: (v: unknown) => void; reject: (e: unknown) => void };
+  let hands: Hand[] = [];
+  function mountDeferred(): VueWrapper {
+    hands = [];
+    apiMock.GET.mockImplementation(
+      (_path: string, opts: { params: { path: { projectID: string } } }) =>
+        new Promise((resolve, reject) => hands.push({ pid: opts.params.path.projectID, resolve, reject })),
+    );
+    const w = mount(PhoneChannelForm, { props: { orgId: "o1", projectId: "p1", type: "sms", name: "SMS", channel: null } });
+    mounted.push(w);
+    return w;
+  }
+  const hand = (pid: string) => {
+    const h = hands.find((x) => x.pid === pid);
+    expect(h, `a recipients read for ${pid}`).toBeTruthy();
+    return h!;
+  };
+
+  it("p1's people answering after the form shows p2 are not offered; p2's are", async () => {
+    await seed();
+    const w = mountDeferred();
+    await flushPromises();
+    await w.setProps({ projectId: "p2" });
+    hand("p1").resolve(ok(PEOPLE_P1));
+    await flushPromises();
+    expect(w.text()).not.toContain("Pia One");
+    expect((w.vm as unknown as { recipientId: string }).recipientId).not.toBe("u-p1");
+    hand("p2").resolve(ok(PEOPLE_P2));
+    await flushPromises();
+    expect(optionTexts(w, "phone-recipient-select")).toEqual(["Paz Two · paz@example.com — no verified number"]);
+  });
+
+  it("p1's failure after the form shows p2 is not p2's", async () => {
+    await seed();
+    const w = mountDeferred();
+    await flushPromises();
+    await w.setProps({ projectId: "p2" });
+    hand("p1").reject(new Error("network"));
+    await flushPromises();
+    expect(has(w, "phone-recipients-error")).toBe(false);
+  });
+
+  it("an answer after the form is gone fills nothing", async () => {
+    await seed();
+    const w = mountDeferred();
+    await flushPromises();
+    const vm = w.vm as unknown as { recipients: unknown[]; recipientsError: string };
+    w.unmount();
+    mounted.splice(mounted.indexOf(w), 1);
+    hand("p1").resolve(fail(500, { error: "internal error" }));
+    await flushPromises();
+    expect(vm.recipients).toEqual([]);
+    expect(vm.recipientsError).toBe("");
+  });
+
+  it("a success after the form is gone fills nothing", async () => {
+    await seed();
+    const w = mountDeferred();
+    await flushPromises();
+    const vm = w.vm as unknown as { recipients: unknown[] };
+    w.unmount();
+    mounted.splice(mounted.indexOf(w), 1);
+    hand("p1").resolve(ok(PEOPLE_P1));
+    await flushPromises();
+    expect(vm.recipients).toEqual([]);
   });
 });

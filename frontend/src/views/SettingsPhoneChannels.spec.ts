@@ -226,7 +226,7 @@ describe("3e — project admin", () => {
     expect(hasWorkingSwitch(w, "SMS — Ada")).toBe(true);
     expect(hasWorkingSwitch(w, "Call — Ada")).toBe(true);
     expect(norm(row(w, "Call — Ada").get('[data-testid="channel-route-chip"]').text())).toBe(
-      "Not a route · phone alerts are off on this instance",
+      "Not a route · phone alerts are off for this project",
     );
   });
 
@@ -488,5 +488,175 @@ describe("3e — the row's Verify (3b-2 for an existing channel)", () => {
     expect(w.find('[data-testid="phone-verify-step-1"]').exists()).toBe(false);
     expect(w.find('[data-testid="phone-number-input"]').exists()).toBe(true);
     expect(w.find('[data-testid="channel-edit-note"]').exists()).toBe(true);
+  });
+});
+
+// ── FR-041c §6.3, mock c 3m–3n, 3r ─────────────────────────────────────────────────────────────
+describe("FR-041c — the fallback on the list (3m, 3m′, 3m″, 3m‴, 3n)", () => {
+  const OPS_MAIL = { ...MAIL, id: "nc-ops", name: "ops-mail" }; // disabled
+  const withFb = (ch: Record<string, unknown>, id: string | null, live: boolean, over: Record<string, unknown> = {}) => ({
+    ...ch,
+    fallback_channel_id: id,
+    fallback_live: live,
+    ...over,
+  });
+  const ADA = withFb(SMS_ADA, "nc-slack", true);
+  const CHEN = withFb(person("nc-sms-chen", "SMS — Chen", "u-chen", "Chen Li"), "nc-ops", false);
+  const NOC_NONE = withFb(NOC_VERIFIED, null, false);
+
+  it("3m: a second “to” line on phone rows only — fallback → name, or no fallback", async () => {
+    const w = await mountList([SLACK, ADA, CHEN, NOC_NONE, OPS_MAIL]);
+    const fb = (name: string) => row(w, name).find('[data-testid="channel-fallback"]');
+    expect(norm(fb("SMS — Ada").text())).toBe("fallback → oncall-slack");
+    expect(norm(fb("SMS — Chen").text())).toBe("fallback → ops-mail");
+    expect(norm(fb("NOC verified").text())).toBe("no fallback");
+    expect(fb("oncall-slack").exists(), "3p: nothing on a text row").toBe(false);
+    expect(fb("ops-mail").exists()).toBe(false);
+  });
+
+  it("3m: a named fallback that is not live warns on the row; a live one and none do not", async () => {
+    const w = await mountList([SLACK, ADA, CHEN, NOC_NONE, OPS_MAIL]);
+    const warn = (name: string) => row(w, name).find('[data-testid="channel-fallback-warning"]');
+    expect(norm(warn("SMS — Chen").text())).toBe("Fallback disabled · ops-mail is switched off, so alerts this channel does not phone go nowhere.");
+    expect(warn("SMS — Ada").exists()).toBe(false);
+    expect(warn("NOC verified").exists()).toBe(false);
+  });
+
+  it("3m′ / 3m″: “Route via fallback” from the server's `via`, naming the fallback from the list", async () => {
+    const off = withFb(SMS_ADA, "nc-slack", true, { deliverable: { route: true, via: "fallback", reason: "telephony_disabled" } });
+    const call = withFb(CALL_ADA, "nc-slack", true, { deliverable: { route: true, via: "fallback", reason: "voice_unsupported_by_provider" } });
+    const w = await mountList([SLACK, off, call]);
+    const chip = (name: string) => row(w, name).get('[data-testid="channel-route-chip"]');
+    expect(norm(chip("SMS — Ada").text())).toBe("Route via fallback · phone alerts are off — alerts go to oncall-slack");
+    expect(chip("SMS — Ada").attributes("data-kind")).toBe("via");
+    expect(norm(chip("Call — Ada").text())).toBe("Route via fallback · the provider cannot place calls — alerts go to oncall-slack");
+  });
+
+  it("3n-2 / 3n-3: the only-route warning follows `fallback_live` — hidden with a live fallback, back with a disabled one", async () => {
+    const svc = [{ project: "prod", service: "Checkout", slug: "checkout" }];
+    const live = withFb(SMS_ADA, "nc-slack", true, { only_route_for: svc, only_route_for_total: 1 });
+    const dead = withFb(person("nc-sms-chen", "SMS — Chen", "u-chen", "Chen Li"), "nc-ops", false, { only_route_for: svc, only_route_for_total: 1 });
+    const fixed = withFb(NOC_VERIFIED, null, false, { only_route_for: svc, only_route_for_total: 1 });
+    const w = await mountList([SLACK, live, dead, fixed, OPS_MAIL]);
+    const only = (name: string) => row(w, name).find('[data-testid="phone-only-route"]');
+    expect(only("SMS — Ada").exists()).toBe(false);
+    expect(only("SMS — Chen").exists(), "both warnings with a disabled fallback").toBe(true);
+    expect(row(w, "SMS — Chen").find('[data-testid="channel-fallback-warning"]').exists()).toBe(true);
+    expect(norm(only("SMS — Chen").text())).toContain("monthly quota, the person's quiet hours, refused by the provider");
+    expect(norm(only("NOC verified").text()), "a fixed number has no quiet hours").not.toContain("quiet hours");
+  });
+
+  it("3m‴: deleting a channel that is a fallback — the refusal under its row, built from `phone_channels`; nothing is removed", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      const w = await mountList([SLACK, ADA, OPS_MAIL]);
+      apiMock.DELETE.mockResolvedValue({
+        data: undefined,
+        error: {
+          error: "this channel is the fallback of a phone channel; choose another fallback there first",
+          reason: "fallback_in_use",
+          phone_channels: [
+            { id: "nc-call-ada", name: "Call — Ada" },
+            { id: "nc-call-bo", name: "Call — Bo" },
+            { id: "nc-sms-ada", name: "SMS — Ada" },
+          ],
+        },
+        response: { ok: false, status: 409 },
+      });
+      await row(w, "oncall-slack").findAll("button").find((b) => norm(b.text()) === "Delete")!.trigger("click");
+      await flushPromises();
+      const box = w.get('[data-testid="channel-fallback-in-use"]');
+      expect(norm(box.text())).toContain(
+        "Not deleted: oncall-slack is the fallback of 3 phone channels. Give them another fallback, or none, then delete it.",
+      );
+      expect(box.findAll('[data-testid="channel-fallback-in-use-channel"]').map((c) => norm(c.text()))).toEqual([
+        "channel Call — Ada",
+        "channel Call — Bo",
+        "channel SMS — Ada",
+      ]);
+      expect(box.text()).not.toContain("Delete anyway");
+      expect(w.findAll('[data-testid="channel-row"]').map((r) => r.attributes("data-name"))).toContain("oncall-slack");
+      // The box sits right under that row.
+      const trs = w.findAll("tbody tr");
+      const at = trs.findIndex((t) => t.attributes("data-name") === "oncall-slack");
+      expect(trs[at + 1].find('[data-testid="channel-fallback-in-use"]').exists()).toBe(true);
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
+  it("a refused delete of a text channel for another reason reads the server's sentence under its row", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      const w = await mountList([SLACK]);
+      apiMock.DELETE.mockResolvedValue({ data: undefined, error: { error: "insufficient role" }, response: { ok: false, status: 403 } });
+      await row(w, "oncall-slack").findAll("button").find((b) => norm(b.text()) === "Delete")!.trigger("click");
+      await flushPromises();
+      expect(errorUnder(w, "oncall-slack")).toBe("insufficient role");
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
+  it("switching a channel that is a fallback re-reads the list, whose `fallback_live` only the server computes", async () => {
+    // A copy: the switch writes `enabled` back onto the row object it was given.
+    const w = await mountList([{ ...SLACK }, ADA]);
+    const before = apiMock.GET.mock.calls.filter((c) => c[0] === "/api/v1/projects/{projectID}/notification-channels").length;
+    apiMock.PATCH.mockResolvedValue({ data: { ...SLACK, enabled: false }, response: { ok: true, status: 200 } });
+    await row(w, "oncall-slack").get('button[aria-label="Disable channel"]').trigger("click");
+    await flushPromises();
+    const after = apiMock.GET.mock.calls.filter((c) => c[0] === "/api/v1/projects/{projectID}/notification-channels").length;
+    expect(after).toBe(before + 1);
+  });
+
+  it("passes the project's list to the edit form's picker", async () => {
+    const w = await mountList([SLACK, ADA, OPS_MAIL]);
+    await row(w, "SMS — Ada").findAll("button").find((b) => norm(b.text()) === "Edit")!.trigger("click");
+    await flushPromises();
+    const opts = w.get('[data-testid="phone-fallback-select"]').findAll("option").map((o) => norm(o.text()));
+    expect(opts).toEqual(["None", "oncall-slack · Slack"]);
+  });
+});
+
+describe("FR-041c — the type select follows the project's effective settings (3r, G29)", () => {
+  async function mountEffective(effective: unknown) {
+    for (const fn of Object.values(apiMock)) fn.mockReset();
+    apiMock.GET.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/projects/{projectID}/telephony") return { data: { own: null, effective }, response: { ok: true, status: 200 } };
+      if (path === "/api/v1/projects/{projectID}/phone-recipients") return { data: [], response: { ok: true, status: 200 } };
+      return { data: [SLACK], response: { ok: true, status: 200 } };
+    });
+    const w = mount(SettingsView, { global: { stubs: { RouterLink: { template: "<a><slot /></a>" } } } });
+    await flushPromises();
+    await w.findAll("button").find((b) => norm(b.text()) === "Add channel")!.trigger("click");
+    const opt = (v: string) => w.findAll('[data-testid="channel-type"] option').find((o) => (o.element as HTMLOptionElement).value === v)!;
+    return { w, opt };
+  }
+  const eff = (enabled: boolean, can_call: boolean) => ({ enabled, can_call, inbound_state: "active", own_block: true, encryption_key_configured: true });
+
+  it("3r-1: the project's phone alerts off — neither type, though /me says the instance is on", async () => {
+    const { opt } = await mountEffective(eff(false, false));
+    expect(opt("sms").text()).toBe("SMS — phone alerts are off");
+    expect((opt("sms").element as HTMLOptionElement).disabled).toBe(true);
+    expect((opt("voice").element as HTMLOptionElement).disabled).toBe(true);
+  });
+
+  it("3r-2: the project's provider cannot call — SMS offered, Voice call not", async () => {
+    const { opt } = await mountEffective(eff(true, false));
+    expect((opt("sms").element as HTMLOptionElement).disabled).toBe(false);
+    expect(opt("voice").text()).toBe("Voice call — the provider in use cannot place calls");
+    expect((opt("voice").element as HTMLOptionElement).disabled).toBe(true);
+  });
+
+  it("the project on, /me off: the project's read decides", async () => {
+    sessionFlags.telephonyEnabled = false;
+    const { opt } = await mountEffective(eff(true, true));
+    expect((opt("sms").element as HTMLOptionElement).disabled).toBe(false);
+    expect((opt("voice").element as HTMLOptionElement).disabled).toBe(false);
+  });
+
+  it("an unreadable project read falls back to /me", async () => {
+    const { opt } = await mountEffective(undefined);
+    expect((opt("sms").element as HTMLOptionElement).disabled).toBe(false);
   });
 });

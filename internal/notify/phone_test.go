@@ -81,12 +81,40 @@ type phoneStore struct {
 	claimed  []retryClaimArgs
 	// targetsErr fails PhoneTargets.
 	targetsErr error
+	// quotaScope is the scope a QuotaExceeded reservation names, by channel.
+	quotaScope map[string]string
+
+	// FR-041c §6.3, the fallback: rowReason is, by channel, the reason the event's row has after the
+	// writes above (the fake's view of the rows a claim judges); fbStatus their fallback_status; every
+	// claim's input and every outcome, in order; fbBusy makes a claim busy, fbClaimErr fails it.
+	rowReason  map[string]string
+	fbStatus   map[string]string
+	fbClaims   []domain.PhoneFallbackClaimInput
+	fbFinished []fbFinish
+	fbBusy     bool
+	fbClaimErr error
+	// FR-041c O1/O2: the sources a fallback sent from outside the outbox renders from, by delivery id
+	// (fbSourceErr fails the read), and the rows the leader's sweep finds due (fbDueErr fails it).
+	fbSources   map[string]domain.PhoneFallbackSource
+	fbSourceErr error
+	fbDue       []domain.PhoneFallbackDue
+	fbDueErr    error
+	// fbReleased are the channels of the rows every ReleasePhoneFallback gave back.
+	fbReleased []string
+}
+
+// fbFinish is one FinishPhoneFallback call: the channels of the rows its claim held, and the outcome.
+type fbFinish struct {
+	fallback  string
+	channels  []string
+	delivered bool
 }
 
 // retryClaimArgs is one ClaimPhoneRetry call as the fake received it.
 type retryClaimArgs struct {
 	parentID string
 	target   domain.PhoneTarget
+	used     domain.PhoneProviderUsed
 }
 
 func newPhoneStore(targets ...domain.PhoneTarget) *phoneStore {
@@ -96,7 +124,7 @@ func newPhoneStore(targets ...domain.PhoneTarget) *phoneStore {
 		reserveErr:     map[string]error{}, finishErr: map[string]error{},
 		finished: map[string]domain.PhoneOutcome{}, deliveryCh: map[string]string{},
 		rowID: map[string]string{}, ackCode: map[string]string{}, ladder: map[string]bool{},
-		claims: map[string]domain.PhoneRetryClaim{}, claimErr: map[string]error{}}
+		claims: map[string]domain.PhoneRetryClaim{}, claimErr: map[string]error{}, quotaScope: map[string]string{}}
 }
 
 func (s *phoneStore) PhoneTargets(_ context.Context, ids []string) ([]domain.PhoneTarget, error) {
@@ -120,6 +148,22 @@ func (s *phoneStore) ReservePhoneDelivery(ctx context.Context, in domain.PhoneRe
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	res, err := s.reserveLocked(in)
+	if err == nil && res.Reason != "" {
+		s.setRowReason(in.ChannelID, res.Reason)
+	}
+	return res, err
+}
+
+// setRowReason records the reason the event's row of channel has now; called with s.mu held.
+func (s *phoneStore) setRowReason(channel, reason string) {
+	if s.rowReason == nil {
+		s.rowReason = map[string]string{}
+	}
+	s.rowReason[channel] = reason
+}
+
+func (s *phoneStore) reserveLocked(in domain.PhoneReserveInput) (domain.PhoneReservation, error) {
 	s.reserved = append(s.reserved, in)
 	if err := s.reserveErr[in.ChannelID]; err != nil {
 		return domain.PhoneReservation{}, err
@@ -133,6 +177,10 @@ func (s *phoneStore) ReservePhoneDelivery(ctx context.Context, in domain.PhoneRe
 	switch st := s.reserveStatus[in.ChannelID]; st {
 	case domain.PhoneReservationStormLimited:
 		return domain.PhoneReservation{ID: id, Status: st, Reason: domain.PhoneReasonStormLimited}, nil
+	case domain.PhoneReservationQuietHoursDeferred:
+		return domain.PhoneReservation{ID: id, Status: st, Reason: domain.PhoneReasonQuietHoursDeferred}, nil
+	case domain.PhoneReservationQuotaExceeded:
+		return domain.PhoneReservation{ID: id, Status: st, Reason: domain.PhoneReasonQuotaExceeded, QuotaScope: s.quotaScope[in.ChannelID]}, nil
 	case domain.PhoneReservationClosedStale:
 		return domain.PhoneReservation{ID: id, Status: st, Reason: domain.PhoneReasonOutcomeUnknown}, nil
 	case domain.PhoneReservationExisting:
@@ -154,9 +202,11 @@ func (s *phoneStore) RecordUnsentPhoneDelivery(_ context.Context, in domain.Phon
 		return false, "", err
 	}
 	if prev, ok := s.unsentExisting[in.ChannelID]; ok {
+		s.setRowReason(in.ChannelID, prev)
 		return false, prev, nil
 	}
 	s.unsent = append(s.unsent, unsentRow{in: in, reason: reason})
+	s.setRowReason(in.ChannelID, reason)
 	return true, reason, nil
 }
 
@@ -173,6 +223,107 @@ func (s *phoneStore) FinishPhoneDelivery(ctx context.Context, id string, out dom
 		return err
 	}
 	s.finished[ch] = out
+	s.setRowReason(ch, out.Reason)
+	return nil
+}
+
+// ClaimPhoneFallback is the store's claim over the fake's rows (rowReason): the handed rows of the
+// channels asked for that are still owed a message become none or unavailable, or are claimed.
+func (s *phoneStore) ClaimPhoneFallback(_ context.Context, in domain.PhoneFallbackClaimInput) (domain.PhoneFallbackClaim, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fbClaims = append(s.fbClaims, in)
+	out := domain.PhoneFallbackClaim{ProjectID: in.ProjectID, FallbackChannelID: in.FallbackChannelID}
+	if s.fbClaimErr != nil {
+		return out, s.fbClaimErr
+	}
+	if s.fbStatus == nil {
+		s.fbStatus = map[string]string{}
+	}
+	type named struct{ id, ch string }
+	var rows []named
+	for _, ch := range in.ChannelIDs {
+		rows = append(rows, named{id: "row-" + ch, ch: ch})
+	}
+	for _, id := range in.DeliveryIDs { // a row without an event: its channel is the one it was reserved for
+		rows = append(rows, named{id: id, ch: s.deliveryCh[id]})
+	}
+	for _, n := range rows {
+		ch := n.ch
+		reason := s.rowReason[ch]
+		if !domain.IsPhoneFallbackReason(reason) {
+			continue
+		}
+		r := domain.PhoneFallbackRow{ID: n.id, ChannelID: ch, ChannelName: "name " + ch, Reason: reason, Status: s.fbStatus[ch]}
+		if s.fbBusy {
+			out.Busy = true
+		} else if r.Status == "" || r.Status == domain.PhoneFallbackFailed {
+			switch {
+			case in.FallbackChannelID == "":
+				r.Status = domain.PhoneFallbackNone
+			case !in.FallbackLive:
+				r.Status = domain.PhoneFallbackUnavailable
+			default:
+				r.Status = ""
+				out.Claimed = append(out.Claimed, r)
+				out.ClaimedAt = time.Unix(1, 0)
+			}
+			s.fbStatus[ch] = r.Status
+		}
+		out.Rows = append(out.Rows, r)
+	}
+	if out.Busy {
+		out.Claimed, out.ClaimedAt = nil, time.Time{}
+	}
+	out.Final = in.Final
+	return out, nil
+}
+
+// ReleasePhoneFallback gives the claim's rows back unjudged.
+func (s *phoneStore) ReleasePhoneFallback(_ context.Context, claim domain.PhoneFallbackClaim) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range claim.Claimed {
+		s.fbReleased = append(s.fbReleased, r.ChannelID)
+		s.fbStatus[r.ChannelID] = ""
+	}
+	return nil
+}
+
+// DuePhoneFallbacks lists the scripted due rows, at most limit.
+func (s *phoneStore) DuePhoneFallbacks(_ context.Context, limit int) ([]domain.PhoneFallbackDue, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fbDueErr != nil {
+		return nil, s.fbDueErr
+	}
+	out := append([]domain.PhoneFallbackDue(nil), s.fbDue...)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// PhoneFallbackSource answers the scripted source of the row (zero: no event).
+func (s *phoneStore) PhoneFallbackSource(_ context.Context, deliveryID string) (domain.PhoneFallbackSource, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fbSourceErr != nil {
+		return domain.PhoneFallbackSource{}, s.fbSourceErr
+	}
+	return s.fbSources[deliveryID], nil
+}
+
+// FinishPhoneFallback records the outcome on the claim's rows.
+func (s *phoneStore) FinishPhoneFallback(_ context.Context, claim domain.PhoneFallbackClaim, delivered bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f := fbFinish{fallback: claim.FallbackChannelID, delivered: delivered}
+	for _, r := range claim.Claimed {
+		f.channels = append(f.channels, r.ChannelID)
+		s.fbStatus[r.ChannelID] = map[bool]string{true: domain.PhoneFallbackDelivered, false: domain.PhoneFallbackFailed}[delivered]
+	}
+	s.fbFinished = append(s.fbFinished, f)
 	return nil
 }
 
@@ -192,10 +343,11 @@ func (s *phoneStore) DuePhoneRetries(_ context.Context, limit int) ([]domain.Pho
 
 // ClaimPhoneRetry records the claim and answers the parent's script (default NotClaimed). A child row
 // it reports is registered under the parent's channel, so FinishPhoneDelivery records it there.
-func (s *phoneStore) ClaimPhoneRetry(_ context.Context, parentID string, target domain.PhoneTarget) (domain.PhoneRetryClaim, error) {
+func (s *phoneStore) ClaimPhoneRetry(_ context.Context, parentID string, target domain.PhoneTarget,
+	used domain.PhoneProviderUsed) (domain.PhoneRetryClaim, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.claimed = append(s.claimed, retryClaimArgs{parentID: parentID, target: target})
+	s.claimed = append(s.claimed, retryClaimArgs{parentID: parentID, target: target, used: used})
 	if err := s.claimErr[parentID]; err != nil {
 		return domain.PhoneRetryClaim{}, err
 	}
@@ -207,6 +359,9 @@ func (s *phoneStore) ClaimPhoneRetry(_ context.Context, parentID string, target 
 		for _, d := range s.due {
 			if d.ParentID == parentID {
 				s.deliveryCh[c.ChildID] = d.ChannelID
+				if c.Status == domain.PhoneRetryClosed {
+					s.setRowReason(d.ChannelID, c.Reason) // the child is written closed by the claim
+				}
 			}
 		}
 	}
@@ -219,6 +374,7 @@ type fakeTelephony struct {
 	provider telephony.Provider
 	err      error
 	built    atomic.Int32
+	blocks   map[string]fakeBlock // projects with their own block (FR-041c §6.5)
 }
 
 func (f *fakeTelephony) Settings() domain.TelephonySettings { return f.ts }
@@ -228,6 +384,31 @@ func (f *fakeTelephony) Provider() (telephony.Provider, error) {
 		return nil, f.err
 	}
 	return f.provider, nil
+}
+
+// ProjectEffective is the instance's settings for every project without a block of its own (blocks).
+func (f *fakeTelephony) ProjectEffective(_ context.Context, projectID string) (domain.EffectiveTelephony, error) {
+	if b, ok := f.blocks[projectID]; ok {
+		return b.eff, nil
+	}
+	return domain.EffectiveTelephonyFor(f.ts, nil), nil
+}
+
+// ProjectProvider builds the project's provider: its block's (blocks) or the instance's (Provider).
+func (f *fakeTelephony) ProjectProvider(ctx context.Context, projectID string) (telephony.Provider, domain.EffectiveTelephony, error) {
+	eff, _ := f.ProjectEffective(ctx, projectID)
+	if b, ok := f.blocks[projectID]; ok {
+		f.built.Add(1)
+		return b.provider, eff, nil
+	}
+	p, err := f.Provider()
+	return p, eff, err
+}
+
+// fakeBlock is a project's own block in fakeTelephony: its effective configuration and its provider.
+type fakeBlock struct {
+	eff      domain.EffectiveTelephony
+	provider telephony.Provider
 }
 
 func enabledTelephony(p telephony.Provider) *fakeTelephony {
@@ -335,6 +516,13 @@ func TestDeliverPhoneReasons(t *testing.T) {
 				s.reserveStatus["c1"] = domain.PhoneReservationStormLimited
 			},
 			resolved: 1, metric: "sms|fake|storm_limited", storm: true, providerBuilds: 1},
+		// FR-041c §6.4: deferred by the recipient's quiet hours — no call, no error, counted under its
+		// reason; not a storm refusal.
+		{name: "quiet_hours_deferred", target: voiceTarget("c1", "u1", numA),
+			setup: func(s *phoneStore, _ *fakeTelephony, _ *telephony.FakeProvider) {
+				s.reserveStatus["c1"] = domain.PhoneReservationQuietHoursDeferred
+			},
+			resolved: 1, metric: "voice|fake|quiet_hours_deferred", providerBuilds: 1},
 		{name: "sending row too young: in flight", target: smsTarget("c1", numA),
 			setup: func(s *phoneStore, _ *fakeTelephony, _ *telephony.FakeProvider) {
 				s.reserveErr["c1"] = domain.ErrPhoneDeliveryInFlight
@@ -392,6 +580,16 @@ func TestDeliverPhoneReasons(t *testing.T) {
 			Kind: domain.ChannelVoice, Recipient: domain.PhoneRecipientNumber, Number: numA,
 			NotRouteReason: domain.DeliverableVoiceUnsupportedByProvider},
 			unsent: domain.PhoneReasonVoiceUnsupportedByProvider, metric: "voice|twilio|voice_unsupported_by_provider"},
+		// FR-041c, D31's snapshot paragraph: a channel kept a route by its live fallback carries the
+		// same reason, is not phoned (no provider is built for it), and IS counted in Resolved.
+		{name: "telephony_disabled, a route through its fallback: counted in Resolved", target: domain.PhoneTarget{
+			ChannelID: "c1", ProjectID: "p1", Kind: domain.ChannelSMS, Recipient: domain.PhoneRecipientNumber, Number: numA,
+			NotRouteReason: domain.DeliverableTelephonyDisabled, ViaFallback: true, FallbackChannelID: "f1", FallbackLive: true},
+			unsent: domain.PhoneReasonTelephonyDisabled, resolved: 1, metric: "sms|twilio|telephony_disabled"},
+		{name: "voice_unsupported_by_provider, a route through its fallback: counted in Resolved", target: domain.PhoneTarget{
+			ChannelID: "c1", ProjectID: "p1", Kind: domain.ChannelVoice, Recipient: domain.PhoneRecipientNumber, Number: numA,
+			NotRouteReason: domain.DeliverableVoiceUnsupportedByProvider, ViaFallback: true, FallbackChannelID: "f1", FallbackLive: true},
+			unsent: domain.PhoneReasonVoiceUnsupportedByProvider, resolved: 1, metric: "voice|twilio|voice_unsupported_by_provider"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

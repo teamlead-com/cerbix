@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -37,6 +38,33 @@ type setTelephonySettingsRequest struct {
 	SMSMaxSegments    int                             `json:"sms_max_segments"`
 	Storm             *telephonyStormBody             `json:"storm"`
 	ConfirmUnroutable bool                            `json:"confirm_unroutable"`
+	// The four quota limits (FR-041c §4.1, §6.1; PLAN L14): absent keeps the stored limit, null clears
+	// it ("no limit"), a whole number from 1 sets it; 0 is a 400.
+	QuotaSMSSegments        optionalLimit `json:"quota_sms_segments" contract:"type=integer"`
+	QuotaCallMinutes        optionalLimit `json:"quota_call_minutes" contract:"type=integer"`
+	ProjectQuotaSMSSegments optionalLimit `json:"project_quota_sms_segments" contract:"type=integer"`
+	ProjectQuotaCallMinutes optionalLimit `json:"project_quota_call_minutes" contract:"type=integer"`
+}
+
+// optionalLimit is a quota limit in a settings write (PLAN L14) that tells an absent key — keep what is
+// stored — from null — no limit. Present is false only when the key is absent.
+type optionalLimit struct {
+	Present bool
+	Value   *int
+}
+
+// UnmarshalJSON is called for a key that is present, null included.
+func (o *optionalLimit) UnmarshalJSON(b []byte) error {
+	o.Present, o.Value = true, nil
+	if string(b) == "null" {
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(b, &n); err != nil {
+		return err
+	}
+	o.Value = &n
+	return nil
 }
 
 // setTelephonyTwilioRequest is the twilio block (openapi SetTelephonyTwilio).
@@ -98,6 +126,11 @@ type telephonySettingsView struct {
 	SMSEncoding             string                   `json:"sms_encoding"`
 	SMSMaxSegments          int                      `json:"sms_max_segments"`
 	Storm                   telephonyStormBody       `json:"storm"`
+	// The quota limits (FR-041c §4.1): null for "no limit".
+	QuotaSMSSegments        *int `json:"quota_sms_segments"`
+	QuotaCallMinutes        *int `json:"quota_call_minutes"`
+	ProjectQuotaSMSSegments *int `json:"project_quota_sms_segments"`
+	ProjectQuotaCallMinutes *int `json:"project_quota_call_minutes"`
 	// Inbound is the state of the reply path and the three URLs to enter at the provider (§5.1).
 	Inbound domain.TelephonyInbound `json:"inbound"`
 }
@@ -121,6 +154,8 @@ func telephonyView(ts domain.TelephonySettings, keyConfigured bool, inbound doma
 		Storm: telephonyStormBody{
 			PerIncidentPerHour: ts.Storm.PerIncidentPerHour, PerNumberPerHour: ts.Storm.PerNumberPerHour,
 		},
+		QuotaSMSSegments: ts.QuotaSMSSegments, QuotaCallMinutes: ts.QuotaCallMinutes,
+		ProjectQuotaSMSSegments: ts.ProjectQuotaSMSSegments, ProjectQuotaCallMinutes: ts.ProjectQuotaCallMinutes,
 	}
 }
 
@@ -130,6 +165,10 @@ func (r setTelephonySettingsRequest) settings() (domain.TelephonySettings, domai
 		VoiceLanguage: r.VoiceLanguage, SMSEncoding: r.SMSEncoding, SMSMaxSegments: r.SMSMaxSegments,
 	}
 	opts := domain.TelephonySaveOptions{ConfirmUnroutable: r.ConfirmUnroutable}
+	ts.QuotaSMSSegments, opts.KeepQuota.SMSSegments = r.QuotaSMSSegments.Value, !r.QuotaSMSSegments.Present
+	ts.QuotaCallMinutes, opts.KeepQuota.CallMinutes = r.QuotaCallMinutes.Value, !r.QuotaCallMinutes.Present
+	ts.ProjectQuotaSMSSegments, opts.KeepQuota.ProjectSMSSegments = r.ProjectQuotaSMSSegments.Value, !r.ProjectQuotaSMSSegments.Present
+	ts.ProjectQuotaCallMinutes, opts.KeepQuota.ProjectCallMinutes = r.ProjectQuotaCallMinutes.Value, !r.ProjectQuotaCallMinutes.Present
 	if r.Twilio != nil {
 		ts.Twilio = domain.TelephonyTwilio{AccountSID: r.Twilio.AccountSID, AuthToken: r.Twilio.AuthToken, From: r.Twilio.From}
 	}
@@ -181,36 +220,10 @@ func (h *Handler) putTelephonySettings(w http.ResponseWriter, r *http.Request) {
 		writeErrorReason(w, http.StatusBadRequest, reasonHeadersConflict, domain.ErrTelephonyHeadersConflict.Error())
 		return
 	}
-	err := h.settings.SaveTelephony(r.Context(), ts, opts)
-	var unroutable *domain.ServicesWithoutRouteError
-	switch {
-	case err == nil:
-	case errors.As(err, &unroutable):
-		services := unroutable.Services
-		if services == nil {
-			services = []domain.ServiceWithoutRoute{}
+	if err := h.settings.SaveTelephony(r.Context(), ts, opts); err != nil {
+		if !writeTelephonySaveError(w, err) {
+			h.serverError(w, "save_telephony", err)
 		}
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"error":                        unroutable.Error(),
-			"reason":                       reasonServicesWithoutRoute,
-			"services_without_route":       services,
-			"services_without_route_total": unroutable.Total,
-		})
-		return
-	case errors.Is(err, domain.ErrEncryptionKeyMissing):
-		writeErrorReason(w, http.StatusConflict, reasonEncryptionKeyMissing, err.Error())
-		return
-	case errors.Is(err, domain.ErrTelephonyHeadersConflict):
-		writeErrorReason(w, http.StatusBadRequest, reasonHeadersConflict, err.Error())
-		return
-	case errors.Is(err, telephony.ErrTemplate):
-		writeErrorReason(w, http.StatusBadRequest, reasonTemplateInvalid, err.Error())
-		return
-	case errors.Is(err, domain.ErrInvalidTelephonySettings):
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	default:
-		h.serverError(w, "save_telephony", err)
 		return
 	}
 	h.audit(r, "", "settings.telephony.update", "telephony")
@@ -222,6 +235,36 @@ func (h *Handler) putTelephonySettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, telephonyView(h.settings.Telephony(), h.settings.EncryptionKeyConfigured(), inbound))
+}
+
+// writeTelephonySaveError answers a refusal of a telephony write — the instance's group or a project's
+// block (§4.1, §6.5) — or reports false for an error it does not know.
+func writeTelephonySaveError(w http.ResponseWriter, err error) bool {
+	var unroutable *domain.ServicesWithoutRouteError
+	switch {
+	case errors.As(err, &unroutable):
+		services := unroutable.Services
+		if services == nil {
+			services = []domain.ServiceWithoutRoute{}
+		}
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":                        unroutable.Error(),
+			"reason":                       reasonServicesWithoutRoute,
+			"services_without_route":       services,
+			"services_without_route_total": unroutable.Total,
+		})
+	case errors.Is(err, domain.ErrEncryptionKeyMissing):
+		writeErrorReason(w, http.StatusConflict, reasonEncryptionKeyMissing, err.Error())
+	case errors.Is(err, domain.ErrTelephonyHeadersConflict):
+		writeErrorReason(w, http.StatusBadRequest, reasonHeadersConflict, err.Error())
+	case errors.Is(err, telephony.ErrTemplate):
+		writeErrorReason(w, http.StatusBadRequest, reasonTemplateInvalid, err.Error())
+	case errors.Is(err, domain.ErrInvalidTelephonySettings):
+		writeError(w, http.StatusBadRequest, err.Error())
+	default:
+		return false
+	}
+	return true
 }
 
 // postTelephonyRegenerateRoutes replaces the instance's route key (§5.1): the old URLs stop selecting a

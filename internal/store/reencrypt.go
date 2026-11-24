@@ -11,7 +11,8 @@ import (
 
 // ReencryptSecrets rewrites EVERY stored secret under the current primary key:
 // webhook signing secrets, notification-channel config, the OIDC client secret,
-// the instance SMTP password, the telephony provider secrets, users' phone numbers (and
+// the instance SMTP password, the telephony provider secrets (the instance's and every project
+// block's), users' phone numbers (and
 // their keyed hashes), monitor config secrets,
 // and user TOTP secrets are each read (decrypted with the keyring, which includes
 // previous keys) and written back (encrypted with the primary). Run it after adding a
@@ -238,6 +239,10 @@ func (s *Store) reencryptSecrets(ctx context.Context) (webhooks, channels, phone
 
 	// Telephony provider secrets (FR-041a D29): AAD-bound, rewritten with the group document as CAS.
 	if err := s.reencryptTelephonySecrets(ctx); err != nil {
+		return webhooks, channels, phonesReleased, phonesSkipped, err
+	}
+	// Every project's own telephony block (FR-041c §6.5): the same, each bound to its project.
+	if err := s.reencryptProjectTelephonySecrets(ctx); err != nil {
 		return webhooks, channels, phonesReleased, phonesSkipped, err
 	}
 

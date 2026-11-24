@@ -16,10 +16,14 @@ import (
 // voice retry: scheduled by the callback, claimed by the scheduler leader and COMMITTED before the
 // call, checked again at claim time in the order of §5.4, and written as its own row.
 //
-// Locks. A callback locks its one row and nothing else. The retry claim takes, in this order: the
+// Locks. A callback takes its project's FOR KEY SHARE, then its one row, then — FR-041c §6.1 — the
+// quota counters; it writes the row in one statement. The retry claim takes, in this order: the
 // number's lock (lockPhoneNumberTx — the file's first lock after a monitor's, which the claim never
 // needs); then FOR KEY SHARE on the project and the channel the retry row's foreign keys name, and FOR
-// SHARE on its incident; then the parent row FOR UPDATE SKIP LOCKED. So:
+// SHARE on its incident; then — FR-041c §6.5 — FOR KEY SHARE on the instance's settings and FOR SHARE
+// on the project's own telephony block (phoneDeliveryConfigTx; neither a block's writer nor the
+// instance's save takes a channel or incident lock, so reading them after these adds no cycle); then
+// the parent row FOR UPDATE SKIP LOCKED. So:
 //   - against a redelivery of the parent's event (the number's lock, then the row) the claim either
 //     waits at the number's lock holding nothing a reservation needs, or holds both first;
 //   - against an acknowledgement, a snooze or a resolve (the incident FOR NO KEY UPDATE, then delivery
@@ -75,8 +79,8 @@ const phoneRetryBatch = 25
 //     provider_code only when it has D34's shape and arrives with a status that was kept.
 //   - duration_s (a call's only): written only by a callback whose status is terminal and was kept
 //     (§5.1 revision 13, P1-2) — a `ringing` or `in-progress` carrying a duration, or a malformed
-//     status, writes none and must not block the real one — and then once, by `UPDATE … WHERE id =
-//     $1 AND duration_s IS NULL`; DurationWritten reports whether this callback wrote it — the
+//     status, writes none and must not block the real one — and then once: only while the row has none,
+//     read under the row's lock, in the one UPDATE of the row (T6 review); DurationWritten reports whether this callback wrote it — the
 //     FR-041c quota adjustment joins this transaction and adjusts only then, so two copies arriving
 //     together never adjust twice. A call nobody answered stores 0 (§6.1); the reads return it only
 //     for `completed` (§4.5).
@@ -92,8 +96,12 @@ const phoneRetryBatch = 25
 //
 // `reason` is never written (§4.5: `sent` is the fact that the provider accepted the request), nor
 // updated_at, which times a `sending` row's call (D33). An unknown or malformed id finds nothing
-// (Found false, no error): `d` came from a signed URL, but a row may have been purged since.
-func (s *Store) RecordPhoneCallback(ctx context.Context, deliveryID string, cb domain.PhoneCallback) (domain.PhoneCallbackResult, error) {
+// (Found false, no error): `d` came from a signed URL, but a row may have been purged since. Nor does a
+// row the request's route does not cover (FR-041c, domain.TelephonyRoute.Covers): the instance's route
+// records the rows sent through the instance's account, a project's route its own project's rows sent
+// through its block.
+func (s *Store) RecordPhoneCallback(ctx context.Context, deliveryID string, route domain.TelephonyRoute,
+	cb domain.PhoneCallback) (domain.PhoneCallbackResult, error) {
 	if !validJobUUID(deliveryID) {
 		return domain.PhoneCallbackResult{}, nil
 	}
@@ -103,60 +111,113 @@ func (s *Store) RecordPhoneCallback(ctx context.Context, deliveryID string, cb d
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
+	// The documented order (phone_deliveries.go): the project's FOR KEY SHARE before the row. A deletion
+	// of the project — or its organization — locks the project FOR UPDATE and then cascades into the
+	// rows; holding the row first and meeting the project after (a foreign-key check) is 40P01 (T6
+	// review). The project is read without a lock first: a row's project never changes.
+	var projectID string
+	err = tx.QueryRow(ctx, `SELECT project_id::text FROM phone_deliveries WHERE id = $1`, deliveryID).Scan(&projectID)
+	if noRows(err) {
+		return domain.PhoneCallbackResult{}, nil
+	}
+	if err != nil {
+		return domain.PhoneCallbackResult{}, fmt.Errorf("store: read phone delivery for its callback: %w", err)
+	}
+	if err := lockPhoneDeliveryProjectTx(ctx, tx, projectID); errors.Is(err, domain.ErrPhoneChannelGone) {
+		return domain.PhoneCallbackResult{}, nil // the project is gone, its rows with it
+	} else if err != nil {
+		return domain.PhoneCallbackResult{}, err
+	}
+
 	var (
-		kind, alertKind                                    string
+		kind, alertKind, scope                             string
 		current                                            *string
 		isRetry, retryScheduled, retryClaimed, hasIncident bool
-		autoIncident                                       bool
+		autoIncident, noDuration                           bool
+		createdAt                                          time.Time
+		reserved                                           *int
 	)
 	// FOR NO KEY UPDATE: the row's key is not changed, so a phone action's foreign key (FOR KEY SHARE)
 	// on it does not wait for a callback.
 	err = tx.QueryRow(ctx, `SELECT d.kind, d.alert_kind, d.callback_status, d.retry_of IS NOT NULL,
 		       d.retry_at IS NOT NULL, d.retry_claimed_at IS NOT NULL, d.incident_id IS NOT NULL,
-		       COALESCE((SELECT m.auto_incident FROM monitors m WHERE m.id = d.monitor_id), false)
+		       COALESCE((SELECT m.auto_incident FROM monitors m WHERE m.id = d.monitor_id), false),
+		       d.provider_scope, d.created_at, d.quota_reserved, d.duration_s IS NULL
 		  FROM phone_deliveries d WHERE d.id = $1 FOR NO KEY UPDATE OF d`, deliveryID).
-		Scan(&kind, &alertKind, &current, &isRetry, &retryScheduled, &retryClaimed, &hasIncident, &autoIncident)
+		Scan(&kind, &alertKind, &current, &isRetry, &retryScheduled, &retryClaimed, &hasIncident, &autoIncident,
+			&scope, &createdAt, &reserved, &noDuration)
 	if noRows(err) {
 		return domain.PhoneCallbackResult{}, nil
 	}
 	if err != nil {
 		return domain.PhoneCallbackResult{}, fmt.Errorf("store: lock phone delivery for its callback: %w", err)
 	}
+	if !route.Covers(projectID, scope) {
+		// FR-041c §6.5, PLAN L1: a callback arrives on the route of the account that sent the row; one
+		// on another route — verified by another account — finds nothing to record.
+		return domain.PhoneCallbackResult{}, nil
+	}
 	res := domain.PhoneCallbackResult{Found: true}
 
 	keep := phoneCallbackStatusRe.MatchString(cb.Status) &&
 		(current == nil || !domain.PhoneTerminalCallbackStatus(*current) || domain.PhoneTerminalCallbackStatus(cb.Status)) &&
 		!(current != nil && domain.PhoneAnsweredCallbackStatus(*current) && domain.PhoneRetryableCallbackStatus(cb.Status))
-	var status, code *string
-	if keep {
-		status = &cb.Status
-		if phoneProviderCodeRe.MatchString(cb.ErrorCode) {
-			code = &cb.ErrorCode
-		}
+	if !keep {
+		return res, nil // nothing is written (above)
+	}
+	status := &cb.Status
+	var code *string
+	if phoneProviderCodeRe.MatchString(cb.ErrorCode) {
+		code = &cb.ErrorCode
 	}
 	isCall := kind == string(domain.ChannelVoice)
-	res.RetryScheduled = keep && isCall && domain.PhoneRetryableCallbackStatus(cb.Status) &&
+	res.RetryScheduled = isCall && domain.PhoneRetryableCallbackStatus(cb.Status) &&
 		!isRetry && !retryScheduled && !retryClaimed && !domain.IsPhoneBurnAlert(alertKind) &&
 		(hasIncident || (alertKind == domain.PhoneAlertMonitorDown && autoIncident))
-	cancelRetry := keep && isCall && domain.PhoneAnsweredCallbackStatus(cb.Status) && retryScheduled && !retryClaimed
-	if keep {
-		if _, err := tx.Exec(ctx, `UPDATE phone_deliveries
-			   SET callback_status = $2, provider_code = COALESCE($3, provider_code),
-			       retry_at = CASE WHEN $4 THEN now() + make_interval(secs => `+phoneVoiceRetrySecsSQL+`)
-			                       WHEN $5 THEN NULL ELSE retry_at END
-			 WHERE id = $1`, deliveryID, status, code, res.RetryScheduled, cancelRetry); err != nil {
-			return domain.PhoneCallbackResult{}, fmt.Errorf("store: record phone callback: %w", err)
+	cancelRetry := isCall && domain.PhoneAnsweredCallbackStatus(cb.Status) && retryScheduled && !retryClaimed
+
+	// duration_s is written by a CALL's callback only, and only with a terminal status that was kept
+	// (§5.1): a message's callback, a status that is not terminal and a malformed one write none — and
+	// once: only while the row has none, read under the row's lock, so two copies arriving together
+	// write it, and adjust the quota, once.
+	var duration *int
+	if isCall && domain.PhoneTerminalCallbackStatus(cb.Status) && cb.DurationS != nil && *cb.DurationS >= 0 && noDuration {
+		duration = cb.DurationS
+		res.DurationWritten = true
+	}
+	// FR-041c §6.1: the call's minutes become the minutes spoken, rounded up — an unanswered call (0 s)
+	// gives its reserved minute back — in the month the call was placed (its created_at), in the scopes
+	// it went through, unconditionally past the limit and never below zero. A call whose minute was
+	// given back already (finished provider_unreachable, yet placed) counts what was spoken.
+	keepReserved, delta := reserved, 0
+	if duration != nil {
+		minutes := (*duration + 59) / 60
+		held := 0
+		if reserved != nil {
+			held = *reserved
+		}
+		if reserved != nil || minutes > 0 {
+			keepReserved, delta = &minutes, minutes-held
 		}
 	}
-	// duration_s is written by a CALL's callback only, and only with a terminal status that was kept
-	// (§5.1): a message's callback, a status that is not terminal and a malformed one write none.
-	if keep && isCall && domain.PhoneTerminalCallbackStatus(cb.Status) && cb.DurationS != nil && *cb.DurationS >= 0 {
-		tag, err := tx.Exec(ctx, `UPDATE phone_deliveries SET duration_s = $2 WHERE id = $1 AND duration_s IS NULL`,
-			deliveryID, *cb.DurationS)
+	// ONE statement for the row (T6 review): a second UPDATE of the row version this transaction
+	// created would run the row's foreign-key checks again.
+	if _, err := tx.Exec(ctx, `UPDATE phone_deliveries
+		   SET callback_status = $2, provider_code = COALESCE($3, provider_code),
+		       retry_at = CASE WHEN $4 THEN now() + make_interval(secs => `+phoneVoiceRetrySecsSQL+`)
+		                       WHEN $5 THEN NULL ELSE retry_at END,
+		       duration_s = COALESCE(duration_s, $6::int), quota_reserved = $7
+		 WHERE id = $1`, deliveryID, status, code, res.RetryScheduled, cancelRetry, duration, keepReserved); err != nil {
+		return domain.PhoneCallbackResult{}, fmt.Errorf("store: record phone callback: %w", err)
+	}
+	if delta != 0 {
+		month, err := phoneQuotaMonthTx(ctx, tx, &createdAt)
 		if err != nil {
-			return domain.PhoneCallbackResult{}, fmt.Errorf("store: record phone call duration: %w", err)
+			return domain.PhoneCallbackResult{}, err
 		}
-		res.DurationWritten = tag.RowsAffected() == 1
+		if err := adjustPhoneQuotaTx(ctx, tx, rowQuotaScopes(projectID, scope), domain.PhoneQuotaCallMinutes, delta, month); err != nil {
+			return domain.PhoneCallbackResult{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.PhoneCallbackResult{}, fmt.Errorf("store: commit phone callback: %w", err)
@@ -171,7 +232,7 @@ func (s *Store) DuePhoneRetries(ctx context.Context, limit int) ([]domain.PhoneR
 	if limit <= 0 {
 		limit = phoneRetryBatch
 	}
-	rows, err := s.pool.Query(ctx, `SELECT id::text, channel_id::text FROM phone_deliveries
+	rows, err := s.pool.Query(ctx, `SELECT id::text, channel_id::text, project_id::text FROM phone_deliveries
 		 WHERE retry_at IS NOT NULL AND retry_claimed_at IS NULL AND retry_at <= now()
 		 ORDER BY retry_at, id LIMIT $1`, limit)
 	if err != nil {
@@ -181,7 +242,7 @@ func (s *Store) DuePhoneRetries(ctx context.Context, limit int) ([]domain.PhoneR
 	var out []domain.PhoneRetryDue
 	for rows.Next() {
 		var d domain.PhoneRetryDue
-		if err := rows.Scan(&d.ParentID, &d.ChannelID); err != nil {
+		if err := rows.Scan(&d.ParentID, &d.ChannelID, &d.ProjectID); err != nil {
 			return nil, fmt.Errorf("store: scan due phone retry: %w", err)
 		}
 		out = append(out, d)
@@ -194,7 +255,7 @@ func (s *Store) DuePhoneRetries(ctx context.Context, limit int) ([]domain.PhoneR
 
 // phoneRetryParent is a first call as the claim reads it.
 type phoneRetryParent struct {
-	projectID, channelID, incidentID, monitorID, serviceID, alertKind string
+	projectID, channelID, incidentID, monitorID, serviceID, alertKind, serviceState string
 }
 
 // readPhoneRetryParentTx reads the due, unclaimed call id; locked, FOR UPDATE SKIP LOCKED — a row another
@@ -207,11 +268,11 @@ func readPhoneRetryParentTx(ctx context.Context, tx pgx.Tx, id string, locked bo
 	}
 	var p phoneRetryParent
 	err := tx.QueryRow(ctx, `SELECT project_id::text, channel_id::text, COALESCE(incident_id::text, ''),
-		       COALESCE(monitor_id::text, ''), COALESCE(service_id::text, ''), alert_kind
+		       COALESCE(monitor_id::text, ''), COALESCE(service_id::text, ''), alert_kind, COALESCE(service_state, '')
 		  FROM phone_deliveries
 		 WHERE id = $1 AND kind = 'voice' AND retry_of IS NULL
 		   AND retry_at IS NOT NULL AND retry_at <= now() AND retry_claimed_at IS NULL`+lock, id).
-		Scan(&p.projectID, &p.channelID, &p.incidentID, &p.monitorID, &p.serviceID, &p.alertKind)
+		Scan(&p.projectID, &p.channelID, &p.incidentID, &p.monitorID, &p.serviceID, &p.alertKind, &p.serviceState)
 	return p, err
 }
 
@@ -240,9 +301,16 @@ var phoneRetryClaimStep func(parentID, step string)
 //   - else the remaining checks of §5.4, in its order, each closing the retry row with its reason and
 //     no call (Closed): the channel no longer a route (D31 rule 1, phoneRouteReasonSQL re-read here,
 //     which judges telephony too) → `telephony_disabled`, `voice_unsupported_by_provider` or
-//     `not_deliverable` with its cause; the storm guard → `storm_limited` with the bound's note; the
-//     quota and quiet hours (FR-041c seam);
-//   - else Proceed: the retry row `sending` (R24) and what its call says.
+//     `not_deliverable` with its cause; this attempt's person's quiet hours (FR-041c §6.4, D17) →
+//     `quiet_hours_deferred`; the storm guard → `storm_limited` with the bound's note — the limits of
+//     the parent's project's effective configuration (FR-041c §6.2, §6.5); the quota (FR-041c seam);
+//   - else Proceed: the retry row `sending` (R24) — with `quiet_hours_broken:<rule>` in its notes when
+//     the person's quiet hours are in force and a rule of D17 let the call through — and what its call
+//     says — unless used, the
+//     configuration the caller's provider was built from, is not the one this transaction reads
+//     (FR-041c §6.5): domain.ErrPhoneProviderChanged, nothing claimed, the next pass builds again.
+//     Every child records the account it goes through (provider_scope), and a Proceed claim reports the
+//     inbound route of that account (the project's own key under its block).
 //
 // The retry row is the parent's project, channel, incident, monitor, service, alert kind, step and
 // state, with this attempt's person, hash and mask, no outbox event, one attempt, retry_of the parent
@@ -253,7 +321,8 @@ var phoneRetryClaimStep func(parentID, step string)
 // is closed `incident_settled` (a row with no hash or mask when the number could not be read), and
 // past the bound it is abandoned. So such a parent is tried again for at most 10 minutes past its
 // retry_at, and the incident it belongs to is judged on every one of those passes.
-func (s *Store) ClaimPhoneRetry(ctx context.Context, parentID string, target domain.PhoneTarget) (domain.PhoneRetryClaim, error) {
+func (s *Store) ClaimPhoneRetry(ctx context.Context, parentID string, target domain.PhoneTarget,
+	used domain.PhoneProviderUsed) (domain.PhoneRetryClaim, error) {
 	notClaimed := domain.PhoneRetryClaim{Status: domain.PhoneRetryNotClaimed}
 	if !validJobUUID(parentID) {
 		return notClaimed, nil
@@ -299,6 +368,14 @@ func (s *Store) ClaimPhoneRetry(ctx context.Context, parentID string, target dom
 	if ok, err := lockPhoneReferencesTx(ctx, tx, seen.projectID, seen.channelID, seen.incidentID); err != nil || !ok {
 		return notClaimed, err
 	}
+	// FR-041c §6.5: the parent's project's effective configuration — its block FOR SHARE, after the
+	// project's KEY SHARE and before the parent row (phone_effective.go) — bounds the storm count, names
+	// the account the retry goes through and the route its callbacks and keys carry.
+	cfg, err := phoneDeliveryConfigTx(ctx, tx, seen.projectID)
+	if err != nil {
+		return domain.PhoneRetryClaim{}, err
+	}
+	cfg.log = s.log()
 	p, err := readPhoneRetryParentTx(ctx, tx, parentID, true)
 	if noRows(err) {
 		return notClaimed, nil
@@ -348,8 +425,15 @@ func (s *Store) ClaimPhoneRetry(ctx context.Context, parentID string, target dom
 			// pass tries again — until the bound abandons it.
 			return domain.PhoneRetryClaim{}, targetErr
 		}
-		if reason, notes, err = phoneRetryVerdictTx(ctx, tx, p, t); err != nil {
+		if reason, notes, err = phoneRetryVerdictTx(ctx, tx, p, t, target.UserID, cfg); err != nil {
 			return domain.PhoneRetryClaim{}, err
+		}
+		if reason == "" {
+			// The call goes through the account the caller built its provider from, or not at all:
+			// nothing is claimed, and the next pass builds the provider again (FR-041c §6.5).
+			if err := cfg.sends(used); err != nil {
+				return domain.PhoneRetryClaim{}, err
+			}
 		}
 	}
 	claim := domain.PhoneRetryClaim{Status: domain.PhoneRetryProceed, Notes: notes}
@@ -357,14 +441,21 @@ func (s *Store) ClaimPhoneRetry(ctx context.Context, parentID string, target dom
 	if reason != "" {
 		claim.Status, claim.Reason, rowReason = domain.PhoneRetryClosed, reason, reason
 	}
+	// A Proceed child holds the minute its verdict reserved (phoneRetryQuotaTx); a closed one, nothing.
+	var held *int
+	if claim.Status == domain.PhoneRetryProceed {
+		n := phoneRetryQuotaMinutes
+		held = &n
+	}
 	err = tx.QueryRow(ctx, `INSERT INTO phone_deliveries
 		    (project_id, channel_id, incident_id, monitor_id, service_id, user_id, number_hash, number_masked,
-		     kind, alert_kind, reason, notes, service_state, escalation_step, retry_of)
+		     kind, alert_kind, reason, notes, service_state, escalation_step, retry_of, provider_scope, quota_reserved)
 		SELECT project_id, channel_id, incident_id, monitor_id, service_id, NULLIF($2, '')::uuid, $3, NULLIF($4, ''),
-		       kind, alert_kind, $5, $6::text[], service_state, escalation_step, id
+		       kind, alert_kind, $5, $6::text[], service_state, escalation_step, id, $7, $8
 		  FROM phone_deliveries WHERE id = $1
 		RETURNING id::text`,
-		parentID, target.UserID, t.hash(), t.masked, rowReason, notesOrEmpty(notes)).Scan(&claim.ChildID)
+		parentID, target.UserID, t.hash(), t.masked, rowReason, notesOrEmpty(notes), cfg.used.ScopeOrInstance(),
+		held).Scan(&claim.ChildID)
 	if isUniqueViolation(err) {
 		return notClaimed, nil // retry_of is unique: another claimer's row exists (not expected under the locks)
 	}
@@ -375,7 +466,7 @@ func (s *Store) ClaimPhoneRetry(ctx context.Context, parentID string, target dom
 		return domain.PhoneRetryClaim{}, fmt.Errorf("store: claim phone retry: %w", err)
 	}
 	if claim.Status == domain.PhoneRetryProceed {
-		if err := phoneRetryRenderFactsTx(ctx, tx, parentID, &claim); err != nil {
+		if err := phoneRetryRenderFactsTx(ctx, tx, parentID, &claim, cfg.route); err != nil {
 			return domain.PhoneRetryClaim{}, err
 		}
 		claim.UserBound = target.UserID != ""
@@ -401,10 +492,14 @@ func clearPhoneRetryTx(ctx context.Context, tx pgx.Tx, parentID string, status d
 }
 
 // phoneRetryVerdictTx runs the checks of §5.4 that follow the incident's (the caller judged it open and
-// unacknowledged, and the bound not reached), in its order, and returns the reason (and notes) that
-// closes the retry row, or "" when the call may be placed. t is this attempt's number and the parent's
-// incident; the caller holds the number's lock (the storm count is exact).
-func phoneRetryVerdictTx(ctx context.Context, tx pgx.Tx, p phoneRetryParent, t phoneDeliveryTarget) (string, []string, error) {
+// unacknowledged, and the bound not reached), in its order — the order of a first delivery (§6.3
+// "Which obstacle is named"): the route with telephony among its clauses, quiet hours, the storm guard,
+// the quota — and returns the reason (and notes) that closes the retry row, or "" when the call may be
+// placed, with the notes the placed call carries (a call let through quiet hours names its rule). t is
+// this attempt's number and the parent's incident, userID this attempt's person ("" for a `number`
+// channel); the caller holds the number's lock (the storm count is exact).
+func phoneRetryVerdictTx(ctx context.Context, tx pgx.Tx, p phoneRetryParent, t phoneDeliveryTarget, userID string,
+	cfg phoneDeliveryConfig) (string, []string, error) {
 	// 2–3. The channel is still a route (D31 rule 1), telephony enabled among its clauses — read here,
 	// in this transaction, not from the target read before it.
 	var verdict string
@@ -421,18 +516,37 @@ func phoneRetryVerdictTx(ctx context.Context, tx pgx.Tx, p phoneRetryParent, t p
 		}
 		return reason, []string{note}, nil
 	}
-	// 4. The storm guard, counted as a reservation counts it (§6.2) — the retry is a call to the number
-	// about the incident.
+	// 4. Quiet hours (FR-041c §6.4): this attempt's person, judged as a first delivery is — the parent's
+	// alert, its incident, its monitor and its service's state. A deferred retry is closed
+	// `quiet_hours_deferred` before the storm guard counts it.
+	quiet, err := phoneQuietHoursTx(ctx, tx, phoneQuietFacts{userID: userID, alertKind: p.alertKind,
+		incidentID: p.incidentID, monitorID: p.monitorID, serviceID: p.serviceID, serviceState: p.serviceState,
+		log: cfg.log})
+	if err != nil {
+		return "", nil, err
+	}
+	if quiet.deferred {
+		return domain.PhoneReasonQuietHoursDeferred, nil, nil
+	}
+	// 5. The storm guard, counted as a reservation counts it (§6.2) — the retry is a call to the number
+	// about the incident — with the limits of the parent's project's effective configuration (§6.2, §6.5).
 	in := domain.PhoneReserveInput{AlertKind: p.alertKind, MonitorID: p.monitorID, ServiceID: p.serviceID}
-	limit, err := phoneStormLimitedTx(ctx, tx, in, t, "")
+	limit, err := phoneStormLimitedTx(ctx, tx, in, t, "", cfg.storm)
 	if err != nil {
 		return "", nil, err
 	}
 	if limit != "" {
 		return domain.PhoneReasonStormLimited, []string{limit}, nil
 	}
-	// 5. The quota and quiet hours (FR-041c).
-	return phoneRetryQuotaAndQuietHoursTx(ctx, tx, p)
+	// 6. The quota (FR-041c §6.1): the retry's one minute, last.
+	reason, notes, err := phoneRetryQuotaTx(ctx, tx, p, cfg)
+	if err != nil || reason != "" {
+		return reason, notes, err
+	}
+	if note := quiet.note(); note != "" {
+		return "", []string{note}, nil
+	}
+	return "", nil, nil
 }
 
 // phoneRetryIncidentSettledTx is §5.4's first check: the parent's incident is resolved or
@@ -467,18 +581,36 @@ func phoneRetryUnrouted(verdict string) (reason, note string) {
 	}
 }
 
-// phoneRetryQuotaAndQuietHoursTx is FR-041c's seam in the retry's checks (§5.4: "the storm guard, the
-// quota and quiet hours allow it"): the reason and notes that close the retry row, or "" to proceed. In
-// FR-041b there is no quota and no quiet hours, so it always allows.
-func phoneRetryQuotaAndQuietHoursTx(_ context.Context, _ pgx.Tx, _ phoneRetryParent) (string, []string, error) {
+// phoneRetryQuotaTx is the quota in the retry's checks (§5.4, §6.1), the last of them and the claim's
+// last locks (after the parent row): the retry's call reserves one minute in this month — the month of
+// the child row's created_at — in its project's counter and, through the instance's provider, the
+// instance's. Refused, it returns the reason and the note naming the scope that refused, with nothing
+// reserved; "" when the minute is reserved (the child then holds it: phoneRetryQuotaMinutes).
+func phoneRetryQuotaTx(ctx context.Context, tx pgx.Tx, p phoneRetryParent, cfg phoneDeliveryConfig) (string, []string, error) {
+	month, err := phoneQuotaMonthTx(ctx, tx, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	qe, err := cfg.reserveQuota(ctx, tx, p.projectID, domain.PhoneQuotaCallMinutes, phoneRetryQuotaMinutes, month)
+	if err != nil {
+		return "", nil, err
+	}
+	if qe != nil {
+		return domain.PhoneReasonQuotaExceeded, []string{domain.PhoneQuotaNote(qe.Scope)}, nil
+	}
 	return "", nil, nil
 }
+
+// phoneRetryQuotaMinutes is what a retry's call reserves (§6.1): one minute.
+const phoneRetryQuotaMinutes = 1
 
 // phoneRetryRenderFactsTx fills what the retry's call says (R24): the parent's alert, spoken again as
 // part (a) speaks it — the subject as the alert named it, the project, the incident's reference, the
 // escalation step and service state stored on the row — whether the incident has a ladder (key 2), and
-// the inbound path for its callbacks, read in this transaction (R4).
-func phoneRetryRenderFactsTx(ctx context.Context, tx pgx.Tx, parentID string, c *domain.PhoneRetryClaim) error {
+// the inbound path for its callbacks, route, read in this transaction (R4; the project's own key under
+// its block, FR-041c §6.5).
+func phoneRetryRenderFactsTx(ctx context.Context, tx pgx.Tx, parentID string, c *domain.PhoneRetryClaim,
+	route domain.PhoneInboundRoute) error {
 	err := tx.QueryRow(ctx, `SELECT d.alert_kind, COALESCE(d.service_state, ''), `+phoneSubjectNameSQL+`,
 		       d.service_id IS NOT NULL, COALESCE(d.escalation_step, 0), COALESCE(p.name, ''), i.ref,
 		       `+incidentHasLadderSQL+`
@@ -490,8 +622,6 @@ func phoneRetryRenderFactsTx(ctx context.Context, tx pgx.Tx, parentID string, c 
 	if err != nil {
 		return fmt.Errorf("store: phone retry render facts: %w", err)
 	}
-	if c.Inbound, err = phoneInboundRouteTx(ctx, tx); err != nil {
-		return err
-	}
+	c.Inbound = route
 	return nil
 }

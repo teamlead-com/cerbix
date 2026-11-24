@@ -41,6 +41,7 @@ type phoneDB struct {
 	provider *telephony.FakeProvider
 	metrics  *countingPhoneMetrics
 	w        *Worker
+	d        *notify.Dispatcher // the worker's notifier: the leader's voice retry and fallback sweep run on it
 	slackURL string
 	slackBad atomic.Int32 // the next n Slack posts answer 500
 	slackOK  atomic.Int32
@@ -128,7 +129,9 @@ func newPhoneDB(t *testing.T) *phoneDB {
 	tel := &rigTelephony{provider: p.provider}
 	tel.ts = domain.TelephonySettings{Configured: true, Enabled: true, Provider: domain.TelephonyProviderTwilio}
 	tel.ts.Normalize()
-	d := notify.New(st, nil).WithPhone(st, tel, p.metrics, logger)
+	d := notify.New(st, nil).WithPhone(st, tel, p.metrics, logger).
+		WithPhoneFallbackLinks(func() string { return "https://cerbix.example" })
+	p.d = d
 	p.w = New(st, nil, d, &fakeMetrics{}, logger).
 		WithPhoneLinks(func() string { return "https://cerbix.example" }, func() string { return "" })
 	p.w.phone.refInterval = 10 * time.Millisecond

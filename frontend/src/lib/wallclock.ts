@@ -271,6 +271,19 @@ export function utcMonthLabel(month: string | null | undefined): string {
 }
 
 /**
+ * A UTC day of the month and its clock, the month spelled out and the year left out — when a
+ * monthly phone quota resets (FR-041c §6.1: the month is UTC by definition, so is its reset).
+ *
+ *   utcDayMonthClockLabel("2026-12-01T00:00:00Z")  ->  "1 December, 00:00 UTC"
+ */
+export function utcDayMonthClockLabel(iso: string | null | undefined): string {
+  const d = parse(iso);
+  if (!d) return ABSENT;
+  const p = partsAt(d, "UTC", { day: "numeric", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  return `${Number(p.day)} ${MONTH_NAMES[Number(p.month) - 1]}, ${hm(p)} UTC`;
+}
+
+/**
  * A range of UTC calendar days — a reliability segment's extent. The suffix is named ONCE: both
  * ends are UTC by construction, and repeating it is noise rather than honesty.
  *

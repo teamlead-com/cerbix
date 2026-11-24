@@ -67,7 +67,7 @@ func TestPhoneDeliveryRecipientKindIsTheChannelsAsOfTheSend(t *testing.T) {
 	if ts, err := w.st.PhoneTargets(w.ctx, []string{w.voice}); err != nil || len(ts) != 0 {
 		t.Fatalf("targets of the switched-off channel = %v, %v; want none", ts, err)
 	}
-	claim, err := w.st.ClaimPhoneRetry(w.ctx, call, domain.PhoneTarget{})
+	claim, err := w.st.ClaimPhoneRetry(w.ctx, call, domain.PhoneTarget{}, domain.PhoneProviderUsed{})
 	if err != nil || claim.Status != domain.PhoneRetryClosed || claim.ChildID == "" {
 		t.Fatalf("claim = %+v, %v; want a closed retry row", claim, err)
 	}

@@ -176,14 +176,17 @@ func (f *fakeStore) SnoozeIncidentByPrincipal(_ context.Context, incidentID stri
 	return store.IncidentSnoozeResult{Outcome: store.IncidentSnoozed, GrantedMinutes: minutes}, nil
 }
 
-func (f *fakeStore) RecordPhoneCallback(_ context.Context, id string, cb domain.PhoneCallback) (domain.PhoneCallbackResult, error) {
+func (f *fakeStore) RecordPhoneCallback(_ context.Context, id string, route domain.TelephonyRoute, cb domain.PhoneCallback) (domain.PhoneCallbackResult, error) {
 	in := f.inbound()
 	d := "nil"
 	if cb.DurationS != nil {
 		d = itoa(*cb.DurationS)
 	}
 	in.writes = append(in.writes, "callback|"+id+"|"+cb.Status+"|"+cb.ErrorCode+"|"+d)
-	_, ok := in.targets[id]
+	t, ok := in.targets[id]
+	if ok && !route.Covers(t.ProjectID, t.ProviderScope) {
+		ok = false // the store records nothing on a row the route does not cover (FR-041c)
+	}
 	return domain.PhoneCallbackResult{Found: ok}, nil
 }
 

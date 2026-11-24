@@ -18,6 +18,7 @@ var tenantReferenceBehavioralOwners = map[string]func(*testing.T){
 	"oncall-schedule-participant":         TestAlertRoutingStoreRejectsForeignProjectReferences,
 	"oncall-override-channel":             TestAlertRoutingSchemaRejectsDirectForeignProjectWrites,
 	"incident-escalation-snapshot-target": TestEscalationSnapshotRejectsForeignProjectTargets,
+	"phone-channel-fallback":              TestPhoneFallbackRejectsForeignProjectReferences,
 }
 
 func TestTenantReferenceOwnerInventoryResolves(t *testing.T) {
@@ -83,13 +84,15 @@ func TestTenantReferenceFieldsRequireRegisteredOwners(t *testing.T) {
 		reflect.TypeOf(domain.OnCallSchedule{}),
 		reflect.TypeOf(domain.OnCallOverride{}),
 		reflect.TypeOf(monitorChannelReference{}),
+		reflect.TypeOf(phoneChannelFallbackReference{}),
 	}
 	exemptIdentityOrScope := map[string]map[string]bool{
-		"Component":               {"ID": true, "StatusPageID": true, "OrgID": true},
-		"EscalationTarget":        {},
-		"OnCallSchedule":          {"ID": true, "ProjectID": true},
-		"OnCallOverride":          {"ID": true},
-		"monitorChannelReference": {},
+		"Component":                     {"ID": true, "StatusPageID": true, "OrgID": true},
+		"EscalationTarget":              {},
+		"OnCallSchedule":                {"ID": true, "ProjectID": true},
+		"OnCallOverride":                {"ID": true},
+		"monitorChannelReference":       {},
+		"phoneChannelFallbackReference": {},
 	}
 	covered := make(map[string]bool, len(registered))
 	for _, typ := range types {

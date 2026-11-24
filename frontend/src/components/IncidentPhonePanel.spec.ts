@@ -84,6 +84,8 @@ function delivery(over: Partial<PhoneDelivery>): PhoneDelivery {
     retry_of: null,
     ack: "none",
     recipient_kind: "user",
+    fallback_status: null,
+    fallback_channel_name: null,
     ...over,
   };
 }
@@ -247,7 +249,7 @@ describe("IncidentPhonePanel — when it shows (revision 6, §5.5)", () => {
     expect(part(sent, "delivery-alert")).toBe("Monitor down");
     expect(part(off, "delivery-reason")).toBe("Phone alerts off");
     expect(part(off, "delivery-alert")).toBe("Monitor recovery");
-    expect(detail(off)).toBe("Phone alerts were switched off on this instance.");
+    expect(detail(off)).toBe("Phone alerts were switched off for this project.");
     expect(w.find('[data-testid="incident-phone-empty"]').exists()).toBe(false);
   });
 
@@ -403,9 +405,9 @@ describe("IncidentPhonePanel — 4b: every part-(a) reason as the panel prints i
       [
         { reason: "voice_unsupported_by_provider", kind: "voice", provider_status: null, attempts: 0 },
         "Calls not supported",
-        "The instance's provider cannot place calls.",
+        "The provider in use cannot place calls.",
       ],
-      [{ reason: "telephony_disabled", provider_status: null, attempts: 0 }, "Phone alerts off", "Phone alerts were switched off on this instance."],
+      [{ reason: "telephony_disabled", provider_status: null, attempts: 0 }, "Phone alerts off", "Phone alerts were switched off for this project."],
       [
         { reason: "storm_limited", notes: ["storm_per_incident"], provider_status: null, attempts: 0 },
         "Storm limit",
@@ -941,6 +943,108 @@ describe("IncidentPhonePanel — part (b) presence and privacy (§5.5, P14, P3)"
     expect(w.html()).not.toContain("5551236869");
     expect(w.text()).not.toMatch(/\d{6,}/);
     expect(w.text()).not.toMatch(/\bACK\b|\bSNOOZE\b/);
+  });
+});
+
+// FR-041c (spec revision 15 §4.5, §6.1, §6.3, §6.4), mock phone-alerts-c 4q–4v: the panel draws the
+// part-(c) rows through the shared row; nothing else on the panel changes (no header chip, no count
+// word). The row's own states are pinned in PhoneDeliveryRow.spec.ts.
+describe("IncidentPhonePanel — part (c): quotas, quiet hours and the fallback (mock c 4q–4v)", () => {
+  const MONITOR = { alert_kind: "monitor_down", subject: { kind: "monitor" as const, name: "payments-api" }, service_state: null };
+  const NIGHT: PhoneDelivery[] = [
+    delivery({ id: "q1", ...MONITOR, reason: "quiet_hours_deferred", provider_status: null, segments: 0, attempts: 0, fallback_status: "delivered", fallback_channel_name: "oncall-slack", channel_name: "SMS — Ada", number_masked: "+90•••••6869", created_at: AT("02:19:07") }),
+    delivery({ id: "q2", ...MONITOR, kind: "voice", reason: "quiet_hours_deferred", provider_status: null, segments: 0, attempts: 0, fallback_status: "delivered", fallback_channel_name: "oncall-slack", channel_name: "Call — Ada", number_masked: "+90•••••6869", created_at: AT("02:19:07") }),
+    delivery({ id: "q3", ...MONITOR, channel_name: "NOC duty phone", number_masked: "+44•••••0199", recipient_kind: "number", callback_status: "delivered", created_at: AT("02:19:08") }),
+    delivery({ id: "q4", ...MONITOR, kind: "voice", reason: "quota_exceeded", notes: ["quota_instance"], provider_status: null, segments: 0, attempts: 0, fallback_status: "none", channel_name: "Call — Chen", number_masked: "+1•••••0147", created_at: AT("02:19:08") }),
+    delivery({ id: "q5", channel_name: "SMS — Ada", number_masked: "+90•••••6869", ack: "closed", notes: ["quiet_hours_broken:escalation_step"], created_at: AT("02:24:07"), ...step(1) }),
+  ];
+
+  it("4q: the night incident's rows as composed — reason, mark, second line, why", () => {
+    const w = mountPanel({ deliveries: NIGHT, telephonyEnabled: true });
+    const [ada, adaCall, noc, chen, step1] = rows(w);
+
+    expect(part(ada, "delivery-reason")).toBe("Quiet hours");
+    expect(part(ada, "delivery-fallback")).toBe("Fallback · delivered · oncall-slack");
+    expect(part(ada, "delivery-kind")).toBe("SMS");
+    expect(detail(ada)).toBe("Not phoned: the recipient's quiet hours.");
+    expect(ada.find('[data-testid="delivery-why"]').exists()).toBe(false);
+
+    expect(part(adaCall, "delivery-reason")).toBe("Quiet hours");
+    expect(part(adaCall, "delivery-fallback")).toBe("Fallback · delivered · oncall-slack");
+    expect(part(adaCall, "delivery-kind")).toBe("Call");
+
+    // A phoned row carries no mark (4u-1).
+    expect(part(noc, "delivery-reason")).toBe("Sent");
+    expect(noc.find('[data-testid="delivery-fallback"]').exists()).toBe(false);
+
+    expect(part(chen, "delivery-reason")).toBe("Quota spent");
+    expect(part(chen, "delivery-fallback")).toBe("Fallback · none");
+    expect(detail(chen)).toBe("Not phoned: the instance's monthly call-minute quota is spent.");
+    expect(part(chen, "delivery-why")).toBe("The channel names no fallback. Recorded, and nothing else.");
+
+    // §6.4 wins over the mock's "call only": an SMS that rang through says by which rule.
+    expect(part(step1, "delivery-reason")).toBe("Sent");
+    expect(part(step1, "delivery-kind")).toBe("SMS");
+    expect(detail(step1)).toContain("Rang through quiet hours: an escalation step.");
+    expect(step1.find('[data-testid="delivery-fallback"]').exists()).toBe(false);
+  });
+
+  it("4q: nothing else new on the panel — the count and the header are part (a)'s", () => {
+    const w = mountPanel({ deliveries: NIGHT, telephonyEnabled: true });
+    expect(norm(w.get('[data-testid="incident-phone-count"]').text())).toBe("5 deliveries");
+    expect(w.get("header").findAll("h2, span").map((e) => norm(e.text()))).toEqual(["Phone", "5 deliveries", "not on the status page"]);
+    expect(w.text()).not.toMatch(/§/);
+  });
+
+  it("4u-2: a refusal and an unknown outcome with the mark; the unknown's why says the fallback accepted it", () => {
+    const w = mountPanel({
+      deliveries: [
+        delivery({ id: "u1", kind: "voice", channel_name: "Call — Ada", reason: "provider_rejected", provider_status: 400, provider_code: "21215", segments: 0, fallback_status: "delivered", fallback_channel_name: "oncall-slack", ...step(1) }),
+        delivery({ id: "u2", reason: "outcome_unknown", provider_status: null, segments: 0, fallback_status: "delivered", fallback_channel_name: "oncall-slack", created_at: AT("14:21:05"), ...step(2) }),
+      ],
+    });
+    const [rej, unk] = rows(w);
+    expect(part(rej, "delivery-fallback")).toBe("Fallback · delivered · oncall-slack");
+    expect(rej.find('[data-testid="delivery-why"]').exists()).toBe(false);
+    expect(part(unk, "delivery-fallback")).toBe("Fallback · delivered · oncall-slack");
+    expect(part(unk, "delivery-why")).toBe(
+      "The process sending it stopped before the provider's answer was stored. It may have arrived; cerbix did not send it again. It was handed to the fallback, which accepted it.",
+    );
+  });
+
+  it("4v-2: a retry closed by the quota — joined, “Not called again”, no mask, the mark and its final why", () => {
+    const w = mountPanel({
+      deliveries: [
+        delivery({ id: "v1", kind: "voice", channel_name: "Call — Chen", number_masked: "+1•••••0147", segments: 0, callback_status: "busy", created_at: AT("14:47:58"), ...step(2) }),
+        delivery({ id: "v2", kind: "voice", channel_name: "Call — Chen", number_masked: "+1•••••0147", reason: "quota_exceeded", notes: ["quota_instance"], provider_status: null, segments: 0, attempts: 0, retry_of: "v1", fallback_status: "failed", created_at: AT("14:50:00"), ...step(2) }),
+      ],
+    });
+    const [first, retry] = rows(w);
+    expect(first.find('[data-testid="delivery-fallback"]').exists()).toBe(false);
+    expect(retry.attributes("data-child")).toBe("true");
+    expect(part(retry, "delivery-alert")).toBe("Not called again");
+    expect(retry.find('[data-testid="delivery-mask"]').exists()).toBe(false);
+    expect(part(retry, "delivery-fallback")).toBe("Fallback · failed");
+    expect(detail(retry)).toBe(`retry of the ${clockOf(AT("14:47:58"))} call Not phoned: the instance's monthly call-minute quota is spent.`);
+    expect(part(retry, "delivery-why")).toBe(
+      "The fallback's own delivery failed, and that is final: a retry is not an outbox event, so nothing tries its fallback again.",
+    );
+  });
+
+  it("4t: phone alerts off / calls not supported / storm limit carry the mark, with no mask where none was taken", () => {
+    const w = mountPanel({
+      deliveries: [
+        delivery({ id: "t1", reason: "storm_limited", notes: ["storm_per_incident"], provider_status: null, segments: 0, attempts: 0, fallback_status: "delivered", fallback_channel_name: "oncall-slack", created_at: AT("10:58:00") }),
+        delivery({ id: "t2", kind: "voice", number_masked: null, reason: "voice_unsupported_by_provider", provider_status: null, segments: 0, attempts: 0, fallback_status: "delivered", fallback_channel_name: "oncall-slack", created_at: AT("11:03:00") }),
+        delivery({ id: "t3", number_masked: null, reason: "telephony_disabled", provider_status: null, segments: 0, attempts: 0, fallback_status: "delivered", fallback_channel_name: "oncall-slack", created_at: AT("11:15:00") }),
+      ],
+    });
+    const [storm, calls, off] = rows(w);
+    for (const r of [storm, calls, off]) expect(part(r, "delivery-fallback")).toBe("Fallback · delivered · oncall-slack");
+    expect(detail(calls)).toBe("The provider in use cannot place calls.");
+    expect(detail(off)).toBe("Phone alerts were switched off for this project.");
+    expect(calls.find('[data-testid="delivery-mask"]').exists()).toBe(false);
+    expect(off.find('[data-testid="delivery-mask"]').exists()).toBe(false);
   });
 });
 

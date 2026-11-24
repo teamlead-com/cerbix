@@ -102,8 +102,23 @@ func (r p14FailingRecord) FinishPhoneDelivery(context.Context, string, domain.Ph
 func (r p14FailingRecord) DuePhoneRetries(context.Context, int) ([]domain.PhoneRetryDue, error) {
 	return nil, r.reads.fail("DuePhoneRetries")
 }
-func (r p14FailingRecord) ClaimPhoneRetry(context.Context, string, domain.PhoneTarget) (domain.PhoneRetryClaim, error) {
+func (r p14FailingRecord) ClaimPhoneRetry(context.Context, string, domain.PhoneTarget, domain.PhoneProviderUsed) (domain.PhoneRetryClaim, error) {
 	return domain.PhoneRetryClaim{}, r.reads.fail("ClaimPhoneRetry")
+}
+func (r p14FailingRecord) ClaimPhoneFallback(context.Context, domain.PhoneFallbackClaimInput) (domain.PhoneFallbackClaim, error) {
+	return domain.PhoneFallbackClaim{}, r.reads.fail("ClaimPhoneFallback")
+}
+func (r p14FailingRecord) FinishPhoneFallback(context.Context, domain.PhoneFallbackClaim, bool) error {
+	return r.reads.fail("FinishPhoneFallback")
+}
+func (r p14FailingRecord) ReleasePhoneFallback(context.Context, domain.PhoneFallbackClaim) error {
+	return r.reads.fail("ReleasePhoneFallback")
+}
+func (r p14FailingRecord) DuePhoneFallbacks(context.Context, int) ([]domain.PhoneFallbackDue, error) {
+	return nil, r.reads.fail("DuePhoneFallbacks")
+}
+func (r p14FailingRecord) PhoneFallbackSource(context.Context, string) (domain.PhoneFallbackSource, error) {
+	return domain.PhoneFallbackSource{}, r.reads.fail("PhoneFallbackSource")
 }
 
 // p14Telephony is telephony switched on, with a provider that must never be built.
@@ -114,6 +129,12 @@ func (t p14Telephony) Settings() domain.TelephonySettings {
 }
 func (t p14Telephony) Provider() (telephony.Provider, error) {
 	return nil, t.reads.fail("Provider")
+}
+func (t p14Telephony) ProjectEffective(context.Context, string) (domain.EffectiveTelephony, error) {
+	return domain.EffectiveTelephony{}, t.reads.fail("ProjectEffective")
+}
+func (t p14Telephony) ProjectProvider(context.Context, string) (telephony.Provider, domain.EffectiveTelephony, error) {
+	return nil, domain.EffectiveTelephony{}, t.reads.fail("ProjectProvider")
 }
 
 // p14SlackOnly is the project's channels: one Slack channel, nothing else.

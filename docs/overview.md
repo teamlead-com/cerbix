@@ -25,7 +25,7 @@ A single binary; behavior is selected by subcommand and flags.
 |---|---|---|
 | `cerbix serve` | Start the operational server in the selected role. | `--config <path>` (required), `--role all\|api\|scheduler\|worker\|agent` (default `all`), `--region <name>` (worker/agent pool, default `core`) |
 | `cerbix migrate` | Apply DB migrations (goose, embedded) and exit. | `--config <path>` (required; needs `database.dsn`) |
-| `cerbix reencrypt` | Re-encrypt all at-rest secrets under the current primary key (after key rotation), the telephony secrets and every stored phone number included, and recompute the numbers' keyed hashes; exit `0` everything re-encrypted, `1` failure, `2` usage, `3` completed but a phone number was skipped — keep the previous key and run again. | `--config <path>` (required; needs `security.encryption_key` and `database.dsn`) |
+| `cerbix reencrypt` | Re-encrypt all at-rest secrets under the current primary key (after key rotation), the telephony secrets, every project's own telephony block and every stored phone number included, and recompute the numbers' keyed hashes; exit `0` everything re-encrypted, `1` failure, `2` usage, `3` completed but a phone number was skipped — keep the previous key and run again. | `--config <path>` (required; needs `security.encryption_key` and `database.dsn`) |
 | `cerbix adopt-fact-month` | Adopt one retained service-fact month from the DEFAULT partition through the copy-authoritative operator path. | `--config <path>`, `--month YYYY-MM` (required), `--timeout 10m`; no dry-run or confirmation; maintenance-window operation |
 | `cerbix enqueue-service-repair` | Queue a durable audited admin repair; the scheduler leader performs the later recomputation. | `--config <path>`, `--project <id>`, `--service <id>`, `--from RFC3339`, `--to RFC3339` (all required) |
 | `cerbix gate check` | Ask the reliability gate (FR-024) whether the error budget allows a release; the exit code follows `action` — `0` ALLOW/WARN, `2` BLOCK, `4` NOT_CONFIGURED, `1` transport/auth/429. | `--project <id>`, `--service <id>` (required), `--json`, `--timeout 10s`; the server is `CERBIX_URL` and the credential `CERBIX_TOKEN` (environment only, never a flag), `CERBIX_CA_FILE` adds a CA |
@@ -249,8 +249,42 @@ only the SMS address is pasted into the
 provider's console (Twilio; the generic gateway has no inbound). The incident's Phone panel lists the
 acknowledgements and snoozes made from phones beside the deliveries, the provider's report and the
 retry, and the incident header shows a running snooze; none of it reaches the timeline or the status
-page. The inbound limits are kept per process (D-0284; operations in the runbook). FR-041c (quotas,
-fallback, quiet hours, per-project provider) is not built.
+page. The inbound limits are kept per process (D-0284; operations in the runbook).
+
+**Bounds, fallback, quiet hours and a project's own account (FR-041c / NFR-034, iter-0219).**
+**Quotas:** SMS segments and call minutes are counted per project and per instance each UTC month,
+with or without a limit, in one counter per scope, month and kind (`phone_quota_usage`), reserved
+by one conditional statement **before the provider is called** (P13). A delivery that does not fit is
+`quota_exceeded`, so delivery may stop below 100 %, while a call's minutes, adjusted by its status
+callback, may read above it. Through the instance's provider a delivery must fit both the project's and
+the instance's quota; through a project's own account the project's only. Verification codes, test SMS
+and replies count too; a spent quota refuses a code or a test SMS (409 `quota_exceeded`), and a reply it
+cannot pay for is not sent while the acknowledgement it confirms is still made. The global admin sets the
+instance's pair and one pair for every project on the instance's provider (each 1 to 1,000,000,000 or
+none); a changed limit is judged anew in its save. The leader mails the project's admins (or, for the
+instance's quota, the global admins) at 80 % and at 100 % or the first refusal, once a month per scope
+and kind, and exports `cerbix_phone_instance_quota_used{kind}`. **Fallback:** a phone channel may name
+an enabled non-phone channel of its project as its fallback. Every alert the phone did not take —
+telephony off, a provider that cannot call, the storm guard, the quota, quiet hours, a provider refusal
+or an unconfirmed outcome — goes there as **one message per event and fallback channel**: at most ten
+reason lines, then the channel's ordinary text. The quiet-hours line names nobody, and no line carries a
+number or a figure. It is sent from the outbox, from a second call, or by the leader's sweep for rows
+no outbox attempt will come back to (six hours back). A delivered fallback credits the alert; a phone
+channel kept a route by a live fallback stays one while telephony is off (`deliverable.via`), and a
+channel that is a fallback is not deleted (409 `fallback_in_use`). **Quiet hours** are a person's, kept
+with their number, evaluated in their zone's wall clock by the server: during them a person's own phone
+rings only for an open critical incident, an escalation step, or an `unknown` whose service grades
+`down` as critical (D17, D23); everything else is `quiet_hours_deferred` and goes to the fallback,
+spending no storm slot and no quota, and a call or SMS that rang through names the rule. **A project's
+own account:** a project admin may store a telephony block (`project_telephony`) with the instance's
+fields but its own account, language, storm limits (one left empty is the instance's, read at
+each delivery) and quota pair, secrets bound to the project and re-encrypted by `cerbix reencrypt`,
+and its own inbound route key; **the instance's switch stays the
+master switch** of every project's telephony. Lock order on these paths: organisation → project →
+`instance_settings` → block → channel or incident → delivery rows → counters, the project's row before
+any block (D-0285; operations in the runbook). The SPA shows the block on Settings → Project →
+Telephony: usage to a viewer, what is in effect to an editor, the block itself to a project admin. The
+E2E suite `phone-alerts-c.spec.ts` drives part (c) through the provider stub.
 
 **Services (FR-021, phase 1).** A `Service` is the unit whose reliability is *explicitly
 declared*, and it sits BESIDE monitors rather than above them: a monitor may contribute to
@@ -671,7 +705,7 @@ flowchart TB
   takes over when the leader fails. Not scaled by count (there is one leader).
 - **worker-tier** — M stateless replicas, **grow horizontally with load**; prefetch on the queue
   provides backpressure and even distribution. No DB required.
-- **PostgreSQL 15+ is required. Repository images use PostgreSQL 16.** The schema uses the column-list `ON DELETE SET NULL (col)` form from PG15 in six migrations; `Migrate` refuses an older server before applying anything.
+- **PostgreSQL 15+ is required. Repository images use PostgreSQL 16.** The schema uses the column-list `ON DELETE SET NULL (col)` form from PG15 in seven migrations; `Migrate` refuses an older server before applying anything.
 - **Postgres 16 (TimescaleDB image)** — primary + streaming replica. With the extension present,
   raw `heartbeats` use a hypertable with one-day chunks, native compression, and leader-driven
   retention through `drop_chunks`; plain PostgreSQL instead uses daily RANGE partitions plus a

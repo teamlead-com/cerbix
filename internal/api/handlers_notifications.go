@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -31,37 +32,61 @@ func (h *Handler) listChannels(w http.ResponseWriter, r *http.Request) {
 }
 
 // createChannelRequest is the POST body (openapi CreateNotificationChannel). recipient,
-// recipient_user_id and number belong to the sms and voice types (FR-041a §4.3).
+// recipient_user_id, number and fallback_channel_id belong to the sms and voice types (FR-041a §4.3,
+// FR-041c §6.3).
 type createChannelRequest struct {
-	Type            string            `json:"type" contract:"required"`
-	Name            string            `json:"name" contract:"required"`
-	Config          map[string]string `json:"config"`
-	Enabled         *bool             `json:"enabled"`
-	Recipient       *string           `json:"recipient"`
-	RecipientUserID *string           `json:"recipient_user_id" contract:"format=uuid"`
-	Number          *string           `json:"number"`
+	Type              string            `json:"type" contract:"required"`
+	Name              string            `json:"name" contract:"required"`
+	Config            map[string]string `json:"config"`
+	Enabled           *bool             `json:"enabled"`
+	Recipient         *string           `json:"recipient"`
+	RecipientUserID   *string           `json:"recipient_user_id" contract:"format=uuid"`
+	Number            *string           `json:"number"`
+	FallbackChannelID *string           `json:"fallback_channel_id" contract:"format=uuid"`
 }
 
 func (b createChannelRequest) hasPhoneFields() bool {
-	return b.Recipient != nil || b.RecipientUserID != nil || b.Number != nil
+	return b.Recipient != nil || b.RecipientUserID != nil || b.Number != nil || b.FallbackChannelID != nil
 }
 
-// updateChannelRequest is the PATCH body (openapi UpdateNotificationChannel).
+// updateChannelRequest is the PATCH body (openapi UpdateNotificationChannel). fallback_channel_id
+// tells an absent field (keep) from an explicit null (clear) and from an empty string (refused).
 type updateChannelRequest struct {
-	Name            *string           `json:"name"`
-	Config          map[string]string `json:"config"`
-	Enabled         *bool             `json:"enabled"`
-	Recipient       *string           `json:"recipient"`
-	RecipientUserID *string           `json:"recipient_user_id" contract:"format=uuid"`
-	Number          *string           `json:"number"`
+	Name              *string           `json:"name"`
+	Config            map[string]string `json:"config"`
+	Enabled           *bool             `json:"enabled"`
+	Recipient         *string           `json:"recipient"`
+	RecipientUserID   *string           `json:"recipient_user_id" contract:"format=uuid"`
+	Number            *string           `json:"number"`
+	FallbackChannelID optionalNullID    `json:"fallback_channel_id" contract:"type=string,format=uuid"`
 }
 
 func (b updateChannelRequest) hasPhoneFields() bool {
-	return b.Recipient != nil || b.RecipientUserID != nil || b.Number != nil
+	return b.Recipient != nil || b.RecipientUserID != nil || b.Number != nil || b.FallbackChannelID.Present
+}
+
+// optionalNullID is a PATCH field with three states and a value: absent (Present false), null (ID
+// nil), or a string — "" included, which the handler refuses rather than reading as null.
+type optionalNullID struct {
+	Present bool
+	ID      *string
+}
+
+func (o *optionalNullID) UnmarshalJSON(b []byte) error {
+	o.Present, o.ID = true, nil
+	if string(b) == "null" {
+		return nil
+	}
+	var id string
+	if err := json.Unmarshal(b, &id); err != nil {
+		return err
+	}
+	o.ID = &id
+	return nil
 }
 
 // errPhoneFieldsOnOtherType answers a phone field sent for one of the four other types.
-const errPhoneFieldsOnOtherType = "recipient, recipient_user_id and number belong to sms and voice channels only"
+const errPhoneFieldsOnOtherType = "recipient, recipient_user_id, number and fallback_channel_id belong to sms and voice channels only"
 
 // createChannel creates a notification channel (editor+). An sms or voice channel follows D28 and
 // its own gates (createPhoneChannel): the project's visibility first (404), then D28 alone — so a
@@ -188,7 +213,8 @@ func (h *Handler) updateChannel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ch.Redacted())
 }
 
-// deleteChannel removes a notification channel (editor+ on its project).
+// deleteChannel removes a notification channel (editor+ on its project). A channel that phone channels
+// name as their fallback is refused with 409 fallback_in_use (FR-041c §6.3).
 func (h *Handler) deleteChannel(w http.ResponseWriter, r *http.Request) {
 	ch, err := h.store.GetNotificationChannel(r.Context(), r.PathValue("channelID"))
 	if errors.Is(err, store.ErrNotFound) {
@@ -207,11 +233,32 @@ func (h *Handler) deleteChannel(w http.ResponseWriter, r *http.Request) {
 		h.deletePhoneChannel(w, r, ch, proj)
 		return
 	}
-	if err := h.store.DeleteNotificationChannel(r.Context(), ch.ID); err != nil {
+	err = h.store.DeleteNotificationChannel(r.Context(), ch.ID)
+	var inUse *domain.FallbackInUseError
+	switch {
+	case errors.As(err, &inUse):
+		writeJSON(w, http.StatusConflict, fallbackInUseBody{Error: inUse.Error(), Reason: reasonFallbackInUse,
+			PhoneChannels: inUse.PhoneChannels})
+		return
+	case errors.Is(err, store.ErrNotFound):
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	case err != nil:
 		h.serverError(w, "delete_channel", err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// reasonFallbackInUse is the 409 of a channel's DELETE while phone channels name it as their fallback
+// (FR-041c §6.3); its body lists them (openapi FallbackInUseError), so it is not a ReasonError.
+const reasonFallbackInUse = "fallback_in_use"
+
+// fallbackInUseBody is the 409 `fallback_in_use`: the phone channels the channel backs, by id and name.
+type fallbackInUseBody struct {
+	Error         string              `json:"error"`
+	Reason        string              `json:"reason"`
+	PhoneChannels []domain.ChannelRef `json:"phone_channels"`
 }
 
 // listMonitorChannels lists the channels linked to a monitor (viewer+).

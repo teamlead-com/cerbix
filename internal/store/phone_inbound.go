@@ -111,7 +111,7 @@ func (s *Store) OpenPhoneAckCodes(ctx context.Context, sender domain.PhoneSender
 	if !validJobUUID(sender.UserID) || len(sender.Hashes) == 0 {
 		return nil, nil
 	}
-	rows, err := s.pool.Query(ctx, `SELECT d.id::text, d.ack_code, d.project_id::text, d.alert_kind,
+	rows, err := s.pool.Query(ctx, `SELECT d.id::text, d.ack_code, d.project_id::text, d.provider_scope, d.alert_kind,
 		       COALESCE(d.incident_id::text, ''), COALESCE(d.monitor_id::text, ''), COALESCE(d.service_id::text, ''),
 		       `+phoneReplySubjectSQL+`, d.service_id IS NOT NULL, d.created_at, `+phoneActionIncidentColumnsSQL+`
 		  FROM phone_deliveries d
@@ -131,7 +131,7 @@ func (s *Store) OpenPhoneAckCodes(ctx context.Context, sender domain.PhoneSender
 			aiRef  string
 			aiOpen bool
 		)
-		if err := rows.Scan(&c.DeliveryID, &c.Code, &c.ProjectID, &c.AlertKind, &c.IncidentID, &c.MonitorID,
+		if err := rows.Scan(&c.DeliveryID, &c.Code, &c.ProjectID, &c.ProviderScope, &c.AlertKind, &c.IncidentID, &c.MonitorID,
 			&c.ServiceID, &c.SubjectName, &c.SubjectAsSent, &c.IsService, &c.CreatedAt, &aiID, &aiRef, &aiOpen); err != nil {
 			return nil, fmt.Errorf("store: scan open phone ACK code: %w", err)
 		}
@@ -168,7 +168,7 @@ func (s *Store) PhoneActionTarget(ctx context.Context, deliveryID string) (domai
 		aiID, aiRef string
 		aiOpen      bool
 	)
-	err := s.pool.QueryRow(ctx, `SELECT d.id::text, d.project_id::text, p.org_id::text, COALESCE(d.user_id::text, ''),
+	err := s.pool.QueryRow(ctx, `SELECT d.id::text, d.project_id::text, d.provider_scope, p.org_id::text, COALESCE(d.user_id::text, ''),
 		       d.kind, d.alert_kind, `+phoneReplySubjectSQL+`, d.service_id IS NOT NULL,
 		       COALESCE(d.number_hash, ''), COALESCE(up.language, ''),
 		       CASE WHEN up.verified_at IS NOT NULL THEN up.number_enc END, `+phoneActionIncidentColumnsSQL+`
@@ -176,7 +176,7 @@ func (s *Store) PhoneActionTarget(ctx context.Context, deliveryID string) (domai
 		  JOIN projects p ON p.id = d.project_id
 		  LEFT JOIN user_phones up ON up.user_id = d.user_id
 		  `+phoneActionIncidentJoinSQL+`
-		 WHERE d.id = $1`, deliveryID).Scan(&t.DeliveryID, &t.ProjectID, &t.OrgID, &t.UserID, &t.ChannelKind,
+		 WHERE d.id = $1`, deliveryID).Scan(&t.DeliveryID, &t.ProjectID, &t.ProviderScope, &t.OrgID, &t.UserID, &t.ChannelKind,
 		&t.AlertKind, &t.SubjectName, &t.SubjectAsSent, &t.IsService, &numberHash, &t.Language, &enc, &aiID, &aiRef, &aiOpen)
 	if noRows(err) {
 		return domain.PhoneActionTarget{}, ErrNotFound

@@ -4,6 +4,9 @@
 // note says: a disabled reason is a SOLID chip (the row's switch is locked), "Not a route" a DASHED
 // one (a channel can be enabled and not a route). `deliverable.reason: disabled` has no chip.
 // On the reader's own channel with no verified number, "add one" asks for Account → Phone (3e‴).
+// FR-041c (mock c 3m′ / 3m″): a channel that is a route through its live fallback reads "Route via
+// fallback" — the same dashed chip with an INK head, because the channel IS a route (the degraded
+// head means "not a route"). The fallback's name comes from the view's list (`fallbackName`).
 import { computed } from "vue";
 import type { components } from "@/api/schema";
 import { CHIP_BASE } from "@/lib/gate";
@@ -12,12 +15,14 @@ import { routeChip } from "@/lib/phone";
 const props = defineProps<{
   channel: components["schemas"]["NotificationChannel"];
   selfUserId: string | null | undefined;
+  /** The name of the channel `fallback_channel_id` names, from the same project's list. */
+  fallbackName?: string | null;
 }>();
 const emit = defineEmits<{ "add-number": [] }>();
 
 const ADD_ONE = "add one";
 
-const chip = computed(() => routeChip(props.channel, { selfUserId: props.selfUserId }));
+const chip = computed(() => routeChip(props.channel, { selfUserId: props.selfUserId, fallbackName: props.fallbackName }));
 /** The bold head ("Disabled", "Not a route") and the reason after " · ". */
 const parts = computed(() => {
   const c = chip.value;
@@ -43,7 +48,7 @@ const parts = computed(() => {
     :data-kind="chip.kind"
     data-testid="channel-route-chip"
   >
-    <b class="font-semibold" :class="chip.kind === 'disabled' ? 'text-ink' : 'text-degraded'">{{ parts.head }}</b>
+    <b class="font-semibold" :class="chip.kind === 'disabled' || chip.kind === 'via' ? 'text-ink' : 'text-degraded'">{{ parts.head }}</b>
     <template v-if="parts.rest"> · {{ parts.rest }}</template>
     <a
       v-if="parts.addOne"

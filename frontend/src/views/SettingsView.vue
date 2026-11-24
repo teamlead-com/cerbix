@@ -15,6 +15,7 @@ import ChannelRouteChip from "@/components/settings/ChannelRouteChip.vue";
 import PhoneChannelForm from "@/components/settings/PhoneChannelForm.vue";
 import PhoneOnlyRouteWarning from "@/components/settings/PhoneOnlyRouteWarning.vue";
 import PhonePanel from "@/components/settings/PhonePanel.vue";
+import ProjectTelephonyPanel from "@/components/settings/ProjectTelephonyPanel.vue";
 import SecretsPanel from "@/components/settings/SecretsPanel.vue";
 import TelephonyPanel from "@/components/settings/TelephonyPanel.vue";
 import ProjectGatePolicy from "@/components/settings/ProjectGatePolicy.vue";
@@ -41,6 +42,7 @@ import {
   phoneErrorReason,
   routeChip,
 } from "@/lib/phone";
+import { fallbackChannel, fallbackInUseChannels, fallbackInUseSentence, fallbackLine, fallbackWarning } from "@/lib/phoneFallbackPicker";
 import { isoInstant, localDatetimeInputValue } from "@/lib/datekeys";
 
 type Channel = components["schemas"]["NotificationChannel"];
@@ -63,6 +65,7 @@ const canManageProject = computed(() => !!ws.projectId && session.canProjectAdmi
 
 type Tab =
   | "channels"
+  | "projecttelephony"
   | "incoming"
   | "secrets"
   | "gatepolicy"
@@ -98,6 +101,9 @@ const instanceTabs: { key: Tab; label: string; scope: string }[] = [
 ];
 const tabs = computed<{ key: Tab; label: string; scope: string }[]>(() => [
   { key: "channels", label: "Notification channels", scope: "project" },
+  // FR-041c §6.5 (mock §10): directly after the channels whose phones it decides; shown to every
+  // reader of the project — the panel draws what each role may read (10a, 10b).
+  { key: "projecttelephony", label: "Telephony", scope: "project" },
   { key: "incoming", label: "Incoming alerts", scope: "project" },
   { key: "secrets", label: "Secrets", scope: "project" },
   { key: "gatepolicy", label: "Release gate", scope: "project" },
@@ -439,15 +445,62 @@ const textChannelTypes: { key: TextChannelType; label: string }[] = [
   { key: "telegram", label: "Telegram" },
   { key: "email", label: "Email" },
 ];
-// FR-041a mock 3f: with phone alerts off on the instance (`telephony_enabled` on /me), the two phone
-// types stay listed, disabled, with the reason in their label.
+// FR-041c (G29, mock c 3r): what the PROJECT can do — `effective` of GET …/telephony, returned to
+// project:write — decides which phone types the form offers and whether a code can be spoken by a
+// call. Until it is read (or when the read fails) /me's instance flags decide, as in FR-041a.
+const projectPhone = ref<{ enabled: boolean; can_call: boolean } | null>(null);
+const phoneTypesOn = computed(() => projectPhone.value?.enabled ?? session.telephonyEnabled);
+const phoneCanCall = computed(() => projectPhone.value?.can_call ?? session.telephonyCanCall === true);
+
+// Review P2-2: the channel list, its row notes and the project's phone flags belong to ONE project.
+// A request captures the project and this epoch when it is sent; a project switch moves the epoch on,
+// so an answer, an error or a `finally` of the previous project changes nothing on the current one.
+let projectEpoch = 0;
+interface ProjectScope {
+  pid: string;
+  epoch: number;
+}
+const projectScope = (): ProjectScope => ({ pid: ws.projectId, epoch: projectEpoch });
+const isCurrentProject = (s: ProjectScope) => s.epoch === projectEpoch && s.pid === ws.projectId;
+
+let projectPhoneSeq = 0;
+// The project the held flags were read for: a re-read of the SAME project (after a channel's `stale`,
+// a toggle's refusal) keeps them until its answer, so "Call with the code" does not flicker to /me's
+// flag; flags of any other project are dropped at once.
+let projectPhoneFor = "";
+async function loadProjectPhone() {
+  const seq = ++projectPhoneSeq;
+  const projectID = ws.projectId;
+  // Until this project's answer, /me decides — never the previous project's flags.
+  if (projectPhoneFor !== projectID || !projectID || !canWriteChannels.value) {
+    projectPhone.value = null;
+    projectPhoneFor = "";
+  }
+  if (!projectID || !canWriteChannels.value) return;
+  try {
+    const res = await api.GET("/api/v1/projects/{projectID}/telephony", { params: { path: { projectID } } });
+    const eff = res.data?.effective;
+    if (seq !== projectPhoneSeq || projectID !== ws.projectId) return;
+    projectPhone.value = eff && typeof eff.enabled === "boolean" && typeof eff.can_call === "boolean" ? { enabled: eff.enabled, can_call: eff.can_call } : null;
+    projectPhoneFor = projectPhone.value ? projectID : "";
+  } catch {
+    if (seq === projectPhoneSeq && projectID === ws.projectId) {
+      projectPhone.value = null;
+      projectPhoneFor = "";
+    }
+  }
+}
+// FR-041a mock 3f: with phone alerts off (FR-041c: for this project), the two phone types stay
+// listed, disabled, with the reason in their label; a project that cannot call offers no Voice call.
 const channelTypes = computed<{ key: ChannelType; label: string; disabled: boolean }[]>(() => [
   ...textChannelTypes.map((t) => ({ ...t, disabled: false })),
-  ...(["sms", "voice"] as const).map((key) => ({
-    key,
-    label: session.telephonyEnabled ? CHANNEL_TYPE_LABEL[key] : `${CHANNEL_TYPE_LABEL[key]} — phone alerts are off`,
-    disabled: !session.telephonyEnabled,
-  })),
+  ...(["sms", "voice"] as const).map((key) => {
+    if (!phoneTypesOn.value) return { key, label: `${CHANNEL_TYPE_LABEL[key]} — phone alerts are off`, disabled: true };
+    if (key === "voice" && projectPhone.value && !projectPhone.value.can_call) {
+      return { key, label: `${CHANNEL_TYPE_LABEL[key]} — the provider in use cannot place calls`, disabled: true };
+    }
+    return { key, label: CHANNEL_TYPE_LABEL[key], disabled: false };
+  }),
 ]);
 // Config fields per channel type (mirrors internal/domain/notification.go Validate).
 const channelFields: Record<TextChannelType, { key: string; label: string; placeholder?: string; optional?: boolean }[]> = {
@@ -519,7 +572,7 @@ function toggleChannelAdd() {
   }
   resetChannelForm();
   // A kept phone type that phone alerts no longer allow would open on a disabled option (3f).
-  if (isPhoneChannel(channelForm.type) && !session.telephonyEnabled) channelForm.type = "webhook";
+  if (isPhoneChannel(channelForm.type) && channelTypes.value.find((t) => t.key === channelForm.type)?.disabled) channelForm.type = "webhook";
   showChannelAdd.value = true;
 }
 
@@ -597,6 +650,13 @@ function lockTitle(c: Channel): string {
   return chip.kind === "disabled" ? chip.unlock : "";
 }
 const recipientLabel = (c: Channel) => channelRecipientLabel(c, { selfUserId: session.user?.id });
+// FR-041c (mock c 3m): where a phone row's unrung alerts go, looked up in this list by id.
+const rowFallbackLine = (c: Channel) => fallbackLine(c, channels.value);
+const rowFallbackName = (c: Channel) => fallbackChannel(c, channels.value)?.name ?? null;
+const rowFallbackWarning = (c: Channel) => fallbackWarning(c, channels.value);
+// 3m‴: a channel some phone channels name as their fallback is not deleted — the refusal under its
+// row, built from the answer's `phone_channels`.
+const fallbackInUse = ref<Record<string, { lead: string; rest: string; channels: { id: string; name: string }[] }>>({});
 
 // A refused switch or delete on a phone row reads the server's sentence under that row (§14 point 9);
 // the list stays.
@@ -622,17 +682,26 @@ function cancelChannelForm() {
   resetChannelForm();
 }
 
+let channelsSeq = 0;
 async function loadChannels(opts: { keepRowErrors?: boolean } = {}) {
+  const seq = ++channelsSeq;
+  const scope = projectScope();
   channelsError.value = "";
-  if (!opts.keepRowErrors) rowErrors.value = {};
-  if (!ws.projectId) {
+  if (!opts.keepRowErrors) {
+    rowErrors.value = {};
+    fallbackInUse.value = {};
+  }
+  void loadProjectPhone();
+  if (!scope.pid) {
     channels.value = [];
     channelsError.value = "Select a project to manage its notification channels.";
     return;
   }
   const res = await api.GET("/api/v1/projects/{projectID}/notification-channels", {
-    params: { path: { projectID: ws.projectId } },
+    params: { path: { projectID: scope.pid } },
   });
+  // Another project's list (or its refusal) is never drawn here; nor an older read of this one.
+  if (seq !== channelsSeq || !isCurrentProject(scope)) return;
   if (res.error) {
     channelsError.value = "You need editor rights on this project to view channels.";
     channels.value = [];
@@ -657,11 +726,13 @@ async function addChannel() {
     config,
     enabled: true,
   };
+  const scope = projectScope();
   try {
     const res = await api.POST("/api/v1/projects/{projectID}/notification-channels", {
-      params: { path: { projectID: ws.projectId } },
+      params: { path: { projectID: scope.pid } },
       body,
     });
+    if (!isCurrentProject(scope)) return;
     if (res.error || !res.data) {
       channelFormError.value = (res.error as { error?: string })?.error || "Could not create the channel.";
       return;
@@ -670,7 +741,7 @@ async function addChannel() {
     showChannelAdd.value = false;
     resetChannelForm();
   } finally {
-    channelBusy.value = false;
+    if (isCurrentProject(scope)) channelBusy.value = false;
   }
 }
 
@@ -689,11 +760,13 @@ async function editChannel() {
     if (SECRET_CHANNEL_KEYS.has(f.key) && !v) continue;
     config[f.key] = v;
   }
+  const scope = projectScope();
   try {
     const res = await api.PATCH("/api/v1/notification-channels/{channelID}", {
       params: { path: { channelID: id } },
       body: { name: channelForm.name.trim(), config },
     });
+    if (!isCurrentProject(scope)) return;
     if (res.error || !res.data) {
       channelFormError.value = (res.error as { error?: string })?.error || "Could not save the channel.";
       return;
@@ -703,7 +776,7 @@ async function editChannel() {
     showChannelAdd.value = false;
     resetChannelForm();
   } finally {
-    channelBusy.value = false;
+    if (isCurrentProject(scope)) channelBusy.value = false;
   }
 }
 
@@ -714,15 +787,31 @@ function submitChannelForm() {
 async function deleteChannel(c: Channel) {
   if (!c.id || !confirm(`Delete channel "${c.name}"? Monitors linked to it stop notifying here.`)) return;
   const id = c.id;
+  const { [id]: _was, ...others } = fallbackInUse.value;
+  void _was;
+  fallbackInUse.value = others;
+  const { [id]: _err, ...rest } = rowErrors.value;
+  void _err;
+  rowErrors.value = rest;
+  const scope = projectScope();
   const res = await api.DELETE("/api/v1/notification-channels/{channelID}", {
     params: { path: { channelID: id } },
   });
+  // A delete sent on the previous project: its answer and its refusal stay with that project.
+  if (!isCurrentProject(scope)) return;
   if (!res.error) {
     channels.value = channels.value.filter((x) => x.id !== id);
     if (deliveriesFor.value?.id === id) deliveriesFor.value = null;
     return;
   }
-  if (isPhoneChannel(c.type)) rowErrors.value = { ...rowErrors.value, [id]: phoneErrorMessage(res.error, "Could not delete the channel.") };
+  // FR-041c 3m‴: 409 `fallback_in_use` — a refusal, not a warning to confirm; nothing changed.
+  const backs = fallbackInUseChannels(res.error);
+  if (backs) {
+    const words = fallbackInUseSentence(c.name ?? "", backs, phoneErrorMessage(res.error, "Could not delete the channel."));
+    fallbackInUse.value = { ...fallbackInUse.value, [id]: { ...words, channels: backs } };
+    return;
+  }
+  rowErrors.value = { ...rowErrors.value, [id]: phoneErrorMessage(res.error, "Could not delete the channel.") };
 }
 
 // ── API tokens (org-scoped) ───────────────────────────────────────────────
@@ -867,16 +956,21 @@ async function toggleWebhook(h: Webhook) {
 
 async function toggleChannel(c: Channel) {
   if (isPhoneChannel(c.type)) return togglePhoneChannel(c);
+  const scope = projectScope();
   const res = await api.PATCH("/api/v1/notification-channels/{channelID}", {
     params: { path: { channelID: c.id! } },
     body: { enabled: !c.enabled },
   });
+  if (!isCurrentProject(scope)) return;
   if (res.error || !res.data) {
     channelsError.value = (res.error as { error?: string })?.error || "Could not update the channel.";
     await loadChannels();
     return;
   }
   c.enabled = res.data.enabled;
+  // FR-041c (3k″, 3m): switching a fallback changes its phone channels' `fallback_live` and route
+  // state, which only the server computes — re-read the list.
+  if (channels.value.some((x) => isPhoneChannel(x.type) && x.fallback_channel_id === c.id)) await loadChannels({ keepRowErrors: true });
 }
 
 /** A phone row's switch (FR-041a): the answer carries the route state, so it replaces the row. A
@@ -889,11 +983,13 @@ async function togglePhoneChannel(c: Channel) {
   const { [id]: _cleared, ...rest } = rowErrors.value;
   void _cleared;
   rowErrors.value = rest;
+  const scope = projectScope();
   try {
     const res = await api.PATCH("/api/v1/notification-channels/{channelID}", {
       params: { path: { channelID: id } },
       body: { enabled: !c.enabled },
     });
+    if (!isCurrentProject(scope)) return;
     if (res.error || !res.data) {
       rowErrors.value = { ...rowErrors.value, [id]: phoneErrorMessage(res.error, "Could not update the channel.") };
       if (phoneErrorReason(res.error) === "telephony_disabled") {
@@ -905,7 +1001,7 @@ async function togglePhoneChannel(c: Channel) {
     const updated = res.data;
     channels.value = channels.value.map((x) => (x.id === id ? updated : x));
   } catch {
-    rowErrors.value = { ...rowErrors.value, [id]: "Could not update the channel." };
+    if (isCurrentProject(scope)) rowErrors.value = { ...rowErrors.value, [id]: "Could not update the channel." };
   }
 }
 
@@ -1125,7 +1221,20 @@ watch(() => ws.orgId, load);
 watch(
   () => ws.projectId,
   () => {
+    // Review P2-2: the previous project's channels, notes, flags and open form go at once, before
+    // the new project's answer; its requests still in flight are dropped when they answer.
+    projectEpoch += 1;
+    channelsSeq += 1;
+    projectPhoneSeq += 1;
     deliveriesFor.value = null;
+    channels.value = [];
+    channelsError.value = "";
+    rowErrors.value = {};
+    fallbackInUse.value = {};
+    projectPhone.value = null;
+    projectPhoneFor = "";
+    channelBusy.value = false;
+    cancelChannelForm();
     if (tab.value === "channels") void loadChannels();
   },
 );
@@ -1186,9 +1295,10 @@ watch(tab, loadActive);
         </div>
         <div v-if="showChannelAdd && canWriteChannels" ref="channelFormEl" data-testid="channel-form" class="mb-5 flex flex-col gap-3 rounded border border-border bg-surface p-4 shadow-card">
           <PhoneOnlyRouteWarning
-            v-if="phoneEditChannel && !phoneVerifyStart && (phoneEditChannel.only_route_for?.length ?? 0) > 0"
+            v-if="phoneEditChannel && !phoneVerifyStart && !phoneEditChannel.fallback_live && (phoneEditChannel.only_route_for?.length ?? 0) > 0"
             :services="phoneEditChannel.only_route_for ?? []"
             :total="phoneEditChannel.only_route_for_total"
+            :mode="phoneEditChannel.recipient === 'number' ? 'number' : 'user'"
           />
           <div v-if="phoneEditChannel && !phoneVerifyStart" class="text-[12.5px] text-ink-3" data-testid="channel-edit-note">Editing <span class="font-medium text-ink">{{ phoneEditChannel.name }}</span> — the type and who it sends to cannot be changed; another kind of recipient is a new channel.</div>
           <div v-else-if="isChannelEdit && !phoneEditChannel" class="text-[12.5px] text-ink-3" data-testid="channel-edit-note">Editing <span class="font-medium text-ink">{{ channelForm.name || "channel" }}</span> — the type cannot be changed; a channel of another type is a new channel.</div>
@@ -1206,16 +1316,19 @@ watch(tab, loadActive);
           </div>
           <PhoneChannelForm
             v-if="phoneChannelType && ws.projectId"
-            :key="`${channelEditId ?? 'new'}${phoneVerifyStart ? ':verify' : ''}`"
+            :key="`${ws.projectId}:${channelEditId ?? 'new'}${phoneVerifyStart ? ':verify' : ''}`"
             :org-id="ws.orgId"
             :project-id="ws.projectId"
             :type="phoneChannelType"
             :name="channelForm.name"
             :channel="phoneEditChannel"
             :verify="phoneVerifyStart"
+            :channels="channels"
+            :can-call="projectPhone ? phoneCanCall : null"
             @created="onPhoneCreated"
             @saved="onPhoneSaved"
             @cancel="cancelChannelForm"
+            @stale="loadChannels({ keepRowErrors: true })"
           />
           <template v-else>
           <div class="grid grid-cols-2 gap-3 max-[720px]:grid-cols-1">
@@ -1252,12 +1365,17 @@ watch(tab, loadActive);
                       <i v-else-if="recipientLabel(c)!.style === 'deleted'">{{ recipientLabel(c)!.text }}</i>
                       <span v-else>{{ recipientLabel(c)!.text }}</span>
                     </div>
-                    <ChannelRouteChip v-if="isPhoneChannel(c.type)" :channel="c" :self-user-id="session.user?.id" @add-number="openTab('phone')" />
+                    <div v-if="rowFallbackLine(c)" class="mt-[1px] text-[12px] text-ink-3" data-testid="channel-fallback">{{ rowFallbackLine(c) }}</div>
+                    <ChannelRouteChip v-if="isPhoneChannel(c.type)" :channel="c" :self-user-id="session.user?.id" :fallback-name="rowFallbackName(c)" @add-number="openTab('phone')" />
+                    <div v-if="rowFallbackWarning(c)" class="mt-[6px] rounded border border-degraded/40 bg-degraded-weak px-3 py-[7px] text-[12px] leading-[1.5] text-ink-2" data-testid="channel-fallback-warning">
+                      <b class="font-semibold text-degraded">{{ rowFallbackWarning(c)!.head }}</b> · {{ rowFallbackWarning(c)!.text }}
+                    </div>
                     <PhoneOnlyRouteWarning
-                      v-if="isPhoneChannel(c.type) && (c.only_route_for?.length ?? 0) > 0"
+                      v-if="isPhoneChannel(c.type) && !c.fallback_live && (c.only_route_for?.length ?? 0) > 0"
                       class="mt-[6px]"
                       :services="c.only_route_for ?? []"
                       :total="c.only_route_for_total"
+                      :mode="c.recipient === 'number' ? 'number' : 'user'"
                     />
                   </td>
                   <td class="border-b border-border px-4 py-[11px] align-top text-ink-2">{{ c.type }}</td>
@@ -1296,6 +1414,21 @@ watch(tab, loadActive);
                 <tr v-if="c.id && rowErrors[c.id]">
                   <td colspan="4" class="border-b border-border px-4 pb-[10px] pt-[2px] text-[12.5px] leading-[1.5] text-down" data-testid="channel-row-error">{{ rowErrors[c.id] }}</td>
                 </tr>
+                <tr v-if="c.id && fallbackInUse[c.id]">
+                  <td colspan="4" class="border-b border-border px-4 pb-[10px] pt-[2px]">
+                    <div class="rounded border border-down/40 bg-down-weak px-3 py-[9px] text-[12.5px] leading-[1.55] text-ink-2" data-testid="channel-fallback-in-use">
+                      <b class="font-semibold text-down">{{ fallbackInUse[c.id].lead }}</b> {{ fallbackInUse[c.id].rest }}
+                      <div v-if="fallbackInUse[c.id].channels.length" class="mt-2 flex flex-wrap gap-[6px]">
+                        <span
+                          v-for="p in fallbackInUse[c.id].channels"
+                          :key="p.id"
+                          class="inline-flex items-center gap-[5px] whitespace-nowrap rounded-full border border-border bg-surface px-2 py-px text-[11.5px] text-ink"
+                          data-testid="channel-fallback-in-use-channel"
+                        ><span class="text-[10px] font-semibold uppercase tracking-[0.05em] text-ink-3">channel</span> <span>{{ p.name }}</span></span>
+                      </div>
+                    </div>
+                  </td>
+                </tr>
               </template>
               <tr v-if="!channels.length && !loading"><td colspan="4" class="px-4 py-10 text-center text-[13px] text-ink-3">No channels yet. Link one to a monitor from its detail page.</td></tr>
             </tbody>
@@ -1320,6 +1453,15 @@ watch(tab, loadActive);
         v-else-if="tab === 'incidents'"
         :project-id="ws.projectId"
         :can-manage="session.canProjectAdmin(ws.orgId, ws.projectId)"
+      />
+
+      <!-- ── Project telephony (FR-041c §6.5, self-loading panel; what it shows follows the role) ── -->
+      <ProjectTelephonyPanel
+        v-else-if="tab === 'projecttelephony'"
+        :project-id="ws.projectId"
+        :can-write="session.canProjectWrite(ws.orgId, ws.projectId)"
+        :can-manage="session.canProjectAdmin(ws.orgId, ws.projectId)"
+        @open-tab="openTab"
       />
 
       <!-- ── Incoming alerts (Alertmanager receiver) ── -->

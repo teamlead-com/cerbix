@@ -31,3 +31,11 @@ func VerificationCodeVoice(code, language string) string {
 // TestMessageText is the settings' "Send test SMS" (§4.1), sent to the calling admin's own verified
 // number. It is not an alert and leaves no delivery row (R12).
 const TestMessageText = "[cerbix] Test message: phone alerts are working."
+
+// SMSSegments is the number of segments text is sent in (§4.4): GSM-7 when every character is in its
+// alphabet, else UCS-2. The quotas count a message that is not an alert by it (FR-041c §6.1) — a
+// verification code, the test SMS, a reply to an inbound SMS.
+func SMSSegments(text string) int {
+	_, segments, _ := smsCost(text)
+	return segments
+}

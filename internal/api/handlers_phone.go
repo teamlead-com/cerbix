@@ -76,9 +76,18 @@ type verifyPhoneRequest struct {
 }
 
 // setUserPhonePreferencesRequest is the PATCH body (openapi SetUserPhonePreferences). An absent
-// field is unchanged; `language: null` clears the language. FR-041c adds quiet_hours.
+// field is unchanged; `language: null` clears the language and `quiet_hours: null` the quiet hours
+// (FR-041c §6.4).
 type setUserPhonePreferencesRequest struct {
-	Language *string `json:"language"`
+	Language   *string            `json:"language"`
+	QuietHours *setQuietHoursBody `json:"quiet_hours"`
+}
+
+// setQuietHoursBody is a person's quiet-hours window (openapi SetQuietHours, FR-041c §6.4).
+type setQuietHoursBody struct {
+	TZ    string `json:"tz" contract:"required"`
+	Start string `json:"start" contract:"required"`
+	End   string `json:"end" contract:"required"`
 }
 
 // telephonyTestSMSResult is the test SMS's answer (openapi TelephonyTestSMSResult): how the provider
@@ -416,9 +425,12 @@ func (h *Handler) putMyPhone(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	phone, code, err := h.store.SetUserPhone(r.Context(), p.UserID, number)
+	// FR-041c §6.1: a person's code counts in the instance's quota — its SMS's segments, or a call
+	// minute — reserved before the code is stored; a spent quota stores nothing and sends nothing.
+	charge := codeCharge(via, "", true)
+	phone, code, err := h.store.SetUserPhone(r.Context(), p.UserID, number, charge)
 	if err != nil {
-		if !writePhoneError(w, err) {
+		if !h.writeQuotaRefusal(w, err, quotaCodeSentence) && !writePhoneError(w, err) {
 			h.serverError(w, "set_user_phone", err)
 		}
 		return
@@ -435,6 +447,7 @@ func (h *Handler) putMyPhone(w http.ResponseWriter, r *http.Request) {
 	}
 	if res, sent := sendVerificationCode(r.Context(), w, provider, number, code, via, language); !sent {
 		h.logCodeSendFailed("user_id", p.UserID, via, res)
+		h.releaseQuota(r, charge)
 		return
 	}
 	writeJSON(w, http.StatusOK, phone)
@@ -509,15 +522,17 @@ func (h *Handler) sendMyPhoneCode(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	number, code, err := h.store.SendUserPhoneCode(r.Context(), p.UserID)
+	charge := codeCharge(via, "", true) // FR-041c §6.1: the instance's quota, as the first send's
+	number, code, err := h.store.SendUserPhoneCode(r.Context(), p.UserID, charge)
 	if err != nil {
-		if !writePhoneError(w, err) {
+		if !h.writeQuotaRefusal(w, err, quotaCodeSentence) && !writePhoneError(w, err) {
 			h.serverError(w, "send_user_phone_code", err)
 		}
 		return
 	}
 	if res, sent := sendVerificationCode(r.Context(), w, provider, number, code, via, language); !sent {
 		h.logCodeSendFailed("user_id", p.UserID, via, res)
+		h.releaseQuota(r, charge)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -565,8 +580,12 @@ func (h *Handler) deleteMyPhone(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// patchMyPhonePreferences changes the language of the caller's phone alerts, never the number or
-// its verification (§4.2).
+// patchMyPhonePreferences changes the language and the quiet hours of the caller's phone alerts, never
+// the number or its verification (§4.2, FR-041c §6.4). An absent field is unchanged and null clears
+// it; both are written in one statement, and a refused one writes neither. The window's shape is
+// judged here (400), its zone by the store against PostgreSQL's time zones (400, PLAN L9), and quiet
+// hours without a stored number are 404 like the language (they live with the number). Not audited:
+// a person's own preference (§6.4). The answer is the caller's phone, quiet hours with `active`.
 func (h *Handler) patchMyPhonePreferences(w http.ResponseWriter, r *http.Request) {
 	p, ok := h.phoneOwner(w, r)
 	if !ok {
@@ -577,27 +596,28 @@ func (h *Handler) patchMyPhonePreferences(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	if !present["language"] {
-		phone, err := h.store.GetUserPhone(r.Context(), p.UserID)
-		if err != nil {
-			h.serverError(w, "get_user_phone", err)
-			return
-		}
-		if phone == nil {
-			writePhoneError(w, store.ErrNotFound)
-			return
-		}
-		writeJSON(w, http.StatusOK, phone)
-		return
-	}
+	prefs := domain.UserPhonePreferences{SetLanguage: present["language"], Language: body.Language,
+		SetQuietHours: present["quiet_hours"]}
 	if body.Language != nil && !domain.ValidPhoneLanguage(*body.Language) {
 		writeError(w, http.StatusBadRequest, "language must be a BCP-47 tag such as en-US, or null")
 		return
 	}
-	phone, err := h.store.SetUserPhoneLanguage(r.Context(), p.UserID, body.Language)
+	if body.QuietHours != nil {
+		q := domain.QuietHours{TZ: body.QuietHours.TZ, Start: body.QuietHours.Start, End: body.QuietHours.End}
+		if err := q.Validate(); err != nil {
+			writeError(w, http.StatusBadRequest, strings.TrimPrefix(err.Error(), domain.ErrQuietHoursInvalid.Error()+": "))
+			return
+		}
+		prefs.QuietHours = &q
+	}
+	phone, err := h.store.SetUserPhonePreferences(r.Context(), p.UserID, prefs)
+	if errors.Is(err, domain.ErrQuietHoursUnknownZone) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err != nil {
 		if !writePhoneError(w, err) {
-			h.serverError(w, "set_user_phone_language", err)
+			h.serverError(w, "set_user_phone_preferences", err)
 		}
 		return
 	}
@@ -642,9 +662,21 @@ func (h *Handler) postTelephonyTestSMS(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// FR-041c §6.1: the instance's test SMS counts in the instance's SMS quota; refused on a spent one,
+	// given back when the provider does not take it.
+	charge := testSMSCharge("")
+	if err := h.store.ReservePhoneQuota(r.Context(), charge); err != nil {
+		if !h.writeQuotaRefusal(w, err, quotaFiguresSentence) {
+			h.serverError(w, "telephony_test_sms_quota", err)
+		}
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), providerSendTimeout)
 	defer cancel()
 	res := provider.SendSMS(ctx, number, telephony.TestMessageText, telephony.SendOptions{})
+	if res.Outcome != telephony.Sent {
+		h.releaseQuota(r, charge)
+	}
 	out := telephonyTestSMSResult{Outcome: testSMSOutcomes[res.Outcome], HTTPStatus: res.HTTPStatus, ProviderCode: res.Code}
 	if out.Outcome == "" {
 		out.Outcome = testSMSOutcomes[telephony.Rejected]

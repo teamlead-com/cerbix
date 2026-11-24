@@ -46,6 +46,22 @@ const (
 	// PhoneVoiceRetryAbandonAfter is how late a retry may still be placed: one not placed this long
 	// after its retry_at is abandoned — no retry row, no call (§5.4 "Not later than 10 minutes").
 	PhoneVoiceRetryAbandonAfter = 10 * time.Minute
+	// PhoneRetryPassTimeout bounds one pass of the leader's voice retry (FR-041c code review P2-3). A
+	// retry closed by an obstacle, or refused by the provider, is handed to its fallback in the pass
+	// that closed it, and a fallback message is started only when the time left covers its channel's:
+	// an email may take 40 s (a 10 s dial and a 30 s session). Before it, every bounded step of the
+	// slowest parent: the reads and the claim (allowed 5 s), the call (5 s), its record (5 s), the
+	// fallback's source read (5 s), the fallback channel's read and claim (5 s) — 65 s in all
+	// (notify's TestRetryPassHasTheTimeOfAnEmailFallback adds them up). Two minutes cover that with
+	// 55 s to spare; the 30 s of a database sub-cadence could never start one mail, and every email
+	// fallback of a retry waited for the leader's sweep. A parent met with less than a call's time
+	// left is not claimed (notify phoneRetryClaimNeeds) and waits for the next pass. The value is the
+	// sweep's bound (scheduler phoneFallbackSweepTimeout) for the same reason, but its own constant:
+	// the retry pass also places calls, and the two are tuned apart. Passes never overlap, so a long
+	// pass delays the next one: a retry falling due meanwhile is placed when it ends — within this
+	// bound plus the 5 s cadence, far inside PhoneVoiceRetryAbandonAfter — and only while a channel
+	// is slow to take a fallback; a pass that sends nothing slow ends in moments.
+	PhoneRetryPassTimeout = 2 * time.Minute
 	// PhoneOpenCodesListed is how many open codes a reply lists, newest first, before "and N more"
 	// (§5.2).
 	PhoneOpenCodesListed = 3
@@ -189,6 +205,25 @@ type TelephonyRoute struct {
 	ProjectID string
 }
 
+// Covers is R21 as FR-041c narrows it: whether a request on route may act on — or record a callback of —
+// a delivery of projectID that went through the account providerScope names (PLAN L1). The instance's
+// route covers the rows sent through the instance's account, of every project; a project's route only
+// its own project's rows sent through its own block. So a code a project's block issued is answered on
+// that project's key alone, and one the instance's account issued — before the project got a block, or
+// after it lost one — still on the instance's key. An empty providerScope is the instance's.
+func (r TelephonyRoute) Covers(projectID, providerScope string) bool {
+	if providerScope == "" {
+		providerScope = PhoneProviderScopeInstance
+	}
+	switch r.Scope {
+	case TelephonyRouteScopeInstance:
+		return providerScope == PhoneProviderScopeInstance
+	case TelephonyRouteScopeProject:
+		return providerScope == PhoneProviderScopeProject && r.ProjectID != "" && r.ProjectID == projectID
+	}
+	return false
+}
+
 // PhoneSender is the person an inbound SMS or keypress came from (§5.2, P11): the user whose CURRENT
 // verified number it is, that number's keyed hash under every configured key (a key rotation window
 // matches old rows too), and the person's alert language ("" for the instance's).
@@ -205,10 +240,13 @@ type PhoneOpenCode struct {
 	DeliveryID string
 	Code       string
 	ProjectID  string
-	AlertKind  string
-	IncidentID string // the row's incident (an escalation step's), "" when none yet
-	MonitorID  string
-	ServiceID  string
+	// ProviderScope is the account the row went through (`provider_scope`, PLAN L1): which route may
+	// answer it (TelephonyRoute.Covers).
+	ProviderScope string
+	AlertKind     string
+	IncidentID    string // the row's incident (an escalation step's), "" when none yet
+	MonitorID     string
+	ServiceID     string
 	// SubjectName is the monitor or service as the alert SMS named it when SubjectAsSent — the row
 	// recorded the name its coded SMS carried (§5.2 revision 12) — and otherwise its current name,
 	// which the caller renders as the instance renders a name now.
@@ -232,6 +270,7 @@ type PhoneOpenCode struct {
 type PhoneActionTarget struct {
 	DeliveryID    string
 	ProjectID     string
+	ProviderScope string // the row's `provider_scope` (TelephonyRoute.Covers)
 	OrgID         string
 	UserID        string
 	ChannelKind   string
@@ -269,6 +308,9 @@ type PhoneCallbackResult struct {
 type PhoneRetryDue struct {
 	ParentID  string
 	ChannelID string
+	// ProjectID is the parent's project, whose effective configuration the retry goes through
+	// (FR-041c §6.5) — known even when the channel is no longer listed.
+	ProjectID string
 }
 
 // PhoneRetryClaimStatus is what a retry claim decided.

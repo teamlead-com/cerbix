@@ -710,6 +710,11 @@ var impactReaderAllowList = map[string]string{
 	// Audit.
 	"store/incidentaudit.go:IncidentCreateTarget:selector": "audit: the create target names the impact",
 
+	// The one reader NFR-035 names outside the above (func-incident-impact.md §2, §12): FR-041c's quiet
+	// hours (func-phone-alerts.md D17, D23) — whether an alert may ring through a person's quiet hours.
+	// It decides no number, no ladder and no route.
+	"store/phone_quiet_hours.go:phoneQuietRuleTx:sql-literal": "FR-041c quiet hours: D17 rule 1 (impact critical) and D23 (the frozen mapping's down)",
+
 	// Rendering.
 	"api/handlers_feed.go:(*Handler).buildFeed:selector": "rendering: the feed entry's summary",
 	"subscribe/subscribe.go:render:selector":             "rendering: subscriber mail",

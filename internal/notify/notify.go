@@ -297,7 +297,12 @@ func transitionText(monitor domain.Monitor, up bool, recovery *domain.RecoverySn
 
 // render produces the (url, body, content-type) for a monitor transition.
 func render(ch domain.NotificationChannel, monitor domain.Monitor, up bool, recovery *domain.RecoverySnapshot) (string, []byte, string, error) {
-	text := transitionText(monitor, up, recovery)
+	return renderTransition(ch, monitor, up, transitionText(monitor, up, recovery))
+}
+
+// renderTransition is render with the text given: a phone channel's fallback (FR-041c §6.3) keeps the
+// transition's body and puts its reason lines inside `text` only.
+func renderTransition(ch domain.NotificationChannel, monitor domain.Monitor, up bool, text string) (string, []byte, string, error) {
 	switch ch.Type {
 	case domain.ChannelWebhook:
 		body, err := json.Marshal(map[string]any{

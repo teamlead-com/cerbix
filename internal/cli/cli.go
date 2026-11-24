@@ -381,6 +381,14 @@ func phoneLinkBases(s phoneLinkSettings) (telephonyBase, mailBase func() string)
 	return func() string { return s.Telephony().PublicBaseURL }, func() string { return s.Mail().PublicBaseURL }
 }
 
+// phoneFallbackLinkBase is the one base a fallback sent from outside the outbox links its incident under
+// when the event it would repeat is gone (FR-041c owner answer O1): the base the outbox's phone messages
+// pick from the same two (telephony.LinkBase), read at each message.
+func phoneFallbackLinkBase(s phoneLinkSettings) func() string {
+	tel, mail := phoneLinkBases(s)
+	return func() string { return telephony.LinkBase(tel(), mail()) }
+}
+
 func serveRuntime(opts serveOptions, stdout, stderr io.Writer) int {
 	cfg := loadConfigTo(opts.ConfigPath, stderr)
 	if cfg == nil {
@@ -564,6 +572,10 @@ func serveRuntime(opts serveOptions, stdout, stderr io.Writer) int {
 	// phoneRetrier is the notifier that carries the phone wiring: the leader places the voice retries
 	// through it (FR-041b §5.4). Nil where nothing delivers, which the leader treats as "no retry pass".
 	var phoneRetrier scheduler.PhoneRetrier
+	// phoneFallbacks is the same notifier as the leader's fallback sweep (FR-041c PLAN L15): the rows no
+	// outbox attempt will come back to are handed to their fallbacks through it. Nil where nothing
+	// delivers: no sweep.
+	var phoneFallbacks scheduler.PhoneFallbackSweeper
 	if st != nil && owned.coreDelivery {
 		settingsSvc = settings.New(st, settings.Bootstrap{
 			MinPasswordLen:    cfg.Local.MinPasswordLength,
@@ -598,9 +610,13 @@ func serveRuntime(opts serveOptions, stdout, stderr io.Writer) int {
 		mailer.SetEgressDial(egress.EgressDialContext())
 		subs := subscribe.New(st, mail)
 		deliverer := incidentFanout{hooks: webhook.New(st, egress.HTTPClient(10*time.Second)), subs: subs, logger: logger}
-		telSvc = newTelephonyService(settingsSvc, egress)
-		notifier := notify.New(st, egress.HTTPClient(10*time.Second)).WithPhone(st, telSvc, registry, logger)
+		// FR-041c §6.5: a project's own block is read from the store at each use.
+		telSvc = newTelephonyService(settingsSvc, egress).WithProjects(st)
+		notifier := notify.New(st, egress.HTTPClient(10*time.Second)).WithPhone(st, telSvc, registry, logger).
+			// FR-041c O1: a fallback whose event is gone links the incident under the alert texts' base.
+			WithPhoneFallbackLinks(phoneFallbackLinkBase(settingsSvc))
 		phoneRetrier = notifier
+		phoneFallbacks = notifier
 		ob := outbox.New(st, deliverer, notifier, registry, logger).
 			WithMailer(mail).
 			// FR-041a §4.1: a phone message links its incident under the telephony public_base_url,
@@ -876,11 +892,13 @@ func serveRuntime(opts serveOptions, stdout, stderr io.Writer) int {
 				// retentions. `TestEveryLeaderConstructionWiresTheLedgerPass` parses this file so
 				// a third construction site cannot ship without them.
 				WithLedgerMetrics(registry).
-				WithPhoneMetrics(registry).                    // FR-041a P7: every stale phone delivery the leader closes is counted as outcome_unknown
-				WithPhoneRetry(phoneRetrier).                  // FR-041b §5.4: the leader places the voice retry
-				WithLocalCanaryRegions(localCanaryRegions...). // FR-029: the in-proc worker IS the announcement in role=all
-				WithLocalCanaryAnyRegionIf(canaryToken != ""). // B5: and it runs one for EVERY non-pull region, exactly as it does for every other type
-				WithPullRegions(cfg.Pull.Regions).             // pull-region jobs → pull_jobs (agent claims), NOT the in-proc worker
+				WithPhoneMetrics(registry).                       // FR-041a P7: every stale phone delivery the leader closes is counted as outcome_unknown
+				WithPhoneRetry(phoneRetrier).                     // FR-041b §5.4: the leader places the voice retry
+				WithPhoneFallbackSweep(phoneFallbacks).           // FR-041c §6.3, L15: rows no outbox attempt comes back to go to their fallbacks
+				WithPhoneQuota(phoneQuotaMailer(mail), registry). // FR-041c §6.1, §9: the quota warnings by mail and the instance's quota gauge
+				WithLocalCanaryRegions(localCanaryRegions...).    // FR-029: the in-proc worker IS the announcement in role=all
+				WithLocalCanaryAnyRegionIf(canaryToken != "").    // B5: and it runs one for EVERY non-pull region, exactly as it does for every other type
+				WithPullRegions(cfg.Pull.Regions).                // pull-region jobs → pull_jobs (agent claims), NOT the in-proc worker
 				WithPullMetrics(registry).
 				WithServiceMetrics(registry).                    // service repair queue/watermark gauges + slice outcomes                                          // per-region pull-queue depth/lag gauges
 				WithGateMaintenance(store.GateMaintenanceConfig{ // FR-024 D10: the ledger's fenced partition pass, on its own advisory session
@@ -914,9 +932,11 @@ func serveRuntime(opts serveOptions, stdout, stderr io.Writer) int {
 				WithSecretResolutionMetrics(registry).
 				// FR-032 §11/§12.3, the same pair as the role=all construction above.
 				WithLedgerMetrics(registry).
-				WithPhoneMetrics(registry).        // FR-041a P7, the same as the role=all construction above
-				WithPhoneRetry(phoneRetrier).      // FR-041b §5.4, the same
-				WithPullRegions(cfg.Pull.Regions). // pull-served regions get jobs via pull_jobs, not AMQP
+				WithPhoneMetrics(registry).                       // FR-041a P7, the same as the role=all construction above
+				WithPhoneRetry(phoneRetrier).                     // FR-041b §5.4, the same
+				WithPhoneFallbackSweep(phoneFallbacks).           // FR-041c §6.3, L15, the same
+				WithPhoneQuota(phoneQuotaMailer(mail), registry). // FR-041c §6.1, §9, the same
+				WithPullRegions(cfg.Pull.Regions).                // pull-served regions get jobs via pull_jobs, not AMQP
 				WithPullMetrics(registry).
 				WithServiceMetrics(registry).                    // service repair queue/watermark gauges + slice outcomes                                          // per-region pull-queue depth/lag gauges
 				WithGateMaintenance(store.GateMaintenanceConfig{ // FR-024 D10: the ledger's fenced partition pass, on its own advisory session
@@ -1270,4 +1290,13 @@ func (a fpStatusAdapter) FileProviderRuntimeStatuses() []api.FileProviderRuntime
 		})
 	}
 	return out
+}
+
+// phoneQuotaMailer is the mailer the leader's quota warnings go through (FR-041c §6.1), or none where
+// the role built no mailer — a nil *mailer.Mailer inside the interface would be called.
+func phoneQuotaMailer(mail *mailer.Mailer) scheduler.PhoneQuotaMailer {
+	if mail == nil {
+		return nil
+	}
+	return mail
 }

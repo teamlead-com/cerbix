@@ -208,7 +208,9 @@ describe("editing a notification channel", () => {
 
     expect(w.find('[data-testid="channel-form"]').exists(), "a saved edit closes the form").toBe(false);
     expect(w.text(), "the list shows the saved name without a reload").toContain("oncall-tg-2");
-    expect(apiMock.GET.mock.calls.length, "success needs no re-list").toBe(1);
+    // FR-041c: the tab also reads the project's effective telephony (G29) — not a re-list.
+    const lists = apiMock.GET.mock.calls.filter((c) => c[0] === "/api/v1/projects/{projectID}/notification-channels");
+    expect(lists.length, "success needs no re-list").toBe(1);
 
     // Add channel after an edit starts clean: a stale id would turn a create into a save.
     const add = w.findAll("button").find((b) => b.text() === "Add channel");
@@ -327,10 +329,23 @@ describe("the channel form with SMS and Voice call (FR-041a)", () => {
     ]);
     expect(t).toContain("… and 1 more.");
     expect(t).toContain(
-      "If a message to it is not sent — storm limit, refused by the provider, outcome unknown — nobody hears about those services' incidents, and their members' own alerts stay held. Add a second channel, or set re-notify on the members.",
+      "If a message to it is not sent — storm limit, monthly quota, the person's quiet hours, refused by the provider, outcome unknown — nobody hears about those services' incidents, and their members' own alerts stay held. Name a fallback channel, add a second channel, or set re-notify on the members.",
     );
     const form = w.find('[data-testid="channel-form"]');
     expect(form.element.firstElementChild, "the warning is the form's first element").toBe(warn.element);
+  });
+
+  it("drops the only-route warning from the edit form while a live fallback catches what is not phoned (FR-041c 3n-2, 3n-3)", async () => {
+    const services = [{ project: "API", service: "Checkout", slug: "checkout" }];
+    let w = await mountChannels({ ...smsChannel, only_route_for: services, only_route_for_total: 1, fallback_channel_id: "nc-tg", fallback_live: true }, recipients);
+    await openEdit(w);
+    expect(w.find('[data-testid="phone-only-route"]').exists(), "3n-2: a live fallback").toBe(false);
+    w.unmount();
+    w = await mountChannels({ ...smsChannel, only_route_for: services, only_route_for_total: 1, fallback_channel_id: "nc-tg", fallback_live: false }, recipients);
+    await openEdit(w);
+    const warn = w.find('[data-testid="phone-only-route"]');
+    expect(warn.exists(), "3n-3: a disabled fallback brings it back").toBe(true);
+    expect(warn.text()).toContain("nobody hears about that service's incidents, and its members' own alerts stay held.");
   });
 
   it("has no only-route warning for a channel that is nobody's only route", async () => {

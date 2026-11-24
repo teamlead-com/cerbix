@@ -11,9 +11,18 @@
 // FR-041b §5.1 (mock §1: 1j–1n, 1k): "Replies and keypresses" sits after Messages and before Storm
 // limits, drawn by TelephonyInboundCard from the read's `inbound`; it is outside the form's fieldset
 // because Copy and Regenerate act on the SAVED configuration, never on the form.
-import { computed, onMounted, reactive, ref, watch } from "vue";
+//
+// FR-041c §4.1, §6.1 (mock §1: 1o–1w): "Monthly quotas" sits after Storm limits and before Save —
+// the instance's pair and the one pair every project on this provider gets. A limit is text until
+// Save: empty is no limit (`null`), a whole number from 1 to 1,000,000,000 is the limit, anything
+// else is refused here before a request; a limit the form did not change is left out of the PUT,
+// which keeps it. "Usage this month" is its own read (`/settings/telephony/usage`), loaded beside the
+// settings, never saved, and its failure blocks nothing (1u).
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { api } from "@/api/client";
 import type { components } from "@/api/schema";
+import PhoneQuotaLimitsFields from "@/components/settings/PhoneQuotaLimitsFields.vue";
+import PhoneQuotaUsage from "@/components/settings/PhoneQuotaUsage.vue";
 import TelephonyInboundCard from "@/components/settings/TelephonyInboundCard.vue";
 import {
   type TelephonyTestSMSResult,
@@ -24,6 +33,14 @@ import {
   phoneErrorReason,
   testSmsMessage,
 } from "@/lib/phone";
+import {
+  type InstancePhoneQuotaUsage,
+  QUOTA_LIMIT_NOT_SAVED,
+  parseQuotaLimit,
+  quotaCompactText,
+  quotaLimitText,
+  quotaMinutesHint,
+} from "@/lib/phoneQuota";
 import { useSession } from "@/stores/session";
 
 type SetBody = components["schemas"]["SetTelephonySettings"];
@@ -47,7 +64,8 @@ const HEADERS_CONFLICT_NOTE =
 const TEST_NO_NUMBER = "You have no verified number.";
 const TEST_UNSAVED = "Save first — the test uses the saved settings.";
 const TEST_OFF = "Turn phone alerts on and save to send a test.";
-const TEST_READY = "Sends a fixed text to your own verified number, with the saved settings.";
+const TEST_READY =
+  "Sends a fixed text to your own verified number, with the saved settings. It counts one segment against this instance's SMS limit.";
 
 // A Messaging Service SID as Twilio's From sends SMS only (D3, revision 8): voice is unavailable
 // exactly as under the generic HTTP gateway. The server's own rule is `^MG[0-9a-fA-F]{32}$`.
@@ -74,6 +92,8 @@ interface Form {
   sms_encoding: Encoding;
   sms_max_segments: number;
   storm: { per_incident_per_hour: number; per_number_per_hour: number };
+  /** The four monthly limits as typed: "" is no limit (§4.1). */
+  quota: { sms: string; minutes: string; project_sms: string; project_minutes: string };
 }
 
 /** The form a view opens as: §4.1's defaults fill what the view leaves empty (mock 1a). */
@@ -101,6 +121,12 @@ function formFromView(v: TelephonyView | null): Form {
     storm: {
       per_incident_per_hour: v?.storm?.per_incident_per_hour || 5,
       per_number_per_hour: v?.storm?.per_number_per_hour || 20,
+    },
+    quota: {
+      sms: quotaLimitText(v?.quota_sms_segments),
+      minutes: quotaLimitText(v?.quota_call_minutes),
+      project_sms: quotaLimitText(v?.project_quota_sms_segments),
+      project_minutes: quotaLimitText(v?.project_quota_call_minutes),
     },
   };
 }
@@ -139,6 +165,11 @@ const testError = ref("");
 // A 409 of the test that a pre-state already has words for (§4.1): shown as that pre-state even
 // when the session or the view had not caught up yet.
 const testRefusal = ref<"" | "off" | "no_number">("");
+
+// "Usage this month" (1o–1s, 1u): its own read, never saved.
+const usage = ref<InstancePhoneQuotaUsage | null>(null);
+const usageLoading = ref(false);
+const usageFailed = ref(false);
 
 // ── Derived ─────────────────────────────────────────────────────────────────────────────────────
 const keyMissing = computed(() => view.value?.encryption_key_configured === false);
@@ -206,7 +237,38 @@ function applyView(v: TelephonyView) {
   baseline.value = JSON.stringify(form);
 }
 
+/** The usage read (§9). A failure is "could not be read", never zero, and blocks nothing (1u). */
+// The mount's read, a save's, a test's and Try again may overlap: only the newest answer is drawn.
+let usageSeq = 0;
+async function loadUsage() {
+  const seq = ++usageSeq;
+  usageLoading.value = true;
+  try {
+    const res = await api.GET("/api/v1/settings/telephony/usage");
+    if (seq !== usageSeq) return;
+    // An answer without both counters is not a usage read: drawing it would invent zeros.
+    if (res.data?.sms_segments && res.data.call_minutes) {
+      usage.value = res.data;
+      usageFailed.value = false;
+    } else {
+      usage.value = null;
+      usageFailed.value = true;
+    }
+  } catch {
+    if (seq !== usageSeq) return;
+    usage.value = null;
+    usageFailed.value = true;
+  } finally {
+    if (seq === usageSeq) usageLoading.value = false;
+  }
+}
+
+// Review P3-1: leaving the page moves the generation on — an answer that comes back afterwards
+// (the read, a save, a test) refills nothing: no form, no secret, no inbound address.
+let generation = 0;
+
 async function load() {
+  const gen = generation;
   loading.value = true;
   loadError.value = "";
   try {
@@ -214,6 +276,7 @@ async function load() {
       api.GET("/api/v1/settings/telephony"),
       api.GET("/api/v1/settings/mail").catch(() => null),
     ]);
+    if (gen !== generation) return;
     if (!tel.data) {
       loadError.value = phoneErrorMessage(tel.error, "Could not load the telephony settings.");
       return;
@@ -224,18 +287,39 @@ async function load() {
       mailKnown.value = true;
     }
   } catch {
-    loadError.value = "Could not load the telephony settings.";
+    if (gen === generation) loadError.value = "Could not load the telephony settings.";
   } finally {
-    loading.value = false;
+    if (gen === generation) loading.value = false;
   }
 }
 
 // ── Save ────────────────────────────────────────────────────────────────────────────────────────
+type QuotaKey = "quota_sms_segments" | "quota_call_minutes" | "project_quota_sms_segments" | "project_quota_call_minutes";
+
+/** The limits the form changed, as the PUT takes them (§4.1, the builder's accepted decision): a
+ *  limit left as it was read is omitted and so kept, an emptied one is `null` and removed. `null`
+ *  for the whole when a field is not a limit — nothing may be sent then (1t-1). */
+function quotaBody(): Partial<Record<QuotaKey, number | null>> | null {
+  const fields: [QuotaKey, string][] = [
+    ["quota_sms_segments", form.quota.sms],
+    ["quota_call_minutes", form.quota.minutes],
+    ["project_quota_sms_segments", form.quota.project_sms],
+    ["project_quota_call_minutes", form.quota.project_minutes],
+  ];
+  const out: Partial<Record<QuotaKey, number | null>> = {};
+  for (const [key, text] of fields) {
+    const p = parseQuotaLimit(text);
+    if (!p.ok) return null;
+    if (p.value !== (view.value?.[key] ?? null)) out[key] = p.value;
+  }
+  return out;
+}
+
 /** The whole group, from the form. Both provider blocks always travel, so switching provider never
  *  wipes the other's stored fields; a secret is sent only when typed (blank keeps, §4.1). The
  *  gateway's headers act only while the gateway is the selected provider: a removal or a typed map
  *  left behind in a hidden block is neither sent nor judged. */
-function buildBody(headers: Record<string, string>): SetBody {
+function buildBody(headers: Record<string, string>, quota: Partial<Record<QuotaKey, number | null>>): SetBody {
   const twilio: NonNullable<SetBody["twilio"]> = { account_sid: form.twilio.account_sid, from: form.twilio.from };
   if (form.twilio.auth_token.trim()) twilio.auth_token = form.twilio.auth_token;
   const g = form.generic;
@@ -264,6 +348,7 @@ function buildBody(headers: Record<string, string>): SetBody {
       per_incident_per_hour: Number(form.storm.per_incident_per_hour),
       per_number_per_hour: Number(form.storm.per_number_per_hour),
     },
+    ...quota,
   };
 }
 
@@ -303,14 +388,22 @@ async function save() {
     }
     headers = parsed.headers;
   }
+  // A limit that is not one is refused here, under its field and under Save; nothing is sent.
+  const quota = quotaBody();
+  if (!quota) {
+    saveNote.value = QUOTA_LIMIT_NOT_SAVED;
+    return;
+  }
   // The form as judged, taken before the request: an edit made meanwhile withdraws the warning.
-  await send(buildBody(headers), causeOf(), JSON.stringify(form));
+  await send(buildBody(headers, quota), causeOf(), JSON.stringify(form));
 }
 
 async function send(body: SetBody, cause: Cause, formKey: string) {
+  const gen = generation;
   saving.value = true;
   try {
     const res = await api.PUT("/api/v1/settings/telephony", { body });
+    if (gen !== generation) return;
     if (res.data) {
       unroutable.value = null;
       testRefusal.value = "";
@@ -318,6 +411,8 @@ async function send(body: SetBody, cause: Cause, formKey: string) {
       testError.value = "";
       applyView(res.data);
       saved.value = true;
+      // A changed limit changes the read-out's limits and warnings (§6.1): read it again.
+      void loadUsage();
       await session.fetchMe();
       return;
     }
@@ -351,9 +446,9 @@ async function send(body: SetBody, cause: Cause, formKey: string) {
         saveNote.value = phoneErrorMessage(err, "Could not save.");
     }
   } catch {
-    saveNote.value = "Could not save.";
+    if (gen === generation) saveNote.value = "Could not save.";
   } finally {
-    saving.value = false;
+    if (gen === generation) saving.value = false;
   }
 }
 
@@ -399,11 +494,11 @@ const unroutableHead = computed(() => {
 const unroutableText = computed(() => {
   switch (unroutable.value?.cause) {
     case "off":
-      return "Phone channels stay, but they would not be called or texted and would stop counting as routes. These services' incidents would not be announced, and their members' own alerts page as usual:";
+      return "Phone channels stay, but they would not be called or texted. A phone channel that names a fallback channel sends its alerts there and stays a route; one without stops counting as a route. These services' incidents would not be announced, and their members' own alerts page as usual:";
     case "gateway":
-      return "The generic HTTP gateway cannot place calls: Voice call channels stay, but they would not be called and would stop counting as routes. SMS channels are not affected.";
+      return "The generic HTTP gateway cannot place calls: Voice call channels stay, but they would not be called. One that names a fallback channel sends its alerts there and stays a route; one without stops counting as a route. SMS channels are not affected.";
     case "messaging":
-      return "A Messaging Service cannot place calls: Voice call channels stay, but they would not be called and would stop counting as routes. SMS channels are not affected.";
+      return "A Messaging Service cannot place calls: Voice call channels stay, but they would not be called. One that names a fallback channel sends its alerts there and stays a route; one without stops counting as a route. SMS channels are not affected.";
     default:
       return "";
   }
@@ -445,17 +540,21 @@ function undoRemoveHeaders() {
 // ── Test SMS (mock 1i) ──────────────────────────────────────────────────────────────────────────
 async function sendTest() {
   if (testState.value !== "ready") return;
+  const gen = generation;
   testing.value = true;
   testResult.value = null;
   testError.value = "";
   try {
     const res = await api.POST("/api/v1/settings/telephony/test-sms");
+    if (gen !== generation) return;
     if (res.data) {
       testResult.value = testSmsMessage(
         res.data as TelephonyTestSMSResult,
         view.value?.provider ?? "",
         view.value?.generic_http?.response_code_field ?? "",
       );
+      // An accepted test spends a segment of the instance's SMS limit (mock 1w): read it again.
+      void loadUsage();
       return;
     }
     const err = res.error as unknown;
@@ -466,13 +565,17 @@ async function sendTest() {
     } else if (reason === "no_verified_number") {
       testRefusal.value = "no_number";
       await session.fetchMe();
+    } else if (reason === "quota_exceeded") {
+      // 1w: the server's sentence carries the figures and the reset; the button stays enabled,
+      // since the limit may be raised meanwhile.
+      testError.value = `Not sent: ${phoneErrorMessage(err, "this instance's SMS limit for this month is reached.")}`;
     } else {
       testError.value = phoneErrorMessage(err, "Could not send the test SMS.");
     }
   } catch {
-    testError.value = "Could not send the test SMS.";
+    if (gen === generation) testError.value = "Could not send the test SMS.";
   } finally {
-    testing.value = false;
+    if (gen === generation) testing.value = false;
   }
 }
 
@@ -480,7 +583,32 @@ function openPhoneTab() {
   emit("open-tab", "phone");
 }
 
-onMounted(load);
+const minutesHint = computed(() => quotaMinutesHint(view.value?.inbound?.state, "instance"));
+// 1r is judged against the last usage read only; while that is unknown (1u) nothing is said.
+const usedSms = computed(() => (usageFailed.value ? null : (usage.value?.sms_segments.used ?? null)));
+const usedMinutes = computed(() => (usageFailed.value ? null : (usage.value?.call_minutes.used ?? null)));
+const ownProviderProjects = computed(() => (usageFailed.value ? [] : (usage.value?.own_provider_projects ?? [])));
+
+onMounted(() => {
+  void load();
+  void loadUsage();
+});
+// Leaving the page (review P3-1, as PhonePanel, PhoneChannelForm and SecretsPanel do): typed secrets
+// are blanked with the rest of the form, the read with its inbound addresses is dropped, a refused
+// body held for "Switch anyway" (which may carry a typed secret) goes, and every request in flight
+// is invalidated.
+onBeforeUnmount(() => {
+  generation += 1;
+  usageSeq += 1;
+  Object.assign(form, formFromView(null));
+  baseline.value = JSON.stringify(form);
+  view.value = null;
+  unroutable.value = null;
+  testResult.value = null;
+  usage.value = null;
+  saving.value = false;
+  testing.value = false;
+});
 
 // ── Classes (the Email card's) ──────────────────────────────────────────────────────────────────
 const LABEL = "text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3";
@@ -653,7 +781,62 @@ const BTN_SEC =
         <label class="flex flex-col gap-[6px]"><span :class="LABEL">Per number, per hour</span>
           <input v-model.number="form.storm.per_number_per_hour" type="number" min="1" :class="INPUT" data-testid="telephony-storm-number" /></label>
       </div>
+
+      <!-- Monthly quotas (FR-041c, 1o, 1o′, 1r, 1t) -->
+      <div :class="SUBHEAD">Monthly quotas</div>
+      <p class="-mt-2 text-[12.5px] leading-[1.5] text-ink-3">When a limit is reached, nothing more is texted or called in its scope until the month ends (UTC) or the limit is raised. Each alert that is not phoned is recorded as “Quota spent” on its incident and in its channel's deliveries, and goes to that channel's fallback, if it has one. A quota never takes a route away: a channel past its quota is still a route. Empty = no limit.</p>
+      <PhoneQuotaLimitsFields
+        v-model:sms="form.quota.sms"
+        v-model:minutes="form.quota.minutes"
+        sms-label="This instance · SMS segments a month"
+        minutes-label="This instance · call minutes a month"
+        :disabled="keyMissing || saving"
+        :minutes-hint="minutesHint"
+        :used-sms="usedSms"
+        :used-minutes="usedMinutes"
+        :resets-at="usage?.resets_at ?? null"
+        :stored-sms="view?.quota_sms_segments ?? null"
+        :stored-minutes="view?.quota_call_minutes ?? null"
+        scope="instance"
+        testid="telephony-quota"
+      />
+      <PhoneQuotaLimitsFields
+        v-model:sms="form.quota.project_sms"
+        v-model:minutes="form.quota.project_minutes"
+        sms-label="Each project · SMS segments a month"
+        minutes-label="Each project · call minutes a month"
+        :disabled="keyMissing || saving"
+        testid="telephony-project-quota"
+      />
+      <p :class="HINT">The project limits apply to every project that uses this provider, each project counted on its own; its project admins see their limit, read-only. A delivery through this provider must fit both its project's limit and the instance's: the project's is reserved first and given back when the instance's refuses, and the row then says which refused. A project with its own provider account sets its own limits under Project → Telephony, and nothing it sends is counted on this card's bars.</p>
+      <p :class="HINT">An SMS counts the segments it was sent in (Longest SMS caps them). A call reserves one minute when it is placed; how its minutes are counted after that is said under the call-minute limit.</p>
     </fieldset>
+
+    <!-- Usage this month (1o–1s, 1u); not drawn without the key (1t-2): nothing has ever been counted -->
+    <template v-if="!keyMissing">
+      <div :class="SUBHEAD">Usage this month</div>
+      <PhoneQuotaUsage :usage="usage" :loading="usageLoading" :failed="usageFailed" scope="instance" scope-label="this instance" testid="telephony-usage" @retry="loadUsage" />
+      <div v-if="usage && !usageFailed" class="rounded bg-inset px-[13px] py-[10px] text-[12.5px] leading-[1.5] text-ink-3" data-testid="telephony-usage-counted">
+        Counted here: the alerts of every project that uses this provider — each also counts against its own project's limit — verification codes for people's own numbers (a code spoken by a call counts as one call), the test SMS below, and the replies cerbix sends to SMS that arrive on this instance's address. <b class="font-semibold text-ink-2">Projects with their own provider are not counted here</b>; they are listed below with their own usage.
+      </div>
+      <template v-if="ownProviderProjects.length">
+        <div :class="SUBHEAD">Projects on their own provider account</div>
+        <div class="overflow-x-auto rounded-[6px] border border-border" data-testid="telephony-own-provider">
+          <table class="w-full min-w-[480px] text-left text-[12.5px]">
+            <thead class="bg-surface-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">
+              <tr><th class="px-3 py-2">Project</th><th class="w-[170px] px-3 py-2">SMS segments</th><th class="w-[170px] px-3 py-2">Call minutes</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="(p, i) in ownProviderProjects" :key="`${i}/${p.slug}`" class="border-t border-border" data-testid="telephony-own-provider-row">
+                <td class="px-3 py-2"><b class="font-medium text-ink">{{ p.project }}</b> <span class="font-mono text-[11.5px] text-ink-3">{{ p.slug }}</span></td>
+                <td class="px-3 py-2 font-mono text-ink-2" data-testid="telephony-own-provider-sms">{{ quotaCompactText(p.sms_segments) }}</td>
+                <td class="px-3 py-2 font-mono text-ink-2" data-testid="telephony-own-provider-minutes">{{ quotaCompactText(p.call_minutes) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
+    </template>
 
     <!-- Save (1a, 1b, 1c″, 1d, 1e) -->
     <div class="flex flex-wrap items-center gap-3 border-t border-border pt-[14px]">

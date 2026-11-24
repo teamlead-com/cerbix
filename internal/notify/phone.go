@@ -51,14 +51,36 @@ type PhoneStore interface {
 	// DuePhoneRetries lists at most limit first calls whose voice retry is due and unclaimed (§5.4).
 	DuePhoneRetries(ctx context.Context, limit int) ([]domain.PhoneRetryDue, error)
 	// ClaimPhoneRetry claims the retry of parentID and COMMITS its row before any call (§5.4, R23,
-	// R24); target is the parent's channel as PhoneTargets read it a moment before.
-	ClaimPhoneRetry(ctx context.Context, parentID string, target domain.PhoneTarget) (domain.PhoneRetryClaim, error)
+	// R24); target is the parent's channel as PhoneTargets read it a moment before, used the
+	// configuration the caller's provider was built from (domain.ErrPhoneProviderChanged, nothing
+	// claimed, when the claim reads another).
+	ClaimPhoneRetry(ctx context.Context, parentID string, target domain.PhoneTarget, used domain.PhoneProviderUsed) (domain.PhoneRetryClaim, error)
+	// ClaimPhoneFallback claims, for one message to one fallback channel, the handed rows still owed
+	// one — or writes `none` / `unavailable` on them — and FinishPhoneFallback records the message's
+	// outcome on the rows the claim holds (FR-041c §6.3).
+	ClaimPhoneFallback(ctx context.Context, in domain.PhoneFallbackClaimInput) (domain.PhoneFallbackClaim, error)
+	FinishPhoneFallback(ctx context.Context, claim domain.PhoneFallbackClaim, delivered bool) error
+	// ReleasePhoneFallback gives a final claim's rows back unjudged — no outcome, no claim — when its
+	// message was cut short by the sender's own deadline or step-down, not refused by the channel.
+	ReleasePhoneFallback(ctx context.Context, claim domain.PhoneFallbackClaim) error
+	// DuePhoneFallbacks lists at most limit rows handed to a fallback that no outbox attempt will come
+	// back to (the leader's sweep, PLAN L15), and PhoneFallbackSource what a fallback sent from outside
+	// the outbox renders its message from: the row's original outbox event and incident (owner answer
+	// O1).
+	DuePhoneFallbacks(ctx context.Context, limit int) ([]domain.PhoneFallbackDue, error)
+	PhoneFallbackSource(ctx context.Context, deliveryID string) (domain.PhoneFallbackSource, error)
 }
 
-// TelephonySource is the telephony in force: telephony.Service in production.
+// TelephonySource is the telephony in force, per project (FR-041c §6.5): the project's effective
+// configuration — its own block's when it has one, else the instance's, under the instance's switch —
+// and the provider built from it. telephony.Service in production.
 type TelephonySource interface {
-	Settings() domain.TelephonySettings
-	Provider() (telephony.Provider, error)
+	// ProjectEffective is the project's effective configuration; no provider is built.
+	ProjectEffective(ctx context.Context, projectID string) (domain.EffectiveTelephony, error)
+	// ProjectProvider builds the project's provider. The configuration is returned with every answer
+	// that read it, refusals included (telephony.ErrTelephonyDisabled, telephony.ErrSecretsUnreadable);
+	// an error with a zero configuration (no ProviderScope) is one that read nothing.
+	ProjectProvider(ctx context.Context, projectID string) (telephony.Provider, domain.EffectiveTelephony, error)
 }
 
 // PhoneMetrics counts phone deliveries (§9): metrics.Registry. Optional and nil-safe.
@@ -75,6 +97,9 @@ type phoneDeps struct {
 	src     TelephonySource
 	metrics PhoneMetrics
 	logger  *slog.Logger
+	// linkBase is the base URL a fallback sent from outside the outbox links its incident under when the
+	// event it would repeat is gone (owner answer O1); nil or "" for none (WithPhoneFallbackLinks).
+	linkBase func() string
 }
 
 // WithPhone wires phone delivery: the delivery record, the telephony in force, the metrics (nil-safe)
@@ -145,6 +170,9 @@ func withoutPhoneChannels(ctx context.Context, channels []domain.NotificationCha
 //
 //   - not a route at send (D31 rule 1: PhoneTargets' verdict, or no verified number) → its final row
 //     with the reason of §4.5 ("when a row is written"), NOT counted in Resolved;
+//   - a route only through its live fallback (FR-041c: telephony not in effect, or voice under a
+//     provider that cannot call) → the same final row with that reason, but counted in Resolved, which
+//     follows rule 1 and nothing else (D31's snapshot paragraph), and handed to its fallback (below);
 //   - a route → counted in Resolved; rendered (the recipient's language, else the instance's);
 //     reserved (D33, the storm guard inside); then — on Proceed — the provider is called with
 //     min(5 s, the remaining budget) and the answer is stored. At most four channels at once;
@@ -156,14 +184,23 @@ func withoutPhoneChannels(ctx context.Context, channels []domain.NotificationCha
 //   - a channel deleted after the targets were read (domain.ErrPhoneChannelGone from the record) → no
 //     row, not counted, no error, logged (FR-041a review P3-4).
 //
-// Delivered counts the channels whose provider accepted the alert, on this attempt or an earlier one
-// of the same event (D20). Requested is len(channelIDs), the snapshot: a caller that also called a
-// text path for the same snapshot must not add it twice (D16).
+// FR-041c §6.3: once every channel was delivered, the rows not phoned with a reason handed over
+// (telephony_disabled, voice_unsupported_by_provider, storm_limited, quota_exceeded,
+// quiet_hours_deferred, provider_rejected, and outcome_unknown when this attempt closed the row) go to
+// their channels' fallbacks — one message per fallback channel, the event's ordinary message
+// (ev.Message) behind the reason lines (deliverPhoneFallbacks). A row another sender closed is that
+// sender's to hand over.
+//
+// Delivered counts the channels whose provider accepted the alert, and those whose fallback did, on
+// this attempt or an earlier one of the same event (D20). Requested is len(channelIDs), the snapshot: a
+// caller that also called a text path for the same snapshot must not add it twice (D16).
 //
 // The error asks the outbox to retry the event (D19): provider_unreachable (a channel the budget did
 // not reach included), a `sending` row too young to judge (domain.ErrPhoneDeliveryInFlight), a store
-// or render failure. Every final outcome — sent, rejected, storm_limited, outcome_unknown, an unsent
-// reason, a row that was already final — is nil. An error returned before the channels were counted
+// or render failure, a fallback that failed or was not reached (`failed`: the retry redoes only it), a
+// fallback another attempt is sending (domain.ErrPhoneFallbackInFlight). Every final outcome — sent,
+// rejected, storm_limited, outcome_unknown, an unsent reason, a row that was already final, a fallback
+// delivered, `none` or `unavailable` — is nil. An error returned before the channels were counted
 // matches domain.ErrPhoneRoutesUncounted: Resolved is then no count (FR-041a review P2-7).
 func (d *Dispatcher) DeliverPhone(
 	ctx context.Context, channelIDs []string, alert telephony.PhoneAlert, ev domain.PhoneEventRef,
@@ -183,7 +220,7 @@ func (d *Dispatcher) DeliverPhone(
 	if !domain.ValidPhoneAlertKind(string(alert.Kind)) {
 		return out, domain.PhoneRoutesUncounted(fmt.Errorf("notify: unknown phone alert kind %q", alert.Kind))
 	}
-	run := newPhoneRun(ph, alert, ev, targets)
+	run := newPhoneRun(ctx, ph, alert, ev, targets)
 
 	results := make([]phoneResult, len(targets))
 	sem := make(chan struct{}, phoneConcurrency)
@@ -213,6 +250,12 @@ func (d *Dispatcher) DeliverPhone(
 			errs = append(errs, fmt.Errorf("channel %s: %w", targets[i].ChannelID, r.err))
 		}
 	}
+	// FR-041c §6.3: the rows not phoned go to their channels' fallbacks, one message per fallback.
+	taken, err := d.deliverPhoneFallbacks(ctx, ph, targets, results, ev)
+	out.Delivered += taken
+	if err != nil {
+		errs = append(errs, err)
+	}
 	return out, errors.Join(errs...)
 }
 
@@ -241,8 +284,9 @@ func (d *Dispatcher) PhoneRoutes(ctx context.Context, channelIDs []string) (int,
 
 // routeAtSend is D31 rule 1 at send: the channel is a route by configuration, whether or not its
 // number could be opened this time (an unreadable one fails and is retried, it does not stop being a
-// route).
-func routeAtSend(t domain.PhoneTarget) bool { return t.Route() || t.Unreadable() }
+// route), and whether it is phoned or a route only through its live fallback (FR-041c §6.3) — rule 1
+// and nothing else, never the row's reason (D31's snapshot paragraph).
+func routeAtSend(t domain.PhoneTarget) bool { return t.Route() || t.Unreadable() || t.ViaFallback }
 
 // refuseUnwiredPhone is DeliverPhone without WithPhone: nothing to do for a set without a phone
 // channel, an error — never a silent drop — for one with.
@@ -262,50 +306,109 @@ func (d *Dispatcher) refuseUnwiredPhone(ctx context.Context, channelIDs []string
 	return nil
 }
 
-// phoneRun is one DeliverPhone call: what every channel of it shares.
+// phoneRun is one DeliverPhone call: what every channel of it shares — per project, the configuration
+// its channels are delivered through (one project in practice: an event's channels are its project's).
 type phoneRun struct {
-	ph           *phoneDeps
-	alert        telephony.PhoneAlert
-	ev           domain.PhoneEventRef
-	settings     domain.TelephonySettings
-	provider     telephony.Provider // nil when no channel is a route: nothing to call
+	ph      *phoneDeps
+	alert   telephony.PhoneAlert
+	ev      domain.PhoneEventRef
+	configs map[string]*phoneConfig // by project id; read-only once the channels are delivered
+}
+
+// phoneConfig is one project's effective configuration in a DeliverPhone call (FR-041c §6.5).
+type phoneConfig struct {
+	// eff is the configuration the provider was built from — what the reservation checks under its
+	// locks (domain.PhoneProviderUsed).
+	eff      domain.EffectiveTelephony
+	settings domain.TelephonySettings
+	provider telephony.Provider // nil when no channel of the project is a route: nothing to call
+	// providerName labels the project's rows in cerbix_phone_deliveries_total.
 	providerName string
+	// err: the configuration could not be read at all — every route of the project fails with it, with
+	// no row (nothing was decided), and the event is retried.
+	err error
 }
 
 type phoneResult struct {
 	delivered bool
 	err       error
+	// handed is the reason of the event's row for the channel when it is one handed to the channel's
+	// fallback (FR-041c §6.3, domain.IsPhoneFallbackReason) — written by this attempt, or found final by
+	// it; "" otherwise. Whether a message is still owed for it is the fallback's claim to judge.
+	handed string
 	// gone: the channel (or its project) was deleted after the targets were read — no row, not
 	// counted, no error (FR-041a review P3-4).
 	gone bool
 }
 
-// newPhoneRun reads the settings in force and builds the provider — only when some channel is a
-// route: with telephony off every channel is `telephony_disabled` and no provider is built. A provider
-// that cannot be built (its secret unreadable, a snapshot not yet refreshed) answers every call as
-// unreachable, so each route gets its row and the event is retried.
-func newPhoneRun(ph *phoneDeps, alert telephony.PhoneAlert, ev domain.PhoneEventRef, targets []domain.PhoneTarget) *phoneRun {
-	r := &phoneRun{ph: ph, alert: alert, ev: ev, settings: ph.src.Settings()}
-	r.providerName = r.settings.Provider
-	if r.providerName == "" {
-		r.providerName = phoneProviderNone
-	}
+// newPhoneRun reads, per project of the targets, the effective configuration in force (FR-041c §6.5)
+// and builds its provider — only when some channel of the project is a route: with telephony off every
+// channel is `telephony_disabled` and no provider is built. A provider that cannot be built (its secret
+// unreadable, a snapshot not yet refreshed) answers every call as unreachable, so each route gets its
+// row and the event is retried. A project with no block reads the instance's settings snapshot and
+// builds the instance's provider, as part (a) did.
+func newPhoneRun(ctx context.Context, ph *phoneDeps, alert telephony.PhoneAlert, ev domain.PhoneEventRef,
+	targets []domain.PhoneTarget) *phoneRun {
+	r := &phoneRun{ph: ph, alert: alert, ev: ev, configs: map[string]*phoneConfig{}}
+	routes := map[string]bool{}
+	var order []string
 	for _, t := range targets {
-		if !t.Route() {
-			continue
+		if _, seen := routes[t.ProjectID]; !seen {
+			order = append(order, t.ProjectID)
 		}
-		p, err := ph.src.Provider()
-		if err != nil {
-			ph.logger.Warn("phone provider unavailable; the event's phone channels are retried",
-				"provider", r.providerName, "err", err)
-			p = unavailableProvider{}
-		} else {
-			r.providerName = p.Name()
-		}
-		r.provider = p
-		break
+		routes[t.ProjectID] = routes[t.ProjectID] || t.Route()
+	}
+	for _, projectID := range order {
+		r.configs[projectID] = newPhoneConfig(ctx, ph, projectID, routes[projectID])
 	}
 	return r
+}
+
+// newPhoneConfig is one project's configuration: with a route among its channels, its provider built.
+func newPhoneConfig(ctx context.Context, ph *phoneDeps, projectID string, route bool) *phoneConfig {
+	c := &phoneConfig{providerName: phoneProviderNone}
+	if !route {
+		eff, err := ph.src.ProjectEffective(ctx, projectID)
+		if err == nil {
+			c.eff, c.settings = eff, eff.Settings
+			c.providerName = providerLabel(eff.Settings)
+		}
+		return c
+	}
+	p, eff, err := ph.src.ProjectProvider(ctx, projectID)
+	if err != nil && eff.ProviderScope == "" {
+		ph.logger.Warn("phone configuration of the project unreadable; the event's phone channels are retried",
+			"project_id", projectID, "err", err)
+		c.err = fmt.Errorf("telephony configuration: %w", err)
+		return c
+	}
+	c.eff, c.settings = eff, eff.Settings
+	c.providerName = providerLabel(eff.Settings)
+	if err != nil {
+		ph.logger.Warn("phone provider unavailable; the event's phone channels are retried",
+			"provider", c.providerName, "err", err)
+		p = unavailableProvider{}
+	} else {
+		c.providerName = p.Name()
+	}
+	c.provider = p
+	return c
+}
+
+// providerLabel is the metric label of a configuration's provider: "none" when it names none.
+func providerLabel(ts domain.TelephonySettings) string {
+	if ts.Provider == "" {
+		return phoneProviderNone
+	}
+	return ts.Provider
+}
+
+// config is the configuration of t's project (newPhoneRun read every target's).
+func (r *phoneRun) config(t domain.PhoneTarget) *phoneConfig {
+	if c, ok := r.configs[t.ProjectID]; ok {
+		return c
+	}
+	return &phoneConfig{providerName: phoneProviderNone, err: errors.New("no configuration was read for the channel's project")}
 }
 
 // deliver is one channel's delivery.
@@ -333,24 +436,36 @@ func (r *phoneRun) deliver(ctx context.Context, t domain.PhoneTarget) phoneResul
 	if !t.Route() {
 		return r.unsent(ctx, t, in)
 	}
+	cfg := r.config(t)
+	if cfg.err != nil {
+		return phoneResult{err: cfg.err} // no row: nothing was decided, the retry decides
+	}
+	// FR-041c §6.5: the account the provider was built from; the reservation refuses the row's send
+	// when its locked read of the project's block is another (domain.ErrPhoneProviderChanged).
+	in.Provider = cfg.eff.Used()
 
 	if t.Kind == domain.ChannelSMS {
 		// Part (a)'s text, without a code: its notes are recorded at the reservation, as in part (a)
 		// (§4.4 "the row records link_omitted"). A code only lengthens the text, so a link dropped
 		// without one is dropped with one too; a link only the code pushes out is noted with the
 		// answer (render).
-		sms, err := telephony.RenderSMS(r.alert, r.encoding(), r.maxSegments())
+		sms, err := telephony.RenderSMS(r.alert, cfg.encoding(), cfg.maxSegments())
 		if err != nil {
 			return phoneResult{err: fmt.Errorf("render: %w", err)}
 		}
 		in.Notes = append(in.Notes, sms.Notes...)
+		// FR-041c §6.1: the quota reserves the segments the message will be sent in — with the code's
+		// when the reservation issues one (the probe: the longest it can be); the finish corrects it.
+		in.Segments = sms.Segments
 		if in.AckEligible {
 			// R9: the text as it may be sent, with a placeholder of the code's fixed width.
 			probe := r.alert
 			probe.AckCode, probe.AckSnooze = phoneAckCodePlaceholder, true
-			if _, err := telephony.RenderSMS(probe, r.encoding(), r.maxSegments()); err != nil {
+			coded, err := telephony.RenderSMS(probe, cfg.encoding(), cfg.maxSegments())
+			if err != nil {
 				return phoneResult{err: fmt.Errorf("render: %w", err)}
 			}
+			in.SegmentsWithCode = coded.Segments
 		}
 	}
 
@@ -359,6 +474,10 @@ func (r *phoneRun) deliver(ctx context.Context, t domain.PhoneTarget) phoneResul
 	cancel()
 	if errors.Is(err, domain.ErrPhoneChannelGone) {
 		return r.gone(t)
+	}
+	if errors.Is(err, domain.ErrPhoneProviderChanged) {
+		r.ph.logger.Warn("phone configuration of the project changed during the delivery; nothing sent, the event is retried",
+			"channel_id", t.ChannelID, "project_id", t.ProjectID, "provider_scope", cfg.eff.ProviderScope)
 	}
 	if err != nil {
 		return phoneResult{err: err} // domain.ErrPhoneDeliveryInFlight among them: retried (D33)
@@ -372,25 +491,46 @@ func (r *phoneRun) deliver(ctx context.Context, t domain.PhoneTarget) phoneResul
 		}
 		r.ph.logger.Warn("phone delivery storm-limited", "delivery_id", res.ID, "channel_id", t.ChannelID,
 			"user_id", t.UserID, "kind", string(t.Kind))
-		return phoneResult{}
+		return phoneResult{handed: domain.PhoneReasonStormLimited}
+	case domain.PhoneReservationQuietHoursDeferred:
+		// FR-041c §6.4: the recipient's quiet hours, an alert D17 does not let through. Final: no call,
+		// no slot, no code; handed to the channel's fallback from FR-041c's fallback delivery (§6.3).
+		r.count(t, domain.PhoneReasonQuietHoursDeferred)
+		r.ph.logger.Info("phone delivery deferred by the recipient's quiet hours", "delivery_id", res.ID,
+			"channel_id", t.ChannelID, "user_id", t.UserID, "kind", string(t.Kind))
+		return phoneResult{handed: domain.PhoneReasonQuietHoursDeferred}
+	case domain.PhoneReservationQuotaExceeded:
+		// FR-041c §6.1: a monthly quota cannot take the message. Final: no call, no code; counted under
+		// its reason and as the refusing scope's `exceeded` (§9, L11); handed to the channel's fallback
+		// from FR-041c's fallback delivery (§6.3).
+		r.count(t, domain.PhoneReasonQuotaExceeded)
+		if m := r.ph.metrics; m != nil && res.QuotaScope != "" {
+			m.RecordPhoneQuotaEvent(res.QuotaScope, string(t.Kind), "exceeded")
+		}
+		r.ph.logger.Warn("phone delivery refused by a monthly quota", "delivery_id", res.ID, "channel_id", t.ChannelID,
+			"user_id", t.UserID, "kind", string(t.Kind), "scope", res.QuotaScope)
+		return phoneResult{handed: domain.PhoneReasonQuotaExceeded}
 	case domain.PhoneReservationClosedStale:
 		r.count(t, domain.PhoneReasonOutcomeUnknown)
 		r.ph.logger.Warn("phone delivery closed as outcome_unknown: its call may or may not have been placed",
 			"delivery_id", res.ID, "channel_id", t.ChannelID, "user_id", t.UserID)
-		return phoneResult{}
+		// FR-041c §6.3: whoever closes a row with a reason handed over hands it — this attempt.
+		return phoneResult{handed: domain.PhoneReasonOutcomeUnknown}
 	case domain.PhoneReservationExisting: // an earlier attempt of this event finished it
-		return phoneResult{delivered: res.Reason == domain.PhoneReasonSent}
+		// A handed row's fallback may still be owed (an attempt that died before it, or a failed one):
+		// the claim judges it, and a delivered one counts (D20).
+		return phoneResult{delivered: res.Reason == domain.PhoneReasonSent, handed: handedReason(res.Reason)}
 	default:
 		return phoneResult{err: fmt.Errorf("unknown phone reservation status %q", res.Status)}
 	}
 
-	msg, err := r.render(t, in, res)
+	msg, err := r.render(t, in, res, cfg)
 	if err != nil {
 		// R9: the validation passed, so this cannot happen with a code the store issued; the row is
 		// finished rather than left `sending`, and the event is retried.
 		return r.finishUnsentRender(ctx, t, res.ID, err)
 	}
-	answer := r.call(ctx, t, msg.body, telephony.SendOptions{StatusCallback: res.Inbound.StatusURL(res.ID)})
+	answer := placePhone(ctx, cfg.provider, t.Kind, t.Number, msg.body, telephony.SendOptions{StatusCallback: res.Inbound.StatusURL(res.ID)})
 	outcome := domain.PhoneOutcome{Reason: string(answer.Outcome), HTTPStatus: answer.HTTPStatus,
 		Code: answer.Code, Ref: answer.Ref, Notes: msg.notes, Subject: msg.subject}
 	if answer.Outcome == telephony.Sent {
@@ -402,6 +542,8 @@ func (r *phoneRun) deliver(ctx context.Context, t domain.PhoneTarget) phoneResul
 	if errors.Is(err, domain.ErrPhoneDeliveryClosed) {
 		// A retry or the leader's pass closed the row as outcome_unknown meanwhile; that is final and
 		// is what the record says. Not an event failure, and not delivered (D20: when in doubt, page).
+		// Not handed from here either: the closer hands the row to the fallback (FR-041c §6.3) — a
+		// retry of the event, or, for a row no attempt comes back to, the leader's fallback sweep.
 		r.ph.logger.Warn("phone delivery answered after its row was closed", "delivery_id", res.ID,
 			"channel_id", t.ChannelID, "user_id", t.UserID, "outcome", outcome.Reason)
 		return phoneResult{}
@@ -417,7 +559,7 @@ func (r *phoneRun) deliver(ctx context.Context, t domain.PhoneTarget) phoneResul
 	case telephony.Rejected:
 		r.ph.logger.Warn("phone delivery rejected by the provider", "delivery_id", res.ID,
 			"channel_id", t.ChannelID, "user_id", t.UserID, "status", answer.HTTPStatus, "code", answer.Code)
-		return phoneResult{}
+		return phoneResult{handed: domain.PhoneReasonProviderRejected}
 	default:
 		return phoneResult{err: unreachableError(answer)}
 	}
@@ -439,7 +581,8 @@ type phoneMessage struct {
 // named beside ACK when the subject has a ladder — and a call asks for key 1 (and 2) in a Gather
 // posting to the row; each only for a user-bound delivery of an actionable kind while inbound is
 // active (P9). Without them it is part (a)'s message, byte for byte.
-func (r *phoneRun) render(t domain.PhoneTarget, in domain.PhoneReserveInput, res domain.PhoneReservation) (phoneMessage, error) {
+func (r *phoneRun) render(t domain.PhoneTarget, in domain.PhoneReserveInput, res domain.PhoneReservation,
+	cfg *phoneConfig) (phoneMessage, error) {
 	a := r.alert
 	if t.Kind != domain.ChannelSMS {
 		if t.UserID != "" && domain.PhoneAckKind(string(a.Kind)) {
@@ -447,12 +590,12 @@ func (r *phoneRun) render(t domain.PhoneTarget, in domain.PhoneReserveInput, res
 				a.Keys = &telephony.VoiceKeys{GatherURL: g, Snooze: res.HasLadder}
 			}
 		}
-		return phoneMessage{body: telephony.RenderVoice(a, r.language(t))}, nil
+		return phoneMessage{body: telephony.RenderVoice(a, voiceLanguage(t, cfg.settings))}, nil
 	}
 	if in.AckEligible && res.Inbound.Active && res.AckCode != "" {
 		a.AckCode, a.AckSnooze = res.AckCode, res.HasLadder
 	}
-	sms, err := telephony.RenderSMS(a, r.encoding(), r.maxSegments())
+	sms, err := telephony.RenderSMS(a, cfg.encoding(), cfg.maxSegments())
 	if err != nil {
 		return phoneMessage{}, err
 	}
@@ -483,12 +626,6 @@ func (r *phoneRun) finishUnsentRender(ctx context.Context, t domain.PhoneTarget,
 	r.ph.logger.Error("phone message could not be rendered after its reservation; no call made",
 		"delivery_id", id, "channel_id", t.ChannelID, "kind", string(t.Kind), "err", renderErr)
 	return phoneResult{err: fmt.Errorf("render: %w", renderErr)}
-}
-
-// call places the request, bounded by min(phoneCallTimeout, what is left of the budget). A channel
-// whose turn comes after the budget ended is not called at all: provider_unreachable (D33).
-func (r *phoneRun) call(ctx context.Context, t domain.PhoneTarget, body string, opt telephony.SendOptions) telephony.Result {
-	return placePhone(ctx, r.provider, t.Kind, t.Number, body, opt)
 }
 
 // placePhone makes one provider request of kind to number, bounded by min(phoneCallTimeout, ctx). A
@@ -533,7 +670,9 @@ func (r *phoneRun) unsent(ctx context.Context, t domain.PhoneTarget, in domain.P
 	}
 	// A retry whose earlier attempt reached the person (the row is `sent`) reports it, as the route
 	// path does for an Existing row: the channel is no route now, but the alert was delivered (D20).
-	return phoneResult{delivered: !wrote && rowReason == domain.PhoneReasonSent}
+	// A row with a reason handed over — telephony off, voice unsupported, or a final reason an earlier
+	// attempt wrote — goes to the fallback (FR-041c §6.3); not_deliverable never does.
+	return phoneResult{delivered: !wrote && rowReason == domain.PhoneReasonSent, handed: handedReason(rowReason)}
 }
 
 // gone ends the delivery to a channel deleted after the targets were read (FR-041a review P3-4): there
@@ -568,22 +707,21 @@ func (r *phoneRun) recordContext(ctx context.Context) (context.Context, context.
 
 func (r *phoneRun) count(t domain.PhoneTarget, reason string) {
 	if m := r.ph.metrics; m != nil {
-		m.RecordPhoneDelivery(string(t.Kind), r.providerName, reason)
+		m.RecordPhoneDelivery(string(t.Kind), r.config(t).providerName, reason)
 	}
 }
 
-func (r *phoneRun) encoding() telephony.Encoding { return telephony.EncodingOf(r.settings) }
+func (c *phoneConfig) encoding() telephony.Encoding { return telephony.EncodingOf(c.settings) }
 
-func (r *phoneRun) maxSegments() int {
-	if r.settings.SMSMaxSegments < 1 {
+func (c *phoneConfig) maxSegments() int {
+	if c.settings.SMSMaxSegments < 1 {
 		return 2 // §4.1's default
 	}
-	return r.settings.SMSMaxSegments
+	return c.settings.SMSMaxSegments
 }
 
-// language is the recipient's own voice language, else the instance's, else §4.1's default.
-func (r *phoneRun) language(t domain.PhoneTarget) string { return voiceLanguage(t, r.settings) }
-
+// voiceLanguage is the recipient's own voice language, else the effective configuration's (the
+// project's own block's under one, FR-041c §6.5), else §4.1's default.
 func voiceLanguage(t domain.PhoneTarget, ts domain.TelephonySettings) string {
 	switch {
 	case t.Language != "":

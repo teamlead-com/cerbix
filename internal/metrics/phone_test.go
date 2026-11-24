@@ -43,7 +43,6 @@ func TestPhoneDeliveriesAndStormCounters(t *testing.T) {
 	reg.RecordPhoneDelivery("sms", "twilio", "sending") // not a finished row
 	reg.RecordPhoneDelivery("fax", "twilio", "sent")
 	reg.RecordPhoneDelivery("sms", "+905551236869", "sent")
-	reg.RecordPhoneDelivery("sms", "twilio", "quota_exceeded") // part (c)
 	reg.RecordPhoneQuotaEvent("project-123", "sms", "exceeded")
 	reg.RecordPhoneQuotaEvent("storm", "sms", "warn_81")
 
@@ -136,5 +135,48 @@ func TestRecordPhoneVoiceRetry(t *testing.T) {
 	}, "\n")
 	if got := phoneLines(t, reg); got != want {
 		t.Fatalf("phone series:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// FR-041c §4.5: part (c)'s two reasons are finished rows like any other.
+func TestRecordPhoneDeliveryPartCReasons(t *testing.T) {
+	reg := New(buildinfo.Info{}, "all")
+	reg.RecordPhoneDelivery("sms", "twilio", "quota_exceeded")
+	reg.RecordPhoneDelivery("voice", "generic_http", "quiet_hours_deferred")
+	want := strings.Join([]string{
+		"# HELP cerbix_phone_deliveries_total Finished phone deliveries by channel kind, provider and reason.",
+		"# TYPE cerbix_phone_deliveries_total counter",
+		`cerbix_phone_deliveries_total{kind="sms",provider="twilio",reason="quota_exceeded"} 1`,
+		`cerbix_phone_deliveries_total{kind="voice",provider="generic_http",reason="quiet_hours_deferred"} 1`,
+	}, "\n")
+	if got := phoneLines(t, reg); got != want {
+		t.Fatalf("phone series:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// FR-041c §9, L11: the leader's gauge of the instance's quota counters, by kind, absent until the
+// leader publishes it and again after it steps down; the quota events with their scopes, warn_80 among
+// them.
+func TestPhoneInstanceQuotaGaugeAndEvents(t *testing.T) {
+	reg := New(buildinfo.Info{}, "scheduler")
+	reg.SetPhoneInstanceQuotaUsed(412, 37)
+	reg.RecordPhoneQuotaEvent("instance", "sms", "warn_80")
+	reg.RecordPhoneQuotaEvent("project", "voice", "exceeded")
+	want := strings.Join([]string{
+		"# HELP cerbix_phone_quota_events_total Phone quota and storm-guard events by scope, channel kind and event.",
+		"# TYPE cerbix_phone_quota_events_total counter",
+		`cerbix_phone_quota_events_total{scope="instance",kind="sms",event="warn_80"} 1`,
+		`cerbix_phone_quota_events_total{scope="project",kind="voice",event="exceeded"} 1`,
+		"# HELP cerbix_phone_instance_quota_used The instance's phone quota counters this UTC month, by kind; exported by the scheduler leader.",
+		"# TYPE cerbix_phone_instance_quota_used gauge",
+		`cerbix_phone_instance_quota_used{kind="call_minutes"} 37`,
+		`cerbix_phone_instance_quota_used{kind="sms_segments"} 412`,
+	}, "\n")
+	if got := phoneLines(t, reg); got != want {
+		t.Fatalf("phone lines =\n%s\nwant\n%s", got, want)
+	}
+	reg.ClearPhoneInstanceQuotaUsed()
+	if got := phoneLines(t, reg); strings.Contains(got, "cerbix_phone_instance_quota_used") {
+		t.Fatalf("the gauge outlived the step-down:\n%s", got)
 	}
 }

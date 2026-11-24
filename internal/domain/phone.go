@@ -3,6 +3,7 @@ package domain
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -23,7 +24,8 @@ const (
 	PhoneRecipientNumber = "number"
 )
 
-// Closed set of phone delivery statuses/reasons (§4.5): part (a)'s, and part (b)'s incident_settled.
+// Closed set of phone delivery statuses/reasons (§4.5): part (a)'s, part (b)'s incident_settled and
+// part (c)'s quota_exceeded and quiet_hours_deferred.
 const (
 	PhoneReasonSending                    = "sending"
 	PhoneReasonSent                       = "sent"
@@ -37,17 +39,78 @@ const (
 	// PhoneReasonIncidentSettled (part b, §5.4): a voice retry whose incident was acknowledged or
 	// resolved before it was due. The row is closed with it and no call is placed.
 	PhoneReasonIncidentSettled = "incident_settled"
+	// PhoneReasonQuotaExceeded (part c, §6.1): a monthly quota of the project or the instance cannot
+	// take the next message; `notes` say which (quota_project | quota_instance).
+	PhoneReasonQuotaExceeded = "quota_exceeded"
+	// PhoneReasonQuietHoursDeferred (part c, §6.4): the recipient's quiet hours, an alert D17 does not
+	// let through. Not queued for the morning.
+	PhoneReasonQuietHoursDeferred = "quiet_hours_deferred"
 )
 
 var phoneReasons = map[string]bool{
 	PhoneReasonSending: true, PhoneReasonSent: true, PhoneReasonProviderUnreachable: true,
 	PhoneReasonProviderRejected: true, PhoneReasonOutcomeUnknown: true, PhoneReasonNotDeliverable: true,
 	PhoneReasonVoiceUnsupportedByProvider: true, PhoneReasonTelephonyDisabled: true, PhoneReasonStormLimited: true,
-	PhoneReasonIncidentSettled: true,
+	PhoneReasonIncidentSettled: true, PhoneReasonQuotaExceeded: true, PhoneReasonQuietHoursDeferred: true,
 }
 
 // ValidPhoneReason reports whether r is in the closed reason set.
 func ValidPhoneReason(r string) bool { return phoneReasons[r] }
+
+// phoneFallbackReasons are the reasons handed to a phone channel's fallback (§6.3): the five
+// deliberately not phoned and, by the owner's decision of 2026-11-23, the two the provider did not
+// take. provider_unreachable is not one (the outbox retries the phone), and neither is
+// not_deliverable (that channel was never a route). Migration 00122's
+// phone_deliveries_fallback_reason_chk spells the same set: a fallback_status exists only on them.
+var phoneFallbackReasons = []string{
+	PhoneReasonTelephonyDisabled, PhoneReasonVoiceUnsupportedByProvider, PhoneReasonStormLimited,
+	PhoneReasonQuotaExceeded, PhoneReasonQuietHoursDeferred, PhoneReasonProviderRejected, PhoneReasonOutcomeUnknown,
+}
+
+// PhoneFallbackReasons returns the reasons handed to the fallback (§6.3), a fresh slice each call.
+func PhoneFallbackReasons() []string { return append([]string(nil), phoneFallbackReasons...) }
+
+// IsPhoneFallbackReason reports whether a row closed with reason r is handed to its fallback (§6.3).
+func IsPhoneFallbackReason(r string) bool {
+	for _, h := range phoneFallbackReasons {
+		if h == r {
+			return true
+		}
+	}
+	return false
+}
+
+// The outcome of a delivery handed to its fallback (§4.5, §6.3): `phone_deliveries.fallback_status`,
+// beside the reason and never instead of it; NULL on a row whose reason is not handed over.
+const (
+	// PhoneFallbackNone: the channel names no fallback.
+	PhoneFallbackNone = "none"
+	// PhoneFallbackDelivered: the fallback accepted it — what makes the delivery count as Delivered
+	// (D20). Only such a row stores which channel took it (fallback_channel_id, L3).
+	PhoneFallbackDelivered = "delivered"
+	// PhoneFallbackFailed: the fallback's delivery failed; the outbox retry redoes only the fallback.
+	PhoneFallbackFailed = "failed"
+	// PhoneFallbackUnavailable: the fallback is deleted, disabled or itself a phone channel.
+	PhoneFallbackUnavailable = "unavailable"
+)
+
+// ValidPhoneFallbackStatus reports whether s is one of the four fallback outcomes.
+func ValidPhoneFallbackStatus(s string) bool {
+	switch s {
+	case PhoneFallbackNone, PhoneFallbackDelivered, PhoneFallbackFailed, PhoneFallbackUnavailable:
+		return true
+	}
+	return false
+}
+
+// Which account sent a delivery row (`phone_deliveries.provider_scope`, PLAN L1): the instance's
+// provider or a project's own block (§6.5). It decides which quota a give-back or a call's minute
+// adjustment goes to (§6.1), which codes a removed block closes, and which route key may answer for
+// the row (§5.1). The values are the route key's scopes (R3).
+const (
+	PhoneProviderScopeInstance = TelephonyRouteScopeInstance
+	PhoneProviderScopeProject  = TelephonyRouteScopeProject
+)
 
 // Notes: informational annotations on a delivery, not reasons.
 const (
@@ -75,10 +138,13 @@ const (
 )
 
 // ChannelDeliverable is a phone channel's answer to "is this a route" (D31 rule 1), with the reason
-// (one of the Deliverable* constants above) when it is not (R11).
+// (one of the Deliverable* constants above) when it is not (R11). Via is DeliverableViaFallback on a
+// channel that is a route only through its live fallback (FR-041c §6.3): Route is then true and Reason
+// is the telephony reason that would otherwise disqualify it.
 type ChannelDeliverable struct {
 	Route  bool   `json:"route"`
 	Reason string `json:"reason,omitempty"`
+	Via    string `json:"via,omitempty"`
 }
 
 var (
@@ -161,7 +227,92 @@ type UserPhone struct {
 	NumberMasked string  `json:"number_masked"`
 	Verified     bool    `json:"verified"`
 	Language     *string `json:"language"`
+	// QuietHours are the person's quiet hours (FR-041c §6.4), nil without. They are the person's own
+	// business: a UserPhone is answered only to its owner (GET /api/v1/me and the owner's phone
+	// writes), and nothing else carries them.
+	QuietHours *UserQuietHours `json:"quiet_hours"`
 }
+
+// QuietHours is a person's quiet-hours window (FR-041c §6.4): wall-clock `HH:MM` times in an IANA
+// zone, the start inclusive and the end exclusive. A window whose start is later than its end
+// crosses midnight. Stored as this JSON in user_phones.quiet_hours.
+type QuietHours struct {
+	TZ    string `json:"tz"`
+	Start string `json:"start"`
+	End   string `json:"end"`
+}
+
+// UserQuietHours is the window as its owner reads it, with Active — whether it is in force now —
+// computed by the server at the read, in PostgreSQL, the engine that evaluates it for a delivery
+// (§6.4 "In force now", PLAN L9).
+type UserQuietHours struct {
+	QuietHours
+	Active bool `json:"active"`
+}
+
+// UserPhonePreferences is one write of a person's phone preferences (PATCH
+// /api/v1/me/phone/preferences, §4.2, §6.4): a field whose Set flag is false is left as it is; a set
+// nil clears it.
+type UserPhonePreferences struct {
+	SetLanguage   bool
+	Language      *string
+	SetQuietHours bool
+	QuietHours    *QuietHours
+}
+
+// Refusals of a quiet-hours write (§6.4). ErrQuietHoursInvalid wraps the shape errors of
+// QuietHours.Validate; ErrQuietHoursUnknownZone is the store's: the zone is not one the database
+// can load, which is the engine that evaluates the window (PLAN L9).
+var (
+	ErrQuietHoursInvalid     = errors.New("quiet hours are invalid")
+	ErrQuietHoursUnknownZone = errors.New("quiet_hours.tz must be an IANA time zone name such as Europe/Berlin")
+)
+
+// maxQuietHoursZoneLen bounds a zone name before the database is asked about it; the longest IANA
+// name is about 30 characters.
+const maxQuietHoursZoneLen = 64
+
+var (
+	quietHoursTimeRe = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]$`)
+	quietHoursZoneRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_+\-/]*$`)
+)
+
+// Validate checks the window's shape (§6.4): a zone name of the IANA shape — whether the server can
+// load it is the store's question, asked of the engine that evaluates it (PLAN L9) — start and end
+// `HH:MM` from 00:00 to 23:59, and start ≠ end, which would mean "never" or "always", and neither is
+// what a person typing it meant. The error wraps ErrQuietHoursInvalid and names the field.
+func (q QuietHours) Validate() error {
+	switch {
+	case q.TZ == "" || len(q.TZ) > maxQuietHoursZoneLen || !quietHoursZoneRe.MatchString(q.TZ):
+		return fmt.Errorf("%w: %s", ErrQuietHoursInvalid, ErrQuietHoursUnknownZone.Error())
+	case !quietHoursTimeRe.MatchString(q.Start):
+		return fmt.Errorf("%w: quiet_hours.start must be a time HH:MM from 00:00 to 23:59", ErrQuietHoursInvalid)
+	case !quietHoursTimeRe.MatchString(q.End):
+		return fmt.Errorf("%w: quiet_hours.end must be a time HH:MM from 00:00 to 23:59", ErrQuietHoursInvalid)
+	case q.Start == q.End:
+		return fmt.Errorf("%w: quiet_hours.start and quiet_hours.end must differ", ErrQuietHoursInvalid)
+	}
+	return nil
+}
+
+// The rules of D17 (and D23) that let an alert through a person's quiet hours, as a delivery that rang
+// through — a call or an SMS — names them in its notes (§6.4): `quiet_hours_broken:<rule>`.
+const (
+	// QuietHoursRuleCritical: rule 1 — the alert belongs to an open incident whose impact is critical
+	// (for a monitor's DOWN: the project's default impact, the monitor opening its own incidents).
+	QuietHoursRuleCritical = "critical"
+	// QuietHoursRuleEscalationStep: rule 2 — an escalation step, whatever the incident's impact.
+	QuietHoursRuleEscalationStep = "escalation_step"
+	// QuietHoursRuleUnknownCritical: rule 3 (D23) — a service alert for `unknown` whose incident's
+	// frozen mapping grades `down` as critical.
+	QuietHoursRuleUnknownCritical = "unknown_critical"
+)
+
+// PhoneNoteQuietHoursBrokenPrefix starts the note of a call or an SMS that rang through quiet hours (§4.5, §6.4).
+const PhoneNoteQuietHoursBrokenPrefix = "quiet_hours_broken:"
+
+// PhoneNoteQuietHoursBroken is the note of a call or an SMS let through quiet hours by rule.
+func PhoneNoteQuietHoursBroken(rule string) string { return PhoneNoteQuietHoursBrokenPrefix + rule }
 
 // Subjects of a verification code: a person's own number, or a `number`-mode channel's (R6).
 const (

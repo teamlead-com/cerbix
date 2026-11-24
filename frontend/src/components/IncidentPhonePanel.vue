@@ -26,6 +26,10 @@
 //   4l. Every number of the 4 h limit comes from the answer alone (`granted_seconds`, §5.5 revision
 //   14) — the page's clock never feeds one.
 // - The reply code's state is printed on a delivery here, never the code (§4.5).
+//
+// Part (c) (§6.1, §6.3, §6.4, mock phone-alerts-c 4q–4z): nothing new on the panel itself. The shared
+// row draws the reasons `quota_exceeded` / `quiet_hours_deferred`, the square fallback chip and its why
+// (lib/phoneFallback.ts), and "Rang through quiet hours: …" on a call or an SMS.
 import { computed } from "vue";
 import PhoneActionRow from "@/components/PhoneActionRow.vue";
 import PhoneDeliveryRow from "@/components/PhoneDeliveryRow.vue";

@@ -28,6 +28,15 @@
 //   reply code's state, "reply code · open|closed"; never the code itself, which no read returns. On
 //   a SENT SMS to a fixed number, which never carries one, it says why instead: "no reply code: a
 //   fixed number names nobody" (`deliveryAck`, mock 4h, owner ruling 2026-11-20).
+//
+// Part (c) (mock phone-alerts-c 3o, 4s–4v; spec §6.3, §4.5), words from lib/phoneFallback.ts:
+// - the fallback outcome is the SQUARE chip after the reason chip and the provider's report, before
+//   the slot: "Fallback · delivered · oncall-slack". Drawn iff the row carries a `fallback_status`
+//   (null on a phoned row, on a reason not handed over and on a handed row not judged yet) — never
+//   inferred from the reason;
+// - its why sentence follows the row's own why (`deliveryWhy`); an `outcome_unknown` whose fallback
+//   delivered says so instead of "not counted as delivered" (4u-2); a retry row's failed fallback is
+//   final (4v-2).
 import { computed } from "vue";
 import { CHIP_BASE } from "@/lib/gate";
 import { relTime } from "@/lib/incident";
@@ -42,6 +51,7 @@ import {
   deliveryReasonLabel,
   deliveryReasonTone,
 } from "@/lib/phone";
+import { FALLBACK_CHIP_CLASS, FALLBACK_WORD_CLASS, deliveryWhy, fallbackMark } from "@/lib/phoneFallback";
 import { instantClockDayLabel } from "@/lib/wallclock";
 
 const props = withDefaults(
@@ -59,6 +69,8 @@ const props = withDefaults(
 const at = computed(() => instantClockDayLabel(props.delivery.created_at));
 const detail = computed(() => deliveryDetail(props.delivery));
 const notes = computed(() => deliveryNotes(props.delivery));
+const fallback = computed(() => fallbackMark(props.delivery));
+const why = computed(() => deliveryWhy(props.delivery, detail.value.why));
 const chipClass = computed(() => [
   CHIP_BASE,
   "rounded-full font-medium",
@@ -95,6 +107,10 @@ const NOTE_CHIP = "inline-flex items-center whitespace-nowrap rounded-[4px] bord
       <div class="flex flex-wrap items-center gap-x-[10px] gap-y-[6px] text-[13px]">
         <span :class="chipClass" data-testid="delivery-reason"><i class="h-[7px] w-[7px] flex-none rounded-full bg-current" aria-hidden="true"></i>{{ deliveryReasonLabel(delivery.reason) }}</span>
         <span v-if="callback" :class="callbackClass" data-testid="delivery-callback">{{ callback.text }} <span v-if="callback.duration" class="font-mono font-normal" data-testid="delivery-callback-duration">{{ callback.duration }}</span></span>
+        <span v-if="fallback" :class="FALLBACK_CHIP_CLASS" :data-status="fallback.status" data-testid="delivery-fallback"
+          >Fallback · <b class="font-semibold" :class="FALLBACK_WORD_CLASS[fallback.tone]" data-testid="delivery-fallback-word">{{ fallback.word }}</b
+          ><template v-if="fallback.channel"> · <span data-testid="delivery-fallback-channel">{{ fallback.channel }}</span></template></span
+        >
         <slot />
       </div>
       <div class="mt-[5px] flex flex-wrap items-center gap-x-[10px] gap-y-[6px] text-[12px] text-ink-3" data-testid="delivery-detail">
@@ -116,7 +132,7 @@ const NOTE_CHIP = "inline-flex items-center whitespace-nowrap rounded-[4px] bord
           ><span class="h-[11px] w-[11px] flex-none rounded-full border-2 border-border-strong border-t-accent" aria-hidden="true"></span>calling again at {{ retryAtClock }}</span
         >
       </div>
-      <p v-if="detail.why" class="mt-1 text-[12px] leading-[1.5] text-ink-3" data-testid="delivery-why">{{ detail.why }}</p>
+      <p v-if="why" class="mt-1 text-[12px] leading-[1.5] text-ink-3" data-testid="delivery-why">{{ why }}</p>
     </div>
   </div>
 </template>

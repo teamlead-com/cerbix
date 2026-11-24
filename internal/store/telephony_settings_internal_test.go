@@ -671,3 +671,33 @@ func TestTelephonySaveTruncatesServicesWithoutRoute(t *testing.T) {
 	st, ctx, _ := telephonyStore(t)
 	runTelephonyRouteTruncation(t, st, ctx, st.SaveTelephonySettings)
 }
+
+// FR-041c §4.1: the instance's four quota limits live in its document as null or a number and read
+// back as nil or the value; the group is written whole, so a save without them clears them.
+func TestTelephonyQuotaLimitsRoundTrip(t *testing.T) {
+	st, ctx, _ := telephonyStore(t)
+	ts := twilioTS(true, tsAuthToken)
+	one, many := 1, 2500
+	ts.QuotaSMSSegments, ts.ProjectQuotaCallMinutes = &one, &many
+	if err := st.SaveTelephonySettings(ctx, ts, domain.TelephonySaveOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	row, _ := readTelephonyRow(t, st, ctx)
+	for _, want := range []string{`"quota_sms_segments": 1`, `"quota_call_minutes": null`,
+		`"project_quota_sms_segments": null`, `"project_quota_call_minutes": 2500`} {
+		if !strings.Contains(row.doc, want) {
+			t.Fatalf("document lacks %s: %s", want, row.doc)
+		}
+	}
+	got, err := st.GetTelephonySettings(ctx)
+	if err != nil || got.QuotaSMSSegments == nil || *got.QuotaSMSSegments != 1 || got.QuotaCallMinutes != nil ||
+		got.ProjectQuotaSMSSegments != nil || got.ProjectQuotaCallMinutes == nil || *got.ProjectQuotaCallMinutes != 2500 {
+		t.Fatalf("read back = %+v, %v", got, err)
+	}
+	if err := st.SaveTelephonySettings(ctx, twilioTS(true, ""), domain.TelephonySaveOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetTelephonySettings(ctx); got.QuotaSMSSegments != nil || got.ProjectQuotaCallMinutes != nil {
+		t.Fatal("a save without the limits kept them")
+	}
+}

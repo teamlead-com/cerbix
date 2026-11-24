@@ -60,13 +60,20 @@ func TestPhoneRoutes(t *testing.T) {
 		domain.PhoneTarget{ChannelID: "c3", ProjectID: "p1", Kind: domain.ChannelSMS, Recipient: domain.PhoneRecipientUser,
 			UserID: "u3", NotRouteReason: domain.DeliverableRecipientNotEligible},
 		unreadable,
+		// FR-041c: off with telephony but kept a route by its live fallback; and the same reason with
+		// no live fallback, which is no route.
+		domain.PhoneTarget{ChannelID: "c5", ProjectID: "p1", Kind: domain.ChannelSMS, Recipient: domain.PhoneRecipientNumber,
+			Number: numA, NotRouteReason: domain.DeliverableTelephonyDisabled, ViaFallback: true, FallbackChannelID: "f1", FallbackLive: true},
+		domain.PhoneTarget{ChannelID: "c6", ProjectID: "p1", Kind: domain.ChannelSMS, Recipient: domain.PhoneRecipientNumber,
+			Number: numB, NotRouteReason: domain.DeliverableTelephonyDisabled, FallbackChannelID: "f1"},
 	)
 	p := telephony.NewFakeProvider()
 	src := enabledTelephony(p)
 	d := New(st, nil).WithPhone(st, src, nil, discardLogger())
-	n, err := d.PhoneRoutes(context.Background(), []string{"c1", "c2", "c3", "c4", "slack1"})
-	if err != nil || n != 3 {
-		t.Fatalf("PhoneRoutes = %d, %v; want 3 (c3 is no route; the unreadable number is a route)", n, err)
+	n, err := d.PhoneRoutes(context.Background(), []string{"c1", "c2", "c3", "c4", "c5", "c6", "slack1"})
+	if err != nil || n != 4 {
+		t.Fatalf("PhoneRoutes = %d, %v; want 4 (c3 and c6 are no route; the unreadable number and c5, a route "+
+			"through its fallback, are)", n, err)
 	}
 	if len(p.Calls()) != 0 || len(st.reserved) != 0 || len(st.unsent) != 0 || src.built.Load() != 0 {
 		t.Fatal("counting the routes delivered something")
@@ -171,11 +178,11 @@ func TestDeliverPhoneVoiceUnderASnapshotWithoutVoiceIsRetried(t *testing.T) {
 // never an existing final row counted silently.
 func TestDeliverPhoneUnknownReservationStatusFails(t *testing.T) {
 	st := newPhoneStore(smsTarget("c1", numA))
-	st.reserveStatus["c1"] = domain.PhoneReservationStatus("quota_exceeded")
+	st.reserveStatus["c1"] = domain.PhoneReservationStatus("a_later_parts_status")
 	p := telephony.NewFakeProvider()
 	d := New(st, nil).WithPhone(st, enabledTelephony(p), nil, discardLogger())
 	res, err := d.DeliverPhone(context.Background(), []string{"c1"}, stepAlert, stepEvent)
-	if err == nil || !strings.Contains(err.Error(), "quota_exceeded") {
+	if err == nil || !strings.Contains(err.Error(), "a_later_parts_status") {
 		t.Fatalf("err = %v; want an error naming the status", err)
 	}
 	if len(p.Calls()) != 0 || res.Delivered != 0 {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/teamlead-com/cerbix/internal/domain"
@@ -160,15 +159,13 @@ func (w *Worker) WithPhoneLinks(telephonyBaseURL, mailBaseURL func() string) *Wo
 // would make the SMS a render error, retried until the event dead-letters — the page lost for a link
 // (final review M-5).
 func (w *Worker) publicBaseURL() string {
+	var candidates []string
 	for _, f := range []func() string{w.phone.telephonyBaseURL, w.phone.mailBaseURL} {
-		if f == nil {
-			continue
-		}
-		if u := strings.TrimSpace(f()); u != "" && telephony.LinkBaseRenders(u) {
-			return u
+		if f != nil {
+			candidates = append(candidates, f())
 		}
 	}
-	return ""
+	return telephony.LinkBase(candidates...)
 }
 
 // linkRule is how a phone alert finds its incident (D32, R15).
@@ -334,11 +331,14 @@ func (w *Worker) projectName(ctx context.Context, id string) (string, error) {
 // sendPhone resolves the link and hands the alert over; nothing for a nil half, and a preparation's
 // error as it is. ctx is the delivery's: it carries the lease budget as its deadline, which bounds
 // D32's wait and every provider call (D33). It runs beside the text half (alongside), so neither half
-// waits for the other's time.
-func (w *Worker) sendPhone(ctx context.Context, ps *phoneSend, prepErr error) (domain.ChannelDelivery, error) {
+// waits for the other's time. msg is the event's ordinary message — built from the very values the text
+// half is sent — which a channel's fallback repeats after its reason lines, byte for byte (FR-041c
+// §6.3).
+func (w *Worker) sendPhone(ctx context.Context, ps *phoneSend, prepErr error, msg *domain.EventMessage) (domain.ChannelDelivery, error) {
 	if prepErr != nil || ps == nil {
 		return domain.ChannelDelivery{}, prepErr
 	}
+	ps.ev.Message = msg
 	link := w.phoneLink(ctx, ps)
 	base := w.publicBaseURL()
 	ps.alert.PublicBaseURL = base

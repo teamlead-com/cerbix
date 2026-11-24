@@ -86,6 +86,15 @@ func (f *fakeStore) fakeDeliverable(ch *domain.NotificationChannel) {
 		reason = domain.DeliverableTelephonyDisabled
 	}
 	ch.Deliverable = &domain.ChannelDeliverable{Route: reason == "", Reason: reason}
+	// FR-041c §6.3: the fallback as named, whether it is live, and a route through it.
+	fb, live := f.channels[ch.FallbackChannelID.ID], false
+	if ch.FallbackChannelID.ID != "" {
+		live = fb.ID != "" && fb.Enabled && !domain.IsPhoneChannelType(fb.Type)
+	}
+	ch.FallbackChannelID.Present, ch.FallbackLive = true, &live
+	if reason == domain.DeliverableTelephonyDisabled && live {
+		ch.Deliverable.Route, ch.Deliverable.Via = true, domain.DeliverableViaFallback
+	}
 	// The recipient's display name, as the store's read resolves it: null once the user is gone.
 	if ch.Recipient == domain.PhoneRecipientUser {
 		ch.RecipientDisplayName = domain.RecipientName{Present: true}
@@ -108,6 +117,21 @@ func (f *fakeStore) phoneGate(typ domain.ChannelType) error {
 	return nil
 }
 
+// phoneFallbackTarget is the store's judgement of a fallback (§6.3): an enabled non-phone channel of
+// the project.
+func (f *fakeStore) phoneFallbackTarget(projectID, id string) error {
+	fb, ok := f.channels[id]
+	switch {
+	case !ok || fb.ProjectID != projectID:
+		return domain.ErrPhoneFallbackNotFound
+	case domain.IsPhoneChannelType(fb.Type):
+		return domain.ErrPhoneFallbackIsPhone
+	case !fb.Enabled:
+		return domain.ErrPhoneFallbackDisabled
+	}
+	return nil
+}
+
 func (f *fakeStore) CreatePhoneChannel(_ context.Context, ch domain.NotificationChannel, number string, actor store.AuditActor) (domain.NotificationChannel, error) {
 	pc := f.phoneChans()
 	if err := ch.Validate(); err != nil {
@@ -118,6 +142,11 @@ func (f *fakeStore) CreatePhoneChannel(_ context.Context, ch domain.Notification
 	}
 	if err := f.phoneGate(ch.Type); err != nil {
 		return domain.NotificationChannel{}, err
+	}
+	if ch.FallbackChannelID.ID != "" {
+		if err := f.phoneFallbackTarget(ch.ProjectID, ch.FallbackChannelID.ID); err != nil {
+			return domain.NotificationChannel{}, err
+		}
 	}
 	pc.seq++
 	ch.ID = fmt.Sprintf("pc-%d", pc.seq)
@@ -165,6 +194,14 @@ func (f *fakeStore) UpdatePhoneChannel(_ context.Context, id string, p store.Pho
 	if p.Name != nil {
 		next.Name = *p.Name
 	}
+	if p.FallbackChannelID != nil {
+		if *p.FallbackChannelID != "" {
+			if err := f.phoneFallbackTarget(stored.ProjectID, *p.FallbackChannelID); err != nil {
+				return domain.NotificationChannel{}, err
+			}
+		}
+		next.FallbackChannelID.ID = *p.FallbackChannelID
+	}
 	changed := false
 	if stored.Recipient == domain.PhoneRecipientUser {
 		if p.Number != nil {
@@ -173,7 +210,7 @@ func (f *fakeStore) UpdatePhoneChannel(_ context.Context, id string, p store.Pho
 		if p.RecipientUserID != nil {
 			next.RecipientUserID = *p.RecipientUserID
 		}
-		pureDisable := p.Name == nil && p.RecipientUserID == nil && p.Enabled != nil && !*p.Enabled
+		pureDisable := p.Name == nil && p.RecipientUserID == nil && p.FallbackChannelID == nil && p.Enabled != nil && !*p.Enabled
 		if !pureDisable && !f.phoneEligible(stored.ProjectID, next.RecipientUserID) {
 			return domain.NotificationChannel{}, domain.ErrPhoneRecipientNotEligible
 		}
@@ -233,7 +270,7 @@ func (f *fakeStore) DeletePhoneChannel(_ context.Context, id string, actor store
 	return nil
 }
 
-func (f *fakeStore) SendChannelVerificationCode(_ context.Context, id, requester string) (string, string, error) {
+func (f *fakeStore) SendChannelVerificationCode(_ context.Context, id, requester string, _ ...*domain.PhoneQuotaCharge) (string, string, error) {
 	pc := f.phoneChans()
 	pc.requesters = append(pc.requesters, requester)
 	ch, ok := f.channels[id]
@@ -885,4 +922,15 @@ func TestPhoneChannelWriteEdgeCases(t *testing.T) {
 			}
 		})
 	}
+}
+
+// FR-041c §6.1: the fake counts nothing and refuses nothing; the quota is the store's, tested on
+// PostgreSQL (phone_quota_integration_test.go).
+func (f *fakeStore) ReservePhoneQuota(context.Context, *domain.PhoneQuotaCharge) error { return nil }
+func (f *fakeStore) ReleasePhoneQuota(context.Context, domain.PhoneQuotaCharge) error  { return nil }
+func (f *fakeStore) InstancePhoneQuotaUsage(context.Context) (domain.PhoneQuotaUsage, []domain.PhoneQuotaProjectUsage, error) {
+	return domain.PhoneQuotaUsage{}, []domain.PhoneQuotaProjectUsage{}, nil
+}
+func (f *fakeStore) ProjectPhoneQuotaUsage(context.Context, string) (domain.PhoneQuotaUsage, error) {
+	return domain.PhoneQuotaUsage{}, nil
 }

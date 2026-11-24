@@ -71,6 +71,22 @@ function gatewayView(over: View = {}): View {
 
 let telephonyView: View;
 let mailURL: string;
+// FR-041c: the usage read, or a failure of it (1u).
+let usageRead: View | null;
+
+function counter(used: number, limit: number | null, warned: 80 | 100 | null = null) {
+  return { used, limit, warned };
+}
+function usageView(over: View = {}): View {
+  return {
+    month: "2026-11",
+    resets_at: "2026-12-01T00:00:00Z",
+    sms_segments: counter(412, 1000),
+    call_minutes: counter(37, 120),
+    own_provider_projects: [],
+    ...over,
+  };
+}
 
 function ok<T>(data: T) {
   return { data, error: undefined, response: { status: 200, ok: true } };
@@ -84,8 +100,10 @@ beforeEach(() => {
   sessionState.value = null;
   telephonyView = twilioView();
   mailURL = "https://cerbix.example.com";
+  usageRead = usageView();
   apiMock.GET.mockImplementation(async (path: string) => {
     if (path === "/api/v1/settings/telephony") return ok(telephonyView);
+    if (path === "/api/v1/settings/telephony/usage") return usageRead ? ok(usageRead) : fail(500, { error: "internal error" });
     if (path === "/api/v1/settings/mail") return ok({ public_base_url: mailURL });
     return ok({});
   });
@@ -402,7 +420,10 @@ describe("TelephonyPanel · 1f switching phone alerts off", () => {
     await save(w);
     const warn = text(w, "telephony-unroutable");
     expect(warn).toContain("Not saved yet — 3 services would be left with no route.");
-    expect(warn).toContain("Phone channels stay, but they would not be called or texted and would stop counting as routes.");
+    // 1v-1: from FR-041c a phone channel with a live fallback stays a route, and the card says so.
+    expect(warn).toContain(
+      "Phone channels stay, but they would not be called or texted. A phone channel that names a fallback channel sends its alerts there and stays a route; one without stops counting as a route. These services' incidents would not be announced, and their members' own alerts page as usual:",
+    );
     const groups = w.findAll('[data-testid="telephony-unroutable-group"]');
     expect(groups).toHaveLength(2);
     expect(norm(groups[0].text())).toContain("checkout");
@@ -633,7 +654,9 @@ describe("TelephonyPanel · 1i Send test SMS", () => {
     const w = await mountPanel();
     expect(text(w, "telephony-test-send")).toBe("Send test SMS to +90•••••6869");
     expect(tid(w, "telephony-test-send").attributes("disabled")).toBeUndefined();
-    expect(text(w, "telephony-test-note")).toBe("Sends a fixed text to your own verified number, with the saved settings.");
+    expect(text(w, "telephony-test-note")).toBe(
+      "Sends a fixed text to your own verified number, with the saved settings. It counts one segment against this instance's SMS limit.",
+    );
   });
 
   it("unsaved changes: disabled until saved", async () => {
@@ -836,5 +859,341 @@ describe("TelephonyPanel · part (b) replies and keypresses", () => {
     expect(text(w, "telephony-public-url-hint")).toBe(
       "Your provider must be able to reach this address. https unless the host is loopback.",
     );
+  });
+});
+
+// FR-041c §4.1, §6.1, mock §1 (1o–1w): the monthly quotas and the month's usage. The read-out's own
+// states are pinned in PhoneQuotaUsage.spec.ts and the fields' in PhoneQuotaLimitsFields.spec.ts;
+// here: what the PUT carries (omitted keeps, null removes, a bad text sends nothing), where the
+// usage comes from and that its failure blocks nothing, and the test SMS's quota refusal.
+describe("TelephonyPanel · 1o monthly quotas and usage", () => {
+  const val = (w: VueWrapper, id: string) => (tid(w, id).element as HTMLInputElement).value;
+
+  it("shows the four stored limits, empty for none, and reads the usage beside the settings", async () => {
+    telephonyView = twilioView({ quota_sms_segments: 1000, quota_call_minutes: 120, project_quota_sms_segments: 200, project_quota_call_minutes: null });
+    const w = await mountPanel();
+    expect(val(w, "telephony-quota-sms")).toBe("1000");
+    expect(val(w, "telephony-quota-minutes")).toBe("120");
+    expect(val(w, "telephony-project-quota-sms")).toBe("200");
+    expect(val(w, "telephony-project-quota-minutes")).toBe("");
+    expect(tid(w, "telephony-project-quota-minutes").attributes("placeholder")).toBe("no limit");
+    expect(apiMock.GET.mock.calls.map((c) => c[0])).toContain("/api/v1/settings/telephony/usage");
+    expect(text(w, "telephony-usage-sms_segments-line")).toBe("this instance · limit 1,000");
+    expect(text(w, "telephony-usage-sms_segments-count")).toBe("412 of 1,000");
+    expect(text(w, "telephony-usage-call_minutes-count")).toBe("37 of 120");
+    expect(text(w, "telephony-usage-month")).toBe("November 2026 · UTC");
+    expect(text(w, "telephony-usage-resets")).toBe("resets 1 December, 00:00 UTC");
+    expect(text(w, "telephony-usage-warnings")).toBe("warnings this month: none");
+    expect(text(w, "telephony-usage-counted")).toMatch(/^Counted here: the alerts of every project that uses this provider/);
+    // no project on its own account: no list
+    expect(has(w, "telephony-own-provider")).toBe(false);
+  });
+
+  it("leaves an untouched limit out of the PUT, so the server keeps it", async () => {
+    telephonyView = twilioView({ quota_sms_segments: 1000, quota_call_minutes: null, project_quota_sms_segments: 200, project_quota_call_minutes: null });
+    apiMock.PUT.mockResolvedValue(ok(telephonyView));
+    const w = await mountPanel();
+    await save(w);
+    const [body] = putBodies();
+    for (const k of ["quota_sms_segments", "quota_call_minutes", "project_quota_sms_segments", "project_quota_call_minutes"]) {
+      expect(k in body, k).toBe(false);
+    }
+  });
+
+  it("sends a changed limit as a number and an emptied one as null", async () => {
+    telephonyView = twilioView({ quota_sms_segments: 1000, quota_call_minutes: 120, project_quota_sms_segments: 200, project_quota_call_minutes: null });
+    apiMock.PUT.mockResolvedValue(ok(twilioView({ quota_sms_segments: 1500, quota_call_minutes: null, project_quota_sms_segments: 200, project_quota_call_minutes: 30 })));
+    const w = await mountPanel();
+    await tid(w, "telephony-quota-sms").setValue("1,500");
+    await tid(w, "telephony-quota-minutes").setValue("");
+    await tid(w, "telephony-project-quota-minutes").setValue("30");
+    await save(w);
+    const [body] = putBodies();
+    expect(body.quota_sms_segments).toBe(1500);
+    expect(body.quota_call_minutes).toBeNull();
+    expect(body.project_quota_call_minutes).toBe(30);
+    expect("project_quota_sms_segments" in body).toBe(false);
+    expect(text(w, "telephony-saved")).toBe("✓ Saved");
+    // the answer's limits fill the form, and the usage is read again for the new limits
+    expect(val(w, "telephony-quota-minutes")).toBe("");
+    expect(val(w, "telephony-project-quota-minutes")).toBe("30");
+    expect(apiMock.GET.mock.calls.filter((c) => c[0] === "/api/v1/settings/telephony/usage")).toHaveLength(2);
+  });
+
+  it("1t-1 · 0, above 1,000,000,000 or a word: the error under the field and under Save, nothing sent, the other fields keep what was typed", async () => {
+    const w = await mountPanel();
+    for (const bad of ["0", "1000000001", "ten", "2.5", "-5"]) {
+      await tid(w, "telephony-quota-sms").setValue(bad);
+      expect(text(w, "telephony-quota-sms-error")).toBe("A monthly limit is a whole number from 1 to 1,000,000,000. Leave it empty for no limit.");
+      await tid(w, "telephony-storm-number").setValue("30");
+      await save(w);
+      expect(apiMock.PUT).not.toHaveBeenCalled();
+      expect(text(w, "telephony-save-note")).toBe("Not saved: a monthly limit is a whole number from 1 to 1,000,000,000; leave it empty for no limit.");
+      expect(val(w, "telephony-quota-sms")).toBe(bad);
+      expect(val(w, "telephony-storm-number")).toBe("30");
+    }
+  });
+
+  it("1t-1 · each of the four limits — the instance's pair and each project's — refuses before anything is sent", async () => {
+    const w = await mountPanel();
+    const ids = ["telephony-quota-sms", "telephony-quota-minutes", "telephony-project-quota-sms", "telephony-project-quota-minutes"];
+    for (const id of ids) {
+      for (const bad of ["0", "1000000001", "2.5"]) {
+        for (const other of ids) await tid(w, other).setValue("");
+        await tid(w, id).setValue(bad);
+        expect(text(w, `${id}-error`), `${id} ${bad}`).toBe("A monthly limit is a whole number from 1 to 1,000,000,000. Leave it empty for no limit.");
+        await save(w);
+        expect(apiMock.PUT, `${id} ${bad}`).not.toHaveBeenCalled();
+        expect(text(w, "telephony-save-note")).toBe("Not saved: a monthly limit is a whole number from 1 to 1,000,000,000; leave it empty for no limit.");
+      }
+    }
+  });
+
+  it("1t-1 · a 400 the server still gives shows its sentence under Save", async () => {
+    apiMock.PUT.mockResolvedValue(fail(400, { error: "quota_sms_segments must be a whole number from 1 to 1,000,000,000, or null for no limit" }));
+    const w = await mountPanel();
+    await tid(w, "telephony-quota-sms").setValue("500");
+    await save(w);
+    expect(text(w, "telephony-save-note")).toBe("quota_sms_segments must be a whole number from 1 to 1,000,000,000, or null for no limit");
+    expect(val(w, "telephony-quota-sms")).toBe("500");
+  });
+
+  it("1r · a limit typed below this month's use says when SMS stops; the save is not asked first", async () => {
+    telephonyView = twilioView({ quota_sms_segments: 1000 });
+    const w = await mountPanel();
+    expect(has(w, "telephony-quota-sms-below")).toBe(false);
+    await tid(w, "telephony-quota-sms").setValue("300");
+    expect(text(w, "telephony-quota-sms-below")).toBe(
+      "Below this month's use (412 segments): SMS on this instance's provider stops as soon as you save, until 1 December, 00:00 UTC.",
+    );
+    // the per-project pair has no usage on this card: no such line
+    await tid(w, "telephony-project-quota-sms").setValue("1");
+    expect(has(w, "telephony-project-quota-sms-below")).toBe(false);
+  });
+
+  it("1o′ · the call-minute line follows the saved inbound state", async () => {
+    const states: [string, string][] = [
+      ["active", "A call reserves one minute when it is placed; the provider's report then sets it to the minutes spoken, rounded up. A call nobody answered gives its minute back."],
+      ["no_public_url", "Every call counts one minute, answered or not and however long it lasted: without a Public base URL on this card the provider cannot report a call's length to cerbix."],
+      ["unsupported_by_provider", "A generic HTTP gateway places no calls. The limit is kept, and counts nothing while this provider is in use."],
+      ["telephony_disabled", "Phone alerts are off: nothing is texted or called, and nothing is counted."],
+    ];
+    for (const [state, line] of states) {
+      telephonyView = twilioView({ inbound: { state, sms_url: null, gather_url: null, status_url: null } });
+      const w = await mountPanel();
+      expect(text(w, "telephony-quota-minutes-hint"), state).toBe(line);
+      expect(has(w, "telephony-quota-sms-hint")).toBe(false);
+      w.unmount();
+    }
+  });
+
+  it("1p/1q · warned from the server: the footer and the refuse box", async () => {
+    usageRead = usageView({ sms_segments: counter(1000, 1000, 100), call_minutes: counter(112, 100, 100) });
+    const w = await mountPanel();
+    expect(text(w, "telephony-usage-sms_segments-count")).toBe("1,000 of 1,000 · limit reached");
+    expect(text(w, "telephony-usage-call_minutes-count")).toBe("112 of 100 · over the limit");
+    expect(text(w, "telephony-usage-warnings")).toBe("warnings this month: SMS 100 %, minutes 100 %");
+    expect(text(w, "telephony-usage-refused")).toMatch(/^Monthly limits reached\./);
+  });
+
+  it("lists the projects on their own provider account with their usage", async () => {
+    usageRead = usageView({
+      own_provider_projects: [
+        { project: "payments", slug: "payments", sms_segments: counter(500, 500, 100), call_minutes: counter(63, 60, 100) },
+        { project: "Edge proxies", slug: "edge", sms_segments: counter(12, null), call_minutes: counter(0, null) },
+      ],
+    });
+    const w = await mountPanel();
+    const rows = w.findAll('[data-testid="telephony-own-provider-row"]');
+    expect(rows).toHaveLength(2);
+    const cells = (i: number) => rows[i].findAll("td").map((td) => norm(td.text()));
+    expect(cells(0)).toEqual(["payments payments", "500 of 500", "63 of 60"]);
+    expect(cells(1)).toEqual(["Edge proxies edge", "12 used · no limit", "0 used · no limit"]);
+  });
+
+  it("1u · a failed usage read: 'not zero' and Try again; limits stay editable, Save works, no 1r line", async () => {
+    usageRead = null;
+    telephonyView = twilioView({ quota_sms_segments: 1000 });
+    apiMock.PUT.mockResolvedValue(ok(twilioView({ quota_sms_segments: 300 })));
+    const w = await mountPanel();
+    expect(norm(tid(w, "telephony-usage-failed").text())).toBe("Usage could not be read — this is not zero. Try again");
+    expect(has(w, "telephony-usage-counted")).toBe(false);
+    await tid(w, "telephony-quota-sms").setValue("300");
+    expect(has(w, "telephony-quota-sms-below")).toBe(false);
+    expect(tid(w, "telephony-quota-sms").element.matches(":disabled")).toBe(false);
+    await save(w);
+    expect(putBodies()[0].quota_sms_segments).toBe(300);
+    // Try again reads it once more and draws it
+    usageRead = usageView();
+    await tid(w, "telephony-usage-retry").trigger("click");
+    await flushPromises();
+    expect(has(w, "telephony-usage-failed")).toBe(false);
+    expect(text(w, "telephony-usage-sms_segments-count")).toBe("412 of 1,000");
+  });
+
+  it("1t-2 · no encryption key: the quota fields are disabled and no usage is drawn", async () => {
+    telephonyView = twilioView({ configured: false, enabled: false, encryption_key_configured: false });
+    const w = await mountPanel();
+    for (const id of ["telephony-quota-sms", "telephony-quota-minutes", "telephony-project-quota-sms", "telephony-project-quota-minutes"]) {
+      expect(tid(w, id).element.matches(":disabled"), id).toBe(true);
+    }
+    expect(has(w, "telephony-usage")).toBe(false);
+  });
+
+  it("1v-2 · the gateway's 409 says a voice channel with a fallback stays a route", async () => {
+    apiMock.PUT.mockResolvedValueOnce(unroutable([{ project: "prod", service: "Payments", slug: "payments" }], 1));
+    const w = await mountPanel();
+    await tid(w, "telephony-provider-generic").setValue(true);
+    await save(w);
+    expect(text(w, "telephony-unroutable")).toContain(
+      "The generic HTTP gateway cannot place calls: Voice call channels stay, but they would not be called. One that names a fallback channel sends its alerts there and stays a route; one without stops counting as a route. SMS channels are not affected.",
+    );
+  });
+
+  it("1w · a test SMS on a spent quota: 'Not sent:' and the server's sentence; the button stays enabled", async () => {
+    usageRead = usageView({ sms_segments: counter(1000, 1000, 100) });
+    apiMock.POST.mockResolvedValue(
+      fail(409, {
+        error: "this instance's SMS limit for November is reached (1,000 of 1,000 segments). It resets on 1 December, 00:00 UTC.",
+        reason: "quota_exceeded",
+      }),
+    );
+    const w = await mountPanel();
+    expect(tid(w, "telephony-test-send").attributes("disabled")).toBeUndefined();
+    await tid(w, "telephony-test-send").trigger("click");
+    await flushPromises();
+    expect(text(w, "telephony-test-error")).toBe(
+      "Not sent: this instance's SMS limit for November is reached (1,000 of 1,000 segments). It resets on 1 December, 00:00 UTC.",
+    );
+    expect(tid(w, "telephony-test-send").attributes("disabled")).toBeUndefined();
+    expect(session().fetchMe).not.toHaveBeenCalled();
+  });
+
+  it("1r · a limit already stored says nothing, even with use above it; a lower one does; a saved one says nothing again", async () => {
+    // 112 of 100 minutes: §6.1's unconditional adjustment after the calls ended.
+    telephonyView = twilioView({ quota_call_minutes: 100 });
+    usageRead = usageView({ call_minutes: counter(112, 100, 100) });
+    apiMock.PUT.mockResolvedValue(ok(twilioView({ quota_call_minutes: 90 })));
+    const w = await mountPanel();
+    expect(has(w, "telephony-quota-minutes-below")).toBe(false);
+    await tid(w, "telephony-quota-minutes").setValue("90");
+    expect(text(w, "telephony-quota-minutes-below")).toBe(
+      "Below this month's use (112 minutes): calls on this instance's provider stop as soon as you save, until 1 December, 00:00 UTC.",
+    );
+    usageRead = usageView({ call_minutes: counter(112, 90, 100) });
+    await save(w);
+    expect(putBodies()[0].quota_call_minutes).toBe(90);
+    expect(val(w, "telephony-quota-minutes")).toBe("90");
+    expect(has(w, "telephony-quota-minutes-below")).toBe(false);
+  });
+
+  it("an older usage answer arriving after a newer one is dropped; Try again is disabled while a read runs", async () => {
+    usageRead = null; // the mount's read fails
+    const w = await mountPanel();
+    expect(has(w, "telephony-usage-failed")).toBe(true);
+    // two reads in flight: Try again, then a save's re-read; the first answers last
+    const pending: ((v: unknown) => void)[] = [];
+    apiMock.GET.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/settings/telephony/usage") return new Promise((r) => pending.push(r));
+      if (path === "/api/v1/settings/telephony") return ok(telephonyView);
+      return ok({});
+    });
+    apiMock.PUT.mockResolvedValue(ok(telephonyView));
+    await tid(w, "telephony-usage-retry").trigger("click");
+    await flushPromises();
+    expect(tid(w, "telephony-usage-retry").attributes("disabled")).toBeDefined();
+    await tid(w, "telephony-storm-number").setValue("30");
+    await save(w);
+    expect(pending).toHaveLength(2);
+    pending[1](ok(usageView({ sms_segments: counter(500, 1000) })));
+    await flushPromises();
+    expect(text(w, "telephony-usage-sms_segments-count")).toBe("500 of 1,000");
+    pending[0](ok(usageView({ sms_segments: counter(1, 1000) })));
+    await flushPromises();
+    expect(text(w, "telephony-usage-sms_segments-count")).toBe("500 of 1,000");
+  });
+
+  it("an accepted test SMS reads the usage again: it spent a segment", async () => {
+    apiMock.POST.mockResolvedValue(ok({ outcome: "sent", http_status: 201, provider_code: "" }));
+    const w = await mountPanel();
+    const reads = () => apiMock.GET.mock.calls.filter((c) => c[0] === "/api/v1/settings/telephony/usage").length;
+    expect(reads()).toBe(1);
+    usageRead = usageView({ sms_segments: counter(413, 1000) });
+    await tid(w, "telephony-test-send").trigger("click");
+    await flushPromises();
+    expect(reads()).toBe(2);
+    expect(text(w, "telephony-usage-sms_segments-count")).toBe("413 of 1,000");
+  });
+});
+
+// Review P3-1 of FR-041c: leaving Administration → Telephony blanks the typed secrets, drops the
+// read with its inbound addresses and invalidates every request in flight — as Account → Phone, the
+// phone channel form and Secrets do. A late answer refills nothing.
+describe("TelephonyPanel · leaving the page (review P3-1)", () => {
+  const INBOUND_KEY = "kLeave" + "Q7xF2c9LmW4tRb";
+  const withInbound = () =>
+    twilioView({
+      inbound: {
+        state: "active",
+        sms_url: `https://cerbix.example.com/api/v1/telephony/${INBOUND_KEY}/sms`,
+        gather_url: `https://cerbix.example.com/api/v1/telephony/${INBOUND_KEY}/voice/gather`,
+        status_url: `https://cerbix.example.com/api/v1/telephony/${INBOUND_KEY}/status`,
+      },
+    });
+  const vmOf = (w: VueWrapper) => w.vm as unknown as Body;
+
+  it("blanks the typed token and headers, drops the read and its addresses, and a late save answer refills nothing", async () => {
+    telephonyView = withInbound();
+    const w = await mountPanel();
+    expect(w.text()).toContain(INBOUND_KEY);
+    await tid(w, "twilio-auth-token").setValue("typed-token-before-leaving");
+    let releaseSave: (v: unknown) => void = () => {};
+    apiMock.PUT.mockImplementation(() => new Promise((r) => (releaseSave = r)));
+    await tid(w, "telephony-save").trigger("click");
+    await flushPromises();
+    const vm = vmOf(w);
+    vm.form.generic.headers = "X-Typed: value-before-leaving";
+    w.unmount();
+    expect(vm.form.twilio.auth_token).toBe("");
+    expect(vm.form.generic.headers).toBe("");
+    expect(vm.view).toBeNull();
+    expect(vm.unroutable).toBeNull();
+    releaseSave(ok(withInbound()));
+    await flushPromises();
+    expect(vm.view, "a late save answer refills no read").toBeNull();
+    expect(vm.form.twilio.account_sid).toBe("");
+    expect(JSON.stringify(vm.form)).not.toContain((twilioView().twilio as Body).account_sid);
+    expect(vm.saved).toBe(false);
+  });
+
+  it("a read that answers after the page is left refills nothing", async () => {
+    let releaseRead: (v: unknown) => void = () => {};
+    apiMock.GET.mockImplementation((path: string) => {
+      if (path === "/api/v1/settings/telephony") return new Promise((r) => (releaseRead = r));
+      if (path === "/api/v1/settings/telephony/usage") return Promise.resolve(ok(usageView()));
+      return Promise.resolve(ok({ public_base_url: mailURL }));
+    });
+    const w = mount(TelephonyPanel);
+    await flushPromises();
+    const vm = vmOf(w);
+    w.unmount();
+    releaseRead(ok(withInbound()));
+    await flushPromises();
+    expect(vm.view).toBeNull();
+    expect(vm.form.twilio.account_sid).toBe("");
+  });
+
+  it("a test SMS answering after the page is left sets no result", async () => {
+    const w = await mountPanel();
+    let releaseTest: (v: unknown) => void = () => {};
+    apiMock.POST.mockImplementation(() => new Promise((r) => (releaseTest = r)));
+    await tid(w, "telephony-test-send").trigger("click");
+    await flushPromises();
+    const vm = vmOf(w);
+    w.unmount();
+    releaseTest(fail(502, { error: "provider unreachable" }));
+    await flushPromises();
+    expect(vm.testError).toBe("");
+    expect(vm.testing).toBe(false);
   });
 });

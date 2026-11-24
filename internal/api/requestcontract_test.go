@@ -15,6 +15,9 @@ type openAPIContractProperty struct {
 	Type   string `yaml:"type"`
 	Format string `yaml:"format"`
 	Ref    string `yaml:"$ref"`
+	// AllOf is the `allOf: [ { $ref } ]` form a property takes to carry its own description beside a
+	// reference (siblings of $ref are ignored); exactly one reference is read through.
+	AllOf []openAPIContractProperty `yaml:"allOf"`
 }
 
 type openAPIContractSchema struct {
@@ -66,6 +69,7 @@ func TestRegisteredStatusPageRequestContractsMatchOpenAPI(t *testing.T) {
 // the components/schemas entry of the same contract.
 var registeredPhoneRequestContracts = []requestContract{
 	{schema: "SetTelephonySettings", body: setTelephonySettingsRequest{}},
+	{schema: "SetProjectTelephony", body: setProjectTelephonyRequest{}},
 	{schema: "SetTelephonyTwilio", body: setTelephonyTwilioRequest{}},
 	{schema: "SetTelephonyGenericHTTP", body: setTelephonyGenericHTTPRequest{}},
 	{schema: "TelephonyStorm", body: telephonyStormBody{}},
@@ -73,6 +77,7 @@ var registeredPhoneRequestContracts = []requestContract{
 	{schema: "VerifyPhone", body: verifyPhoneRequest{}},
 	{schema: "SendPhoneCode", body: sendPhoneCodeRequest{}},
 	{schema: "SetUserPhonePreferences", body: setUserPhonePreferencesRequest{}},
+	{schema: "SetQuietHours", body: setQuietHoursBody{}},
 	{schema: "CreateNotificationChannel", body: createChannelRequest{}},
 	{schema: "UpdateNotificationChannel", body: updateChannelRequest{}},
 }
@@ -234,6 +239,10 @@ func goRequestContract(typ reflect.Type) (map[string]goContractField, []string) 
 				required = append(required, name)
 			case strings.HasPrefix(option, "format="):
 				contractField.format = strings.TrimPrefix(option, "format=")
+			case strings.HasPrefix(option, "type="):
+				// A field whose Go type is not its JSON type — a tri-state that tells an absent field
+				// from null (domain.NullableID) — names its JSON type.
+				contractField.typ = strings.TrimPrefix(option, "type=")
 			}
 		}
 		fields[name] = contractField
@@ -264,6 +273,9 @@ func jsonSchemaType(typ reflect.Type) string {
 func effectiveOpenAPIType(document openAPIContractDocument, property openAPIContractProperty) (string, error) {
 	if property.Type != "" {
 		return property.Type, nil
+	}
+	if property.Ref == "" && len(property.AllOf) == 1 {
+		property = property.AllOf[0]
 	}
 	const prefix = "#/components/schemas/"
 	if !strings.HasPrefix(property.Ref, prefix) {

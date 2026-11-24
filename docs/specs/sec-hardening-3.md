@@ -458,7 +458,7 @@ things.
      - **AMQP.** A job stays in its region's queue until consumed or until its per-message TTL
        expires. The TTL is the monitor's `interval_seconds` (`internal/dispatch/amqp.go:577-580`).
      - **Pull.** A row stays in `pull_jobs` until claimed or until `expires_at`, also the monitor's
-       interval (`internal/scheduler/scheduler.go:2194`, `internal/store/pulljobs.go:143`).
+       interval (`internal/scheduler/scheduler.go:2247-2253`, `internal/store/pulljobs.go:143`).
      - **The bound.** The interval is at most 86 400 s (`maxIntervalSeconds`,
        `internal/domain/monitor.go:438`).
      - **Only beta rows are affected:** monitors whose stored config lacks a defaulted key.
@@ -468,7 +468,7 @@ things.
        the executor restarts. Two consecutive refusals set `credential_ready=false`
        (`internal/dispatch/health.go:33-52`, `internal/worker/worker.go:105-112`,
        `internal/agent/agent.go:127-134`). The scheduler then stops handing that region credentialed
-       jobs, as `no_capable_executor` (`internal/scheduler/scheduler.go:2015-2029`). With no job
+       jobs, as `no_capable_executor` (`internal/scheduler/scheduler.go:2075-2094`). With no job
        there is no success to clear the streak. Only a restart sets readiness from the keyring again
        (`agent.go:109-113`, `worker.go:51`).
      - **With the mapping,** each such job produces one `probe_error` `unsupported_version` for its
@@ -895,7 +895,7 @@ concatenation and send the message through `mailer.SendMailContext`:
 | --- | --- | --- | --- | --- | --- |
 | Channel email: every alert text in the table below | `notify.sendMail`; the subject **is** the alert text (`:226` at `7744e95` writes `text` twice) | the channel's `from` | the channel's `to` list | the alert text, whole | see below |
 | Status-page subscriber incident mail | `subscribe.render` (`internal/subscribe/subscribe.go:67`) → `mailer.Send` | the instance mail sender (Settings → Mail) | each confirmed subscriber | `[<status>] <Incident.Title>` | project editors (incident title), **and anyone holding a project's Alertmanager token**: an alert's `summary` annotation becomes the incident title (`internal/api/handlers_alertmanager.go:148`) |
-| Subscription confirmation | `internal/api/handlers_subscribe.go:67-70`, queued (`TopicSubscriberConfirm`), sent at `internal/outbox/outbox.go:943` | the instance mail sender | the address typed into the public subscribe form | `Confirm your subscription to <StatusPage.Title>` (`:69`) | whoever may edit the status page; `StatusPage.Validate` requires only a non-blank title (`internal/domain/statuspage.go:199`) |
+| Subscription confirmation | `internal/api/handlers_subscribe.go:67-70`, queued (`TopicSubscriberConfirm`), sent at `internal/outbox/outbox.go:949` | the instance mail sender | the address typed into the public subscribe form | `Confirm your subscription to <StatusPage.Title>` (`:69`) | whoever may edit the status page; `StatusPage.Validate` requires only a non-blank title (`internal/domain/statuspage.go:199`) |
 | Password reset | `internal/auth/handlers_reset.go:65-69` | the instance mail sender | the account's email | constant | nobody |
 
 The channel alert texts, each delivered as the whole subject of a channel mail:
@@ -903,7 +903,7 @@ The channel alert texts, each delivered as the whole subject of a channel mail:
 | Text | Rendered by | Delivered at | Values from the database | Who writes them, and what is checked |
 | --- | --- | --- | --- | --- |
 | Monitor transition and reminder: `🔴 <name> is DOWN.` / recovery | `notify.Message` (`internal/notify/notify.go:275`) | `notify.Deliver` | `Monitor.Name` | project editors (API, UI, monitoring-as-code): non-blank only (`internal/domain/monitor.go:231`) |
-| Escalation step | `domain.EscalationStepAlert.Message` (`internal/domain/outbox.go:318`) | `internal/outbox/outbox.go:926` | the monitor's or service's name (`Subject()`) | project editors: monitor name as above; no service-name rule refuses a control byte either |
+| Escalation step | `domain.EscalationStepAlert.Message` (`internal/domain/outbox.go:318`) | `internal/outbox/outbox.go:932` | the monitor's or service's name (`Subject()`) | project editors: monitor name as above; no service-name rule refuses a control byte either |
 | Service alert (live and burn) | `domain.ServiceAlert.Message` (`internal/domain/servicealert.go:368`) | `internal/outbox/outbox.go:800` | `ServiceName` | project editors (API, monitoring-as-code); no rule refuses a control byte |
 | **SLA report**: `📊 Weekly SLA report — <project>` then one line per window | `domain.SLAReport.Message` (`internal/domain/outbox.go:345`) | `internal/outbox/outbox.go:880` | `Project.Name` | org admins: non-blank only (`internal/api/handlers.go:231-234`). **And the text is multi-line by construction**: every scheduled report puts raw line breaks into the subject, with no attacker involved |
 | Region worker lost / regained | `domain.RegionWorkerAlert.Message` (`internal/domain/outbox.go:267`) | `internal/outbox/outbox.go:893` | the region name, twice. `%q` escapes the first; the second, in `--region %s`, is written raw | whoever sets a monitor's region. Bounded to `^[a-z0-9-]{1,40}$` (`internal/domain/monitor.go:645`) at the monitor's write (`:409`) and in the config (`internal/config/secrets.go:111`, `:163`), so today it cannot carry a control byte. Listed because the builder must not rely on that |

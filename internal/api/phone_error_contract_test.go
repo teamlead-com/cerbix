@@ -50,7 +50,29 @@ var phoneReasonResponses = []struct{ method, path, status string }{
 	{"put", "/api/v1/settings/telephony", "400"},
 	{"put", "/api/v1/settings/telephony", "409"},
 	{"post", "/api/v1/settings/telephony/test-sms", "409"},
+	{"post", "/api/v1/projects/{projectID}/telephony/test-sms", "409"},
 	{"post", "/api/v1/settings/telephony/regenerate-routes", "409"},
+}
+
+// FR-041c §6.3: the 409 of a fallback's DELETE is its own body — `reason: fallback_in_use` and the
+// phone channels it backs — so the generated type carries the list.
+func TestFallbackInUseConflictIsDocumented(t *testing.T) {
+	doc := readOpenAPINodes(t)
+	resp, _ := deref(doc, node(doc, "paths", "/api/v1/notification-channels/{channelID}", "delete", "responses", "409"))
+	schema, name := deref(doc, node(resp, "content", "application/json", "schema"))
+	if name != "FallbackInUseError" || schema == nil {
+		t.Fatalf("DELETE /notification-channels/{channelID} 409 is %q; want FallbackInUseError", name)
+	}
+	if got := stringsOf(schema["required"]); !reflect.DeepEqual(got, []string{"error", "phone_channels", "reason"}) {
+		t.Errorf("FallbackInUseError requires %v", got)
+	}
+	if got := stringsOf(node(schema, "properties", "reason")["enum"]); !reflect.DeepEqual(got, []string{reasonFallbackInUse}) {
+		t.Errorf("FallbackInUseError.reason enum = %v; want [%s]", got, reasonFallbackInUse)
+	}
+	items, ref := deref(doc, node(schema, "properties", "phone_channels", "items"))
+	if ref != "ChannelRef" || !reflect.DeepEqual(stringsOf(items["required"]), []string{"id", "name"}) {
+		t.Errorf("phone_channels items = %q %v; want ChannelRef {id, name}", ref, items)
+	}
 }
 
 type openAPINode = map[string]any
@@ -155,7 +177,8 @@ func TestReasonErrorIsHonestForEveryPhoneError(t *testing.T) {
 	}
 	var want []string
 	for _, r := range sentReasons(t) {
-		if r != reasonServicesWithoutRoute {
+		// Each of these two is the reason of a body of its own, with its list.
+		if r != reasonServicesWithoutRoute && r != reasonFallbackInUse {
 			want = append(want, r)
 		}
 	}

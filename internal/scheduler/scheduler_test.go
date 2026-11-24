@@ -21,7 +21,15 @@ import (
 )
 
 type fakeStore struct {
-	mu             sync.Mutex
+	mu sync.Mutex
+	// FR-041c §6.1: the quota warnings each claim returns, in order; the claims and purges made; the
+	// instance's counters the gauge reads.
+	quotaWarnings          [][]domain.PhoneQuotaWarning
+	quotaClaims            int
+	quotaHanded            int // warnings the claims handed out
+	quotaPurges            int32
+	quotaSMS, quotaMinutes int64
+
 	canaryClaims   []string
 	canaryReleases []string
 	canaryClaimErr error
@@ -613,6 +621,31 @@ func (f *fakeStore) ClosePhoneAckCodes(_ context.Context, olderThan time.Duratio
 	atomic.AddInt32(&f.phoneAckCloses, 1)
 	f.phoneAckAge = olderThan
 	return 0, f.phoneAckErr
+}
+
+// FR-041c §6.1: the quota warnings claimed (each call hands out the next scripted one), the orphan
+// purge and the instance's counters for the gauge.
+func (f *fakeStore) ClaimPhoneQuotaWarning(context.Context) (domain.PhoneQuotaWarning, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.quotaClaims++
+	for len(f.quotaWarnings) > 0 && len(f.quotaWarnings[0]) == 0 {
+		f.quotaWarnings = f.quotaWarnings[1:]
+	}
+	if len(f.quotaWarnings) == 0 {
+		return domain.PhoneQuotaWarning{}, false, nil
+	}
+	out := f.quotaWarnings[0][0]
+	f.quotaWarnings[0] = f.quotaWarnings[0][1:]
+	f.quotaHanded++
+	return out, true, nil
+}
+func (f *fakeStore) PurgeOrphanPhoneQuotaUsage(context.Context) (int, error) {
+	atomic.AddInt32(&f.quotaPurges, 1)
+	return 0, nil
+}
+func (f *fakeStore) PhoneInstanceQuotaUsed(context.Context) (int64, int64, error) {
+	return f.quotaSMS, f.quotaMinutes, nil
 }
 func (f *fakeStore) PullQueueStats(context.Context) ([]metrics.PullStat, error) {
 	return nil, nil

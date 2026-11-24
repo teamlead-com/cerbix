@@ -178,6 +178,12 @@ const actionLabel: Record<string, string> = {
   // `· via=sms|voice`, shown as it comes; an in-app acknowledgement has no suffix.
   "incident.acknowledge": "acknowledged an incident",
   "incident.snooze": "snoozed an incident's escalation",
+  // FR-041c §6.5, mock-phone-alerts-c §7c. A project's own provider block: storing and changing it
+  // are one action, removing it is destructive; the targets (`telephony · project <name>`,
+  // `telephony routes · project <name>`) are shown as the server writes them.
+  "project.telephony.update": "changed a project's telephony settings",
+  "project.telephony.delete": "removed a project's own telephony settings",
+  "project.telephony.routes.regenerate": "regenerated a project's inbound phone URLs",
 };
 
 // Invite by email — the user must have signed in at least once so it resolves to a real account.
@@ -389,7 +395,7 @@ watch(() => ws.orgId, load);
       <AuditRows
         :entries="audit"
         :labels="actionLabel"
-        :destructive="['member.remove', 'token.delete']"
+        :destructive="['member.remove', 'token.delete', 'project.telephony.delete']"
         :has-more="auditHasMore"
         @more="moreAudit"
       />

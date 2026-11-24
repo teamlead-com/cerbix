@@ -346,7 +346,7 @@ export interface paths {
         };
         /**
          * Current user and memberships
-         * @description Describes a user: a principal authenticated by a token (an API token or an OIDC machine identity) gets 403. Carries the user's phone as everyone sees it — the mask, never the number, the owner included (FR-041a D35) — or `phone: null`, `telephony_enabled`, whether the instance's telephony is on (a fact about the instance, not about any project), `telephony_can_call`, whether a verification code can be spoken by a call (telephony on and a provider that places calls), and `telephony_voice_language`, the instance's voice language — what a person's "instance default" language means. When a read of the phone part fails, the answer is still 200 with `phone: null`, `telephony_enabled: false`, `telephony_can_call: false` and `telephony_voice_language: null`.
+         * @description Describes a user: a principal authenticated by a token (an API token or an OIDC machine identity) gets 403. Carries the user's phone as everyone sees it — the mask, never the number, the owner included (FR-041a D35) — or `phone: null`, `telephony_enabled`, whether the instance's telephony is on (a fact about the instance, not about any project), `telephony_can_call`, whether a verification code can be spoken by a call (telephony on and a provider that places calls), and `telephony_voice_language`, the instance's voice language — what a person's "instance default" language means. The phone carries the person's own quiet hours (FR-041c §6.4) with `active`, judged by the server; they are returned to that person only. When a read of the phone part fails, the answer is still 200 with `phone: null`, `telephony_enabled: false`, `telephony_can_call: false` and `telephony_voice_language: null`.
          */
         get: {
             parameters: {
@@ -422,7 +422,7 @@ export interface paths {
                     };
                 };
                 403: components["responses"]["Forbidden"];
-                /** @description Nothing was stored — `telephony_disabled`, `encryption_key_missing` or `number_in_use`. */
+                /** @description Nothing was stored — `telephony_disabled`, `encryption_key_missing` or `number_in_use`; or, from FR-041c, `quota_exceeded`: the instance's monthly SMS quota (a call minute for `via: voice`) cannot take the code, nothing stored or sent, and `error` is the sentence to show (§6.1). */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -612,7 +612,7 @@ export interface paths {
                     };
                 };
                 403: components["responses"]["Forbidden"];
-                /** @description Nothing was sent — `no_number`, `number_already_verified`, `telephony_disabled` or `encryption_key_missing`. */
+                /** @description Nothing was sent — `no_number`, `number_already_verified`, `telephony_disabled`, `encryption_key_missing`, or `quota_exceeded`: the instance's monthly quota cannot take the code (FR-041c §6.1; `error` is the sentence to show). */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -677,7 +677,7 @@ export interface paths {
         head?: never;
         /**
          * Change the preferences of the current user's phone alerts
-         * @description Never touches the number or its verification (§4.2). An omitted field is unchanged; `language: null` returns to the instance's voice language. 404 without a stored number; 403 for a token principal and a machine user.
+         * @description Never touches the number or its verification (§4.2). An omitted field is unchanged; `language: null` returns to the instance's voice language and `quiet_hours: null` removes the quiet hours (FR-041c §6.4). Both fields are written together or not at all. 400 for a language that is not a BCP-47 tag, for quiet hours whose `start` equals their `end` or whose times are not `HH:MM` from 00:00 to 23:59, and for a `tz` that is not an IANA zone name the server's database can load (spelled as it lists it). 404 without a stored number — quiet hours live with the number; 403 for a token principal and a machine user. Not audited.
          */
         patch: {
             parameters: {
@@ -7171,7 +7171,7 @@ export interface paths {
         put?: never;
         /**
          * Create a notification channel (editor+)
-         * @description An `sms` or `voice` channel (FR-041a §4.3) carries no `config`; it names its recipient mode, fixed at creation. `user` mode phones `recipient_user_id`, a person who reaches the project (a project or organization membership, or global admin); `number` mode phones its own `number`, which is write-only. Who may create which (D28): an editor only a `user` channel that phones themselves; a project admin, org admin or global admin any eligible recipient and `number` channels; an API token only `number` channels, with project:manage — which is enough without project:write, the four other types' permission; a viewer nothing. A project the caller cannot see is 404 before any of that. A `number` channel is created DISABLED (`disabled_reason: number_unverified`) whatever `enabled` says, and is verified through `/verify/send` and `/verify`; nothing is sent on create. Refused while telephony is off (409 `telephony_disabled`, D27), for `voice` while the provider in force places no calls (400 `voice_unsupported_by_provider`, D3), and without the at-rest key (409 `encryption_key_missing`, D29). A phone channel's create is audited as `notification_channel.create` (target `channel <id> · <type>`, never a number); the four other types are not audited.
+         * @description An `sms` or `voice` channel (FR-041a §4.3) carries no `config`; it names its recipient mode, fixed at creation. `user` mode phones `recipient_user_id`, a person who reaches the project (a project or organization membership, or global admin); `number` mode phones its own `number`, which is write-only. Who may create which (D28): an editor only a `user` channel that phones themselves; a project admin, org admin or global admin any eligible recipient and `number` channels; an API token only `number` channels, with project:manage — which is enough without project:write, the four other types' permission; a viewer nothing. A project the caller cannot see is 404 before any of that. A `number` channel is created DISABLED (`disabled_reason: number_unverified`) whatever `enabled` says, and is verified through `/verify/send` and `/verify`; nothing is sent on create. Refused while telephony is off (409 `telephony_disabled`, D27), for `voice` while the provider in force places no calls (400 `voice_unsupported_by_provider`, D3), and without the at-rest key (409 `encryption_key_missing`, D29). Under a project's own telephony block (FR-041c §6.5) the two refusals the block decides — the block switched off, its provider without calls — are worded "for this project" and "the provider in use", never whose switch or provider; the reasons are the same. A phone channel may name `fallback_channel_id` (FR-041c §6.3): an enabled non-phone channel of the same project — 400 `fallback_not_found` (none in the project), `fallback_is_phone` or `fallback_disabled` otherwise. A phone channel's create is audited as `notification_channel.create` (target `channel <id> · <type>`, never a number); the four other types are not audited.
          */
         post: {
             parameters: {
@@ -7197,7 +7197,7 @@ export interface paths {
                         "application/json": components["schemas"]["NotificationChannel"];
                     };
                 };
-                /** @description Invalid. For a phone channel `reason` is `number_invalid`, `recipient_not_eligible`, `recipient_fixed` (a `number` on a `user` channel or a `recipient_user_id` on a `number` one — present, even empty) or `voice_unsupported_by_provider` when it is one of those. */
+                /** @description Invalid. For a phone channel `reason` is `number_invalid`, `recipient_not_eligible`, `recipient_fixed` (a `number` on a `user` channel or a `recipient_user_id` on a `number` one — present, even empty), `voice_unsupported_by_provider`, `fallback_not_found`, `fallback_is_phone` or `fallback_disabled` when it is one of those. */
                 400: {
                     headers: {
                         [name: string]: unknown;
@@ -7240,7 +7240,7 @@ export interface paths {
         post?: never;
         /**
          * Delete a notification channel (editor+)
-         * @description An `sms` or `voice` channel follows D28 as an edit does, and its delete is audited as `notification_channel.delete`. A malformed id is a 404, as an unknown one.
+         * @description An `sms` or `voice` channel follows D28 as an edit does, and its delete is audited as `notification_channel.delete`. A malformed id is a 404, as an unknown one. A channel that phone channels name as their fallback (FR-041c §6.3) is not deleted: 409 `fallback_in_use` with those phone channels, and nothing changes. Deleting the project is not refused.
          */
         delete: {
             parameters: {
@@ -7262,13 +7262,22 @@ export interface paths {
                 };
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
+                /** @description Nothing was deleted — the channel is the fallback of the phone channels listed. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FallbackInUseError"];
+                    };
+                };
             };
         };
         options?: never;
         head?: never;
         /**
          * Edit a notification channel — name, config, enabled (editor+)
-         * @description For an `sms` or `voice` channel: `name`, `enabled`, `recipient_user_id` (a `user` channel) or `number` (a `number` channel); `config` must be absent or empty and the recipient mode cannot change (400 `recipient_fixed`): a different `recipient`, or a field of the other mode — present, even empty — is refused before its value is judged. A `recipient` that repeats the mode changes nothing, so a body with nothing else is the 400 of an empty edit. The rights are D28's alone (a token with project:manage edits and deletes a `number` channel without project:write), after the project's visibility (404). D28 is judged against the channel as stored AND as patched: an editor edits only the `user` channel that phones themselves and cannot retarget it, nor retarget someone else's to themselves. Every edit of a `user` channel but switching it off needs a recipient who still reaches the project (400 `recipient_not_eligible`). A different number clears the verification and disables the channel in the same write. Switching a channel on is refused while telephony is off (409 `telephony_disabled`), for `voice` under a provider without calls (400 `voice_unsupported_by_provider`) and for an unverified number (409 `number_unverified`). Audited as `notification_channel.update`.
+         * @description For an `sms` or `voice` channel: `name`, `enabled`, `recipient_user_id` (a `user` channel) or `number` (a `number` channel); `config` must be absent or empty and the recipient mode cannot change (400 `recipient_fixed`): a different `recipient`, or a field of the other mode — present, even empty — is refused before its value is judged. A `recipient` that repeats the mode changes nothing, so a body with nothing else is the 400 of an empty edit. The rights are D28's alone (a token with project:manage edits and deletes a `number` channel without project:write), after the project's visibility (404). D28 is judged against the channel as stored AND as patched: an editor edits only the `user` channel that phones themselves and cannot retarget it, nor retarget someone else's to themselves. Every edit of a `user` channel but switching it off needs a recipient who still reaches the project (400 `recipient_not_eligible`). A different number clears the verification and disables the channel in the same write. Switching a channel on is refused while telephony is off (409 `telephony_disabled`), for `voice` under a provider without calls (400 `voice_unsupported_by_provider`) and for an unverified number (409 `number_unverified`). `fallback_channel_id` (FR-041c §6.3) is set by whoever may edit the channel, to an enabled non-phone channel of the same project (400 `fallback_not_found`, `fallback_is_phone` — the channel itself included — or `fallback_disabled` otherwise); an explicit null clears it and an absent field keeps it; setting it needs no telephony. Audited as `notification_channel.update`.
          */
         patch: {
             parameters: {
@@ -7294,7 +7303,7 @@ export interface paths {
                         "application/json": components["schemas"]["NotificationChannel"];
                     };
                 };
-                /** @description Invalid. For a phone channel `reason` is `number_invalid`, `recipient_not_eligible`, `recipient_fixed` or `voice_unsupported_by_provider` when it is one of those. */
+                /** @description Invalid. For a phone channel `reason` is `number_invalid`, `recipient_not_eligible`, `recipient_fixed`, `voice_unsupported_by_provider`, `fallback_not_found`, `fallback_is_phone` or `fallback_disabled` when it is one of those. */
                 400: {
                     headers: {
                         [name: string]: unknown;
@@ -7332,7 +7341,7 @@ export interface paths {
         put?: never;
         /**
          * Send a verification code to a number channel's number (project:manage)
-         * @description FR-041a §4.2. The body is empty or `{ "via" }`. Sends a six-digit code to the `number` channel's number — by SMS, or with `via: voice` spoken by a call in the instance's voice language — the only thing cerbix delivers to an unverified number (P1). The code lives 10 minutes and allows 5 attempts; at most 3 codes per hour are sent at the request of one caller — a person across their own number and every `number` channel they verify, an API token as itself — and 10 per number per day, by SMS and by call together; a new code ends the previous one. 400 for a channel that is not an `sms`/`voice` channel in `number` mode, `via_invalid`, and `voice_unsupported_by_provider` for `via: voice` while the provider cannot place calls (before a code is issued); 409 `number_already_verified` for a channel whose number is verified: it is sent no code.
+         * @description FR-041a §4.2. The body is empty or `{ "via" }`. Sends a six-digit code to the `number` channel's number — by SMS, or with `via: voice` spoken by a call in the voice language of the project's effective configuration (FR-041c §6.5: its own block's when it has one, else the instance's), through that configuration's account — the only thing cerbix delivers to an unverified number (P1). Refused with 409 `telephony_disabled` while the instance's switch is off (the master switch) or the project's own block switches it off. The code lives 10 minutes and allows 5 attempts; at most 3 codes per hour are sent at the request of one caller — a person across their own number and every `number` channel they verify, an API token as itself — and 10 per number per day, by SMS and by call together; a new code ends the previous one. 400 for a channel that is not an `sms`/`voice` channel in `number` mode, `via_invalid`, and `voice_unsupported_by_provider` for `via: voice` while the provider cannot place calls (before a code is issued); 409 `number_already_verified` for a channel whose number is verified: it is sent no code.
          */
         post: {
             parameters: {
@@ -7367,7 +7376,7 @@ export interface paths {
                 };
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
-                /** @description Nothing was sent — `number_already_verified`, `telephony_disabled` or `encryption_key_missing`. */
+                /** @description Nothing was sent — `number_already_verified`, `telephony_disabled`, `encryption_key_missing`, or `quota_exceeded`: the project's monthly quota — or, for a project on the instance's provider, the instance's — cannot take the code (FR-041c §6.1, both scopes counted; `error` is the sentence to show, with the project's figures when the project's refused). */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -8264,7 +8273,7 @@ export interface paths {
         };
         /**
          * Save telephony settings (global admin only)
-         * @description A whole-group write. A blank or omitted `twilio.auth_token`, and an empty or omitted `generic_http.headers`, keep what is stored; `generic_http.headers_clear: true` removes the stored headers and is refused together with new ones (400, reason `headers_conflict`). The body template is checked for its content type (400, reason `template_invalid`). Refused while `security.encryption_key` is unset (409, reason `encryption_key_missing`, D29). A write that leaves at least one paging service (`owns_paging`) without a route changes nothing and answers 409 with reason `services_without_route`, the services (at most 50, ordered by project name then slug) and their total; the same request with `confirm_unroutable: true` is saved. The list is computed in the transaction that would write the settings. A successful save writes the instance-level audit row `settings.telephony.update` (target `telephony`).
+         * @description A whole-group write. A blank or omitted `twilio.auth_token`, and an empty or omitted `generic_http.headers`, keep what is stored; `generic_http.headers_clear: true` removes the stored headers and is refused together with new ones (400, reason `headers_conflict`). The body template is checked for its content type (400, reason `template_invalid`). Refused while `security.encryption_key` is unset (409, reason `encryption_key_missing`, D29). A write that leaves at least one paging service (`owns_paging`) without a route changes nothing and answers 409 with reason `services_without_route`, the services (at most 50, ordered by project name then slug) and their total; the same request with `confirm_unroutable: true` is saved. The list is computed in the transaction that would write the settings. A successful save writes the instance-level audit row `settings.telephony.update` (target `telephony`). The four quota limits (FR-041c §4.1) are each a whole number from 1 to 1,000,000,000, `null` for no limit; a key the request leaves out keeps the stored limit, and 0 or a larger number is a 400. A limit that changes judges this month's counters of its scope and kind anew (§6.1).
          */
         put: {
             parameters: {
@@ -8356,7 +8365,7 @@ export interface paths {
                     };
                 };
                 403: components["responses"]["Forbidden"];
-                /** @description Nothing was sent — `telephony_disabled`, `no_verified_number` or `encryption_key_missing`. */
+                /** @description Nothing was sent — `telephony_disabled`, `no_verified_number`, `encryption_key_missing`, or `quota_exceeded`: the instance's monthly SMS quota cannot take it (FR-041c §6.1; `error` is the sentence to show, with the figures). The test SMS counts its segments in the instance's SMS quota; one the provider rejects or never answers gives them back. */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -8443,6 +8452,345 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/telephony/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * This month's phone quota usage of the instance (global admin only)
+         * @description FR-041c §6.1, §9. The instance's SMS segments and call minutes this UTC month against its own limits (`limit` null for none), with the highest warning sent (`warned`: null, 80 or 100), and `own_provider_projects`: every project that sends through its own provider account — not in the instance's count — with its usage against its own limits. Usage is counted whether or not a limit is set, and may read above the limit (a lowered limit, a call's minutes adjusted after it ended).
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["InstancePhoneQuotaUsage"];
+                    };
+                };
+                403: components["responses"]["Forbidden"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{projectID}/telephony/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectID: components["parameters"]["ProjectID"];
+            };
+            cookie?: never;
+        };
+        /**
+         * This month's phone quota usage of a project (project:read)
+         * @description FR-041c §6.1, §9. The project's SMS segments and call minutes this UTC month against its limits: its own block's pair when it has one, else the pair the instance sets for every project on its provider. Nothing of the instance's own usage or limits.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    projectID: components["parameters"]["ProjectID"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PhoneQuotaUsage"];
+                    };
+                };
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{projectID}/telephony": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectID: components["parameters"]["ProjectID"];
+            };
+            cookie?: never;
+        };
+        /**
+         * A project's telephony — effective, and its own block (project:write; the block for project:manage)
+         * @description FR-041c §6.5. `effective` is what a channel editor needs — whether the project's phones ring and call, its inbound state, whether it has a block of its own, whether the instance's at-rest key is configured — and nothing of the instance's secrets or figures; it is returned to `project:write`. `own` is the project's own block in the shape of the instance's read (secrets as `*_set`, `encryption_key_configured`, and `inbound` with its state and three URLs under the project's route key) for `project:manage`, and null for anyone else or when the project has no block — `effective.own_block` tells the two apart. The instance's switch is the master switch: no project's telephony is in effect while it is off.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    projectID: components["parameters"]["ProjectID"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProjectTelephonyRead"];
+                    };
+                };
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        /**
+         * Save the project's own telephony block (project:manage)
+         * @description FR-041c §6.5. The instance's fields minus `public_base_url` — the inbound URL is the instance's — with the instance's rules: a whole-block write; a blank or omitted secret keeps what is stored; `generic_http.headers_clear`; refused without the at-rest key (409 `encryption_key_missing`). The block's own quota pair is each a whole number from 1 to 1,000,000,000, `null` for no limit; a key the request leaves out keeps the stored limit, and 0 or a larger number is a 400; a limit that changes judges this month's counters of the project anew (§6.1). A write that leaves one of the project's paging services without a route changes nothing and answers 409 `services_without_route` unless `confirm_unroutable`. A block whose provider receives replies (Twilio) gets the project's own route key; one switched to a provider without inbound loses it and closes the open reply codes issued through it. Audited `project.telephony.update`, target `telephony · project <name>`. Answers the read.
+         */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    projectID: components["parameters"]["ProjectID"];
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["SetProjectTelephony"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProjectTelephonyRead"];
+                    };
+                };
+                /** @description Invalid settings; `reason` is `headers_conflict` or `template_invalid` when it is one of those. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ReasonError"];
+                    };
+                };
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                /** @description Nothing was saved: `encryption_key_missing`, or `services_without_route` (a `ServicesWithoutRouteError` listing the project's services). */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["EncryptionKeyMissingError"] | components["schemas"]["ServicesWithoutRouteError"];
+                    };
+                };
+                415: components["responses"]["UnsupportedMediaType"];
+            };
+        };
+        post?: never;
+        /**
+         * Remove the project's own telephony block (project:manage)
+         * @description FR-041c §6.5. The project returns to the instance's configuration. Its route key goes with the block — a request on it then gets the 403 of an unknown key — and the open reply codes issued through the block close, in the same transaction. A removal that leaves one of the project's paging services without a route changes nothing and answers 409 `services_without_route` unless `confirm_unroutable=true`. Audited `project.telephony.delete`. 404 when the project has no block of its own.
+         */
+        delete: {
+            parameters: {
+                query?: {
+                    /** @description Remove even though the removal leaves paging services without a route. */
+                    confirm_unroutable?: boolean;
+                };
+                header?: never;
+                path: {
+                    projectID: components["parameters"]["ProjectID"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Removed. */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                /** @description Nothing was removed (`services_without_route`). */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ServicesWithoutRouteError"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{projectID}/telephony/test-sms": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectID: components["parameters"]["ProjectID"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send the test SMS through the project's own account to the caller's verified number (project:manage)
+         * @description FR-041c §6.5. As the instance's test SMS, through the project's OWN block's account, only to the calling admin's own VERIFIED number; not an alert, no delivery row. A project on the instance's provider has no test SMS of its own (409 `telephony_not_configured`). Refused with 409 `telephony_disabled` while the instance's switch is off (the master switch) or the block's own switch is.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    projectID: components["parameters"]["ProjectID"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The provider's answer. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TelephonyTestSMSResult"];
+                    };
+                };
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                /** @description Nothing was sent — `telephony_not_configured`, `telephony_disabled`, `no_verified_number`, `encryption_key_missing`, or `quota_exceeded`: the project's monthly SMS quota cannot take it (FR-041c §6.1; the project's scope only; `error` is the sentence to show, with the figures). */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ReasonError"];
+                    };
+                };
+                /** @description Phone alerts are not available on this server. */
+                501: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description The block's secret cannot be decrypted with the configured keys. */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{projectID}/telephony/regenerate-routes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectID: components["parameters"]["ProjectID"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Regenerate the project's own inbound URLs (project:manage)
+         * @description FR-041c §6.5. Replaces the project's route key in one step and answers its new `inbound` object; the URLs that carried the old key select nothing from that moment. 409 `telephony_not_configured` when the project has no key — no block of its own, or a block whose provider receives no replies. Audited `project.telephony.routes.regenerate` (target `telephony routes · project <name>`); a key is never an audit target.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    projectID: components["parameters"]["ProjectID"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The new inbound object. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TelephonyInbound"];
+                    };
+                };
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                /** @description `telephony_not_configured`: the project has no route key of its own. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ReasonError"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/telephony/{routeKey}/sms": {
         parameters: {
             query?: never;
@@ -8457,7 +8805,7 @@ export interface paths {
         put?: never;
         /**
          * An inbound SMS from the provider (provider signature, no session)
-         * @description FR-041b §5.1, §5.2. Called by the provider, never by a browser: authenticated by the provider's signature over the URL and the form, and by the route key in the path. The body is at most 64 KiB. A reply is `ACK`, `ACK <code>`, `SNOOZE [<code>] [<minutes>]` or anything else, which answers help. Every answer is 200 `text/xml` TwiML. An unknown key, an inactive configuration and a bad signature are the same 403, with no row touched; a verified request past the per-key limit is 429.
+         * @description FR-041b §5.1, §5.2. Called by the provider, never by a browser: authenticated by the provider's signature over the URL and the form, and by the route key in the path — the instance's, or a project's own block's (FR-041c §6.5), which verifies with that block's credentials and answers only the codes issued through that block. The body is at most 64 KiB. A reply is `ACK`, `ACK <code>`, `SNOOZE [<code>] [<minutes>]` or anything else, which answers help. Every answer is 200 `text/xml` TwiML. An unknown key, an inactive configuration and a bad signature are the same 403, with no row touched; a verified request past the per-key limit is 429.
          */
         post: {
             parameters: {
@@ -8570,7 +8918,7 @@ export interface paths {
         put?: never;
         /**
          * A message or call status from the provider (provider signature, no session)
-         * @description FR-041b §5.1, §5.4. The provider's status callback for the delivery `d`: it stores the status as the provider spelled it, a call's duration, and may schedule the one voice retry. Answers 200 `text/xml` with an empty `<Response/>`. An unknown key, an inactive configuration and a bad signature are the same 403, with no row touched; a verified request past the per-key limit is 429.
+         * @description FR-041b §5.1, §5.4. The provider's status callback for the delivery `d`: it stores the status as the provider spelled it, a call's duration, and may schedule the one voice retry — on a delivery sent through the account the route key belongs to (FR-041c), and on no other. Answers 200 `text/xml` with an empty `<Response/>`. An unknown key, an inactive configuration and a bad signature are the same 403, with no row touched; a verified request past the per-key limit is 429.
          */
         post: {
             parameters: {
@@ -9239,8 +9587,8 @@ export interface components {
             /** @description The mask; null for a delivery that had no number (`not_deliverable`). Never the number. */
             number_masked: string | null;
             /** @enum {string} */
-            reason: "sending" | "sent" | "provider_unreachable" | "provider_rejected" | "outcome_unknown" | "not_deliverable" | "voice_unsupported_by_provider" | "telephony_disabled" | "storm_limited" | "incident_settled";
-            /** @description Annotations, not reasons: `no_incident_ref`, `no_public_url`, `link_omitted`, `no_verified_number`, `recipient_not_eligible`, and on a `storm_limited` row the limit that refused it — `storm_per_incident` (its monitor-counted form, and the service-counted form of a service's health or recovery alert whose incident was not found, included) or `storm_per_number`. The limit's value is never recorded. */
+            reason: "sending" | "sent" | "provider_unreachable" | "provider_rejected" | "outcome_unknown" | "not_deliverable" | "voice_unsupported_by_provider" | "telephony_disabled" | "storm_limited" | "incident_settled" | "quiet_hours_deferred" | "quota_exceeded";
+            /** @description Annotations, not reasons: `no_incident_ref`, `no_public_url`, `link_omitted`, `no_verified_number`, `recipient_not_eligible`, and on a `storm_limited` row the limit that refused it — `storm_per_incident` (its monitor-counted form, and the service-counted form of a service's health or recovery alert whose incident was not found, included) or `storm_per_number`. The limit's value is never recorded. From FR-041c, a call or an SMS that rang through the recipient's quiet hours names the rule that let it (§6.4): `quiet_hours_broken:critical`, `quiet_hours_broken:escalation_step` or `quiet_hours_broken:unknown_critical`. A `quiet_hours_deferred` row names no window and no time zone. A `quota_exceeded` row names the monthly quota that refused it (§6.1): `quota_project` or `quota_instance` — never a figure. */
             notes: string[];
             /** @description HTTP status of the provider's answer. */
             provider_status: number | null;
@@ -9288,6 +9636,13 @@ export interface components {
              * @enum {string}
              */
             readonly recipient_kind: "user" | "number";
+            /**
+             * @description From FR-041c (§6.3): what came of handing a delivery that was not phoned to its channel's fallback — on a row whose reason is `telephony_disabled`, `voice_unsupported_by_provider`, `storm_limited`, `quota_exceeded`, `quiet_hours_deferred`, `provider_rejected` or `outcome_unknown`: `none` (the channel names no fallback), `delivered` (the fallback took it), `failed` (its delivery failed; the alert is retried for it) or `unavailable` (the fallback was deleted, disabled or a phone channel). Null on every other row — a row that was phoned has no fallback outcome — and on a handed row not judged yet.
+             * @enum {string|null}
+             */
+            readonly fallback_status: "none" | "delivered" | "failed" | "unavailable" | null;
+            /** @description From FR-041c: the name, as it is now, of the channel that took the fallback; null when none did or that channel was deleted since. */
+            readonly fallback_channel_name: string | null;
         };
         PhoneDeliverySubject: {
             /** @enum {string} */
@@ -11266,7 +11621,20 @@ export interface components {
         ReasonError: {
             error: string;
             /** @enum {string} */
-            reason?: "telephony_disabled" | "encryption_key_missing" | "voice_unsupported_by_provider" | "number_invalid" | "number_in_use" | "number_unverified" | "code_incorrect" | "code_expired" | "code_attempts_exhausted" | "send_limited" | "no_number" | "number_already_verified" | "recipient_not_eligible" | "recipient_fixed" | "telephony_not_configured" | "headers_conflict" | "template_invalid" | "no_verified_number" | "provider_rejected" | "provider_unreachable" | "via_invalid";
+            reason?: "telephony_disabled" | "encryption_key_missing" | "voice_unsupported_by_provider" | "number_invalid" | "number_in_use" | "number_unverified" | "code_incorrect" | "code_expired" | "code_attempts_exhausted" | "send_limited" | "no_number" | "number_already_verified" | "recipient_not_eligible" | "recipient_fixed" | "telephony_not_configured" | "headers_conflict" | "template_invalid" | "no_verified_number" | "provider_rejected" | "provider_unreachable" | "via_invalid" | "fallback_not_found" | "fallback_is_phone" | "fallback_disabled" | "quota_exceeded";
+        };
+        /** @description The 409 of a channel's DELETE while phone channels name it as their fallback (FR-041c §6.3). Nothing was changed; choose another fallback on each of them, or clear it, first. */
+        FallbackInUseError: {
+            error: string;
+            /** @enum {string} */
+            reason: "fallback_in_use";
+            /** @description The phone channels the channel backs, by name. */
+            phone_channels: components["schemas"]["ChannelRef"][];
+        };
+        ChannelRef: {
+            /** Format: uuid */
+            id: string;
+            name: string;
         };
         /** @description The 409 of a telephony write refused while `security.encryption_key` is unset (D29). Nothing was saved. */
         EncryptionKeyMissingError: {
@@ -11277,14 +11645,26 @@ export interface components {
              */
             reason: "encryption_key_missing";
         };
-        /** @description A person's phone as everyone sees it, the owner included (FR-041a D35): the mask, never the number. */
+        /** @description A person's phone as everyone sees it, the owner included (FR-041a D35): the mask, never the number. Answered only to its owner (GET /api/v1/me and the owner's phone writes). */
         UserPhone: {
             /** @example +90•••••6869 */
             number_masked: string;
             verified: boolean;
             /** @description BCP-47 tag of the person's alerts; null means the instance's voice language. */
             language: string | null;
+            quiet_hours: components["schemas"]["UserQuietHours"];
         };
+        /** @description FR-041c §6.4. The person's quiet hours, null without. During them a `user` channel delivers only what D17 lets through. Wall-clock times in `tz`, the start inclusive and the end exclusive; a window whose start is after its end crosses midnight, and on a daylight-saving change it is an hour longer or shorter, as the clock on the wall is. */
+        UserQuietHours: {
+            /** @example Europe/Berlin */
+            tz: string;
+            /** @example 23:00 */
+            start: string;
+            /** @example 07:00 */
+            end: string;
+            /** @description Whether the window is in force now, judged by the server at the read (not by the reader's clock). */
+            active: boolean;
+        } | null;
         SetUserPhone: {
             /**
              * @description E.164 (`+` and 8–15 digits); spaces, dashes, dots and parentheses are ignored.
@@ -11310,6 +11690,76 @@ export interface components {
         SetUserPhonePreferences: {
             /** @description BCP-47 tag such as `en-US`; null clears it. */
             language?: string | null;
+            quiet_hours?: components["schemas"]["SetQuietHours"];
+        };
+        /** @description FR-041c §6.4. Quiet hours, or null to remove them. `start` and `end` must differ: equal would mean "never" or "always". */
+        SetQuietHours: {
+            /**
+             * @description An IANA time zone name the server can load, spelled as it lists it.
+             * @example Europe/Berlin
+             */
+            tz: string;
+            /** @example 23:00 */
+            start: string;
+            /** @example 07:00 */
+            end: string;
+        } | null;
+        /** @description One kind's monthly counter (FR-041c §6.1). */
+        PhoneQuotaCounter: {
+            /**
+             * Format: int64
+             * @description Used this month; may exceed the limit.
+             */
+            used: number;
+            /**
+             * Format: int64
+             * @description The limit in force; null for none.
+             */
+            limit: number | null;
+            /**
+             * @description The highest warning mailed this month; null for none.
+             * @enum {integer|null}
+             */
+            warned: 80 | 100 | null;
+        };
+        /** @description A scope's phone quota usage this month (FR-041c §6.1 "The read-out"). */
+        PhoneQuotaUsage: {
+            /**
+             * @description The UTC month, YYYY-MM.
+             * @example 2026-11
+             */
+            month: string;
+            /**
+             * Format: date-time
+             * @description The first instant of the next UTC month.
+             */
+            resets_at: string;
+            sms_segments: components["schemas"]["PhoneQuotaCounter"];
+            call_minutes: components["schemas"]["PhoneQuotaCounter"];
+        };
+        /** @description A project on its own provider account, with its usage against its own limits (FR-041c §6.1). */
+        OwnProviderProjectUsage: {
+            /** @description The project's name. */
+            project: string;
+            slug: string;
+            sms_segments: components["schemas"]["PhoneQuotaCounter"];
+            call_minutes: components["schemas"]["PhoneQuotaCounter"];
+        };
+        /** @description The instance's phone quota usage this month, and the projects on their own account (FR-041c §6.1). */
+        InstancePhoneQuotaUsage: {
+            /**
+             * @description The UTC month, YYYY-MM.
+             * @example 2026-11
+             */
+            month: string;
+            /**
+             * Format: date-time
+             * @description The first instant of the next UTC month.
+             */
+            resets_at: string;
+            sms_segments: components["schemas"]["PhoneQuotaCounter"];
+            call_minutes: components["schemas"]["PhoneQuotaCounter"];
+            own_provider_projects: components["schemas"]["OwnProviderProjectUsage"][];
         };
         TelephonyTestSMSResult: {
             /** @enum {string} */
@@ -11324,11 +11774,11 @@ export interface components {
              */
             transport_class?: "destination refused by the delivery egress policy" | "certificate not accepted" | "the server does not speak TLS" | "TLS handshake failed" | "timeout" | "DNS lookup failed" | "connection refused" | "connection failed";
         };
-        /** @description The storm guard's per-hour bounds (§6.2). Zero or omitted in a write means the default. */
+        /** @description The storm guard's per-hour bounds (§6.2). What 0 or an omitted bound means is said where the object is used: the instance's default for the instance's settings, the instance's limit for a project's own block. */
         TelephonyStorm: {
-            /** @description Default 5. */
+            /** @description Messages to one number for one incident per hour. */
             per_incident_per_hour?: number;
-            /** @description Default 20. */
+            /** @description Messages to one number per hour. */
             per_number_per_hour?: number;
         };
         TelephonyTwilioView: {
@@ -11368,7 +11818,16 @@ export interface components {
             /** @enum {string} */
             sms_encoding?: "transliterate" | "unicode";
             sms_max_segments?: number;
+            /** @description The instance's storm limits (§6.2). Each bound on its own: 0 or omitted in a write is the default — 5 per number per incident per hour, 20 per number per hour; a read answers the bound in force. */
             storm?: components["schemas"]["TelephonyStorm"];
+            /** @description FR-041c §6.1: the instance's monthly SMS segments; null for no limit. */
+            quota_sms_segments?: number | null;
+            /** @description The instance's monthly call minutes; null for no limit. */
+            quota_call_minutes?: number | null;
+            /** @description The SMS segments of every project on the instance's provider (one pair for all, not per project); null for no limit. */
+            project_quota_sms_segments?: number | null;
+            /** @description The call minutes of every project on the instance's provider; null for no limit. */
+            project_quota_call_minutes?: number | null;
             inbound?: components["schemas"]["TelephonyInbound"];
         };
         SetTelephonyTwilio: {
@@ -11417,9 +11876,82 @@ export interface components {
             sms_encoding?: "" | "transliterate" | "unicode";
             /** @description 1..4; 0 or omitted means the default 2. */
             sms_max_segments?: number;
+            /** @description The instance's storm limits (§6.2). Each bound on its own: 0 or omitted in a write is the default — 5 per number per incident per hour, 20 per number per hour; a read answers the bound in force. */
             storm?: components["schemas"]["TelephonyStorm"];
             /** @description Save even though the write leaves paging services without a route. */
             confirm_unroutable?: boolean;
+            /** @description FR-041c §6.1. A whole number from 1 to 1,000,000,000, null for no limit; omitted keeps the stored limit; 0 or a larger number is a 400. */
+            quota_sms_segments?: number | null;
+            /** @description As quota_sms_segments. */
+            quota_call_minutes?: number | null;
+            /** @description The pair every project on the instance's provider gets. As quota_sms_segments. */
+            project_quota_sms_segments?: number | null;
+            /** @description As project_quota_sms_segments. */
+            project_quota_call_minutes?: number | null;
+        };
+        /** @description A project's own telephony block (FR-041c §6.5): SetTelephonySettings minus public_base_url, with the block's own quota pair. A whole-block write; secrets blank keep. */
+        SetProjectTelephony: {
+            /** @description The block's own switch. The instance's switch stays the master switch. */
+            enabled: boolean;
+            /**
+             * @description Required when enabled.
+             * @enum {string}
+             */
+            provider?: "" | "twilio" | "generic_http";
+            twilio?: components["schemas"]["SetTelephonyTwilio"];
+            generic_http?: components["schemas"]["SetTelephonyGenericHTTP"];
+            /** @description A language tag; default en-US. */
+            voice_language?: string;
+            /**
+             * @description Default transliterate.
+             * @enum {string}
+             */
+            sms_encoding?: "" | "transliterate" | "unicode";
+            /** @description 1..4; 0 or omitted means the default 2. */
+            sms_max_segments?: number;
+            /** @description The block's own storm limits (§6.2, §6.5). Each bound on its own: 0 or omitted is empty — the instance's limit, read at delivery (so a change of the instance's limit applies to this project at its next delivery, without saving the block again), never a default of the block's own; or a whole number from 1. A negative bound is a 400. */
+            storm?: components["schemas"]["TelephonyStorm"];
+            /** @description The project's monthly SMS segments. A whole number from 1 to 1,000,000,000, null for no limit; omitted keeps the stored limit; 0 or a larger number is a 400. */
+            quota_sms_segments?: number | null;
+            /** @description The project's monthly call minutes. As quota_sms_segments. */
+            quota_call_minutes?: number | null;
+            /** @description Save even though the write leaves the project's paging services without a route. */
+            confirm_unroutable?: boolean;
+        };
+        /** @description A project's own block as its admin reads it (FR-041c §6.5). Never carries a secret. */
+        ProjectTelephonyView: {
+            readonly encryption_key_configured: boolean;
+            /** @description The block's own switch, not the effective one. */
+            enabled: boolean;
+            /** @enum {string} */
+            provider: "" | "twilio" | "generic_http";
+            twilio: components["schemas"]["TelephonyTwilioView"];
+            generic_http: components["schemas"]["TelephonyGenericHTTPView"];
+            voice_language: string;
+            /** @enum {string} */
+            sms_encoding: "transliterate" | "unicode";
+            sms_max_segments: number;
+            /** @description The block's own storm limits (§6.2, §6.5), as saved. Each bound on its own: 0 is empty — the instance's limit applies, read at delivery — never a default of the block's own; else a whole number from 1. */
+            storm: components["schemas"]["TelephonyStorm"];
+            quota_sms_segments: number | null;
+            quota_call_minutes: number | null;
+            inbound: components["schemas"]["TelephonyInbound"];
+        };
+        /** @description A project's effective telephony (FR-041c §6.5): the instance's switch AND the block's when it has one; whether a voice channel can be phoned; the inbound state of the configuration in force. */
+        ProjectTelephonyEffective: {
+            enabled: boolean;
+            can_call: boolean;
+            /** @enum {string} */
+            inbound_state: "active" | "unsupported_by_provider" | "no_public_url" | "telephony_disabled";
+            /** @description The project has a telephony block of its own. */
+            own_block: boolean;
+            /** @description The instance's at-rest key is configured (D29); without it no block can be saved, so a first block's form can say so before anything is typed. */
+            encryption_key_configured: boolean;
+        };
+        ProjectTelephonyRead: {
+            /** @description The project's own block for project:manage; null for anyone else or when there is none. */
+            own: components["schemas"]["ProjectTelephonyView"] | null;
+            effective: components["schemas"]["ProjectTelephonyEffective"];
         };
         ServiceWithoutRoute: {
             /** @description Project name. */
@@ -11940,12 +12472,24 @@ export interface components {
             only_route_for?: components["schemas"]["ServiceWithoutRoute"][];
             /** @description How many services `only_route_for` would list without its bound. */
             only_route_for_total?: number;
+            /**
+             * Format: uuid
+             * @description The phone channel's fallback (FR-041c §6.3), as written: a non-phone channel of the same project its alerts go to when they are not phoned; null when none is named.
+             */
+            fallback_channel_id?: string | null;
+            /** @description Whether the named fallback is live — exists, is enabled and is not a phone channel; false when none is named (FR-041c §6.3). A phone channel that fails only the telephony clause of D31 rule 1 is a route while it is true (`deliverable.via`). */
+            fallback_live?: boolean;
         };
-        /** @description Whether a phone channel is a route now (D31 rule 1): enabled, its recipient present, eligible and verified, telephony on, and not `voice` under a provider without calls. `reason` is the first of those that fails, absent for a route. */
+        /** @description Whether a phone channel is a route now (D31 rule 1): enabled, its recipient present, eligible and verified, telephony in effect for its project (the instance's switch and the project's own block's), and not `voice` under a provider without calls (the block's provider when the project has one). `reason` is the first of those that fails, absent for a route. A channel that fails ONLY the telephony clause and names a live fallback is a route through it (FR-041c §6.3): `route` true, `via: fallback`, and `reason` the telephony clause that would otherwise disqualify it. */
         ChannelDeliverable: {
             route: boolean;
             /** @enum {string} */
             reason?: "disabled" | "telephony_disabled" | "voice_unsupported_by_provider" | "number_unverified" | "no_verified_number" | "recipient_not_eligible" | "recipient_deleted";
+            /**
+             * @description Present only on a channel that is a route through its live fallback; `reason` is then telephony_disabled or voice_unsupported_by_provider.
+             * @enum {string}
+             */
+            via?: "fallback";
         };
         PhoneRecipient: {
             /** Format: uuid */
@@ -11979,6 +12523,11 @@ export interface components {
             recipient_user_id?: string;
             /** @description sms and voice, `number` mode only: E.164; spaces, dashes, dots and parentheses are removed. */
             number?: string;
+            /**
+             * Format: uuid
+             * @description sms and voice only (FR-041c §6.3): an enabled non-phone channel of the same project; null or absent names none.
+             */
+            fallback_channel_id?: string | null;
         };
         /** @description A partial edit. Every field is optional, but a body naming none of them is a 400. `type` is NOT editable — another type requires another config, which is a new channel; a body carrying one is refused as an unknown field. Secret config values (`url`, `bot_token`, `smtp_password`) are never returned by the API, so an omitted or empty secret KEEPS the stored value and only a non-empty one replaces it; every other key is stored exactly as sent, so an optional field is cleared by sending it empty. The merged config must still satisfy the channel type's required keys. */
         UpdateNotificationChannel: {
@@ -11999,6 +12548,11 @@ export interface components {
             recipient_user_id?: string;
             /** @description sms and voice, `number` mode: replace the number; clears the verification and disables the channel. */
             number?: string;
+            /**
+             * Format: uuid
+             * @description sms and voice (FR-041c §6.3): an enabled non-phone channel of the same project; an explicit null clears it, an absent field keeps it.
+             */
+            fallback_channel_id?: string | null;
         };
         /** @description A durably-queued outbound event (dead-letter view). */
         OutboxEvent: {

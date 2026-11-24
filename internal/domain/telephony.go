@@ -72,6 +72,16 @@ type TelephonySettings struct {
 	SMSMaxSegments int                  `json:"sms_max_segments"`
 	Storm          TelephonyStorm       `json:"storm"`
 
+	// The monthly quotas (FR-041c §4.1, §6.1): the instance's own pair, and the one pair every project
+	// that sends through the instance's provider gets. Each is nil for "no limit" or a whole number
+	// from 1 — 0 is refused (Validate): it would stop every phone alert without the 409 that switching
+	// telephony off asks for. Normalize never touches them (a 0 there means "unset" for the ints above,
+	// and must stay a refusal here). The group is written whole: a write without them clears them.
+	QuotaSMSSegments        *int `json:"quota_sms_segments"`
+	QuotaCallMinutes        *int `json:"quota_call_minutes"`
+	ProjectQuotaSMSSegments *int `json:"project_quota_sms_segments"`
+	ProjectQuotaCallMinutes *int `json:"project_quota_call_minutes"`
+
 	// AuthTokenUnreadable and HeadersUnreadable are set by the store, each for its own secret, when a
 	// stored ciphertext cannot be opened with the configured keys (a key removed before `cerbix
 	// reencrypt`). That secret is then empty here but still stored: a blank write keeps it, and only the
@@ -96,6 +106,19 @@ type TelephonySaveOptions struct {
 	HeadersClear bool
 	// ConfirmUnroutable saves even when the write leaves a paging service without a route (§4.1).
 	ConfirmUnroutable bool
+	// KeepQuota names the quota limits the write leaves as stored (PLAN L14: a PUT that does not name a
+	// limit keeps it — an older client must not drop limits it does not know; null clears one). The
+	// store copies them from the row it locked, so a concurrent save cannot be overwritten with a value
+	// read before it.
+	KeepQuota TelephonyQuotaKeep
+}
+
+// TelephonyQuotaKeep says, per quota limit (§4.1, §6.5), that a write keeps the stored value. The two
+// Project* flags are the instance's per-project pair; a project block's own pair is SMSSegments and
+// CallMinutes.
+type TelephonyQuotaKeep struct {
+	SMSSegments, CallMinutes               bool
+	ProjectSMSSegments, ProjectCallMinutes bool
 }
 
 var (
@@ -208,6 +231,19 @@ func (t TelephonySettings) Validate() error {
 	if t.PublicBaseURL != "" && !publicBaseURLAllowed(t.PublicBaseURL) {
 		return telephonyInvalid("public_base_url must be an https URL (http only for a loopback host)")
 	}
+	for _, q := range []struct {
+		name  string
+		limit *int
+	}{
+		{"quota_sms_segments", t.QuotaSMSSegments},
+		{"quota_call_minutes", t.QuotaCallMinutes},
+		{"project_quota_sms_segments", t.ProjectQuotaSMSSegments},
+		{"project_quota_call_minutes", t.ProjectQuotaCallMinutes},
+	} {
+		if err := validateQuotaLimit(q.name, q.limit); err != nil {
+			return err
+		}
+	}
 	if err := t.validateTwilio(); err != nil {
 		return err
 	}
@@ -250,6 +286,31 @@ func (t TelephonySettings) validateGenericHTTP() error {
 		return telephonyInvalid("generic_http.method, url, content_type and body_template are required when telephony is enabled")
 	}
 	return nil
+}
+
+// TelephonyQuotaMax is the largest quota limit (§4.1, code review P2-2): a larger number is no limit,
+// and the arithmetic on it — the reservation's used + n, the warning's 80 % test — would overflow.
+const TelephonyQuotaMax = 1_000_000_000
+
+// validateQuotaLimit is §4.1's rule for one quota limit: nil (no limit) or a whole number from 1 to
+// TelephonyQuotaMax.
+func validateQuotaLimit(name string, limit *int) error {
+	if limit != nil && (*limit < 1 || *limit > TelephonyQuotaMax) {
+		return telephonyInvalid("%s must be a whole number from 1 to 1,000,000,000, or null for no limit", name)
+	}
+	return nil
+}
+
+// TelephonyCanPlaceCalls is D3's "the provider can place calls" — the rule the database generates
+// instance_settings.telephony_can_place_calls and project_telephony.can_place_calls from (migrations
+// 00120, 00122), spelled once in Go for what is computed outside SQL: not generic_http, and not
+// Twilio whose `from` is a Messaging Service SID. A group with no provider answers true, as the
+// generated columns do; nothing can call while telephony is off anyway.
+func TelephonyCanPlaceCalls(provider, twilioFrom string) bool {
+	if provider == TelephonyProviderGenericHTTP {
+		return false
+	}
+	return !(provider == TelephonyProviderTwilio && strings.HasPrefix(twilioFrom, "MG"))
 }
 
 // ValidateCredentials asks whether the provider in force has its secret: Twilio cannot send without

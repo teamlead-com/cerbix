@@ -74,7 +74,7 @@ func TestPhoneChannelTypes(t *testing.T) {
 }
 
 func TestValidPhoneReason(t *testing.T) {
-	for _, r := range []string{"sending", "sent", "provider_unreachable", "provider_rejected", "outcome_unknown", "not_deliverable", "voice_unsupported_by_provider", "telephony_disabled", "storm_limited", "incident_settled"} {
+	for _, r := range []string{"sending", "sent", "provider_unreachable", "provider_rejected", "outcome_unknown", "not_deliverable", "voice_unsupported_by_provider", "telephony_disabled", "storm_limited", "incident_settled", "quota_exceeded", "quiet_hours_deferred"} {
 		if !ValidPhoneReason(r) {
 			t.Errorf("%q must be valid", r)
 		}
@@ -82,8 +82,11 @@ func TestValidPhoneReason(t *testing.T) {
 	if PhoneReasonIncidentSettled != "incident_settled" {
 		t.Errorf("PhoneReasonIncidentSettled = %q", PhoneReasonIncidentSettled)
 	}
-	// Part (c)'s reasons join with part (c), not before.
-	for _, r := range []string{"", "no_incident_ref", "link_omitted", "SENT", "queued", "quota_exceeded", "quiet_hours_deferred"} {
+	// Part (c)'s two reasons (§4.5, §6.1, §6.4).
+	if PhoneReasonQuotaExceeded != "quota_exceeded" || PhoneReasonQuietHoursDeferred != "quiet_hours_deferred" {
+		t.Errorf("part (c) reasons = %q, %q", PhoneReasonQuotaExceeded, PhoneReasonQuietHoursDeferred)
+	}
+	for _, r := range []string{"", "no_incident_ref", "link_omitted", "SENT", "queued", "quota_project", "quiet_hours_broken"} {
 		if ValidPhoneReason(r) {
 			t.Errorf("%q must be invalid", r)
 		}
@@ -226,5 +229,109 @@ func TestPhoneRoutesUncountedKeepsTheError(t *testing.T) {
 	}
 	if errors.Is(inner, ErrPhoneRoutesUncounted) || PhoneRoutesUncounted(nil) != nil {
 		t.Fatal("an unmarked error matches, or nil was marked")
+	}
+}
+
+// FR-041c §6.3: the reasons handed to the fallback — the five deliberately not phoned and the two the
+// provider did not take — and no other. provider_unreachable is retried by the outbox and
+// not_deliverable was never a route, so neither is handed over.
+func TestIsPhoneFallbackReason(t *testing.T) {
+	handed := []string{
+		PhoneReasonTelephonyDisabled, PhoneReasonVoiceUnsupportedByProvider, PhoneReasonStormLimited,
+		PhoneReasonQuotaExceeded, PhoneReasonQuietHoursDeferred, PhoneReasonProviderRejected, PhoneReasonOutcomeUnknown,
+	}
+	for _, r := range handed {
+		if !IsPhoneFallbackReason(r) {
+			t.Errorf("%q must be handed to the fallback", r)
+		}
+	}
+	if len(PhoneFallbackReasons()) != len(handed) {
+		t.Errorf("PhoneFallbackReasons() = %v; want the %d of §6.3", PhoneFallbackReasons(), len(handed))
+	}
+	for _, r := range []string{
+		PhoneReasonSending, PhoneReasonSent, PhoneReasonProviderUnreachable, PhoneReasonNotDeliverable,
+		PhoneReasonIncidentSettled, "", "bogus",
+	} {
+		if IsPhoneFallbackReason(r) {
+			t.Errorf("%q must not be handed to the fallback", r)
+		}
+	}
+	for _, r := range PhoneFallbackReasons() {
+		if !ValidPhoneReason(r) {
+			t.Errorf("handed reason %q is outside the closed set", r)
+		}
+	}
+}
+
+// FR-041c §4.5, §6.3: the four fallback outcomes; §6.1/L1: which account sent a row.
+func TestPhoneFallbackStatusesAndProviderScopes(t *testing.T) {
+	got := []string{PhoneFallbackNone, PhoneFallbackDelivered, PhoneFallbackFailed, PhoneFallbackUnavailable}
+	want := []string{"none", "delivered", "failed", "unavailable"}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Errorf("fallback status %d = %q; want %q", i, got[i], want[i])
+		}
+		if !ValidPhoneFallbackStatus(got[i]) {
+			t.Errorf("%q must be a valid fallback status", got[i])
+		}
+	}
+	for _, s := range []string{"", "pending", "DELIVERED"} {
+		if ValidPhoneFallbackStatus(s) {
+			t.Errorf("%q must not be a fallback status", s)
+		}
+	}
+	if PhoneProviderScopeInstance != "instance" || PhoneProviderScopeProject != "project" {
+		t.Errorf("provider scopes = %q, %q", PhoneProviderScopeInstance, PhoneProviderScopeProject)
+	}
+	// The provider scope speaks the route key's vocabulary (R3): a row sent through a project's account
+	// is answered on that project's route.
+	if PhoneProviderScopeInstance != TelephonyRouteScopeInstance || PhoneProviderScopeProject != TelephonyRouteScopeProject {
+		t.Error("provider scopes and route scopes disagree")
+	}
+}
+
+// FR-041c §6.1, §8: the quota counter's closed sets and the instance's fixed scope id.
+func TestPhoneQuotaConstants(t *testing.T) {
+	if PhoneQuotaScopeInstance != "instance" || PhoneQuotaScopeProject != "project" {
+		t.Errorf("quota scopes = %q, %q", PhoneQuotaScopeInstance, PhoneQuotaScopeProject)
+	}
+	if PhoneQuotaSMSSegments != "sms_segments" || PhoneQuotaCallMinutes != "call_minutes" {
+		t.Errorf("quota kinds = %q, %q", PhoneQuotaSMSSegments, PhoneQuotaCallMinutes)
+	}
+	if PhoneQuotaInstanceScopeID != "00000000-0000-0000-0000-000000000000" {
+		t.Errorf("instance scope id = %q", PhoneQuotaInstanceScopeID)
+	}
+	if PhoneQuotaWarn80 != 80 || PhoneQuotaWarn100 != 100 {
+		t.Errorf("warning levels = %d, %d", PhoneQuotaWarn80, PhoneQuotaWarn100)
+	}
+}
+
+// FR-041c §6.4: the window's shape. Whether the zone is one the server can load is the store's
+// question (PostgreSQL, PLAN L9); here only its shape.
+func TestQuietHoursValidate(t *testing.T) {
+	for _, q := range []QuietHours{
+		{TZ: "Europe/Berlin", Start: "23:00", End: "07:00"},
+		{TZ: "UTC", Start: "00:00", End: "23:59"},
+		{TZ: "America/Argentina/Buenos_Aires", Start: "09:30", End: "10:00"},
+		{TZ: "Etc/GMT+3", Start: "22:00", End: "06:00"},
+	} {
+		if err := q.Validate(); err != nil {
+			t.Errorf("%+v: %v", q, err)
+		}
+	}
+	for _, q := range []QuietHours{
+		{TZ: "", Start: "23:00", End: "07:00"},
+		{TZ: "Europe/Berlin; DROP", Start: "23:00", End: "07:00"},
+		{TZ: strings.Repeat("A", 65), Start: "23:00", End: "07:00"},
+		{TZ: "UTC", Start: "24:00", End: "07:00"},
+		{TZ: "UTC", Start: "7:00", End: "08:00"},
+		{TZ: "UTC", Start: "07:60", End: "08:00"},
+		{TZ: "UTC", Start: "07:00:00", End: "08:00"},
+		{TZ: "UTC", Start: "07:00", End: ""},
+		{TZ: "UTC", Start: "22:00", End: "22:00"}, // "never" or "always"
+	} {
+		if err := q.Validate(); !errors.Is(err, ErrQuietHoursInvalid) {
+			t.Errorf("%+v: %v, want ErrQuietHoursInvalid", q, err)
+		}
 	}
 }

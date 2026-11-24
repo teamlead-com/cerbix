@@ -367,10 +367,11 @@ func TestPhoneAlertsBGuards(t *testing.T) {
 	_, err = deliver("voice", map[string]any{"retry_of": "00000000-0000-0000-0000-000000000000"})
 	refused("a child of no row", err, "23503", "")
 
-	// The reason set (§4.5): incident_settled joins, part (c)'s do not.
+	// The reason set (§4.5): incident_settled joins; a word outside the set does not (part (c)'s two
+	// reasons are 00122's, asserted in phoneschema_c_internal_test.go).
 	must("incident_settled", "voice", map[string]any{"reason": domain.PhoneReasonIncidentSettled, "retry_of": child})
-	_, err = deliver("voice", map[string]any{"reason": "quota_exceeded"})
-	refused("reason quota_exceeded (part c)", err, "23514", "phone_deliveries_reason_chk")
+	_, err = deliver("voice", map[string]any{"reason": "acknowledged"})
+	refused("reason acknowledged", err, "23514", "phone_deliveries_reason_chk")
 
 	// The snooze columns of an incident (§5.3) come and go as a pair, and a pause is never negative.
 	_, err = st.pool.Exec(ctx, `UPDATE incidents SET escalation_snoozed_at = now() WHERE id = $1`, incID)

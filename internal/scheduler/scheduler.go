@@ -169,6 +169,12 @@ type Store interface {
 	PurgePhoneDeliveries(ctx context.Context, olderThan time.Duration) (int, error)
 	// FR-041b §5.2, R16: ACK codes open past their 24 hours are closed (the lookups already refuse them).
 	ClosePhoneAckCodes(ctx context.Context, olderThan time.Duration) (int, error)
+	// FR-041c §6.1, §9: ONE quota warning due this month, claimed (a compare-and-set on its counter's
+	// `warned`) with its recipients (false when none is due); the purge of the counters of deleted projects; the instance's two
+	// counters this month, for the leader's gauge.
+	ClaimPhoneQuotaWarning(ctx context.Context) (domain.PhoneQuotaWarning, bool, error)
+	PurgeOrphanPhoneQuotaUsage(ctx context.Context) (int, error)
+	PhoneInstanceQuotaUsed(ctx context.Context) (sms, minutes int64, err error)
 	PurgeStaleAgentHeartbeats(ctx context.Context, olderThan time.Duration) (int, error)
 	PurgeDeliveredOutbox(ctx context.Context, olderThan time.Duration) (int, error)
 	DeleteExpiredSessions(ctx context.Context) (int64, error)
@@ -385,9 +391,21 @@ const (
 	phoneDeliveryPurgeEvery = 24 * time.Hour
 	phoneDeliveryRetention  = 90 * 24 * time.Hour
 	// phoneRetryEvery is the cadence of the voice-retry pass (FR-041b §5.4, R25): a retry is due 120 s
-	// after its first call and is placed within 5 s of that. The pass runs in its own goroutine for the
-	// leadership's lifetime (phoneRetryLoop), never inside the tick: it calls a provider.
+	// after its first call and is placed within 5 s of that — or, when a pass is still handing rows to a
+	// slow fallback channel, when that pass ends (domain.PhoneRetryPassTimeout bounds it). The pass runs
+	// in its own goroutine for the leadership's lifetime (phoneRetryLoop), never inside the tick: it
+	// calls a provider.
 	phoneRetryEvery = 5 * time.Second
+	// phoneFallbackSweepEvery is the cadence of the leader's fallback sweep (FR-041c PLAN L15): the rows
+	// it takes have waited domain.PhoneFallbackSweepMargin already, so 30 s more is noise. It posts to
+	// channels, so it runs off the tick (phoneFallbackLoop).
+	phoneFallbackSweepEvery = 30 * time.Second
+	// phoneFallbackSweepTimeout bounds one pass of the sweep (T8 review): the slowest message it sends,
+	// an email fallback, may take 40 s, and a message is started only when the time left covers its
+	// channel's — a pass of a database sub-cadence (30 s) could never send one. Passes never overlap, so
+	// a long one only delays the next. The voice-retry pass hands the rows it closes to the same
+	// fallbacks, and is bounded for the same reason by domain.PhoneRetryPassTimeout (code review P2-3).
+	phoneFallbackSweepTimeout = 2 * time.Minute
 	// phoneAckCloseEvery is the cadence of the pass that closes ACK codes past 24 hours (§5.2, R16): the
 	// lookups refuse them at once, so the column catches up within 5 minutes.
 	phoneAckCloseEvery = 5 * time.Minute
@@ -731,11 +749,36 @@ type Scheduler struct {
 	// without it leaves the retries scheduled, which is the only thing a project without phone
 	// delivery ever sees.
 	phoneRetry PhoneRetrier
+	// phoneQuotaMail and phoneQuotaSink drive the leader's quota pass (FR-041c §6.1, §9): the warning
+	// mails and the gauge with warn_80. Optional and nil-safe.
+	phoneQuotaMail PhoneQuotaMailer
+	phoneQuotaSink PhoneQuotaSink
 	// phoneRetryTick overrides phoneRetryEvery (tests).
 	phoneRetryTick time.Duration
 	// phoneRetryTicks, when set, is the loop's tick source instead of a ticker (tests drive the
 	// cadence by hand; production leaves it nil).
 	phoneRetryTicks <-chan time.Time
+	// phoneFallback hands to their channels' fallbacks the phone deliveries no outbox attempt will come
+	// back to (FR-041c §6.3, PLAN L15, owner answer O2). Optional and nil-safe; phoneFallbackTicks
+	// replaces its ticker in tests.
+	phoneFallback      PhoneFallbackSweeper
+	phoneFallbackTicks <-chan time.Time
+}
+
+// PhoneFallbackSweeper runs one pass of the leader's fallback sweep: the rows handed to a fallback that
+// no outbox attempt will come back to — a voice retry's, a dead-lettered or delivered event's, a row the
+// stale pass closed — each handed once, final, and the number of rows it judged. Implemented by
+// *notify.Dispatcher.
+type PhoneFallbackSweeper interface {
+	SweepPhoneFallbacks(ctx context.Context) (int, error)
+}
+
+// WithPhoneFallbackSweep wires the leader's fallback sweep, run every phoneFallbackSweepEvery off the
+// tick (it posts to channels). Without it a row no outbox attempt comes back to keeps its reason and is
+// told to nobody but its record.
+func (s *Scheduler) WithPhoneFallbackSweep(f PhoneFallbackSweeper) *Scheduler {
+	s.phoneFallback = f
+	return s
 }
 
 // PhoneRetrier runs one pass of the voice retry: it claims the first calls whose retry is due, places
@@ -1257,6 +1300,10 @@ func (s *Scheduler) setLeaderState(leader bool) {
 	if !leader && s.changeMetrics != nil {
 		s.changeMetrics.ClearChangesRetained()
 	}
+	// The instance's quota gauge is the leader's sample too (FR-041c §9).
+	if !leader && s.phoneQuotaSink != nil {
+		s.phoneQuotaSink.ClearPhoneInstanceQuotaUsed()
+	}
 }
 
 // Run blocks until ctx is cancelled, contending for leadership and scheduling
@@ -1382,6 +1429,15 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 		retryDone := make(chan struct{})
 		go func() { defer close(retryDone); s.phoneRetryLoop(retryCtx) }()
 		defer func() { stopRetry(); <-retryDone }()
+	}
+	// The fallback sweep posts to channels (FR-041c §6.3, PLAN L15): off the tick too, in a loop of its
+	// own beside the retry's, and cancelled and joined the same way — a deposed leader posts nothing
+	// after a successor may have taken over.
+	if s.phoneFallback != nil {
+		fbCtx, stopFB := context.WithCancel(ctx)
+		fbDone := make(chan struct{})
+		go func() { defer close(fbDone); s.phoneFallbackLoop(fbCtx) }()
+		defer func() { stopFB(); <-fbDone }()
 	}
 	nextRun := map[string]time.Time{}
 	credentialFailures := map[string]int{}
@@ -2457,7 +2513,7 @@ func (s *Scheduler) maintainPartitions(ctx context.Context, now time.Time) {
 
 // phonePasses is when each of the leader's database-only phone passes last ran: FR-041a's three and
 // FR-041b's 24 h code close. The voice retry is not among them (phoneRetryLoop).
-type phonePasses struct{ stale, verifications, deliveries, ackCodes time.Time }
+type phonePasses struct{ stale, verifications, deliveries, ackCodes, quota, quotaPurge time.Time }
 
 // runPhonePasses runs the database-only phone passes that are due: the D33 sweep that closes `sending`
 // rows no retry will come back to (a dead-lettered event's), the close of ACK codes past 24 hours or of
@@ -2490,6 +2546,15 @@ func (s *Scheduler) runPhonePasses(ctx context.Context, now time.Time, last *pho
 			}
 		})
 	}
+	// FR-041c §6.1, §9: the quota gauge and warnings every minute, the orphan counters' purge hourly.
+	if last.quota.IsZero() || now.Sub(last.quota) >= phoneQuotaEvery {
+		last.quota = now
+		withTimeout(ctx, subCadenceTimeout, s.runPhoneQuotaPass)
+	}
+	if last.quotaPurge.IsZero() || now.Sub(last.quotaPurge) >= phoneQuotaPurgeEvery {
+		last.quotaPurge = now
+		withTimeout(ctx, subCadenceTimeout, s.purgeOrphanPhoneQuota)
+	}
 	if last.deliveries.IsZero() || now.Sub(last.deliveries) >= phoneDeliveryPurgeEvery {
 		last.deliveries = now
 		withTimeout(ctx, maintainTimeout, func(c context.Context) {
@@ -2503,15 +2568,31 @@ func (s *Scheduler) runPhonePasses(ctx context.Context, now time.Time, last *pho
 }
 
 // phoneRetryLoop runs the voice-retry pass every phoneRetryEvery for one leadership, first at once. It
-// is ONE goroutine with a ticker, so passes never overlap, and each is bounded by subCadenceTimeout. It
-// makes third-party HTTP calls, which is why it lives off the tick (§10.10's dispatch cadence,
-// escalations and the watchdog must not wait for a provider); lead cancels and joins it on step-down.
+// is ONE goroutine with a ticker, so passes never overlap, and each is bounded by
+// domain.PhoneRetryPassTimeout: a retry the pass closes is handed to its fallback in the same pass, and
+// an email fallback needs more than a database sub-cadence (FR-041c code review P2-3). It makes
+// third-party HTTP calls, which is why it lives off the tick (§10.10's dispatch cadence, escalations and
+// the watchdog must not wait for a provider); lead cancels and joins it on step-down. The join is not
+// immediate when a fallback mail is in flight: an SMTP session obeys only its own deadline, so it may run
+// its 30 s and the 5 s of its record after the cancel, as a pass of the fallback sweep already could.
 func (s *Scheduler) phoneRetryLoop(ctx context.Context) {
 	every := s.phoneRetryTick
 	if every <= 0 {
 		every = phoneRetryEvery
 	}
-	ticks := s.phoneRetryTicks
+	phonePassLoop(ctx, every, domain.PhoneRetryPassTimeout, s.phoneRetryTicks, s.retryPhoneCalls)
+}
+
+// phoneFallbackLoop runs the fallback sweep every phoneFallbackSweepEvery for one leadership, first at
+// once, as phoneRetryLoop runs the retry: one goroutine, passes never overlap, each bounded by
+// phoneFallbackSweepTimeout; lead cancels and joins it on step-down.
+func (s *Scheduler) phoneFallbackLoop(ctx context.Context) {
+	phonePassLoop(ctx, phoneFallbackSweepEvery, phoneFallbackSweepTimeout, s.phoneFallbackTicks, s.sweepPhoneFallbacks)
+}
+
+// phonePassLoop runs pass at once and then on every tick of ticks (a ticker of every when nil) until ctx
+// ends: single flight, each pass bounded by timeout.
+func phonePassLoop(ctx context.Context, every, timeout time.Duration, ticks <-chan time.Time, pass func(context.Context)) {
 	if ticks == nil {
 		ticker := time.NewTicker(every)
 		defer ticker.Stop()
@@ -2521,12 +2602,24 @@ func (s *Scheduler) phoneRetryLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		withTimeout(ctx, subCadenceTimeout, s.retryPhoneCalls)
+		withTimeout(ctx, timeout, pass)
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticks:
 		}
+	}
+}
+
+// sweepPhoneFallbacks is one pass of the fallback sweep: the count is the rows it judged; the error
+// joins what could not be read, claimed or recorded (taken by a later pass).
+func (s *Scheduler) sweepPhoneFallbacks(ctx context.Context) {
+	n, err := s.phoneFallback.SweepPhoneFallbacks(ctx)
+	if err != nil {
+		s.logger.Warn("sweep_phone_fallbacks_failed", "error", err.Error())
+	}
+	if n > 0 {
+		s.logger.Info("phone_fallbacks_swept", "count", n)
 	}
 }
 

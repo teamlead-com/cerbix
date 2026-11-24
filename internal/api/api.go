@@ -86,15 +86,17 @@ type Store interface {
 	DisableTOTP(ctx context.Context, userID string) error
 	// FR-041a §4.2: a person's own phone number. Reads return the mask; only
 	// VerifiedUserPhoneNumber opens the ciphertext, and only for a verified number (P1).
-	SetUserPhone(ctx context.Context, userID, number string) (domain.UserPhone, string, error)
+	// FR-041c §6.1: a code-issuing write takes the code's quota charge (nil: none), reserved before the
+	// code is stored and its Month set; a spent quota is a *domain.PhoneQuotaExceededError.
+	SetUserPhone(ctx context.Context, userID, number string, charge ...*domain.PhoneQuotaCharge) (domain.UserPhone, string, error)
 	VerifyUserPhone(ctx context.Context, userID, code string) (domain.UserPhone, error)
 	DeleteUserPhone(ctx context.Context, userID string) error
-	SetUserPhoneLanguage(ctx context.Context, userID string, language *string) (domain.UserPhone, error)
+	SetUserPhonePreferences(ctx context.Context, userID string, prefs domain.UserPhonePreferences) (domain.UserPhone, error)
 	GetUserPhone(ctx context.Context, userID string) (*domain.UserPhone, error)
 	VerifiedUserPhoneNumber(ctx context.Context, userID string) (string, error)
 	// SendUserPhoneCode issues a new code for the user's STORED unverified number (§4.2, R6) and
 	// returns the number to send it to; domain.ErrPhoneNoNumber, domain.ErrPhoneAlreadyVerified.
-	SendUserPhoneCode(ctx context.Context, userID string) (number, code string, err error)
+	SendUserPhoneCode(ctx context.Context, userID string, charge ...*domain.PhoneQuotaCharge) (number, code string, err error)
 	// TelephonyVoiceLanguage is the instance's voice_language (§4.1), read without opening a secret.
 	TelephonyVoiceLanguage(ctx context.Context) (string, error)
 	// TelephonyCanCall is telephony on AND the provider can place calls (D3) — GET /api/v1/me's
@@ -107,7 +109,7 @@ type Store interface {
 	UpdatePhoneChannel(ctx context.Context, id string, patch store.PhoneChannelPatch, actor store.AuditActor,
 		authorize func(stored domain.NotificationChannel) error) (domain.NotificationChannel, error)
 	DeletePhoneChannel(ctx context.Context, id string, actor store.AuditActor, authorize func(stored domain.NotificationChannel) error) error
-	SendChannelVerificationCode(ctx context.Context, id, requester string) (number, code string, err error)
+	SendChannelVerificationCode(ctx context.Context, id, requester string, charge ...*domain.PhoneQuotaCharge) (number, code string, err error)
 	VerifyChannelNumber(ctx context.Context, id, code string, actor store.AuditActor) (domain.NotificationChannel, error)
 	ListPhoneRecipients(ctx context.Context, projectID string) ([]domain.PhoneRecipient, error)
 	// PhoneChannelsOnlyRouteFor is §4.3's only_route_for of each phone channel among ids (D31's route
@@ -192,6 +194,23 @@ type Store interface {
 	// (store.ErrTelephonyNotConfigured while the group was never saved).
 	TelephonyInbound(ctx context.Context) (domain.TelephonyInbound, error)
 	RegenerateTelephonyRoutes(ctx context.Context, actor store.AuditActor) (domain.TelephonyInbound, error)
+	// FR-041c §6.5: a project's own telephony block. The effective configuration (store.ErrNotFound for
+	// no project), the block with its secrets opened (ok false without one), its `inbound` object
+	// (store.ErrNotFound without a block), its writes — each audited in its own transaction, the 409 of
+	// §4.1 as *domain.ServicesWithoutRouteError — and a new route key for it
+	// (store.ErrTelephonyNotConfigured when it has none).
+	ProjectTelephonyEffective(ctx context.Context, projectID string) (domain.EffectiveTelephony, error)
+	// FR-041c §6.1: the monthly quotas — a charge of a message that is not an alert (a test SMS, a
+	// reply), its give-back, and the two usage reads.
+	ReservePhoneQuota(ctx context.Context, charge *domain.PhoneQuotaCharge) error
+	ReleasePhoneQuota(ctx context.Context, charge domain.PhoneQuotaCharge) error
+	InstancePhoneQuotaUsage(ctx context.Context) (domain.PhoneQuotaUsage, []domain.PhoneQuotaProjectUsage, error)
+	ProjectPhoneQuotaUsage(ctx context.Context, projectID string) (domain.PhoneQuotaUsage, error)
+	GetProjectTelephony(ctx context.Context, projectID string) (domain.ProjectTelephony, bool, error)
+	ProjectTelephonyInbound(ctx context.Context, projectID string) (domain.TelephonyInbound, error)
+	SaveProjectTelephony(ctx context.Context, projectID string, pt domain.ProjectTelephony, opts domain.TelephonySaveOptions, actor store.AuditActor) error
+	DeleteProjectTelephony(ctx context.Context, projectID string, opts domain.TelephonySaveOptions, actor store.AuditActor) error
+	RegenerateProjectTelephonyRoutes(ctx context.Context, projectID string, actor store.AuditActor) (domain.TelephonyInbound, error)
 	// FR-041b §5.1–§5.4: what the TelephonyRouter reads and writes once a request is verified — the
 	// route a key selects (store.ErrNotFound for any other key), the person a number is now (P11), the
 	// ACK codes open for them, what a reply or a keypress acts on, the two phone doors (the caller
@@ -205,7 +224,9 @@ type Store interface {
 		ref store.PhoneActionRef) (store.IncidentAckResult, error)
 	SnoozeIncidentByPrincipal(ctx context.Context, incidentID string, minutes int, actor store.AuditActor,
 		ref store.PhoneActionRef) (store.IncidentSnoozeResult, error)
-	RecordPhoneCallback(ctx context.Context, deliveryID string, cb domain.PhoneCallback) (domain.PhoneCallbackResult, error)
+	// RecordPhoneCallback records a callback that arrived on route — only on a row route covers
+	// (domain.TelephonyRoute.Covers, FR-041c).
+	RecordPhoneCallback(ctx context.Context, deliveryID string, route domain.TelephonyRoute, cb domain.PhoneCallback) (domain.PhoneCallbackResult, error)
 	ListMembershipsForUser(ctx context.Context, userID string) ([]domain.Membership, error)
 	AddIncidentUpdateByPrincipal(ctx context.Context, upd domain.IncidentUpdate, actor store.AuditActor) (domain.IncidentUpdate, error)
 	ListIncidentUpdates(ctx context.Context, incidentID string) ([]domain.IncidentUpdate, error)
@@ -565,6 +586,10 @@ func (h *Handler) WithSettings(s *settings.Service) *Handler {
 // off, telephony.ErrSecretsUnreadable when the provider's secret cannot be opened.
 type TelephonyProviders interface {
 	CurrentProvider(ctx context.Context) (telephony.Provider, error)
+	// CurrentProjectProvider is a project's provider, as stored now (FR-041c §6.5): its own block's
+	// when it has one, else the instance's, under the instance's switch. The configuration is returned
+	// with every answer that read it, refusals included.
+	CurrentProjectProvider(ctx context.Context, projectID string) (telephony.Provider, domain.EffectiveTelephony, error)
 }
 
 // WithTelephony wires the provider source the verification codes and the settings' test SMS are
@@ -900,6 +925,13 @@ func (h *Handler) Router() *http.ServeMux {
 	mux.HandleFunc("PUT /api/v1/settings/telephony", h.putTelephonySettings)
 	mux.HandleFunc("POST /api/v1/settings/telephony/test-sms", h.postTelephonyTestSMS)
 	mux.HandleFunc("POST /api/v1/settings/telephony/regenerate-routes", h.postTelephonyRegenerateRoutes)
+	mux.HandleFunc("GET /api/v1/settings/telephony/usage", h.getTelephonyUsage)
+	mux.HandleFunc("GET /api/v1/projects/{projectID}/telephony/usage", h.getProjectTelephonyUsage)
+	mux.HandleFunc("GET /api/v1/projects/{projectID}/telephony", h.getProjectTelephony)
+	mux.HandleFunc("PUT /api/v1/projects/{projectID}/telephony", h.putProjectTelephony)
+	mux.HandleFunc("DELETE /api/v1/projects/{projectID}/telephony", h.deleteProjectTelephony)
+	mux.HandleFunc("POST /api/v1/projects/{projectID}/telephony/test-sms", h.postProjectTelephonyTestSMS)
+	mux.HandleFunc("POST /api/v1/projects/{projectID}/telephony/regenerate-routes", h.postProjectTelephonyRegenerateRoutes)
 	mux.HandleFunc("GET /api/v1/admin/audit", h.listGlobalAudit)
 	mux.HandleFunc("GET /api/v1/admin/users", h.listAllUsers)
 	mux.HandleFunc("PATCH /api/v1/admin/users/{userID}", h.updateAdminUser)

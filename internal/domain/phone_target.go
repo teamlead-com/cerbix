@@ -18,9 +18,18 @@ type PhoneTarget struct {
 	Kind      ChannelType // ChannelSMS or ChannelVoice
 	Recipient string      // PhoneRecipientUser or PhoneRecipientNumber
 	UserID    string      // a `user` channel's recipient; "" in `number` mode or once deleted
-	// NotRouteReason is why the channel is not a route now (one of the Deliverable* reasons, R11);
-	// "" when it is one.
+	// NotRouteReason is why the channel is not phoned now (one of the Deliverable* reasons, R11); ""
+	// when it is phoned. On a channel that is a route only through its fallback (ViaFallback) it is the
+	// telephony reason that would otherwise disqualify it.
 	NotRouteReason string
+	// ViaFallback: the channel fails only the telephony clause of D31 rule 1 and names a live fallback,
+	// so it IS a route (FR-041c §6.3) — counted in Resolved (D31's snapshot paragraph), not phoned, its
+	// row carries NotRouteReason, and its alert goes to the fallback.
+	ViaFallback bool
+	// FallbackChannelID is the fallback the channel names ("" for none) and FallbackLive whether it is
+	// live — exists, enabled, not a phone channel — read in the same statement as the verdict.
+	FallbackChannelID string
+	FallbackLive      bool
 	// Language is the recipient's own voice language (a `user` channel's user_phones.language); ""
 	// means the instance's voice_language.
 	Language string
@@ -34,8 +43,16 @@ type PhoneTarget struct {
 	NumberErr error `json:"-"`
 }
 
-// Route reports whether the channel is a route now (D31 rule 1) and has a verified number to call.
+// Route reports whether the channel is phoned now — a route by D31 rule 1 that is not one only through
+// its fallback — and has a verified number to call.
 func (t PhoneTarget) Route() bool { return t.NotRouteReason == "" && t.Number != "" }
+
+// RouteByConfiguration reports whether the channel is a route by D31 rule 1 — phoned, or a route only
+// through its live fallback (FR-041c) — whether or not its number could be opened this time. It is
+// what Resolved counts at send, and nothing else is (D31's snapshot paragraph).
+func (t PhoneTarget) RouteByConfiguration() bool {
+	return t.NotRouteReason == "" || t.ViaFallback
+}
 
 // Unreadable reports whether the channel is a route by configuration (D31 rule 1) whose verified
 // number could not be opened: counted in Resolved, which follows rule 1 and nothing else, and failed
@@ -47,13 +64,13 @@ func (t PhoneTarget) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("channel_id", t.ChannelID), slog.String("kind", string(t.Kind)),
 		slog.String("recipient", t.Recipient), slog.String("user_id", t.UserID),
-		slog.String("not_route_reason", t.NotRouteReason))
+		slog.String("not_route_reason", t.NotRouteReason), slog.Bool("via_fallback", t.ViaFallback))
 }
 
 // Format keeps the number out of every fmt verb (%v, %+v, %s, %#v).
 func (t PhoneTarget) Format(f fmt.State, _ rune) {
-	_, _ = fmt.Fprintf(f, "{channel:%s kind:%s recipient:%s user:%s not_route_reason:%s}",
-		t.ChannelID, t.Kind, t.Recipient, t.UserID, t.NotRouteReason)
+	_, _ = fmt.Fprintf(f, "{channel:%s kind:%s recipient:%s user:%s not_route_reason:%s via_fallback:%t}",
+		t.ChannelID, t.Kind, t.Recipient, t.UserID, t.NotRouteReason, t.ViaFallback)
 }
 
 // PhoneEventRef is what a phone delivery records of the event it delivers (D32, D33, §4.5): the
@@ -76,4 +93,7 @@ type PhoneEventRef struct {
 	// Notes are the row notes the caller decides (§4.5): no_incident_ref, no_public_url. The renderer
 	// adds link_omitted itself.
 	Notes []string
+	// Message is the event's ordinary message as its text channels receive it: what a fallback repeats
+	// after its reason lines (FR-041c §6.3). nil: the fallback carries its lines alone.
+	Message *EventMessage
 }

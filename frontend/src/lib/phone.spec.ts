@@ -9,6 +9,7 @@ import {
   DELIVERY_TONE_CLASS,
   NOTE_LABEL,
   PHONE_NOTES,
+  QUIET_HOURS_BROKEN_TEXT,
   TRANSPORT_CLASS_LABEL,
   VOICE_LANGUAGES,
   alertKindLabel,
@@ -29,6 +30,7 @@ import {
   phoneErrorMessage,
   phoneErrorReason,
   routeChip,
+  sendRefusalMessage,
   shortProviderRef,
   testSmsMessage,
   type PhoneDelivery,
@@ -83,13 +85,15 @@ function delivery(over: Partial<PhoneDelivery> = {}): PhoneDelivery {
     retry_of: null,
     ack: "none",
     recipient_kind: "user",
+    fallback_status: null,
+    fallback_channel_name: null,
     ...over,
   };
 }
 
 const FORBIDDEN = [/timeout/i, /5\s*s\b/, /retrying/i, /within/i];
 
-describe("delivery reasons — the closed set of §4.5, parts (a) and (b)", () => {
+describe("delivery reasons — the closed set of §4.5, parts (a), (b) and (c)", () => {
   const table: [PhoneDeliveryReason, string, string][] = [
     ["sending", "Sending", "pending"],
     ["sent", "Sent", "ok"],
@@ -101,6 +105,9 @@ describe("delivery reasons — the closed set of §4.5, parts (a) and (b)", () =
     ["telephony_disabled", "Phone alerts off", "config"],
     ["storm_limited", "Storm limit", "warn"],
     ["incident_settled", "Incident settled", "config"],
+    // FR-041c, mock c 3o / 4r: a spent quota is amber with the storm limit, quiet hours grey.
+    ["quota_exceeded", "Quota spent", "warn"],
+    ["quiet_hours_deferred", "Quiet hours", "config"],
   ];
 
   // An independent copy of the closed set — Go's `phoneReasons` (internal/domain/phone.go) and the
@@ -117,9 +124,11 @@ describe("delivery reasons — the closed set of §4.5, parts (a) and (b)", () =
     "telephony_disabled",
     "storm_limited",
     "incident_settled",
+    "quota_exceeded",
+    "quiet_hours_deferred",
   ];
 
-  it("covers exactly the ten reasons of the closed set (part (b) adds incident_settled)", () => {
+  it("covers exactly the twelve reasons of the closed set (part (b) adds incident_settled, part (c) two)", () => {
     expect([...DELIVERY_REASONS].sort()).toEqual([...CLOSED_SET].sort());
     expect(table.map((r) => r[0]).sort()).toEqual([...CLOSED_SET].sort());
   });
@@ -208,15 +217,51 @@ describe("deliverySecondLine — mock 4b, with revision 7/8's rulings", () => {
     expect(deliverySecondLine(anonElig)).toBe("recipient_not_eligible · The recipient could no longer open this project when it was sent");
   });
 
-  it("voice_unsupported_by_provider does not blame the generic HTTP gateway alone", () => {
+  it("voice_unsupported_by_provider does not blame the generic HTTP gateway alone, nor say whose provider (§6.5 Words, G31)", () => {
     const line = deliverySecondLine(delivery({ reason: "voice_unsupported_by_provider", kind: "voice", provider_status: null, attempts: 0 }));
-    expect(line).toBe("The instance's provider cannot place calls.");
+    expect(line).toBe("The provider in use cannot place calls.");
   });
 
-  it("telephony_disabled", () => {
+  it("telephony_disabled does not say whose switch (§6.5 Words, G31)", () => {
     expect(deliverySecondLine(delivery({ reason: "telephony_disabled", provider_status: null, attempts: 0 }))).toBe(
-      "Phone alerts were switched off on this instance.",
+      "Phone alerts were switched off for this project.",
     );
+  });
+
+  it("quota_exceeded names the scope from notes and the kind from the row, never a figure (mock c 3o, 4r, G45)", () => {
+    const q = (kind: PhoneDelivery["kind"], notes: string[]) =>
+      deliverySecondLine(delivery({ reason: "quota_exceeded", kind, provider_status: null, attempts: 0, notes }));
+    expect(q("sms", ["quota_project"])).toBe("Not phoned: this project's monthly SMS quota is spent.");
+    expect(q("sms", ["quota_instance"])).toBe("Not phoned: the instance's monthly SMS quota is spent.");
+    expect(q("voice", ["quota_project"])).toBe("Not phoned: this project's monthly call-minute quota is spent.");
+    expect(q("voice", ["quota_instance"])).toBe("Not phoned: the instance's monthly call-minute quota is spent.");
+    expect(q("sms", []), "no scope note: names none rather than guess").toBe("Not phoned: the monthly SMS quota is spent.");
+    for (const s of [q("sms", ["quota_project"]), q("voice", ["quota_instance"])]) expect(s).not.toMatch(/\d/);
+  });
+
+  it("quiet_hours_deferred names no window, no zone and nobody (mock c 4r, G17)", () => {
+    const d = delivery({ reason: "quiet_hours_deferred", provider_status: null, attempts: 0 });
+    expect(deliveryDetail(d)).toEqual({ parts: [{ text: "Not phoned: the recipient's quiet hours.", style: "plain" }], why: null });
+  });
+
+  it("quiet_hours_broken:<rule> ends the second line in words, on a call and on an SMS (mock c 4w, §6.4)", () => {
+    const call = delivery({ kind: "voice", segments: 0, provider_ref: "CA9d00000000000071e0", notes: ["quiet_hours_broken:escalation_step"] });
+    expect(deliverySecondLine(call)).toBe("HTTP 201 · 1 attempt · ref CA9d…71e0 · Rang through quiet hours: an escalation step.");
+    const sms = delivery({ kind: "sms", notes: ["quiet_hours_broken:critical"] });
+    expect(deliverySecondLine(sms)).toBe("HTTP 201 · 1 segment · 1 attempt · Rang through quiet hours: the incident is critical.");
+    expect(deliveryNotes(sms), "not repeated as a chip").toEqual([]);
+    expect(QUIET_HOURS_BROKEN_TEXT).toEqual({
+      "quiet_hours_broken:critical": "Rang through quiet hours: the incident is critical.",
+      "quiet_hours_broken:escalation_step": "Rang through quiet hours: an escalation step.",
+      "quiet_hours_broken:unknown_critical":
+        "Rang through quiet hours: the service lost sight of its checks and grades an outage as critical.",
+    });
+  });
+
+  it("a quiet-hours rule this SPA does not know is shown raw, never dropped (P7)", () => {
+    const d = delivery({ kind: "voice", notes: ["quiet_hours_broken:something_new"] });
+    expect(deliveryNotes(d)).toEqual([{ code: "quiet_hours_broken:something_new", label: "" }]);
+    expect(deliverySecondLine(d)).toBe("HTTP 201 · 1 attempt");
   });
 
   it("storm_limited names the limit from notes and never a number", () => {
@@ -261,6 +306,12 @@ describe("notes", () => {
     "recipient_not_eligible",
     "storm_per_incident",
     "storm_per_number",
+    // FR-041c: domain.PhoneNoteQuota* and PhoneNoteQuietHoursBroken(QuietHoursRule*).
+    "quota_project",
+    "quota_instance",
+    "quiet_hours_broken:critical",
+    "quiet_hours_broken:escalation_step",
+    "quiet_hours_broken:unknown_critical",
   ];
 
   it("PHONE_NOTES is Go's closed set of notes", () => {
@@ -273,7 +324,13 @@ describe("notes", () => {
       return;
     }
     expect(deliveryNotes(delivery({ notes: [note] })), "consumed notes are not repeated as chips").toEqual([]);
-    const reason: PhoneDeliveryReason = note.startsWith("storm_") ? "storm_limited" : "not_deliverable";
+    const reason: PhoneDeliveryReason = note.startsWith("storm_")
+      ? "storm_limited"
+      : note.startsWith("quota_")
+        ? "quota_exceeded"
+        : note.startsWith("quiet_hours_broken:")
+          ? "sent"
+          : "not_deliverable";
     const without = deliverySecondLine(delivery({ reason, provider_status: null, attempts: 0, notes: [] }));
     const withNote = deliverySecondLine(delivery({ reason, provider_status: null, attempts: 0, notes: [note] }));
     expect(withNote, note).not.toBe(without);
@@ -367,14 +424,14 @@ describe("routeChip — mock 3e, 3e′, 3e‴", () => {
     expect(routeChip({ ...base, deliverable: { route: false, reason: "disabled" } }, { selfUserId: null })).toEqual({ kind: "none" });
   });
 
-  it("not a route: instance-wide reasons", () => {
+  it("not a route: the telephony reasons, which do not say whose switch or provider (mock c 3m′, 3m″, G31)", () => {
     expect(routeChip({ ...base, deliverable: { route: false, reason: "telephony_disabled" } }, { selfUserId: null })).toEqual({
       kind: "notRoute",
-      text: "Not a route · phone alerts are off on this instance",
+      text: "Not a route · phone alerts are off for this project",
     });
     expect(routeChip({ ...base, type: "voice", deliverable: { route: false, reason: "voice_unsupported_by_provider" } }, { selfUserId: null })).toEqual({
       kind: "notRoute",
-      text: "Not a route · the instance's provider cannot place calls",
+      text: "Not a route · the provider in use cannot place calls",
     });
   });
 
@@ -399,8 +456,8 @@ describe("routeChip — every deliverable.reason of the closed set", () => {
   // Independent copy of the schema enum ChannelDeliverable.reason (= Go's R11 set).
   const CLOSED: [string, RouteChip["kind"], string][] = [
     ["disabled", "none", ""],
-    ["telephony_disabled", "notRoute", "Not a route · phone alerts are off on this instance"],
-    ["voice_unsupported_by_provider", "notRoute", "Not a route · the instance's provider cannot place calls"],
+    ["telephony_disabled", "notRoute", "Not a route · phone alerts are off for this project"],
+    ["voice_unsupported_by_provider", "notRoute", "Not a route · the provider in use cannot place calls"],
     ["number_unverified", "notRoute", "Not a route · number not confirmed"],
     ["no_verified_number", "notRoute", "Not a route · Bo Lindqvist has no verified number"],
     ["recipient_not_eligible", "notRoute", "Not a route · Bo Lindqvist can no longer open this project"],
@@ -764,6 +821,9 @@ describe("retryOutcome — 4n: “Called again” when the provider was asked, e
     ["not_deliverable", "Not called again"],
     ["telephony_disabled", "Not called again"],
     ["voice_unsupported_by_provider", "Not called again"],
+    // FR-041c, mock c 4r / 4v: a retry closed by quiet hours or a spent quota was not placed.
+    ["quota_exceeded", "Not called again"],
+    ["quiet_hours_deferred", "Not called again"],
   ] as [PhoneDeliveryReason, string][])("%s → %s", (reason, want) => {
     expect(retryOutcome(reason)).toBe(want);
   });
@@ -1144,5 +1204,58 @@ describe("the snooze limit never comes from the reader's clock (§5.5, P2)", () 
       const got = snoozeStrip(s, acts, { now: at, settled: false });
       expect(got?.state === "running" && got.cap.left).toBeNull();
     }
+  });
+});
+
+describe("routeChip — a route through the channel's live fallback (FR-041c mock 3m′, 3m″)", () => {
+  const off: RouteChannel = {
+    type: "sms",
+    recipient: "user",
+    recipient_user_id: "u-ada",
+    recipient_display_name: "Ada Park",
+    deliverable: { route: true, via: "fallback", reason: "telephony_disabled" },
+  };
+
+  it("reads `via` from the server and names the fallback the view looked up", () => {
+    expect(routeChip(off, { selfUserId: null, fallbackName: "oncall-slack" })).toEqual({
+      kind: "via",
+      text: "Route via fallback · phone alerts are off — alerts go to oncall-slack",
+    });
+    expect(
+      routeChip(
+        { ...off, type: "voice", deliverable: { route: true, via: "fallback", reason: "voice_unsupported_by_provider" } },
+        { selfUserId: null, fallbackName: "oncall-slack" },
+      ),
+    ).toEqual({ kind: "via", text: "Route via fallback · the provider cannot place calls — alerts go to oncall-slack" });
+  });
+
+  it("without the fallback's name (not in the list) says where in general, never a guess", () => {
+    expect(routeChip(off, { selfUserId: null })).toEqual({
+      kind: "via",
+      text: "Route via fallback · phone alerts are off — alerts go to its fallback channel",
+    });
+  });
+
+  it("a route without `via` stays chip-less: a fallback is never inferred from `fallback_channel_id`", () => {
+    expect(routeChip({ ...off, deliverable: { route: true } }, { selfUserId: null, fallbackName: "oncall-slack" })).toEqual({ kind: "none" });
+  });
+
+  it("a disabled reason still wins", () => {
+    expect(routeChip({ ...off, disabled_reason: "recipient_deleted" }, { selfUserId: null, fallbackName: "x" }).kind).toBe("disabled");
+  });
+});
+
+describe("sendRefusalMessage — a code refused by a monthly quota (FR-041c mock 2v, 3q)", () => {
+  const instance = "this instance's monthly SMS limit is reached. Codes can be texted again from 1 December, 00:00 UTC, or once an administrator raises the limit.";
+  it("leads the server's lower-case sentence with “Not sent:”, or “Not called:” for a spoken code", () => {
+    expect(sendRefusalMessage({ reason: "quota_exceeded", error: instance }, "No code sent.")).toBe(`Not sent: ${instance}`);
+    expect(sendRefusalMessage({ reason: "quota_exceeded", error: "this instance's monthly call-minute limit is reached." }, "No code sent.", "voice")).toBe(
+      "Not called: this instance's monthly call-minute limit is reached.",
+    );
+  });
+  it("leaves every other refusal, and an answer with no sentence, as phoneErrorMessage reads it", () => {
+    expect(sendRefusalMessage({ reason: "send_limited", error: "too many codes" }, "No code sent.")).toBe("too many codes");
+    expect(sendRefusalMessage({ reason: "quota_exceeded" }, "No code sent.")).toBe("No code sent.");
+    expect(sendRefusalMessage(undefined, "No code sent.")).toBe("No code sent.");
   });
 });

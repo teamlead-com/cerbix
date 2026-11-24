@@ -24,6 +24,11 @@ const (
 	reasonRecipientNotEligible = "recipient_not_eligible"
 	reasonRecipientFixed       = "recipient_fixed"
 	reasonNumberUnverified     = "number_unverified"
+	// FR-041c §6.3: a fallback that is no channel of the project (or one deleted meanwhile), a phone
+	// channel (itself included), or a disabled one.
+	reasonFallbackNotFound = "fallback_not_found"
+	reasonFallbackIsPhone  = "fallback_is_phone"
+	reasonFallbackDisabled = "fallback_disabled"
 )
 
 // phoneAuthority is D28: what a principal may do with the phone channels of one project.
@@ -166,6 +171,12 @@ func writePhoneChannelError(w http.ResponseWriter, err error) bool {
 		writeErrorReason(w, http.StatusConflict, reasonNumberUnverified, err.Error())
 	case errors.Is(err, domain.ErrPhoneChannelNotNumber):
 		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, domain.ErrPhoneFallbackNotFound):
+		writeErrorReason(w, http.StatusBadRequest, reasonFallbackNotFound, err.Error())
+	case errors.Is(err, domain.ErrPhoneFallbackIsPhone):
+		writeErrorReason(w, http.StatusBadRequest, reasonFallbackIsPhone, err.Error())
+	case errors.Is(err, domain.ErrPhoneFallbackDisabled):
+		writeErrorReason(w, http.StatusBadRequest, reasonFallbackDisabled, err.Error())
 	default:
 		return writePhoneError(w, err)
 	}
@@ -205,9 +216,14 @@ func (h *Handler) createPhoneChannel(w http.ResponseWriter, r *http.Request, pro
 		enabled = *body.Enabled
 	}
 	ch := domain.NotificationChannel{ProjectID: proj.ID, Type: domain.ChannelType(body.Type), Name: strings.TrimSpace(body.Name),
-		Enabled: enabled, Recipient: strOr(body.Recipient), RecipientUserID: strOr(body.RecipientUserID)}
+		Enabled: enabled, Recipient: strOr(body.Recipient), RecipientUserID: strOr(body.RecipientUserID),
+		FallbackChannelID: domain.NullableID{Present: true, ID: strOr(body.FallbackChannelID)}}
 	if otherModeField(ch.Recipient, body.RecipientUserID, body.Number) {
 		writePhoneChannelError(w, domain.ErrPhoneRecipientFixed)
+		return
+	}
+	if body.FallbackChannelID != nil && strings.TrimSpace(*body.FallbackChannelID) == "" {
+		writePhoneChannelError(w, domain.ErrPhoneFallbackNotFound) // only null (or no field) names none
 		return
 	}
 	if err := ch.Validate(); err != nil {
@@ -242,7 +258,7 @@ func (h *Handler) createPhoneChannel(w http.ResponseWriter, r *http.Request, pro
 }
 
 // updatePhoneChannel edits an sms or voice channel: name, enabled, the recipient of a `user`
-// channel, the number of a `number` one. The recipient mode is fixed (recipient_fixed). D28 is
+// channel, the number of a `number` one, the fallback channel (FR-041c §6.3). The recipient mode is fixed (recipient_fixed). D28 is
 // judged in the store's transaction against the row as locked and as patched.
 func (h *Handler) updatePhoneChannel(w http.ResponseWriter, r *http.Request, ch domain.NotificationChannel, proj domain.Project, body updateChannelRequest) {
 	p, _ := h.principal(r)
@@ -257,8 +273,8 @@ func (h *Handler) updatePhoneChannel(w http.ResponseWriter, r *http.Request, ch 
 		writePhoneChannelError(w, domain.ErrPhoneRecipientFixed)
 		return
 	}
-	if body.Name == nil && body.Enabled == nil && body.RecipientUserID == nil && body.Number == nil {
-		writeError(w, http.StatusBadRequest, "name, enabled, recipient_user_id or number is required")
+	if body.Name == nil && body.Enabled == nil && body.RecipientUserID == nil && body.Number == nil && !body.FallbackChannelID.Present {
+		writeError(w, http.StatusBadRequest, "name, enabled, recipient_user_id, number or fallback_channel_id is required")
 		return
 	}
 	if body.RecipientUserID != nil && strings.TrimSpace(*body.RecipientUserID) == "" {
@@ -266,6 +282,19 @@ func (h *Handler) updatePhoneChannel(w http.ResponseWriter, r *http.Request, ch 
 		return
 	}
 	patch := store.PhoneChannelPatch{Name: body.Name, Enabled: body.Enabled, RecipientUserID: body.RecipientUserID}
+	if body.FallbackChannelID.Present {
+		// FR-041c §6.3: who may edit the phone channel (D28, authorize below) may set its fallback; null
+		// clears it, and an empty string names no channel (as an empty recipient_user_id does not).
+		fallback := ""
+		if id := body.FallbackChannelID.ID; id != nil {
+			if strings.TrimSpace(*id) == "" {
+				writePhoneChannelError(w, domain.ErrPhoneFallbackNotFound)
+				return
+			}
+			fallback = *id
+		}
+		patch.FallbackChannelID = &fallback
+	}
 	if body.Number != nil {
 		normalized, err := domain.NormalizeE164(*body.Number)
 		if err != nil {
@@ -342,8 +371,11 @@ func (h *Handler) numberChannelAccess(w http.ResponseWriter, r *http.Request) (d
 }
 
 // sendChannelVerificationCode sends a code to a `number` channel's number — by SMS, or spoken by a
-// call in the instance's voice_language with `via: voice` (FR-041a revision 9) — the only thing
-// cerbix delivers to an unverified number (P1). Its body is empty or `{ "via" }`. Refused while
+// call with `via: voice` (FR-041a revision 9) — the only thing cerbix delivers to an unverified number
+// (P1). It goes through the project's EFFECTIVE configuration (FR-041c §6.5): its own block's account,
+// spoken in its block's voice_language, when it has one; the instance's otherwise. The instance's
+// switch is the master switch (PLAN L7): with it off the code is refused whatever the block says; a
+// block switched off refuses it in the project's words. Its body is empty or `{ "via" }`. Refused while
 // telephony is off, without the at-rest key, for a call the provider cannot place (before any code
 // is issued), and with 409 `number_already_verified` for a verified channel (§4.2). The code is asked
 // for by the request's principal — a person's user id, an API token's synthetic id — and spends that
@@ -369,7 +401,7 @@ func (h *Handler) sendChannelVerificationCode(w http.ResponseWriter, r *http.Req
 		writePhoneError(w, domain.ErrPhoneKeyMissing)
 		return
 	}
-	provider, ok := h.phoneProvider(w, r)
+	provider, eff, ok := h.projectPhoneProvider(w, r, ch.ProjectID)
 	if !ok {
 		return
 	}
@@ -380,27 +412,44 @@ func (h *Handler) sendChannelVerificationCode(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
+	if eff.OwnBlock && via == codeViaVoice && !provider.SupportsVoice() {
+		// §6.5 "Words": the provider in use, never whose.
+		writeErrorReason(w, http.StatusBadRequest, reasonVoiceUnsupported,
+			"the provider in use cannot place calls; ask for the code by SMS")
+		return
+	}
 	if !providerCanSend(w, provider, via) {
 		return
 	}
-	// A channel's spoken code is in the instance's language (§4.2), read before the code is issued.
+	// A channel's spoken code is in the effective configuration's language (§6.5): its own block's,
+	// else the instance's (§4.2), read before the code is issued.
 	var language string
 	if via == codeViaVoice {
-		var err error
-		if language, err = h.codeLanguage(r.Context(), nil); err != nil {
-			h.serverError(w, "telephony_voice_language", err)
-			return
+		if eff.OwnBlock {
+			ts := eff.Settings
+			ts.Normalize() // a block is stored normalized; the default stands in for one that is not
+			language = ts.VoiceLanguage
+		} else {
+			var err error
+			if language, err = h.codeLanguage(r.Context(), nil); err != nil {
+				h.serverError(w, "telephony_voice_language", err)
+				return
+			}
 		}
 	}
-	number, code, err := h.store.SendChannelVerificationCode(r.Context(), ch.ID, p.UserID)
+	// FR-041c §6.1, O3: a fixed number's code counts in its project's quota and, through the instance's
+	// provider, in the instance's too — the account the provider above sends through.
+	charge := codeCharge(via, ch.ProjectID, eff.ProviderScope != domain.PhoneProviderScopeProject)
+	number, code, err := h.store.SendChannelVerificationCode(r.Context(), ch.ID, p.UserID, charge)
 	if err != nil {
-		if !writePhoneChannelError(w, err) {
+		if !h.writeQuotaRefusal(w, err, quotaCodeSentence) && !writePhoneChannelError(w, err) {
 			h.serverError(w, "send_channel_code", err)
 		}
 		return
 	}
 	if res, sent := sendVerificationCode(r.Context(), w, provider, number, code, via, language); !sent {
 		h.logCodeSendFailed("channel_id", ch.ID, via, res)
+		h.releaseQuota(r, charge)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

@@ -280,3 +280,49 @@ func TestCurrentTelephonyAnswersWhatItRead(t *testing.T) {
 		}
 	}
 }
+
+// FR-041c §4.1: the four quota limits are nil (no limit) or a whole number from 1. A 0 is refused
+// before the store — Normalize, which turns a 0 into the default for the ints that have one, never
+// touches them — and the group is written whole: a save without them clears them.
+func TestSaveTelephonyQuotaLimits(t *testing.T) {
+	fs := &fakeStore{}
+	svc := testService(fs)
+	ctx := context.Background()
+	_ = svc.Load(ctx)
+	base := domain.TelephonySettings{Enabled: true, Provider: domain.TelephonyProviderGenericHTTP,
+		GenericHTTP: domain.TelephonyGenericHTTP{Method: "POST", URL: "https://sms.example/send",
+			ContentType: "application/json", BodyTemplate: `{"to":"{{to}}","text":"{{text}}"}`}}
+	zero, one, many := 0, 1, 900
+	for _, set := range []func(*domain.TelephonySettings){
+		func(ts *domain.TelephonySettings) { ts.QuotaSMSSegments = &zero },
+		func(ts *domain.TelephonySettings) { ts.QuotaCallMinutes = &zero },
+		func(ts *domain.TelephonySettings) { ts.ProjectQuotaSMSSegments = &zero },
+		func(ts *domain.TelephonySettings) { ts.ProjectQuotaCallMinutes = &zero },
+	} {
+		ts := base
+		set(&ts)
+		if err := svc.SaveTelephony(ctx, ts, domain.TelephonySaveOptions{}); !errors.Is(err, domain.ErrInvalidTelephonySettings) {
+			t.Fatalf("a 0 limit: err = %v", err)
+		}
+	}
+	if len(fs.telephonySave) != 0 {
+		t.Fatal("a 0 limit reached the store")
+	}
+	limited := base
+	limited.QuotaSMSSegments, limited.ProjectQuotaCallMinutes = &one, &many
+	if err := svc.SaveTelephony(ctx, limited, domain.TelephonySaveOptions{}); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	got := svc.Telephony()
+	if got.QuotaSMSSegments == nil || *got.QuotaSMSSegments != 1 || got.ProjectQuotaCallMinutes == nil ||
+		*got.ProjectQuotaCallMinutes != 900 || got.QuotaCallMinutes != nil || got.ProjectQuotaSMSSegments != nil {
+		t.Fatalf("snapshot quotas = %v %v %v %v", got.QuotaSMSSegments, got.QuotaCallMinutes,
+			got.ProjectQuotaSMSSegments, got.ProjectQuotaCallMinutes)
+	}
+	if err := svc.SaveTelephony(ctx, base, domain.TelephonySaveOptions{}); err != nil {
+		t.Fatalf("save without limits: %v", err)
+	}
+	if got := svc.Telephony(); got.QuotaSMSSegments != nil || got.ProjectQuotaCallMinutes != nil {
+		t.Fatal("a save without the limits kept them; the group is written whole")
+	}
+}

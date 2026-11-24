@@ -28,7 +28,7 @@ func TestPhoneRetryWithAnUnusableTargetIsStillSettledOrCleared(t *testing.T) {
 			// No incident: cleared (R38), whatever the target.
 			mon := w.autoMonitor(t, name+"-none")
 			parent, _ := w.scheduledCall(t, mon)
-			c, err := w.st.ClaimPhoneRetry(w.ctx, parent, target())
+			c, err := w.st.ClaimPhoneRetry(w.ctx, parent, target(), domain.PhoneProviderUsed{})
 			if err != nil || c.Status != domain.PhoneRetryNoIncident {
 				t.Fatalf("no incident: %+v %v; want NoIncident", c, err)
 			}
@@ -44,7 +44,7 @@ func TestPhoneRetryWithAnUnusableTargetIsStillSettledOrCleared(t *testing.T) {
 				Status: domain.IncidentResolved, Body: "monitor recovered", Author: "system"}); err != nil {
 				t.Fatal(err)
 			}
-			c, err = w.st.ClaimPhoneRetry(w.ctx, parent2, target())
+			c, err = w.st.ClaimPhoneRetry(w.ctx, parent2, target(), domain.PhoneProviderUsed{})
 			if err != nil || c.Status != domain.PhoneRetryClosed || c.Reason != domain.PhoneReasonIncidentSettled || c.ChildID == "" {
 				t.Fatalf("settled: %+v %v; want closed incident_settled", c, err)
 			}
@@ -59,7 +59,7 @@ func TestPhoneRetryWithAnUnusableTargetIsStillSettledOrCleared(t *testing.T) {
 			mon3 := w.autoMonitor(t, name+"-open")
 			w.openAuto(t, mon3)
 			parent3, _ := w.scheduledCall(t, mon3)
-			if c, err := w.st.ClaimPhoneRetry(w.ctx, parent3, target()); err == nil {
+			if c, err := w.st.ClaimPhoneRetry(w.ctx, parent3, target(), domain.PhoneProviderUsed{}); err == nil {
 				t.Fatalf("open incident with an unusable target: %+v; want an error", c)
 			}
 			if kids := w.children(t, parent3); len(kids) != 0 {

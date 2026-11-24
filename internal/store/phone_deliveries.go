@@ -20,10 +20,14 @@ import (
 // scheduler leader runs. The rows are read elsewhere.
 //
 // Locks, always in this order: the monitor's (a monitor DOWN only), then the number's hashes sorted
-// (a reservation only), then — for an SMS that may carry an ACK code, for a monitor DOWN whose open
+// (a reservation only), then — a reservation, FR-041c — FOR KEY SHARE on the project, FOR KEY SHARE on
+// the instance's settings and FOR SHARE on its own telephony block (phoneDeliveryConfigTx,
+// phone_effective.go), then — for an SMS that may carry an ACK code, for a monitor DOWN whose open
 // incident of its outage was found, and for an existing row about to name an incident — FOR KEY SHARE
 // on the project and the channel and FOR SHARE on the incident the delivery belongs to, in that order
-// (lockPhoneDeliveryIncidentTx), then a delivery row (FOR UPDATE). The opener of a monitor's
+// (lockPhoneDeliveryIncidentTx), then a delivery row (FOR UPDATE), then — FR-041c §6.1, a delivery
+// about to send — the quota counters LAST, the project's before the instance's (phone_quota.go), after
+// which only a NEW row is inserted. Finish takes its row, then its counters. The opener of a monitor's
 // auto-incident (createIncident's system door) takes the monitor's D32 advisory lock, then — finding
 // the auto-incident open by an unlocked read (raiseMonitorAutoIncidentTx) — FOR KEY SHARE on the
 // project, FOR KEY SHARE on the monitor's row, and FOR NO KEY UPDATE on that incident, judged again
@@ -49,6 +53,18 @@ import (
 // cycle is 40P01: if the attachment is the victim, it recovers through the auto-incident opener's
 // bounded retry; if the delete is, that delete fails (a 500 to an API caller) and can simply be sent
 // again. It is left as it is: FR-041a review P1-3 and §14 take only the leader's passes.
+//
+// FR-041c (migration 00122) adds scan-order writers of the same class. Deleting a non-phone channel
+// SET-NULLs phone_deliveries.fallback_channel_id and notification_channels.fallback_channel_id through
+// their composite keys, in the order its scan meets the rows, so a multi-row writer that locks
+// delivery rows in id order (the D32 attachment, and §6.3's fallback-outcome writer) can meet it as it
+// meets the cascades above: 40P01, the same class as the D32 attachment, with the same remedy (the
+// victim retries or is sent again). And a rule for every write that SETS a phone channel's
+// fallback_channel_id (the channel PATCH of §6.3, T3): it takes the project's FOR KEY SHARE before it
+// locks the phone channel's row. Without it, PATCH-fallback (phone channel row, then the key check's
+// KEY SHARE through the target channel) and DeleteProject (project row, then the cascade into the
+// phone channel) deadlock — the T1 review reproduced it; with it, the PATCH waits for the delete at
+// the project, before it holds anything the delete needs.
 
 // phoneSlotReasons are the reasons that hold a storm-guard slot (§6.2): a reserved call in flight
 // and every call the provider received or may have received. `provider_unreachable` frees its slot.
@@ -57,7 +73,7 @@ const phoneSlotReasons = `('sending', 'sent', 'provider_rejected', 'outcome_unkn
 // phoneDeliveryColumns is what a reservation reads of a row: what it reports, and the row's ACK code
 // (a re-arm keeps it, R7).
 var phoneDeliveryColumns = `id::text, reason, COALESCE(incident_id::text, ''), attempts,
-	updated_at > now() - make_interval(secs => ` + phoneStaleSecsSQL + `), COALESCE(ack_code, '')`
+	updated_at > now() - make_interval(secs => ` + phoneStaleSecsSQL + `), COALESCE(ack_code, ''), created_at`
 
 // phoneStaleSecsSQL is domain.PhoneDeliveryStaleAfter in SQL.
 var phoneStaleSecsSQL = fmt.Sprint(int(domain.PhoneDeliveryStaleAfter / time.Second))
@@ -75,12 +91,98 @@ type phoneDeliveryRow struct {
 	attempts               int
 	young                  bool   // updated_at within domain.PhoneDeliveryStaleAfter
 	ackCode                string // "" when the row has none
+	createdAt              time.Time
 }
 
 func scanPhoneDeliveryRow(row pgx.Row) (phoneDeliveryRow, error) {
 	var r phoneDeliveryRow
-	err := row.Scan(&r.id, &r.reason, &r.incidentID, &r.attempts, &r.young, &r.ackCode)
+	err := row.Scan(&r.id, &r.reason, &r.incidentID, &r.attempts, &r.young, &r.ackCode, &r.createdAt)
 	return r, err
+}
+
+// phoneQuotaHeld is what a reservation took from the quotas (§6.1): the units of its kind, in its
+// scopes and month. A nil one took nothing.
+type phoneQuotaHeld struct {
+	scopes []phoneQuotaScope
+	kind   string
+	n      int
+	month  time.Time
+}
+
+// amount is the row's quota_reserved: nil when nothing was taken.
+func (h *phoneQuotaHeld) amount() *int {
+	if h == nil {
+		return nil
+	}
+	return &h.n
+}
+
+// release gives what was taken back in tx.
+func (h *phoneQuotaHeld) release(ctx context.Context, tx pgx.Tx) error {
+	if h == nil {
+		return nil
+	}
+	return releasePhoneQuotaTx(ctx, tx, h.scopes, h.kind, h.n, h.month)
+}
+
+// phoneDeliveryQuotaAmount is what a delivery reserves (§6.1): a call one minute; an SMS the segments
+// it will be sent in — with its code when it carries one (issue) — and at least one.
+func phoneDeliveryQuotaAmount(in domain.PhoneReserveInput, issue bool) int {
+	if in.Kind == domain.ChannelVoice {
+		return 1
+	}
+	n := in.Segments
+	if issue && in.SegmentsWithCode > n {
+		n = in.SegmentsWithCode
+	}
+	return max(n, 1)
+}
+
+// lockPhoneInsertRefsTx takes, before a new row's quota counters, the FOR KEY SHARE locks its insert's
+// foreign-key checks would take — on the channel, then on the incident it names ("" for none) — after
+// the project's, which the reservation holds (the references' order, lockPhoneReferencesTx). They are
+// the same locks the insert takes anyway, taken before the counters instead of after them: the
+// counters are then the last locks, no counter is held while a foreign-key check waits (a channel's
+// deletion, a leader's FOR UPDATE of the incident), and the instance's hot counter is held for no
+// wait. A channel gone is domain.ErrPhoneChannelGone; an incident gone is left to the insert, as before.
+func lockPhoneInsertRefsTx(ctx context.Context, tx pgx.Tx, channelID, incidentID string) error {
+	var one int
+	err := tx.QueryRow(ctx, `SELECT 1 FROM notification_channels WHERE id = $1 FOR KEY SHARE`, channelID).Scan(&one)
+	if noRows(err) || isInvalidTextRepresentation(err) {
+		return domain.ErrPhoneChannelGone
+	}
+	if err != nil {
+		return fmt.Errorf("store: lock the phone delivery's channel: %w", err)
+	}
+	if incidentID == "" {
+		return nil
+	}
+	err = tx.QueryRow(ctx, `SELECT 1 FROM incidents WHERE id = $1 FOR KEY SHARE`, incidentID).Scan(&one)
+	if err != nil && !noRows(err) {
+		return fmt.Errorf("store: lock the phone delivery's incident: %w", err)
+	}
+	return nil
+}
+
+// reservePhoneDeliveryQuotaTx reserves a delivery that is about to send (§6.1), as the reservation's
+// last locks: in the month of at (the row's created_at; nil for a new row, now()), in its project's
+// counter and — through the instance's provider — the instance's. It returns what it took, or, refused,
+// nothing and the scope that refused (the project's reservation given back when the instance's refused).
+func reservePhoneDeliveryQuotaTx(ctx context.Context, tx pgx.Tx, in domain.PhoneReserveInput, cfg phoneDeliveryConfig,
+	issue bool, at *time.Time) (*phoneQuotaHeld, string, error) {
+	month, err := phoneQuotaMonthTx(ctx, tx, at)
+	if err != nil {
+		return nil, "", err
+	}
+	kind, n := domain.PhoneQuotaKindOf(in.Kind), phoneDeliveryQuotaAmount(in, issue)
+	qe, err := cfg.reserveQuota(ctx, tx, in.ProjectID, kind, n, month)
+	if err != nil {
+		return nil, "", err
+	}
+	if qe != nil {
+		return nil, qe.Scope, nil
+	}
+	return &phoneQuotaHeld{scopes: cfg.quota.scopes(in.ProjectID, cfg.throughInstance, kind), kind: kind, n: n, month: month}, "", nil
 }
 
 // reservation reports the row under status. The ACK code only with Proceed: it goes into the text of
@@ -219,28 +321,15 @@ func incidentOfOutage(incidentSeq *int64, seq int64) bool {
 	return incidentSeq == nil || *incidentSeq == seq
 }
 
-// phoneStormBoundsTx reads the storm guard's bounds from the stored telephony group, with §6.2's
-// defaults for a bound that is absent or not positive (an unsaved group has none).
-func phoneStormBoundsTx(ctx context.Context, tx pgx.Tx) (domain.TelephonyStorm, error) {
-	var b domain.TelephonyStorm
-	err := tx.QueryRow(ctx, `SELECT
-		       CASE WHEN jsonb_typeof(telephony #> '{storm,per_incident_per_hour}') = 'number'
-		            THEN (telephony #>> '{storm,per_incident_per_hour}')::numeric::int ELSE 0 END,
-		       CASE WHEN jsonb_typeof(telephony #> '{storm,per_number_per_hour}') = 'number'
-		            THEN (telephony #>> '{storm,per_number_per_hour}')::numeric::int ELSE 0 END
-		  FROM instance_settings WHERE id = true`).Scan(&b.PerIncidentPerHour, &b.PerNumberPerHour)
-	if err != nil && !noRows(err) {
-		return domain.TelephonyStorm{}, fmt.Errorf("store: read phone storm bounds: %w", err)
-	}
-	return b.WithDefaults(), nil
-}
-
 // phoneStormLimitedTx counts the slots held on the number in the last hour (§6.2), excluding the row
 // excludeID (a re-armed row), and reports which bound one more would exceed — the note the row then
 // carries (§4.5), PhoneNoteStormPerNumber or PhoneNoteStormPerIncident — or "" when none. The number's
-// bound is checked first and named when both are reached. The bounds are read
-// here too, from the stored telephony group: under the number's lock they are as current as the
-// count, whatever settings snapshot the calling process holds (P13). The subject bound
+// bound is checked first and named when both are reached. The bounds are storm, the limits of the
+// reserving project's effective configuration as the caller's transaction read them
+// (phoneDeliveryConfigTx: the project's own block's when it has one, else the instance's — §6.2, §6.5):
+// under the number's lock they are as current as the count, whatever settings snapshot the calling
+// process holds (P13). The COUNT is over every slot-holding row of the number, whatever its project:
+// a phone does not ring less because two projects share it (§6.2). The subject bound
 // is per incident when the delivery has one; else per monitor for a monitor alert other than burn —
 // a DOWN whose incident is not found yet (D32), counted over the monitor's rows that have no
 // incident either; else per service for a service's health or recovery alert whose incident is not
@@ -249,11 +338,7 @@ func phoneStormBoundsTx(ctx context.Context, tx pgx.Tx) (domain.TelephonyStorm, 
 // alert). The caller holds the number's lock, so the count and the insert that follows are one step
 // for every other reservation of the number.
 func phoneStormLimitedTx(ctx context.Context, tx pgx.Tx, in domain.PhoneReserveInput, t phoneDeliveryTarget,
-	excludeID string) (string, error) {
-	storm, err := phoneStormBoundsTx(ctx, tx)
-	if err != nil {
-		return "", err
-	}
+	excludeID string, storm domain.TelephonyStorm) (string, error) {
 	subjectMonitor, subjectService := "", ""
 	switch {
 	case t.incidentID != "" || domain.IsPhoneBurnAlert(in.AlertKind):
@@ -285,6 +370,33 @@ func phoneStormLimitedTx(ctx context.Context, tx pgx.Tx, in domain.PhoneReserveI
 	return "", nil
 }
 
+// phoneDeliveryVerdictTx judges, under the number's lock, whether the delivery in rings, in §6.3's order
+// after the telephony and provider checks (made before the reservation, D31): the recipient's quiet
+// hours (FR-041c §6.4, D17) first, then the storm guard (§6.2) counted without the row excludeID (a
+// re-armed row). It returns the row's reason and the reservation's status — `sending`/Proceed,
+// `quiet_hours_deferred`, or `storm_limited` — and the note the row carries: the storm limit that
+// refused it, or on a call or an SMS let through quiet hours the rule that let it (§6.4). A deferred alert is
+// never counted by the storm guard and holds no slot, since `quiet_hours_deferred` is not among
+// phoneSlotReasons (and, from T6, no quota).
+func phoneDeliveryVerdictTx(ctx context.Context, tx pgx.Tx, in domain.PhoneReserveInput, t phoneDeliveryTarget,
+	excludeID string, cfg phoneDeliveryConfig) (string, domain.PhoneReservationStatus, string, error) {
+	quiet, err := phoneQuietHoursTx(ctx, tx, phoneQuietFactsOf(in, cfg.log))
+	if err != nil {
+		return "", "", "", err
+	}
+	if quiet.deferred {
+		return domain.PhoneReasonQuietHoursDeferred, domain.PhoneReservationQuietHoursDeferred, "", nil
+	}
+	limit, err := phoneStormLimitedTx(ctx, tx, in, t, excludeID, cfg.storm)
+	if err != nil {
+		return "", "", "", err
+	}
+	if limit != "" {
+		return domain.PhoneReasonStormLimited, domain.PhoneReservationStormLimited, limit, nil
+	}
+	return domain.PhoneReasonSending, domain.PhoneReservationProceed, quiet.note(), nil
+}
+
 // withPhoneNote is in with note appended to a copy of its notes; in itself is not changed.
 func withPhoneNote(in domain.PhoneReserveInput, note string) domain.PhoneReserveInput {
 	if note != "" {
@@ -314,18 +426,29 @@ func phoneEscalationStep(in domain.PhoneReserveInput) *int {
 // retry, a callback and the leader's pass all find the row. In one transaction it takes the locks,
 // finds the incident of a monitor DOWN (D32), and then:
 //
-//   - no row for (OutboxEventID, ChannelID): counts the storm guard (§6.2) and inserts the row as
-//     `sending` (Proceed) or, over a bound, as the final `storm_limited` (StormLimited) with the
-//     bound named in its notes (§4.5);
+//   - no row for (OutboxEventID, ChannelID): judges the recipient's quiet hours (FR-041c §6.4, D17)
+//     and then counts the storm guard (§6.2) — phoneDeliveryVerdictTx — and, about to send, reserves
+//     the monthly quota (FR-041c §6.1: an SMS its segments, with its code when it will carry one; a
+//     call one minute; through the instance's provider in the project's and the instance's counters);
+//     it inserts the row as `sending` (Proceed; a call or an SMS let through quiet hours names its
+//     rule in notes), as the final `quiet_hours_deferred` (QuietHoursDeferred: no slot, no code, no
+//     quota), as the final `storm_limited` (StormLimited) with the bound named in its notes (§4.5), or
+//     as the final `quota_exceeded` (QuotaExceeded: no code, nothing reserved, notes quota_project or
+//     quota_instance);
 //   - a final row: changes nothing (Existing);
 //   - a `sending` row younger than domain.PhoneDeliveryStaleAfter: domain.ErrPhoneDeliveryInFlight,
 //     nothing changed — the event must be retried, not reported delivered;
 //   - an older `sending` row: closes it as `outcome_unknown` (ClosedStale) and makes no call;
-//   - a `provider_unreachable` row: counts the guard again without the row itself, and sets the SAME
-//     row back to `sending` with one more attempt and updated_at now (Proceed), or to
-//     `storm_limited` (StormLimited).
+//   - a `provider_unreachable` row: judges quiet hours and counts the guard again without the row
+//     itself, reserves the quota again in the month of the row's created_at, and sets the SAME row back
+//     to `sending` with one more attempt and updated_at now (Proceed), or to `quiet_hours_deferred`
+//     (QuietHoursDeferred), `storm_limited` (StormLimited) or `quota_exceeded` (QuotaExceeded).
 //
-// FR-041b (§5.2, R4–R7, R34): the same transaction reads the inbound route (phoneInboundRouteTx).
+// FR-041b (§5.2, R4–R7, R34): the same transaction reads the inbound route — FR-041c §6.5: of the
+// project's effective configuration, its block read FOR SHARE after the project's KEY SHARE
+// (phoneDeliveryConfigTx), which also gives the storm limits and the account the row records; a row
+// about to send through another account than in.Provider is domain.ErrPhoneProviderChanged, nothing
+// written.
 // A Proceed row of a user-bound SMS of an actionable kind (phoneAckWanted) carries an open ACK code,
 // minted under the number's lock unique among the number's open codes under every key — unless the
 // incident the row belongs to is already acknowledged or resolved (§5.2 revision 13, phoneAckGate);
@@ -356,10 +479,20 @@ func (s *Store) ReservePhoneDelivery(ctx context.Context, in domain.PhoneReserve
 	if err := lockPhoneNumberTx(ctx, tx, t.hashes); err != nil {
 		return domain.PhoneReservation{}, err
 	}
-	route, err := phoneInboundRouteTx(ctx, tx)
+	// FR-041c §6.5: the project's effective configuration, its block read FOR SHARE after the
+	// project's KEY SHARE and before any delivery row (phone_effective.go).
+	if err := lockPhoneDeliveryProjectTx(ctx, tx, in.ProjectID); err != nil {
+		return domain.PhoneReservation{}, err
+	}
+	cfg, err := phoneDeliveryConfigTx(ctx, tx, in.ProjectID)
 	if err != nil {
 		return domain.PhoneReservation{}, err
 	}
+	cfg.log = s.log()
+	if phoneReserveStep != nil {
+		phoneReserveStep(in.OutboxEventID, "config_read")
+	}
+	route := cfg.route
 	wanted := phoneAckWanted(in, route)
 	gate, err := lockPhoneDeliveryIncidentTx(ctx, tx, in, &t, wanted)
 	if err != nil {
@@ -368,7 +501,7 @@ func (s *Store) ReservePhoneDelivery(ctx context.Context, in domain.PhoneReserve
 	if wanted && phoneReserveStep != nil {
 		phoneReserveStep(in.OutboxEventID, "incident_locked")
 	}
-	res, err := reservePhoneDeliveryTx(ctx, tx, in, t, gate)
+	res, err := reservePhoneDeliveryTx(ctx, tx, in, t, gate, cfg)
 	if err != nil {
 		return domain.PhoneReservation{}, err
 	}
@@ -385,9 +518,11 @@ func (s *Store) ReservePhoneDelivery(ctx context.Context, in domain.PhoneReserve
 }
 
 // reservePhoneDeliveryTx is the reservation under the locks; gate says whether a Proceed row carries a
-// code.
+// code, and cfg is the project's effective configuration this transaction read: its storm limits bound
+// the count, its scope is recorded on the row, and a row that would send through another account than
+// the caller's provider (in.Provider) is refused with domain.ErrPhoneProviderChanged, nothing written.
 func reservePhoneDeliveryTx(ctx context.Context, tx pgx.Tx, in domain.PhoneReserveInput, t phoneDeliveryTarget,
-	gate phoneAckGate) (domain.PhoneReservation, error) {
+	gate phoneAckGate, cfg phoneDeliveryConfig) (domain.PhoneReservation, error) {
 	// Two passes at most: the second only when a concurrent reservation of the same key — one hashed
 	// under other keys, so not excluded by the number's lock — inserted between our look and our
 	// insert. The INSERT waited for it to commit; the second look sees its row.
@@ -400,25 +535,40 @@ func reservePhoneDeliveryTx(ctx context.Context, tx pgx.Tx, in domain.PhoneReser
 				if phoneReserveStep != nil {
 					phoneReserveStep(in.OutboxEventID, "row_locked")
 				}
-				return retryPhoneDeliveryTx(ctx, tx, in, t, existing, gate)
+				return retryPhoneDeliveryTx(ctx, tx, in, t, existing, gate, cfg)
 			}
 			if !noRows(err) {
 				return domain.PhoneReservation{}, fmt.Errorf("store: find phone delivery: %w", err)
 			}
 		}
-		limit, err := phoneStormLimitedTx(ctx, tx, in, t, "")
+		reason, status, note, err := phoneDeliveryVerdictTx(ctx, tx, in, t, "", cfg)
 		if err != nil {
 			return domain.PhoneReservation{}, err
 		}
-		reason, status := domain.PhoneReasonSending, domain.PhoneReservationProceed
-		if limit != "" {
-			reason, status = domain.PhoneReasonStormLimited, domain.PhoneReservationStormLimited
-		}
 		code := ""
+		var held *phoneQuotaHeld
+		quotaScope := ""
 		if status == domain.PhoneReservationProceed {
+			if err := cfg.sends(in.Provider); err != nil {
+				return domain.PhoneReservation{}, err
+			}
 			issue, err := gate.issue(ctx, tx, t.incidentID)
 			if err != nil {
 				return domain.PhoneReservation{}, err
+			}
+			// FR-041c §6.1, §6.3: the quota last, once the code is decided — an SMS that will carry one
+			// reserves its segments with it — in this month, the month the row's created_at falls in.
+			// The insert's foreign-key checks are taken first (lockPhoneInsertRefsTx), so that after the
+			// counters nothing is waited for.
+			if err := lockPhoneInsertRefsTx(ctx, tx, in.ChannelID, t.incidentID); err != nil {
+				return domain.PhoneReservation{}, err
+			}
+			if held, quotaScope, err = reservePhoneDeliveryQuotaTx(ctx, tx, in, cfg, issue, nil); err != nil {
+				return domain.PhoneReservation{}, err
+			}
+			if quotaScope != "" {
+				reason, status, note, issue = domain.PhoneReasonQuotaExceeded, domain.PhoneReservationQuotaExceeded,
+					domain.PhoneQuotaNote(quotaScope), false
 			}
 			if issue {
 				if code, err = mintPhoneAckCodeTx(ctx, tx, t.hashes, "", ""); err != nil {
@@ -426,14 +576,22 @@ func reservePhoneDeliveryTx(ctx context.Context, tx pgx.Tx, in domain.PhoneReser
 				}
 			}
 		}
-		row, err := insertPhoneDeliveryTx(ctx, tx, withPhoneNote(in, limit), t, reason, code)
+		row, err := insertPhoneDeliveryTx(ctx, tx, withPhoneNote(in, note), t, reason, code, cfg.used.ScopeOrInstance(),
+			held.amount())
 		if noRows(err) {
+			// Another reservation of the key inserted meanwhile: what this pass reserved goes back, and
+			// the second pass judges the row it wrote.
+			if err := held.release(ctx, tx); err != nil {
+				return domain.PhoneReservation{}, err
+			}
 			continue
 		}
 		if err != nil {
 			return domain.PhoneReservation{}, err
 		}
-		return row.reservation(status), nil
+		res := row.reservation(status)
+		res.QuotaScope = quotaScope
+		return res, nil
 	}
 	return domain.PhoneReservation{}, errors.New("store: reserve phone delivery: the row vanished during the reservation")
 }
@@ -441,7 +599,7 @@ func reservePhoneDeliveryTx(ctx context.Context, tx pgx.Tx, in domain.PhoneReser
 // retryPhoneDeliveryTx is D33's judgement of the row a redelivered event meets (locked FOR UPDATE).
 // gate says whether a re-armed Proceed row carries a code (R7, §5.2 revision 13).
 func retryPhoneDeliveryTx(ctx context.Context, tx pgx.Tx, in domain.PhoneReserveInput, t phoneDeliveryTarget,
-	r phoneDeliveryRow, gate phoneAckGate) (domain.PhoneReservation, error) {
+	r phoneDeliveryRow, gate phoneAckGate, cfg phoneDeliveryConfig) (domain.PhoneReservation, error) {
 	switch r.reason {
 	case domain.PhoneReasonSending:
 		if r.young {
@@ -459,15 +617,17 @@ func retryPhoneDeliveryTx(ctx context.Context, tx pgx.Tx, in domain.PhoneReserve
 		if r.incidentID != "" {
 			t.incidentID = r.incidentID
 		}
-		limit, err := phoneStormLimitedTx(ctx, tx, in, t, r.id)
+		reason, status, note, err := phoneDeliveryVerdictTx(ctx, tx, in, t, r.id, cfg)
 		if err != nil {
 			return domain.PhoneReservation{}, err
 		}
-		reason, status, attempt := domain.PhoneReasonSending, domain.PhoneReservationProceed, 1
-		if limit != "" {
-			reason, status, attempt = domain.PhoneReasonStormLimited, domain.PhoneReservationStormLimited, 0
+		if status == domain.PhoneReservationProceed {
+			// FR-041c §6.5: this attempt goes through the account its provider was built from, or not
+			// at all — the row stays provider_unreachable and the event is retried.
+			if err := cfg.sends(in.Provider); err != nil {
+				return domain.PhoneReservation{}, err
+			}
 		}
-		in = withPhoneNote(in, limit)
 		// R7: the row keeps its code for this attempt unless the code is open on another delivery of
 		// this attempt's number (the number changed, or the code was issued again meanwhile) — then it
 		// is re-minted in place; a row that will not send, or no longer may carry one, loses it.
@@ -475,10 +635,21 @@ func retryPhoneDeliveryTx(ctx context.Context, tx pgx.Tx, in domain.PhoneReserve
 		// anyway, R8). The incident is the row's (it keeps the one it has): settled meanwhile, the row
 		// loses its code (§5.2 revision 13).
 		code := ""
+		var held *phoneQuotaHeld
+		quotaScope := ""
 		if status == domain.PhoneReservationProceed {
 			issue, err := gate.issue(ctx, tx, t.incidentID)
 			if err != nil {
 				return domain.PhoneReservation{}, err
+			}
+			// FR-041c §6.1: the quota last, in the month of the row's created_at (T1 review) — the
+			// month its earlier attempt reserved in and gave back to, and its adjustments go to.
+			if held, quotaScope, err = reservePhoneDeliveryQuotaTx(ctx, tx, in, cfg, issue, &r.createdAt); err != nil {
+				return domain.PhoneReservation{}, err
+			}
+			if quotaScope != "" {
+				reason, status, note, issue = domain.PhoneReasonQuotaExceeded, domain.PhoneReservationQuotaExceeded,
+					domain.PhoneQuotaNote(quotaScope), false
 			}
 			if issue {
 				if code, err = mintPhoneAckCodeTx(ctx, tx, t.hashes, r.ackCode, r.id); err != nil {
@@ -486,6 +657,11 @@ func retryPhoneDeliveryTx(ctx context.Context, tx pgx.Tx, in domain.PhoneReserve
 				}
 			}
 		}
+		attempt := 0
+		if status == domain.PhoneReservationProceed {
+			attempt = 1
+		}
+		in = withPhoneNote(in, note)
 		// The row is this attempt's (FR-041a review P2-6): the person and the number it calls — a
 		// `user` channel follows its user, retargeted or with a new number (P4) — and its notes, which
 		// replace the earlier attempt's (a `no_incident_ref` of an attempt before the incident opened
@@ -496,9 +672,10 @@ func retryPhoneDeliveryTx(ctx context.Context, tx pgx.Tx, in domain.PhoneReserve
 		// that no-answer retries a call this attempt may get answered, and this call's duration is
 		// never written (`WHERE duration_s IS NULL`). A claimed retry keeps its retry_at beside its
 		// retry_claimed_at: its child row exists. The name the earlier attempt's SMS carried goes too
-		// (§5.2 revision 12): this attempt renders its own, and its finish records it.
+		// (§5.2 revision 12): this attempt renders its own, and its finish records it. The account is
+		// this attempt's too (provider_scope, PLAN L1).
 		rearmed, err := scanPhoneDeliveryRow(tx.QueryRow(ctx, `UPDATE phone_deliveries
-			   SET reason = $2, attempts = attempts + $3, updated_at = now(),
+			   SET reason = $2, attempts = attempts + $3, updated_at = now(), provider_scope = $10, quota_reserved = $11,
 			       provider_status = NULL, provider_code = NULL, provider_ref = NULL,
 			       callback_status = NULL, duration_s = NULL, sms_subject_name = NULL,
 			       retry_at = CASE WHEN retry_claimed_at IS NULL THEN NULL ELSE retry_at END,
@@ -507,11 +684,14 @@ func retryPhoneDeliveryTx(ctx context.Context, tx pgx.Tx, in domain.PhoneReserve
 			       number_hash = $5, number_masked = $6, notes = $7::text[],
 			       ack_code = NULLIF($9::text, ''), ack_open = ($9::text <> '')
 			 WHERE id = $1 RETURNING `+phoneDeliveryColumns,
-			r.id, reason, attempt, t.incidentID, t.hash(), t.masked, notesOrEmpty(in.Notes), in.UserID, code))
+			r.id, reason, attempt, t.incidentID, t.hash(), t.masked, notesOrEmpty(in.Notes), in.UserID, code,
+			cfg.used.ScopeOrInstance(), held.amount()))
 		if err != nil {
 			return domain.PhoneReservation{}, fmt.Errorf("store: re-arm phone delivery: %w", err)
 		}
-		return rearmed.reservation(status), nil
+		res := rearmed.reservation(status)
+		res.QuotaScope = quotaScope
+		return res, nil
 	default:
 		return r.reservation(domain.PhoneReservationExisting), nil
 	}
@@ -563,7 +743,8 @@ func phoneIncidentSettledTx(ctx context.Context, tx pgx.Tx, incidentID, lock str
 }
 
 // phoneReserveStep is a test-only seam: called with the event's id and the step the reservation
-// reached ("incident_locked": the ACK gate holds its locks, no delivery row written yet). nil in
+// reached ("config_read": the project's KEY SHARE and its block's FOR SHARE are held, on every path;
+// "incident_locked": the ACK gate holds its locks, no delivery row written yet). nil in
 // production. It is a package variable, so a test that sets it must not run in parallel (no
 // t.Parallel()) with any other test that reserves a delivery.
 var phoneReserveStep func(eventID, step string)
@@ -690,10 +871,11 @@ func lockPhoneReferencesTx(ctx context.Context, tx pgx.Tx, projectID, channelID,
 	return true, nil
 }
 
-// insertPhoneDeliveryTx inserts the row with reason and, when ackCode is not "", that code open;
-// pgx.ErrNoRows when the (event, channel) key is already taken (ON CONFLICT DO NOTHING).
+// insertPhoneDeliveryTx inserts the row with reason, the account scope (provider_scope, PLAN L1) and,
+// when ackCode is not "", that code open; pgx.ErrNoRows when the (event, channel) key is already taken
+// (ON CONFLICT DO NOTHING).
 func insertPhoneDeliveryTx(ctx context.Context, tx pgx.Tx, in domain.PhoneReserveInput, t phoneDeliveryTarget,
-	reason, ackCode string) (phoneDeliveryRow, error) {
+	reason, ackCode, scope string, quotaReserved *int) (phoneDeliveryRow, error) {
 	var seq *int64
 	if in.MonitorSeq > 0 {
 		seq = &in.MonitorSeq
@@ -701,15 +883,15 @@ func insertPhoneDeliveryTx(ctx context.Context, tx pgx.Tx, in domain.PhoneReserv
 	row, err := scanPhoneDeliveryRow(tx.QueryRow(ctx, `INSERT INTO phone_deliveries
 		    (project_id, channel_id, outbox_event_id, incident_id, monitor_id, monitor_seq, service_id, user_id,
 		     number_hash, number_masked, kind, alert_kind, reason, notes, service_state, escalation_step,
-		     ack_code, ack_open)
+		     ack_code, ack_open, provider_scope, quota_reserved)
 		VALUES ($1, $2, NULLIF($3, '')::uuid, NULLIF($4, '')::uuid, NULLIF($5, '')::uuid, $6,
 		        NULLIF($7, '')::uuid, NULLIF($8, '')::uuid, $9, NULLIF($10, ''), $11, $12, $13, $14, $15, $16,
-		        NULLIF($17::text, ''), ($17::text <> ''))
+		        NULLIF($17::text, ''), ($17::text <> ''), $18, $19)
 		ON CONFLICT (outbox_event_id, channel_id) WHERE outbox_event_id IS NOT NULL DO NOTHING
 		RETURNING `+phoneDeliveryColumns,
 		in.ProjectID, in.ChannelID, in.OutboxEventID, t.incidentID, in.MonitorID, seq, in.ServiceID, in.UserID,
 		t.hash(), t.masked, string(in.Kind), in.AlertKind, reason, notesOrEmpty(in.Notes),
-		phoneServiceState(in), phoneEscalationStep(in), ackCode))
+		phoneServiceState(in), phoneEscalationStep(in), ackCode, scope, quotaReserved))
 	if isPhoneChannelGone(err) {
 		return row, domain.ErrPhoneChannelGone
 	}
@@ -824,6 +1006,11 @@ func (s *Store) RecordUnsentPhoneDelivery(ctx context.Context, in domain.PhoneRe
 // already closed — by a retry or the leader's pass — as `outcome_unknown`), which also matches
 // domain.ErrPhoneDeliveryClosed for a caller that cannot import this package (notify).
 //
+// FR-041c §6.1: in one transaction, the row and then its quota counters — `provider_rejected` and
+// `provider_unreachable` give back what the row holds (quota_reserved), in the month of its created_at
+// and the scopes of its provider_scope; a `sent` SMS keeps the segments it was sent in. A row that
+// reserved nothing gives nothing back.
+//
 // The row's ACK code (R8): `sent` leaves it open; `provider_unreachable` closes it and keeps it for the
 // re-arm, which reopens it (R7); `provider_rejected` clears it — the message was refused, so its `ack`
 // is none. An undelivered code is never among the open ones a reply lists.
@@ -841,27 +1028,73 @@ func (s *Store) FinishPhoneDelivery(ctx context.Context, id string, out domain.P
 	if utf8.RuneCountInString(subject) > domain.PhoneSMSSubjectMaxRunes {
 		subject = ""
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE phone_deliveries
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("store: begin finish phone delivery: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+
+	// FR-041c §6.1: the row first, then its counters (the quotas' lock order). What the row holds goes
+	// back when the provider rejected it or was not reached; a sent SMS keeps the segments it was sent
+	// in — its reservation corrected to them, unconditionally (the probe it reserved by is the longest
+	// the message can be). A row that reserved nothing (quota_reserved NULL) gives nothing back.
+	var (
+		kind, projectID, scope string
+		createdAt              time.Time
+		reserved               *int
+	)
+	err = tx.QueryRow(ctx, `SELECT kind, project_id::text, provider_scope, created_at, quota_reserved
+		  FROM phone_deliveries WHERE id = $1 AND reason = 'sending' FOR UPDATE`, id).
+		Scan(&kind, &projectID, &scope, &createdAt, &reserved)
+	if noRows(err) {
+		return fmt.Errorf("store: finish phone delivery %s: no sending row: %w (%w)", id, ErrNotFound, domain.ErrPhoneDeliveryClosed)
+	}
+	if err != nil {
+		return fmt.Errorf("store: finish phone delivery: %w", err)
+	}
+	keep, delta := reserved, 0
+	if reserved != nil {
+		switch {
+		case out.Reason != domain.PhoneReasonSent:
+			keep, delta = nil, -*reserved
+		case kind == string(domain.ChannelSMS) && out.Segments > 0 && out.Segments != *reserved:
+			n := out.Segments
+			keep, delta = &n, n-*reserved
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE phone_deliveries
 		   SET reason = $2, provider_status = NULLIF($3, 0), provider_code = NULLIF($4, ''),
 		       provider_ref = NULLIF($5, ''), segments = $6, notes = `+mergePhoneNotesSQL("$7")+`,
 		       updated_at = now(),
 		       ack_code = CASE WHEN $2 = 'provider_rejected' THEN NULL ELSE ack_code END,
 		       ack_open = ack_open AND $2 = 'sent',
-		       sms_subject_name = CASE WHEN kind = 'sms' THEN NULLIF($8::text, '') END
-		 WHERE id = $1 AND reason = 'sending'`,
-		id, out.Reason, out.HTTPStatus, out.Code, out.Ref, out.Segments, notesOrEmpty(out.Notes), subject)
-	if err != nil {
+		       sms_subject_name = CASE WHEN kind = 'sms' THEN NULLIF($8::text, '') END,
+		       quota_reserved = $9
+		 WHERE id = $1`,
+		id, out.Reason, out.HTTPStatus, out.Code, out.Ref, out.Segments, notesOrEmpty(out.Notes), subject, keep); err != nil {
 		return fmt.Errorf("store: finish phone delivery: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("store: finish phone delivery %s: no sending row: %w (%w)", id, ErrNotFound, domain.ErrPhoneDeliveryClosed)
+	if delta != 0 {
+		month, err := phoneQuotaMonthTx(ctx, tx, &createdAt)
+		if err != nil {
+			return err
+		}
+		if err := adjustPhoneQuotaTx(ctx, tx, rowQuotaScopes(projectID, scope), domain.PhoneQuotaKindOf(domain.ChannelType(kind)),
+			delta, month); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("store: commit finish phone delivery: %w", err)
 	}
 	return nil
 }
 
 // ClosedPhoneDelivery is a row CloseStalePhoneDeliveries closed, as the leader counts it in
 // cerbix_phone_deliveries_total (P7): its channel kind, and the provider in force when it was closed
-// ("" when none is stored) — the label a retry that closes a stale row gives it too.
+// ("" when none is stored) — the label a retry that closes a stale row gives it too: the provider of
+// the account the row went through (FR-041c, PLAN L1) — the project's own block's for a
+// `provider_scope = 'project'` row (none when the block was removed since), else the instance's.
 type ClosedPhoneDelivery struct {
 	Kind     domain.ChannelType
 	Provider string
@@ -875,6 +1108,13 @@ type ClosedPhoneDelivery struct {
 // A row another transaction holds is skipped (FR-041a review P1-3): it is being finished by its
 // delivery, re-armed by a retry or deleted by a cascade, and if it is still stale the next pass, 15 s
 // later, closes it. Nothing in D33 needs the pass to wait, and a pass that never waits cannot deadlock.
+//
+// outcome_unknown is handed to the channel's fallback (FR-041c §6.3, owner answer O2), but not from
+// here: the pass stays one statement that never waits and posts nothing. A row of an event an outbox
+// attempt will come back to is handed by that attempt, with the event's other rows, in one message; any
+// other — a voice retry's, a dead-lettered or delivered event's — is taken by the leader's fallback
+// sweep (DuePhoneFallbacks) once domain.PhoneFallbackSweepMargin has passed since this pass closed it.
+// The claim on the row's fallback is what keeps the two from both posting.
 func (s *Store) CloseStalePhoneDeliveries(ctx context.Context) ([]ClosedPhoneDelivery, error) {
 	rows, err := s.pool.Query(ctx, `WITH stale AS (
 		    SELECT id FROM phone_deliveries
@@ -882,7 +1122,9 @@ func (s *Store) CloseStalePhoneDeliveries(ctx context.Context) ([]ClosedPhoneDel
 		     ORDER BY id FOR UPDATE SKIP LOCKED)
 		UPDATE phone_deliveries d SET reason = 'outcome_unknown', updated_at = now()
 		  FROM stale WHERE d.id = stale.id
-		RETURNING d.kind, COALESCE((SELECT ts.telephony_provider FROM instance_settings ts WHERE ts.id), '')`)
+		RETURNING d.kind, COALESCE(CASE WHEN d.provider_scope = 'project'
+		        THEN (SELECT pt.provider FROM project_telephony pt WHERE pt.project_id = d.project_id)
+		        ELSE (SELECT ts.telephony_provider FROM instance_settings ts WHERE ts.id) END, '')`)
 	if err != nil {
 		return nil, fmt.Errorf("store: close stale phone deliveries: %w", err)
 	}

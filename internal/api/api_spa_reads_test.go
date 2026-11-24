@@ -44,7 +44,7 @@ func (f *fakeStore) PhoneChannelsOnlyRouteFor(_ context.Context, ids []string) (
 	return out, nil
 }
 
-func (f *fakeStore) SendUserPhoneCode(_ context.Context, userID string) (string, string, error) {
+func (f *fakeStore) SendUserPhoneCode(_ context.Context, userID string, _ ...*domain.PhoneQuotaCharge) (string, string, error) {
 	if f.phoneSendErr != nil {
 		return "", "", f.phoneSendErr
 	}

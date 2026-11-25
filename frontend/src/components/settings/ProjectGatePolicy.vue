@@ -32,7 +32,6 @@ type GatePolicy = components["schemas"]["GatePolicy"];
 type Res<T> = { data?: T; error?: unknown; response?: { status?: number } };
 
 const props = defineProps<{ projectId: string; canManage: boolean }>();
-const path = computed(() => ({ projectID: props.projectId }));
 const policy = ref<GatePolicy | null>(null);
 const loading = ref(true);
 const unavailable = ref("");
@@ -55,26 +54,71 @@ function failure(res: Res<unknown>): GateFailure {
   return failureOf(res);
 }
 
+// iter-0220: a project is a tenant boundary (and an organization switch always changes it). Every
+// request captures the project and a generation when it is sent; a switch moves the generation on,
+// and an answer of an older one changes nothing. On a switch the previous project's policy, open
+// draft and its base revision, notes and flags are dropped at once, so a Save can never send one
+// project's draft to another (the model is ProjectTelephonyPanel.vue's project scope).
+let generation = 0;
+interface RequestScope {
+  pid: string;
+  gen: number;
+}
+function beginRequest(): RequestScope {
+  return { pid: props.projectId, gen: generation };
+}
+function isCurrent(r: RequestScope): boolean {
+  return r.gen === generation && r.pid === props.projectId;
+}
+function projectChanged() {
+  generation += 1;
+  policy.value = null;
+  unavailable.value = "";
+  editing.value = false;
+  saving.value = false;
+  deleting.value = false;
+  error.value = "";
+  conflict.value = false;
+  draft.value = createTemplate(GATE_WINDOWS);
+  baseRevision.value = null;
+  void load();
+}
+
 async function load() {
-  loading.value = true;
+  const req = beginRequest();
   unavailable.value = "";
   error.value = "";
   conflict.value = false;
-  const res = await api.GET("/api/v1/projects/{projectID}/gate/policy", { params: { path: path.value } }) as Res<GatePolicy>;
-  loading.value = false;
-  if (res.error !== undefined || (res.response?.status ?? 0) >= 400) {
-    if (res.response?.status === 404) {
-      policy.value = null;
-      return;
-    }
-    unavailable.value = describeFailure(failure(res), { context: "read", fallback: "Could not load the project gate policy." });
+  // No project (an organization without projects, or the workspace still resolving): nothing to
+  // read, so no request and no error; the empty state says so. The watch loads once an id appears.
+  if (!req.pid) {
+    policy.value = null;
+    loading.value = false;
     return;
   }
-  policy.value = res.data ?? null;
+  loading.value = true;
+  try {
+    const res = await api.GET("/api/v1/projects/{projectID}/gate/policy", { params: { path: { projectID: req.pid } } }) as Res<GatePolicy>;
+    if (!isCurrent(req)) return;
+    if (res.error !== undefined || (res.response?.status ?? 0) >= 400) {
+      if (res.response?.status === 404) {
+        policy.value = null;
+        return;
+      }
+      unavailable.value = describeFailure(failure(res), { context: "read", fallback: "Could not load the project gate policy." });
+      return;
+    }
+    policy.value = res.data ?? null;
+  } catch {
+    if (isCurrent(req)) unavailable.value = "Could not load the project gate policy.";
+  } finally {
+    // A previous project's read never ends the current one's "Loading policy…".
+    if (isCurrent(req)) loading.value = false;
+  }
 }
 
 function openEditor() {
-  if (!props.canManage || conflict.value) return;
+  if (!props.projectId || !props.canManage || conflict.value) return;
   draft.value = policy.value ? draftFromPolicy(policy.value) : createTemplate(GATE_WINDOWS);
   baseRevision.value = policy.value?.revision ?? null;
   error.value = "";
@@ -87,43 +131,60 @@ function discard() {
 }
 
 async function save() {
-  if (!canSave.value) return;
+  if (!props.projectId || !canSave.value) return;
+  const req = beginRequest();
   saving.value = true;
   error.value = "";
-  const res = await api.PUT("/api/v1/projects/{projectID}/gate/policy", {
-    params: { path: path.value },
-    body: draftToBody(draft.value, baseRevision.value),
-  }) as Res<{ revision: number }>;
-  saving.value = false;
-  if (res.error !== undefined || (res.response?.status ?? 0) >= 400) {
-    const item = failure(res);
-    error.value = describeFailure(item, { context: "save", fallback: "Could not save the project gate policy." });
-    conflict.value = isConflict(item);
-    return;
+  try {
+    const res = await api.PUT("/api/v1/projects/{projectID}/gate/policy", {
+      params: { path: { projectID: req.pid } },
+      body: draftToBody(draft.value, baseRevision.value),
+    }) as Res<{ revision: number }>;
+    if (!isCurrent(req)) return;
+    saving.value = false;
+    if (res.error !== undefined || (res.response?.status ?? 0) >= 400) {
+      const item = failure(res);
+      error.value = describeFailure(item, { context: "save", fallback: "Could not save the project gate policy." });
+      conflict.value = isConflict(item);
+      return;
+    }
+    editing.value = false;
+    await load();
+  } catch {
+    if (isCurrent(req)) error.value = "Could not save the project gate policy.";
+  } finally {
+    // Never stuck on "Saving…", and a previous project's Save never ends the current one's.
+    if (isCurrent(req)) saving.value = false;
   }
-  editing.value = false;
-  await load();
 }
 
 async function remove() {
-  if (!policy.value || deleting.value || conflict.value) return;
+  if (!props.projectId || !policy.value || deleting.value || conflict.value) return;
   if (!window.confirm("Delete the project gate policy? Services without their own policy will become not configured.")) return;
+  const req = beginRequest();
   deleting.value = true;
   error.value = "";
-  const res = await api.DELETE("/api/v1/projects/{projectID}/gate/policy", {
-    params: { path: path.value, query: { expected_revision: policy.value.revision } },
-  }) as Res<unknown>;
-  deleting.value = false;
-  if (res.error !== undefined || (res.response?.status ?? 0) >= 400) {
-    const item = failure(res);
-    error.value = describeFailure(item, { context: "delete", fallback: "Could not delete the project gate policy." });
-    conflict.value = isConflict(item);
-    return;
+  try {
+    const res = await api.DELETE("/api/v1/projects/{projectID}/gate/policy", {
+      params: { path: { projectID: req.pid }, query: { expected_revision: policy.value.revision } },
+    }) as Res<unknown>;
+    if (!isCurrent(req)) return;
+    deleting.value = false;
+    if (res.error !== undefined || (res.response?.status ?? 0) >= 400) {
+      const item = failure(res);
+      error.value = describeFailure(item, { context: "delete", fallback: "Could not delete the project gate policy." });
+      conflict.value = isConflict(item);
+      return;
+    }
+    await load();
+  } catch {
+    if (isCurrent(req)) error.value = "Could not delete the project gate policy.";
+  } finally {
+    if (isCurrent(req)) deleting.value = false;
   }
-  await load();
 }
 
-watch(() => props.projectId, load);
+watch(() => props.projectId, projectChanged);
 onMounted(load);
 </script>
 
@@ -135,14 +196,17 @@ onMounted(load);
         <p class="mt-0.5 text-[12px] text-ink-3">Default policy inherited by services without an explicit service policy.</p>
       </div>
       <div class="flex-1"></div>
-      <span v-if="policy" :class="chipAcc" data-testid="project-gate-source">project policy</span>
-      <span v-else :class="chipDorm" data-testid="project-gate-source">no project policy</span>
-      <button v-if="canManage && !editing" type="button" class="h-[32px] rounded-sm border border-border px-3 text-[12.5px] hover:border-border-strong" :disabled="loading || conflict" data-testid="project-gate-configure" @click="openEditor">
+      <template v-if="projectId">
+        <span v-if="policy" :class="chipAcc" data-testid="project-gate-source">project policy</span>
+        <span v-else :class="chipDorm" data-testid="project-gate-source">no project policy</span>
+      </template>
+      <button v-if="projectId && canManage && !editing" type="button" class="h-[32px] rounded-sm border border-border px-3 text-[12.5px] hover:border-border-strong" :disabled="loading || conflict" data-testid="project-gate-configure" @click="openEditor">
         {{ policy ? "Edit policy" : "Configure policy" }}
       </button>
     </div>
 
-    <p v-if="loading" class="px-4 py-7 text-[13px] text-ink-3">Loading policy…</p>
+    <p v-if="!projectId" class="px-4 py-7 text-[13px] text-ink-3" data-testid="project-gate-no-project">Select a project to manage its release gate policy.</p>
+    <p v-else-if="loading" class="px-4 py-7 text-[13px] text-ink-3">Loading policy…</p>
     <p v-else-if="unavailable" class="px-4 py-7 text-[13px] text-ink-3">{{ unavailable }}</p>
 
     <div v-else class="p-4">

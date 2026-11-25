@@ -271,6 +271,12 @@ func (s *Store) AddOnCallOverride(ctx context.Context, o domain.OnCallOverride) 
 		return domain.OnCallOverride{}, fmt.Errorf("store: begin add override: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The schedule's tenant first (iter-0220, lock_order.go): the statement below key-shares the
+	// schedule and the channel, siblings under the project that a deletion of the project reaches in
+	// the order of its cascade triggers' names.
+	if err := keyShareTenantOfTx(ctx, tx, `SELECT project_id::text FROM oncall_schedules WHERE id = $1`, o.ScheduleID); err != nil {
+		return domain.OnCallOverride{}, err
+	}
 
 	var projectID string
 	err = tx.QueryRow(ctx,

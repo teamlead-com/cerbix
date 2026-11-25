@@ -10211,3 +10211,128 @@ accepted as it is.
   a warning lost to SMTP.
 - **Not done.** An external pass over the fixes of the SPA's review (iter-0219, pass 4); the
   check on a live provider; the organisation-switch race in `MembersPanel.vue` (iter-0219 § Not done); the `DeleteOrganization` deadlocks outside the phone paths (D-0284 item 7).
+
+## D-0286 — a rare store writer takes its organization, then its project, before any other row lock; the deletions and the hot and batch writers re-run a deadlocked transaction instead; a lease test reads only the database clock; a settings panel drops what a request for another tenant answers (iter-0220, 2026-11-25)
+
+**Context.** Three items left by FR-041 (D-0284 item 7, D-0285 § Not done, iter-0219 § Not done items
+2 and 4) and one flaky test. Then one external code review round (CHANGES REQUIRED, 0/5/6/2), after
+which the owner set the approach of item 2, and a second round, which added items 9 and 10.
+
+1. **Deadlocks.** `DeleteOrganization` holds the organization's row and cascades through its projects;
+   `DeleteProject` does the same from the project's row. A writer that held a row under a project and
+   then asked for a parent closed a cycle with a deletion that came in between: 40P01, and an internal
+   error for one of the two. The parent is the organization (through an audit row's foreign key), the
+   project, or a sibling row the cascade reaches first.
+2. **The canary lease test.** `TestCanaryInflightExpiresSoACrashedExecutorDoesNotParkAMonitor` failed
+   whenever the machine needed longer than 50 ms between two claims.
+3. **Settings.** `MembersPanel.vue` let an answer for the previous organization land on the current one.
+
+Details, the path table and the evidence are in [`iter-0220.md`](iterations/iter-0220.md).
+
+**Decision.**
+1. **Rare paths: the tenant's rows first.** D-0285 item 5's rule, extended from the phone paths to
+   every rare store transaction that can meet a deletion:
+   - **The order.** The organization `FOR KEY SHARE`, then the project `FOR KEY SHARE`, before any
+     other row lock. An advisory lock may come first, because no deletion takes one.
+   - **Writers that lock the project themselves.** A writer that locks the project `FOR UPDATE` takes
+     only the organization (`keyShareOrgOfProjectTx`).
+   - **Batches.** A batch takes all organizations, then all projects, each in id order.
+   - **Pages.** A page or component writer takes the page's organization, then every project of that
+     organization it can reach, the components' current `source_project` included.
+   - **`DeleteProject`** takes its organization, then the project `FOR UPDATE`, then the pages its
+     components feed, in id order, as `monitor_delete_release_components_trg` does for monitors.
+   - **Where it lives.** The helpers are in `internal/store/lock_order.go`. Each tenant lock is one
+     statement, `FOR KEY SHARE OF o, p`. PostgreSQL takes rowmarks in the order of the `OF` list,
+     which was measured and is tested.
+2. **Hot and batch paths: no new lock, a retry** (owner, review round 1). These re-run their whole
+   transaction on 40P01, at most 3 runs, with one shared helper (`retryOnDeadlock`):
+   - the five deletions: `DeleteOrganization`, `DeleteProject`, `DeleteMonitorByPrincipal`,
+     `DeleteService` and `DeleteUser`;
+   - `ReserveExpectations`, `ConfirmExpectations`, `RollupDailyAvailability`;
+   - `RecordHistoricalResults`, the agent's backfill endpoint;
+   - since review round 2, `RecordScheduledResult` and `RecordPushResult` (item 10).
+
+   Only 40P01 re-runs; every other answer comes back unchanged. No retried path writes outside its
+   transaction. Two order fixes go with it:
+   - **`ConfirmExpectations`** takes the schedule rows before the windows, the monitor deletion's order.
+   - **`EnqueueDueSLAReports`** locks its projects in id order.
+3. **No answer changes.**
+   - **Ids.** A helper locks nothing for a tenant that does not exist, and skips an id that PostgreSQL
+     would not parse as a uuid before any query. One predicate, `pgUUIDText`, agrees with `uuid_in`
+     both ways. A malformed id therefore never aborts the transaction (25P02).
+   - **Single INSERTs.** A single INSERT that checks both the organization and the project runs in a
+     transaction of its own that takes the organization first (`insertUnderOrgTx`), and returns the
+     INSERT's own error.
+   - **Admin user deletion.** It acts on the stored user id.
+4. **The trigger order of a fresh database is not relied on.** Within one cascade wave, and among the
+   checks of one INSERT, PostgreSQL fires triggers by name, `RI_ConstraintTrigger_<a|c>_<oid>`. On an
+   upgraded database whose constraint oids straddle a change in digit count, that order differs from a
+   fresh one. Paths that are safe only in the fresh order were fixed too, each tested on a private
+   database whose foreign keys are recreated until the order is reversed.
+5. **Each change has a test that is red without it, in both storage modes.**
+   - **Lock-order tests** force the interleaving from outside: a holder keeps the row the writer reaches
+     late, and the deletion and the writer queue behind it. The harness calls the single-run deletions,
+     so a retry cannot hide a cycle.
+   - **Retry tests** make the path the victim: a counter transaction with a 10 s `deadlock_timeout`
+     closes the cycle. Each asserts success in exactly 2 runs.
+   - **Hooks.** The only seam in product code is the retry's attempt counter, nil in production.
+   - **Gaps,** recorded in iter-0220 § 7: one random stress test could not be made red, and one backfill
+     test is red only in plain mode (its sibling is red in TimescaleDB mode).
+6. **What the locks cost.**
+   - **Check results** take no new lock; they re-run only as a deadlock victim (item 10).
+   - **One statement more each:** a canary result with a run key, a canary claim, an automatic incident
+     opening, a gate decision attempt, and (item 9) a file apply that declares services, a monitor
+     retirement and a service deletion.
+   - **Snapshot readers.** The two REPEATABLE READ evaluators and the gate decision meet a project
+     deleted after their snapshot at the tenant lock (40001), where before they met it at a later lock.
+     Each already retries or maps that answer.
+7. **A lease test reads only the database clock.** `ClaimCanaryInflight` keeps the lease on the
+   database's `now()`. The test asserts a 1 h lease stored at exactly its length and refused while it
+   holds. It then moves the lease deterministically to its end, and waits on `statement_timestamp()`
+   until a real 50 ms lease lapses. No product code changed. iter-0217's rule stands.
+8. **A settings panel keyed by an organization or a project drops answers for another tenant.**
+   - **Scoping.** Every request records its tenant and a generation. A switch moves the generation on
+     and clears at once everything held for the previous tenant, open forms included.
+   - **Empty project.** Without a project, a project panel sends nothing and shows an empty state.
+   - **Deletion dialogs** act on a snapshot taken when they open.
+   - **Late token or webhook.** One created for the previous organization and answered after the switch
+     never shows its secret. A notice names where it was created, so it can be revoked and issued again.
+
+9. **Monitors before services** (review round 2). Recording a check result holds its monitor
+   `FOR UPDATE` and then key-shares each service whose SLI names it (the ingest mark's foreign key). A
+   file apply whose bundle declares services took each service `FOR UPDATE` and only then its monitors,
+   and closed that cycle on a **fresh** database with no deletion. That disproved the earlier claim that
+   a result could deadlock only under another trigger order. Now:
+   - **The bundle apply** key-shares the union of every declared service's monitors and SLI, in id
+     order, before the first service row (`keyShareDeclaredMonitorsTx`).
+   - **Monitor retirement** reads every affected declaration first and key-shares the remaining
+     members in id order before the first service.
+   - **A service deletion** locks the monitors it superseded `FOR NO KEY UPDATE`, the mode of the
+     cascade's `SET NULL`, before the service row.
+   - Every other writer that locks a service row was checked and asks for no monitor after it.
+10. **Result recording retries** (owner, review round 2, replacing "unchanged"). `RecordScheduledResult`
+    and `RecordPushResult` re-run their whole transaction on 40P01 through the same helper, at most 3
+    runs, with no new lock. Every write of theirs is inside the transaction, the confirm NOTIFY included,
+    and the callers count metrics after the store returns, so a re-run duplicates nothing.
+    `RecordDeadmanResult` is not wrapped. The lock-order tests call one-pass bodies and fail when any
+    retrying door runs twice, so a retry cannot make them pass.
+
+**Accepted, owner's decision.**
+- **A result that loses all three runs is lost.** That needs PostgreSQL to pick it as the victim in
+  three cycles in a row; no service writer is known to cycle with a result on a fresh database since
+  item 9, and a deletion still can when services cascade before monitors. Then:
+  - a scheduled result is logged and dropped: its transport already acknowledged it (AMQP on hand-off,
+    a pull agent with 200), and the next interval brings the next result;
+  - a push result is dropped while the endpoint still answers 200, so the client does not resend;
+    `last_result_ts` lags, and the deadman may later mark the monitor DOWN although the ping arrived;
+  - a deadman result (not retried) is re-checked by the leader about 5 s later.
+- **Leader paths.** `AdvanceServiceMaterializationOn` and the scheduler batches (`AdvanceEscalations`,
+  `EnqueueRenotifyReminders`, `EvaluateBurnAlerts`, `PurgeChangeGroups`) are unchanged. A victim rolls
+  back and is retried on the next slice or sub-tick without data loss.
+
+**Not done.**
+- **The person paths' residual window:** a membership in a new organization committed during the OIDC
+  flip or a `DeleteUser`.
+- **Against `DeleteUser`:** `ResetPasswordWithToken` and `ReplaceRecoveryCodes`.
+- **Organization-switch races outside Settings,** a separate task: `ServicesView`, `StatusPagesView`,
+  `MonitorsView`, `IncidentsView`, `EscalationView`.

@@ -46,6 +46,20 @@ func applyServiceBundle(t *testing.T, st *Store, ctx context.Context, yaml strin
 	return res
 }
 
+// applyServiceBundleStep decodes yaml now and returns the apply as a step that answers the apply's own
+// error, for a test that runs it beside another writer.
+func applyServiceBundleStep(t *testing.T, st *Store, yaml string) func(ctx context.Context) error {
+	t.Helper()
+	dp, err := fileprovider.Decode([]byte(yaml), config.ProviderScopeConfig{Type: "instance"})
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	return func(ctx context.Context) error {
+		_, err := st.ApplyFileManagedBundle(ctx, "payments-bundle", dp, "/bundles/payments.yaml", time.Hour, 100, true)
+		return err
+	}
+}
+
 func applyServiceBundleErr(t *testing.T, st *Store, ctx context.Context, yaml string) error {
 	t.Helper()
 	dp, err := fileprovider.Decode([]byte(yaml), config.ProviderScopeConfig{Type: "instance"})

@@ -116,6 +116,10 @@ func (s *Store) CreateGateOverride(
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
+	// The tenant before the service's row: the audit row below needs the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return "", err
+	}
 	if err := lockServiceRowTx(ctx, tx, projectID, serviceID); err != nil {
 		return "", err
 	}
@@ -195,6 +199,10 @@ func (s *Store) RevokeGateOverride(ctx context.Context, projectID, serviceID, ov
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
+	// The tenant before the service's row: the audit row below needs the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return err
+	}
 	if err := lockServiceRowTx(ctx, tx, projectID, serviceID); err != nil {
 		return err
 	}

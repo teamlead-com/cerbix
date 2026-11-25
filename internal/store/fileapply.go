@@ -152,6 +152,12 @@ func (s *Store) applyBundleTx(ctx context.Context, tx pgx.Tx, providerID string,
 		`SELECT pg_advisory_xact_lock(hashtext('monitor_dependencies'), hashtext($1))`, projID); err != nil {
 		return ApplyResult{}, fmt.Errorf("store: lock dependency graph: %w", err)
 	}
+	// Then the tenant, before every row (iter-0220, lock_order.go): the apply's audit row asks for
+	// the organization after its monitors hold the project. DeleteOrganization refuses an
+	// organization with a bundle, but a project's FIRST apply has none committed yet.
+	if err := keyShareTenantTx(ctx, tx, projID); err != nil {
+		return ApplyResult{}, err
+	}
 
 	var dbNow time.Time
 	if err := tx.QueryRow(ctx, `SELECT statement_timestamp()`).Scan(&dbNow); err != nil {

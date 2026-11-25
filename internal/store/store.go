@@ -229,6 +229,11 @@ type Store struct {
 	// SetUserPhone calls it at named steps so a regression can hold two claims at the same point.
 	// Always nil in production.
 	phoneClaimStep func(userID, step string)
+	// deadlockAttempt is a TEST-ONLY seam for retryOnDeadlock (deadlock_retry.go): when set, it is
+	// called with the attempt number (1, 2, 3) before each run of a retried transaction, so a
+	// regression can count the runs and hold the first one at a forced interleaving. Always nil in
+	// production.
+	deadlockAttempt func(attempt int)
 }
 
 // WithExpectedRunPolicy sets the ledger's retention window and per-monitor gap cap. An

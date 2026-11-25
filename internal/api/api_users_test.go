@@ -147,3 +147,27 @@ func TestAdminUsersDelete(t *testing.T) {
 		t.Fatalf("double delete = %d, want 404", rec.Code)
 	}
 }
+
+// The user id in the path may be any spelling the database accepts for it. The self-check compares
+// the row's own id, and the deletion acts on that id (iter-0220 code review).
+func TestAdminUsersDeleteActsOnTheStoredID(t *testing.T) {
+	fs := seededStore()
+	fs.users["ga"] = domain.User{ID: "ga", Email: "root@x.com", IsGlobalAdmin: true}
+	fs.users["ga2"] = domain.User{ID: "ga2", Email: "other@x.com", IsGlobalAdmin: true}
+	fs.users["u1"] = domain.User{ID: "u1", Email: "ada@x.com"}
+	fs.userAliases = map[string]string{"GA": "ga", "{u1}": "u1"}
+	h := newHandler(fs)
+
+	if rec := do(h, globalAdmin, http.MethodDelete, "/api/v1/admin/users/GA", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("self-delete by another spelling = %d, want 400", rec.Code)
+	}
+	if _, ok := fs.users["ga"]; !ok {
+		t.Fatal("the caller deleted their own account through another spelling of their id")
+	}
+	if rec := do(h, globalAdmin, http.MethodDelete, "/api/v1/admin/users/{u1}", ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete by another spelling = %d, want 204", rec.Code)
+	}
+	if _, ok := fs.users["u1"]; ok {
+		t.Fatal("user not deleted")
+	}
+}

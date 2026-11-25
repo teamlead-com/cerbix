@@ -786,6 +786,9 @@ func TestPhoneChannelWritesDoNotDeadlock(t *testing.T) {
 // is recipient_not_eligible, and nothing deadlocks.
 func TestDeleteUserSerializesWithPhoneChannelWrites(t *testing.T) {
 	w := newPhoneChannelWorld(t)
+	// DeleteUser itself, for its NOWAIT restart (55P03); but its deadlock retry may not be what keeps
+	// a round free of 40P01, so no door may run a second time.
+	attempts := countAttempts(t, w.st)
 	for i := 0; i < 40; i++ {
 		u := w.member(t, fmt.Sprintf("racer%d@example.com", i), domain.RoleEditor)
 		retarget := w.userChannel(t, domain.ChannelSMS, w.admin)
@@ -823,6 +826,7 @@ func TestDeleteUserSerializesWithPhoneChannelWrites(t *testing.T) {
 		close(start)
 		wg.Wait()
 		close(results)
+		assertNoDeadlockRetry(t, attempts)
 		for r := range results {
 			var pgErr *pgconn.PgError
 			switch {
@@ -963,7 +967,9 @@ func TestDeleteUserDoesNotDeadlockWithAQueuedEditOfARetargetedChannel(t *testing
 	}()
 	waitForPhoneLockWait(t, w, "W2 queued on C", `l.pid = $1`, w2pid)
 
-	// DeleteUser(U): its first pass does not see C; it waits for U behind W1.
+	// DeleteUser(U): its first pass does not see C; it waits for U behind W1. DeleteUser itself, for its
+	// NOWAIT restart (55P03), but not a run of its deadlock retry: that would hide the cycle.
+	attempts := countAttempts(t, w.st)
 	deleted := make(chan error, 1)
 	go func() { deleted <- w.st.DeleteUser(w.ctx, u) }()
 	waitForPhoneLockWait(t, w, "DeleteUser waiting for U", `l.pid <> $1`, w2pid)
@@ -994,6 +1000,7 @@ func TestDeleteUserDoesNotDeadlockWithAQueuedEditOfARetargetedChannel(t *testing
 	if err := <-deleted; err != nil {
 		t.Fatalf("DeleteUser: %v", err)
 	}
+	assertNoDeadlockRetry(t, attempts)
 	got := w.get(t, c.ID)
 	if got.Name != "renamed" || got.Enabled || got.RecipientUserID != "" || got.DisabledReason != domain.DeliverableRecipientDeleted {
 		t.Fatalf("channel after the deletion = %+v; want the edit kept, disabled, recipient_deleted", got)

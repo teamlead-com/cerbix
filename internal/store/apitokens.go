@@ -62,11 +62,17 @@ func (s *Store) CreateApiToken(ctx context.Context, t domain.ApiToken, hash stri
 	if t.ProjectID != "" {
 		projID = &t.ProjectID
 	}
-	row := s.pool.QueryRow(ctx,
-		`INSERT INTO api_tokens (org_id, project_id, name, role, token_hash, created_by, actions)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING `+apiTokenColumns,
-		t.OrgID, projID, t.Name, t.Role, hash, t.CreatedBy, t.Actions)
-	created, err := scanApiToken(row)
+	// The organization first (iter-0220, insertUnderOrgTx): a project's token checks the
+	// organization and the project in one statement.
+	var created domain.ApiToken
+	err := s.insertUnderOrgTx(ctx, t.OrgID, "", func(tx pgx.Tx) error {
+		var err error
+		created, err = scanApiToken(tx.QueryRow(ctx,
+			`INSERT INTO api_tokens (org_id, project_id, name, role, token_hash, created_by, actions)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING `+apiTokenColumns,
+			t.OrgID, projID, t.Name, t.Role, hash, t.CreatedBy, t.Actions))
+		return err
+	})
 	if err != nil {
 		return domain.ApiToken{}, fmt.Errorf("store: create api token: %w", err)
 	}

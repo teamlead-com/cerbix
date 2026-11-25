@@ -814,6 +814,21 @@ async function deleteChannel(c: Channel) {
   rowErrors.value = { ...rowErrors.value, [id]: phoneErrorMessage(res.error, "Could not delete the channel.") };
 }
 
+// iter-0220: API tokens and webhooks belong to ONE organization. A request captures the organization
+// and this epoch when it is sent; an organization switch moves the epoch on and drops the previous
+// organization's lists, notes and forms at once (`orgChanged`), so an answer, an error or a `finally`
+// of a request of the previous organization changes nothing on the current one (the project scope
+// above is the model).
+let orgEpoch = 0;
+interface OrgScope {
+  org: string;
+  /** The organization's name when the request was sent: a late creation names where it happened. */
+  orgName: string;
+  epoch: number;
+}
+const orgScope = (): OrgScope => ({ org: ws.orgId, orgName: ws.orgName, epoch: orgEpoch });
+const isCurrentOrg = (s: OrgScope) => s.epoch === orgEpoch && s.org === ws.orgId;
+
 // ── API tokens (org-scoped) ───────────────────────────────────────────────
 const tokens = ref<ApiToken[]>([]);
 const tokensError = ref("");
@@ -841,13 +856,24 @@ watch(
   },
 );
 const revealedSecret = ref<{ kind: string; value: string } | null>(null);
+// A token or webhook of a previous organization whose creation answered after the switch: it exists
+// there, but its one-time secret is never shown on the current organization's page. Instead a note
+// names the organization it was created in and asks for it to be replaced. The note is about that
+// organization, not this one's data, so a later switch keeps it; Dismiss removes it.
+const staleCreationNotice = ref("");
+function staleCreation(what: string, secret: string, replace: string, scope: OrgScope) {
+  const where = scope.orgName || "the previous organization";
+  staleCreationNotice.value = `${what} was created in ${where} after you switched organizations. Its ${secret} cannot be shown again: ${replace} in ${where}.`;
+}
 
 async function loadTokens() {
+  const scope = orgScope();
   tokensError.value = "";
-  if (!ws.orgId) return;
+  if (!scope.org) return;
   const res = await api.GET("/api/v1/organizations/{orgID}/tokens", {
-    params: { path: { orgID: ws.orgId } },
+    params: { path: { orgID: scope.org } },
   });
+  if (!isCurrentOrg(scope)) return;
   if (res.error) {
     tokensError.value = "You need org-admin rights to manage API tokens.";
     tokens.value = [];
@@ -858,6 +884,7 @@ async function loadTokens() {
 
 async function addToken() {
   if (!ws.orgId || !tokenForm.name.trim() || tokenBusy.value) return;
+  const scope = orgScope();
   tokenBusy.value = true;
   tokenFormError.value = "";
   const body: components["schemas"]["CreateApiToken"] = { name: tokenForm.name.trim(), role: tokenForm.role };
@@ -867,9 +894,13 @@ async function addToken() {
   if (tokenForm.actions.length) body.actions = [...tokenForm.actions];
   try {
     const res = await api.POST("/api/v1/organizations/{orgID}/tokens", {
-      params: { path: { orgID: ws.orgId } },
+      params: { path: { orgID: scope.org } },
       body,
     });
+    if (!isCurrentOrg(scope)) {
+      if (!res.error && res.data?.token) staleCreation(`API token "${body.name}"`, "secret", "revoke it and issue a new one", scope);
+      return;
+    }
     if (res.error || !res.data) {
       tokenFormError.value = (res.error as { error?: string })?.error || "Could not create the token.";
       return;
@@ -882,14 +913,15 @@ async function addToken() {
     tokenForm.actions = [];
     showTokenAdd.value = false;
   } finally {
-    tokenBusy.value = false;
+    if (isCurrentOrg(scope)) tokenBusy.value = false;
   }
 }
 
 async function deleteToken(t: ApiToken) {
   if (!t.id || !confirm(`Revoke token "${t.name}"? Callers using it lose access immediately.`)) return;
+  const scope = orgScope();
   const res = await api.DELETE("/api/v1/tokens/{tokenID}", { params: { path: { tokenID: t.id } } });
-  if (!res.error) tokens.value = tokens.value.filter((x) => x.id !== t.id);
+  if (!res.error && isCurrentOrg(scope)) tokens.value = tokens.value.filter((x) => x.id !== t.id);
 }
 
 // ── Webhooks (org-scoped) ─────────────────────────────────────────────────
@@ -901,11 +933,13 @@ const webhookBusy = ref(false);
 const webhookFormError = ref("");
 
 async function loadWebhooks() {
+  const scope = orgScope();
   webhooksError.value = "";
-  if (!ws.orgId) return;
+  if (!scope.org) return;
   const res = await api.GET("/api/v1/organizations/{orgID}/webhooks", {
-    params: { path: { orgID: ws.orgId } },
+    params: { path: { orgID: scope.org } },
   });
+  if (!isCurrentOrg(scope)) return;
   if (res.error) {
     webhooksError.value = "You need org-admin rights to manage webhooks.";
     webhooks.value = [];
@@ -916,15 +950,20 @@ async function loadWebhooks() {
 
 async function addWebhook() {
   if (!ws.orgId || !webhookForm.url.trim() || webhookBusy.value) return;
+  const scope = orgScope();
   webhookBusy.value = true;
   webhookFormError.value = "";
   const body: components["schemas"]["CreateWebhook"] = { url: webhookForm.url.trim(), enabled: true };
   if (webhookForm.project_id) body.project_id = webhookForm.project_id;
   try {
     const res = await api.POST("/api/v1/organizations/{orgID}/webhooks", {
-      params: { path: { orgID: ws.orgId } },
+      params: { path: { orgID: scope.org } },
       body,
     });
+    if (!isCurrentOrg(scope)) {
+      if (!res.error && res.data?.secret) staleCreation("A webhook", "signing secret", "delete it and create a new one", scope);
+      return;
+    }
     if (res.error || !res.data) {
       webhookFormError.value = (res.error as { error?: string })?.error || "Could not create the webhook.";
       return;
@@ -935,17 +974,19 @@ async function addWebhook() {
     webhookForm.project_id = "";
     showWebhookAdd.value = false;
   } finally {
-    webhookBusy.value = false;
+    if (isCurrentOrg(scope)) webhookBusy.value = false;
   }
 }
 
 // Toggles pause delivery without losing the secret/config; on failure the
 // switch snaps back via a reload.
 async function toggleWebhook(h: Webhook) {
+  const scope = orgScope();
   const res = await api.PATCH("/api/v1/webhooks/{webhookID}", {
     params: { path: { webhookID: h.id! } },
     body: { enabled: !h.enabled },
   });
+  if (!isCurrentOrg(scope)) return;
   if (res.error || !res.data) {
     webhooksError.value = (res.error as { error?: string })?.error || "Could not update the webhook.";
     await loadWebhooks();
@@ -1007,8 +1048,9 @@ async function togglePhoneChannel(c: Channel) {
 
 async function deleteWebhook(h: Webhook) {
   if (!h.id || !confirm(`Delete webhook to ${h.url}?`)) return;
+  const scope = orgScope();
   const res = await api.DELETE("/api/v1/webhooks/{webhookID}", { params: { path: { webhookID: h.id } } });
-  if (!res.error) webhooks.value = webhooks.value.filter((x) => x.id !== h.id);
+  if (!res.error && isCurrentOrg(scope)) webhooks.value = webhooks.value.filter((x) => x.id !== h.id);
 }
 
 // ── Two-factor auth (account-scoped, local users only) ────────────────────
@@ -1144,13 +1186,42 @@ async function loadActive() {
 }
 
 async function load() {
+  const epoch = orgEpoch;
+  const pEpoch = projectEpoch;
   loading.value = true;
   try {
     await ws.init();
+    // The organization changed while the workspace was read: `orgChanged` has started its own load,
+    // which reads everything again, so this one reads nothing (and, above all, no longer clears
+    // what the current organization's page now holds). A project change alone re-reads its
+    // project-scoped tab in the project watcher; the other tabs do not depend on the project.
+    if (epoch !== orgEpoch) return;
+    if (pEpoch !== projectEpoch && tab.value === "channels") return;
     await loadActive();
   } finally {
-    loading.value = false;
+    // A previous organization's load never ends the current one's loading.
+    if (epoch === orgEpoch) loading.value = false;
   }
+}
+
+/** iter-0220: everything this view holds of one organization goes at once, before the new answer. */
+function orgChanged() {
+  orgEpoch += 1;
+  selfNotice.value = "";
+  revealedSecret.value = null;
+  tokens.value = [];
+  tokensError.value = "";
+  showTokenAdd.value = false;
+  Object.assign(tokenForm, { name: "", role: "viewer", project_id: "", actions: [] });
+  tokenBusy.value = false;
+  tokenFormError.value = "";
+  webhooks.value = [];
+  webhooksError.value = "";
+  showWebhookAdd.value = false;
+  Object.assign(webhookForm, { url: "", project_id: "" });
+  webhookBusy.value = false;
+  webhookFormError.value = "";
+  void load();
 }
 
 const activeError = computed(() =>
@@ -1180,7 +1251,11 @@ async function onProjectMembersSelfChanged() {
   const projectName = ws.projectName || "this project";
   const orgId = ws.orgId;
   const projectId = ws.projectId;
+  const epochs = { org: orgEpoch, project: projectEpoch };
   await session.fetchMe();
+  // The user moved to another organization or project while /me was read: the change was about the
+  // project they left, so nothing here (notice, tab, workspace re-read) concerns the current one.
+  if (epochs.org !== orgEpoch || epochs.project !== projectEpoch || ws.orgId !== orgId || ws.projectId !== projectId) return;
   if (canManageProject.value) {
     projectMembersKey.value++;
     return;
@@ -1217,13 +1292,15 @@ watch(tab, () => {
 });
 
 onMounted(load);
-watch(() => ws.orgId, load);
+watch(() => ws.orgId, orgChanged);
 watch(
   () => ws.projectId,
   () => {
     // Review P2-2: the previous project's channels, notes, flags and open form go at once, before
-    // the new project's answer; its requests still in flight are dropped when they answer.
+    // the new project's answer; its requests still in flight are dropped when they answer. A notice
+    // about one's own access to the previous project goes with them.
     projectEpoch += 1;
+    selfNotice.value = "";
     channelsSeq += 1;
     projectPhoneSeq += 1;
     deliveriesFor.value = null;
@@ -1278,6 +1355,12 @@ watch(tab, loadActive);
           <button type="button" class="h-[34px] rounded-sm border border-border px-3 text-[13px] text-ink-2 hover:border-border-strong" @click="copy(revealedSecret.value)">Copy</button>
           <button type="button" class="h-[34px] rounded-sm border border-border px-3 text-[13px] text-ink-2 hover:border-border-strong" @click="revealedSecret = null">Dismiss</button>
         </div>
+      </div>
+
+      <div v-if="staleCreationNotice" class="mb-4 flex items-center gap-[10px] rounded border border-border bg-surface px-4 py-[10px] text-[13px] shadow-card" role="alert" data-testid="stale-creation-notice">
+        <span class="h-2 w-2 flex-none rounded-full bg-degraded"></span>
+        <span class="min-w-0 flex-1">{{ staleCreationNotice }}</span>
+        <button type="button" class="text-[12px] text-ink-3 hover:text-ink" @click="staleCreationNotice = ''">Dismiss</button>
       </div>
 
       <div v-if="selfNotice" class="mb-4 flex items-center gap-[10px] rounded border border-border bg-surface px-4 py-[10px] text-[13px] shadow-card" data-testid="self-notice">
@@ -1445,7 +1528,7 @@ watch(tab, loadActive);
       </template>
 
       <template v-else-if="tab === 'gatepolicy'">
-        <ProjectGatePolicy :project-id="ws.projectId" :can-manage="session.canProjectAdmin(ws.orgId, ws.projectId)" />
+        <ProjectGatePolicy :project-id="ws.projectId" :can-manage="canManageProject" />
       </template>
 
       <!-- ── Incidents (FR-042): the impact of this project's monitor auto-incidents ── -->

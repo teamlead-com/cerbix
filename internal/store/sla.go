@@ -459,6 +459,10 @@ func (s *Store) ProjectSLAReportEnabled(ctx context.Context, projectID string) (
 // The projects are claimed FOR UPDATE and their watermark bumped in the same
 // transaction as the enqueue, so a report is emitted once per period even across
 // replicas. Returns the number of reports enqueued.
+//
+// The projects are locked in id order (iter-0220): without an ORDER BY the scan's order is the
+// heap's, so two of these batches — or one and any writer locking several projects in id order —
+// could take the same rows in opposite orders.
 func (s *Store) EnqueueDueSLAReports(ctx context.Context) (int, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -470,6 +474,7 @@ func (s *Store) EnqueueDueSLAReports(ctx context.Context) (int, error) {
 		`SELECT id, name FROM projects
 		  WHERE sla_report_weekly
 		    AND (sla_report_last_at IS NULL OR sla_report_last_at <= now() - interval '7 days')
+		  ORDER BY id
 		  FOR UPDATE`)
 	if err != nil {
 		return 0, fmt.Errorf("store: select due sla reports: %w", err)

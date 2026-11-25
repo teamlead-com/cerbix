@@ -128,6 +128,16 @@ func (s *Store) decideGateOnce(ctx context.Context, projectID, serviceID string,
 	}
 	evaluatedAt = evaluatedAt.UTC()
 
+	// The tenant (iter-0220, lock_order.go), before the decision row's insert checks the service and
+	// the project — in the order of their check triggers' NAMES, which an upgraded database does not
+	// keep in creation order: with the service's first, the insert held the service while it waited
+	// for the project a deletion holds while it cascades into that service. After the linearization
+	// point, so the snapshot is unchanged; a project deleted since it answers 40001, as any write
+	// under this snapshot does, and the retry then finds no service.
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return domain.GateDecision{}, err
+	}
+
 	// (1) The service row: tenant check. Foreign, unknown and malformed answer alike.
 	var slug, name string
 	err = tx.QueryRow(ctx, `SELECT slug, name FROM services WHERE id = $1 AND project_id = $2`, serviceID, projectID).Scan(&slug, &name)

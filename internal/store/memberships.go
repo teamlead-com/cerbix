@@ -39,11 +39,17 @@ func (s *Store) CreateMembership(ctx context.Context, m domain.Membership) (doma
 	if m.ProjectID != "" {
 		projectID = &m.ProjectID
 	}
-	row := s.pool.QueryRow(ctx,
-		`INSERT INTO memberships (user_id, org_id, project_id, role)
-		 VALUES ($1, $2, $3, $4) RETURNING `+membershipColumns,
-		m.UserID, m.OrgID, projectID, string(m.Role))
-	created, err := scanMembership(row)
+	// The organization first (iter-0220, insertUnderOrgTx): a project grant checks the organization
+	// and the project in one statement.
+	var created domain.Membership
+	err := s.insertUnderOrgTx(ctx, m.OrgID, "", func(tx pgx.Tx) error {
+		var err error
+		created, err = scanMembership(tx.QueryRow(ctx,
+			`INSERT INTO memberships (user_id, org_id, project_id, role)
+			 VALUES ($1, $2, $3, $4) RETURNING `+membershipColumns,
+			m.UserID, m.OrgID, projectID, string(m.Role)))
+		return err
+	})
 	if err != nil {
 		return domain.Membership{}, fmt.Errorf("store: create membership: %w", err)
 	}

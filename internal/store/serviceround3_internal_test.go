@@ -511,8 +511,8 @@ func TestOverlappingBackfillsInOppositeOrdersDoNotDeadlock(t *testing.T) {
 		errs := make([]error, 2)
 		start := make(chan struct{})
 		wg.Add(2)
-		go func() { defer wg.Done(); <-start; _, _, errs[0] = st.RecordHistoricalResults(ctx, forward) }()
-		go func() { defer wg.Done(); <-start; _, _, errs[1] = st.RecordHistoricalResults(ctx, backward) }()
+		go func() { defer wg.Done(); <-start; _, _, errs[0] = st.recordHistoricalResultsOnce(ctx, forward) }()
+		go func() { defer wg.Done(); <-start; _, _, errs[1] = st.recordHistoricalResultsOnce(ctx, backward) }()
 		close(start)
 		wg.Wait()
 		for i, err := range errs {
@@ -736,8 +736,8 @@ func TestBarrieredOppositeOrderBackfillsCannotDeadlock(t *testing.T) {
 	}
 
 	done := make(chan error, 2)
-	go func() { _, _, err := st.RecordHistoricalResults(ctx, forward); done <- err }()
-	go func() { _, _, err := st.RecordHistoricalResults(ctx, backward); done <- err }()
+	go func() { _, _, err := st.recordHistoricalResultsOnce(ctx, forward); done <- err }()
+	go func() { _, _, err := st.recordHistoricalResultsOnce(ctx, backward); done <- err }()
 
 	// Both writers are provably AT their lock waits before the barrier lifts — this is what
 	// makes the interleaving deterministic rather than a race the scheduler may serialize.

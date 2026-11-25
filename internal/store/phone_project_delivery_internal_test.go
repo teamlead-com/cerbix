@@ -684,8 +684,8 @@ func TestReservationHoldsTheProjectBeforeItsBlockAgainstDeletes(t *testing.T) {
 		name string
 		del  func(w projectDeliveryWorld) error
 	}{
-		{"DeleteProject", func(w projectDeliveryWorld) error { return w.st.DeleteProject(w.ctx, w.org, w.withBlk) }},
-		{"DeleteOrganization", func(w projectDeliveryWorld) error { return w.st.DeleteOrganization(w.ctx, w.org) }},
+		{"DeleteProject", func(w projectDeliveryWorld) error { return w.st.deleteProjectOnce(w.ctx, w.org, w.withBlk) }},
+		{"DeleteOrganization", func(w projectDeliveryWorld) error { return w.st.deleteOrganizationOnce(w.ctx, w.org) }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := newProjectDeliveryWorld(t)

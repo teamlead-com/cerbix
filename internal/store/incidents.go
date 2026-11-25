@@ -137,8 +137,8 @@ func (s *Store) acknowledgeIncident(ctx context.Context, id, by string, actor Au
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
 	// A phone's acknowledgement first takes its organisation and project FOR KEY SHARE, the top of a
-	// delete's cascade, before the incident (lockPhoneActionTenantTx); the API's takes no such lock
-	// (P14). After the incident, on the first acknowledgement: the audit row (FOR KEY SHARE on the
+	// delete's cascade, before the incident (lockPhoneActionTenantTx); the API's takes the same two
+	// (keyShareIncidentTenantTx, iter-0220). After the incident, on the first acknowledgement: the audit row (FOR KEY SHARE on the
 	// organisation — on the phone's path already held — and on the actor), the delivery rows in id
 	// order (closeIncidentAckCodesLockingTx, the phone's own delivery among them), and the
 	// phone_actions row, whose key-share locks on the project, the incident and the delivery are then
@@ -152,6 +152,10 @@ func (s *Store) acknowledgeIncident(ctx context.Context, id, by string, actor Au
 		if !ok {
 			return IncidentAckResult{}, ErrNotFound
 		}
+	} else if err := keyShareIncidentTenantTx(ctx, tx, id); err != nil {
+		// The API's acknowledgement takes its tenant first as well (iter-0220, lock_order.go): its
+		// audit row asks for the organization after the incident is held.
+		return IncidentAckResult{}, err
 	}
 	// FOR NO KEY UPDATE, not FOR UPDATE: it excludes every other writer of the row just the same, and
 	// lets a foreign-key check on the incident through — the one a re-armed phone delivery makes while
@@ -293,6 +297,13 @@ func (s *Store) createIncident(ctx context.Context, inc domain.Incident, basis d
 		return domain.Incident{}, fmt.Errorf("store: begin create incident: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The principal's door writes an audit row after the incident's insert holds the project, its
+	// monitor or service: the tenant first (lock_order.go). The system's door writes none.
+	if actor != nil {
+		if err := keyShareTenantTx(ctx, tx, inc.ProjectID); err != nil {
+			return domain.Incident{}, err
+		}
+	}
 
 	// D32: the opening of a MONITOR's auto-incident — the system door, and only it: not a manual
 	// incident, not an Alertmanager one, not a service's — is serialised with that monitor's phone
@@ -304,6 +315,13 @@ func (s *Store) createIncident(ctx context.Context, inc domain.Incident, basis d
 	attachPhone := actor == nil && inc.Source == domain.SourceAuto && inc.MonitorID != "" && inc.ServiceID == ""
 	if attachPhone {
 		if err := lockPhoneMonitorTx(ctx, tx, inc.MonitorID); err != nil {
+			return domain.Incident{}, err
+		}
+		// Then the tenant (iter-0220, lock_order.go): the insert below checks the monitor and the
+		// project in the order of their check triggers' NAMES, which an upgraded database does not
+		// keep in creation order — with the monitor's first it held the monitor while it waited for
+		// the project a deletion holds while it cascades into that monitor. Once per opening.
+		if err := keyShareTenantTx(ctx, tx, inc.ProjectID); err != nil {
 			return domain.Incident{}, err
 		}
 		covered, err := raiseMonitorAutoIncidentTx(ctx, tx, inc.MonitorID)
@@ -628,6 +646,17 @@ func (s *Store) addIncidentUpdate(ctx context.Context, upd domain.IncidentUpdate
 		return domain.IncidentUpdate{}, fmt.Errorf("store: begin add update: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// An audited update takes its tenant before the incident: its audit row needs the organization
+	// (lock_order.go). So does a resolve by the system's door: it closes the incident's ACK codes,
+	// phone_deliveries rows under the project that a deletion's cascade may reach before the incident
+	// (an upgraded database's trigger order), while this transaction holds the incident. Any other
+	// system update writes no audit row and locks nothing above the incident — the reconciler's
+	// notes stay as cheap as they were.
+	if actor != nil || upd.Status == domain.IncidentResolved {
+		if err := keyShareIncidentTenantTx(ctx, tx, upd.IncidentID); err != nil {
+			return domain.IncidentUpdate{}, err
+		}
+	}
 
 	// THE ORDER OF THESE THREE STEPS IS THE INVARIANT: lock, then read the clock, then write.
 	//
@@ -793,6 +822,10 @@ func (s *Store) UpsertPostmortemByPrincipal(ctx context.Context, incidentID, bod
 		return domain.Postmortem{}, fmt.Errorf("store: begin upsert postmortem: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The tenant before the incident: the audit row below needs the organization (lock_order.go).
+	if err := keyShareIncidentTenantTx(ctx, tx, incidentID); err != nil {
+		return domain.Postmortem{}, err
+	}
 
 	// D2a: lock the INCIDENT first, exactly as `addIncidentUpdate` does. The postmortem writer used
 	// to own no transaction at all, and the version that gained one still took no lock: it upserted,

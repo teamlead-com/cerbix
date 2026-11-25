@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -100,24 +101,122 @@ func TestCanaryInflightExpiresSoACrashedExecutorDoesNotParkAMonitor(t *testing.T
 		t.Fatal(err)
 	}
 
+	// The lease lives on the DATABASE's clock: the claim writes claimed_at = now() and
+	// expires_at = now() + ttl in one transaction, and its sweep drops a row once
+	// expires_at <= now(). So every instant below is read from the database and the host clock
+	// times nothing. The first version claimed a 50 ms lease, asserted a refusal "while it holds"
+	// and slept 120 ms on the host: on a loaded machine the refusal ran after the 50 ms were gone
+	// (iter-0220), and the sleep assumed the database clock kept pace with the host's.
+	type lease struct {
+		runKey               string
+		claimedAt, expiresAt time.Time
+	}
+	read := func(step string) lease {
+		t.Helper()
+		row, ok, err := st.canaryInflightByMonitor(ctx, m.ID)
+		if err != nil || !ok {
+			t.Fatalf("%s: row = %v, %v", step, ok, err)
+		}
+		l := lease{runKey: row.RunKey, expiresAt: row.ExpiresAt}
+		if err := st.pool.QueryRow(ctx,
+			`SELECT claimed_at FROM canary_inflight WHERE monitor_id = $1`, m.ID).Scan(&l.claimedAt); err != nil {
+			t.Fatalf("%s: read claimed_at: %v", step, err)
+		}
+		return l
+	}
+	dbNow := func() time.Time {
+		t.Helper()
+		var now time.Time
+		if err := st.pool.QueryRow(ctx, `SELECT statement_timestamp()`).Scan(&now); err != nil {
+			t.Fatalf("read the database clock: %v", err)
+		}
+		return now
+	}
+	// age moves the lease back in time by d, keeping its length: the row then reads as claimed d
+	// earlier, which is what d of waiting would have made of it, without the waiting.
+	age := func(d time.Duration) {
+		t.Helper()
+		if _, err := st.pool.Exec(ctx,
+			`UPDATE canary_inflight SET claimed_at = claimed_at - $2::interval, expires_at = expires_at - $2::interval
+			 WHERE monitor_id = $1`, m.ID, fmt.Sprintf("%d microseconds", d.Microseconds())); err != nil {
+			t.Fatalf("age the lease: %v", err)
+		}
+	}
+
 	// A claim whose executor never came back: the TTL is what makes the slot recoverable without
 	// an operator, and the runbook states the number rather than leaving it to arithmetic.
-	if err := st.ClaimCanaryInflight(ctx, m.ID, "eu", "run-1", 50*time.Millisecond); err != nil {
+	const ttl = time.Hour
+	before := dbNow()
+	if err := st.ClaimCanaryInflight(ctx, m.ID, "eu", "run-1", ttl); err != nil {
 		t.Fatal(err)
 	}
+	after := dbNow()
+	first := read("claim")
+	if first.runKey != "run-1" {
+		t.Fatalf("run key = %q, want run-1", first.runKey)
+	}
+	if first.claimedAt.Before(before) || first.claimedAt.After(after) {
+		t.Fatalf("claimed_at %s is not the database's now() at the claim [%s, %s]", first.claimedAt, before, after)
+	}
+	if got := first.expiresAt.Sub(first.claimedAt); got != ttl {
+		t.Fatalf("stored lease = %s, want exactly the ttl %s", got, ttl)
+	}
+
+	// While the lease holds a second claim is refused, and the refusal leaves the lease as it was.
+	// "Holds" is certain, not likely: an hour is left, and the store's context ends after 30 s.
 	if err := st.ClaimCanaryInflight(ctx, m.ID, "eu", "run-1", time.Minute); !errors.Is(err, ErrCanaryMonitorInFlight) {
 		t.Fatalf("while the lease holds, a second claim must be refused: %v", err)
 	}
-	time.Sleep(120 * time.Millisecond)
-	if err := st.ClaimCanaryInflight(ctx, m.ID, "eu", "run-2", time.Minute); err != nil {
+	if got := read("refused claim"); got.runKey != first.runKey || !got.claimedAt.Equal(first.claimedAt) || !got.expiresAt.Equal(first.expiresAt) {
+		t.Fatalf("a refused claim changed the lease: %+v, was %+v", got, first)
+	}
+	// Ten minutes short of its end it still holds: the sweep must not take a lease before its time.
+	const margin = 10 * time.Minute
+	age(ttl - margin)
+	if err := st.ClaimCanaryInflight(ctx, m.ID, "eu", "run-2", time.Minute); !errors.Is(err, ErrCanaryMonitorInFlight) {
+		t.Fatalf("%s before its end the lease still holds, a claim must be refused: %v", margin, err)
+	}
+	if got := read("aged lease"); got.runKey != "run-1" || got.expiresAt.Sub(got.claimedAt) != ttl {
+		t.Fatalf("the aged lease = %+v, want run-1 with a lease of %s", got, ttl)
+	}
+
+	// Aged by the whole TTL the lease has run out on the product's own comparison: its expiry is
+	// the instant of the original claim, which the database clock has passed.
+	age(margin)
+	expired := read("expired lease")
+	if !expired.expiresAt.Equal(first.claimedAt) {
+		t.Fatalf("aged by the ttl, the lease must end at the original claim %s, got %s", first.claimedAt, expired.expiresAt)
+	}
+	if now := dbNow(); expired.expiresAt.After(now) {
+		t.Fatalf("precondition: the lease must have expired on the database clock: expires %s, now %s", expired.expiresAt, now)
+	}
+	// The executor came back on the crashed run's slot with a short lease of its own.
+	const shortTTL = 50 * time.Millisecond
+	beforeRetake := dbNow()
+	if err := st.ClaimCanaryInflight(ctx, m.ID, "eu", "run-2", shortTTL); err != nil {
 		t.Fatalf("after the lease expires the monitor must run again: %v", err)
 	}
-	row, ok, err := st.canaryInflightByMonitor(ctx, m.ID)
-	if err != nil || !ok {
-		t.Fatalf("row = %v, %v", ok, err)
+	second := read("claim after expiry")
+	if second.runKey != "run-2" {
+		t.Fatalf("run key = %q, want the new run", second.runKey)
 	}
-	if row.RunKey != "run-2" {
-		t.Fatalf("run key = %q, want the new run", row.RunKey)
+	if second.claimedAt.Before(beforeRetake) {
+		t.Fatalf("the new run kept the old row: claimed_at %s precedes the claim at %s", second.claimedAt, beforeRetake)
+	}
+	if got := second.expiresAt.Sub(second.claimedAt); got != shortTTL {
+		t.Fatalf("stored lease = %s, want exactly the ttl %s", got, shortTTL)
+	}
+
+	// And the lease lapses with time alone, nothing moved: once the database clock has passed its
+	// expiry — waited for on that clock — the next run takes the slot.
+	for dbNow().Before(second.expiresAt) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := st.ClaimCanaryInflight(ctx, m.ID, "eu", "run-3", time.Minute); err != nil {
+		t.Fatalf("after the short lease lapsed on the database clock the monitor must run again: %v", err)
+	}
+	if got := read("claim after lapse"); got.runKey != "run-3" {
+		t.Fatalf("run key = %q, want run-3", got.runKey)
 	}
 }
 

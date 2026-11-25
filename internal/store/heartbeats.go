@@ -51,10 +51,29 @@ func (s *Store) InsertHeartbeat(ctx context.Context, hb domain.Heartbeat) error 
 // beyond-skew/outside-retention are skipped, never a synthetic "now"), inserted with
 // observed_at = ts, and idempotent on (monitor_id, ts). Returns rows inserted and rows
 // skipped (deleted monitor or out-of-bounds timestamp).
+//
+// It is the store side of POST /api/v1/agent/backfill (internal/api/handlers_agent.go), not a
+// scheduler operation. The batch holds each monitor FOR KEY SHARE (the heartbeat inserts' foreign
+// key) and then, for a monitor in a service's SLI, asks for the service FOR KEY SHARE (the ingest
+// mark's foreign key); a deletion that cascades into services before monitors holds them in the
+// other order. No tenant lock is added on this path (iter-0220): a deadlock victim (40P01) is run
+// again, whole — the clock read, the live-monitor filter and the transaction — at most
+// deadlockAttempts times in all (deadlock_retry.go). Every write is in the transaction, and the
+// counts are the last attempt's, so a re-run counts nothing twice.
 func (s *Store) RecordHistoricalResults(ctx context.Context, hbs []domain.Heartbeat) (inserted, skipped int, err error) {
 	if len(hbs) == 0 {
 		return 0, 0, nil
 	}
+	type counts struct{ inserted, skipped int }
+	c, err := retryOnDeadlockValue(ctx, s, func() (counts, error) {
+		ins, sk, err := s.recordHistoricalResultsOnce(ctx, hbs)
+		return counts{ins, sk}, err
+	})
+	return c.inserted, c.skipped, err
+}
+
+// recordHistoricalResultsOnce is one attempt of RecordHistoricalResults.
+func (s *Store) recordHistoricalResultsOnce(ctx context.Context, hbs []domain.Heartbeat) (inserted, skipped int, err error) {
 	// A backfilled result is a fact true at its historical moment; it NEVER touches live
 	// state (status/counters/incidents/watermark) — this is SLA/audit only — and revision
 	// gating (which protects live state) does not apply. But it MUST honor the same

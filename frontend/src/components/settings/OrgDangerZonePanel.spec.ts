@@ -5,6 +5,9 @@ import OrgDangerZonePanel from "@/components/settings/OrgDangerZonePanel.vue";
 
 const workspaceMock = vi.hoisted(() => ({
   currentOrg: { id: "org-a", slug: "org-a", name: "Org A" },
+  // The deletion succeeded (org-a is gone from the list); loading its replacement failed.
+  orgId: "org-a",
+  orgs: [] as { id: string }[],
   deleteOrg: vi.fn(),
 }));
 const routerMock = vi.hoisted(() => ({ push: vi.fn() }));

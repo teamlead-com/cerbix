@@ -77,13 +77,54 @@ function roleOptions(m: Member): { key: Role; label: string }[] {
     : roles.filter((r) => r.key !== "project_admin");
 }
 
+// ── The organization a request belongs to ───────────────────────────────────────────────────────
+// An organization is a tenant boundary: an answer for organization A must never be drawn as B's.
+// Every request captures the organization and a generation when it is sent; an organization switch
+// moves the generation on, and an answer, an error or a `finally` of an older one changes nothing.
+// On a switch the previous organization's state is dropped at once, before the new answer arrives:
+// its members, audit rows, notes, confirmation and invite draft (the model is
+// ProjectTelephonyPanel.vue's project scope).
+let generation = 0;
+interface RequestScope {
+  org: string;
+  gen: number;
+}
+function beginRequest(): RequestScope {
+  return { org: ws.orgId, gen: generation };
+}
+function isCurrent(r: RequestScope): boolean {
+  return r.gen === generation && r.org === ws.orgId;
+}
+/** Everything the panel holds of one organization, dropped at once on a switch. */
+function resetOrgState() {
+  generation += 1;
+  members.value = [];
+  error.value = "";
+  actionError.value = "";
+  confirmRemoveId.value = "";
+  audit.value = [];
+  auditLimit.value = AUDIT_STEPS[0];
+  showInvite.value = false;
+  invite.email = "";
+  invite.project_id = "";
+  invite.role = "editor";
+  inviting.value = false;
+  inviteError.value = "";
+}
+function orgChanged() {
+  resetOrgState();
+  void load();
+}
+
 async function changeRole(m: Member, role: Role) {
   if (role === m.role) return;
   actionError.value = "";
+  const req = beginRequest();
   const res = await api.PATCH("/api/v1/organizations/{orgID}/members/{membershipID}", {
-    params: { path: { orgID: ws.orgId, membershipID: m.id! } },
+    params: { path: { orgID: req.org, membershipID: m.id! } },
     body: { role },
   });
+  if (!isCurrent(req)) return;
   if (res.error || !res.data) {
     actionError.value = (res.error as { error?: string })?.error || "Could not change the role.";
     await load(); // revert the <select> to server truth
@@ -95,9 +136,11 @@ async function changeRole(m: Member, role: Role) {
 
 async function removeMember(m: Member) {
   actionError.value = "";
+  const req = beginRequest();
   const res = await api.DELETE("/api/v1/organizations/{orgID}/members/{membershipID}", {
-    params: { path: { orgID: ws.orgId, membershipID: m.id! } },
+    params: { path: { orgID: req.org, membershipID: m.id! } },
   });
+  if (!isCurrent(req)) return;
   if (res.error) {
     actionError.value = (res.error as { error?: string })?.error || "Could not remove the member.";
   } else {
@@ -123,17 +166,22 @@ const filtered = computed(() => {
 });
 
 async function load() {
+  const gen = generation;
   loading.value = true;
   error.value = "";
   try {
     await ws.init();
-    if (!ws.orgId) {
+    // The workspace may have moved to another organization meanwhile: that switch loads it.
+    if (gen !== generation) return;
+    const req = beginRequest();
+    if (!req.org) {
       members.value = [];
       return;
     }
     const res = await api.GET("/api/v1/organizations/{orgID}/members", {
-      params: { path: { orgID: ws.orgId } },
+      params: { path: { orgID: req.org } },
     });
+    if (!isCurrent(req)) return;
     if (res.error) {
       error.value = "You need org-admin rights to view members.";
       members.value = [];
@@ -146,9 +194,10 @@ async function load() {
       audit.value = [];
     }
   } catch {
-    error.value = "Could not load members.";
+    if (gen === generation) error.value = "Could not load members.";
   } finally {
-    loading.value = false;
+    // A previous organization's load never ends the current one's loading.
+    if (gen === generation) loading.value = false;
   }
 }
 
@@ -158,8 +207,10 @@ const audit = ref<AuditEntry[]>([]);
 const auditLimit = ref(30);
 const AUDIT_STEPS = [30, 100, 500];
 async function loadAudit() {
-  if (!ws.orgId) return;
-  const a = await api.GET("/api/v1/organizations/{orgID}/audit", { params: { path: { orgID: ws.orgId }, query: { limit: auditLimit.value } } });
+  const req = beginRequest();
+  if (!req.org) return;
+  const a = await api.GET("/api/v1/organizations/{orgID}/audit", { params: { path: { orgID: req.org }, query: { limit: auditLimit.value } } });
+  if (!isCurrent(req)) return;
   audit.value = a.data ?? [];
 }
 // More rows may exist when the response filled the whole window.
@@ -199,15 +250,17 @@ const canInvite = computed(() => !!invite.email.trim() && !inviting.value);
 
 async function sendInvite() {
   if (!canInvite.value || !ws.orgId) return;
+  const req = beginRequest();
   inviting.value = true;
   inviteError.value = "";
   const body: components["schemas"]["AddMember"] = { email: invite.email.trim(), role: invite.role };
   if (invite.project_id) body.project_id = invite.project_id;
   try {
     const res = await api.POST("/api/v1/organizations/{orgID}/members", {
-      params: { path: { orgID: ws.orgId } },
+      params: { path: { orgID: req.org } },
       body,
     });
+    if (!isCurrent(req)) return;
     if (res.error || !res.data) {
       inviteError.value = (res.error as { error?: string })?.error || "Could not add the member.";
       return;
@@ -218,14 +271,14 @@ async function sendInvite() {
     showInvite.value = false;
     await load(); // refresh with the enriched member row (identity + last active)
   } catch {
-    inviteError.value = "Could not add the member.";
+    if (isCurrent(req)) inviteError.value = "Could not add the member.";
   } finally {
-    inviting.value = false;
+    if (isCurrent(req)) inviting.value = false;
   }
 }
 
 onMounted(load);
-watch(() => ws.orgId, load);
+watch(() => ws.orgId, orgChanged);
 </script>
 
 <template>

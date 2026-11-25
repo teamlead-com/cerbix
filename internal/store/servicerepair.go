@@ -81,6 +81,14 @@ func (s *Store) EnqueueRepairRange(ctx context.Context, projectID, serviceID str
 		return fmt.Errorf("store: begin enqueue range: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The tenant first (lock_order.go): the absorbed pending ranges are deleted before the new range's
+	// foreign key key-shares the service, and a deletion of the project or the organization holds the
+	// service before its cascade reaches those ranges (they are the service's children). Only this
+	// operator's door takes it: ingest queues its correction inside its own write (enqueueRepairRangeTx)
+	// and takes no new lock (owner's decision on hot paths, iter-0220).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return err
+	}
 	if err := enqueueRepairRangeTx(ctx, tx, projectID, serviceID, from, to, reason, ""); err != nil {
 		return err
 	}
@@ -396,6 +404,11 @@ func (s *Store) runRepairBatch(ctx context.Context, db dbConn, r RepairRange, fr
 	defer rawTx.Rollback(ctx) //nolint:errcheck // no-op after commit
 	tx := newDeadlineTx(rawTx, deadline, advanceCommitReserve)
 
+	// The tenant before the buckets: a recomputed sealed bucket's audit row asks for the organization
+	// (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, r.ProjectID); err != nil {
+		return err
+	}
 	current, err := maintenanceGenerationOn(ctx, tx, r.ProjectID)
 	if err != nil {
 		return err

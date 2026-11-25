@@ -168,6 +168,10 @@ func (s *Store) UpdateServiceAlertPolicy(
 		return domain.ServiceAlertPolicy{}, fmt.Errorf("store: begin alert policy write: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The tenant before the service's row: the audit row asks for the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return domain.ServiceAlertPolicy{}, err
+	}
 
 	// The service row FIRST, tenant-scoped and locked: the ownership check, the before-state the
 	// closes are decided from and the write itself must all see one version of this row, and a
@@ -330,6 +334,10 @@ func (s *Store) SetServiceBurnAlerting(
 		return fmt.Errorf("store: begin burn alerting write: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The tenant before the service's row: the audit row asks for the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return err
+	}
 
 	// The SERVICE row first, exactly as the policy write does: same tenant scoping, same lock, same
 	// file-managed refusal. The target is reached THROUGH the service, so a foreign project can
@@ -651,6 +659,11 @@ func (s *Store) SetServiceEscalationPolicy(
 		return "", fmt.Errorf("store: begin escalation policy write: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The tenant before the service's row: DeleteProject deletes the project's escalation policies — and sets NULL on the services that
+	// name them — before its services, and the audit row asks for the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return "", err
+	}
 
 	// The service row FIRST, tenant-scoped and locked, exactly as the declaration write does: the
 	// tenancy check, the before-value the audit names and the write itself must see one version of

@@ -32,7 +32,17 @@ var rollupDailySQL = `WITH scope AS (SELECT id FROM monitors),
 // re-inserts the range in one transaction so a day that dropped to zero (e.g. a
 // retroactive maintenance window) is removed, not left stale. Callers pass
 // to = start-of-today so today (still accumulating) is read live, not rolled up.
+//
+// The DELETE holds daily rows and the INSERT's foreign-key check then asks for each monitor FOR KEY
+// SHARE, while a monitor's deletion holds the monitor and cascades into its daily rows. No tenant
+// lock is added on this batch path (iter-0220): a deadlock victim (40P01) is run again, whole, from
+// Begin, at most deadlockAttempts times in all (deadlock_retry.go). The recompute is idempotent.
 func (s *Store) RollupDailyAvailability(ctx context.Context, from, to time.Time) error {
+	return s.retryOnDeadlock(ctx, func() error { return s.rollupDailyAvailabilityOnce(ctx, from, to) })
+}
+
+// rollupDailyAvailabilityOnce is one attempt of RollupDailyAvailability: its whole transaction.
+func (s *Store) rollupDailyAvailabilityOnce(ctx context.Context, from, to time.Time) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: begin rollup: %w", err)

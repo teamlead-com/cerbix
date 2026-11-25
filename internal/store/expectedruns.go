@@ -463,26 +463,37 @@ func (s *Store) ReserveExpectations(ctx context.Context, now time.Time, items []
 	if len(monitorIDs) == 0 {
 		return nil, rejected, nil
 	}
-	rows, err := s.pool.Query(ctx, reserveExpectationsSQL,
-		monitorIDs, jobIDs, skipReasons, nextDue, intervals,
-		now, gapCap, retentionFloor, carriers, expectedDue, expectedRev, regions, confirming, reservedAt)
-	if err != nil {
-		return nil, nil, fmt.Errorf("store: reserve expectations: %w", err)
-	}
-	defer rows.Close()
-	out := make([]ExpectationReservation, 0, len(items))
-	for rows.Next() {
-		var r ExpectationReservation
-		if err := rows.Scan(&r.MonitorID, &r.DueAt); err != nil {
-			return nil, nil, fmt.Errorf("store: scan reservation: %w", err)
+	// One statement, so one implicit transaction: a deadlock victim (40P01) wrote nothing and is run
+	// again, whole, at most deadlockAttempts times in all (deadlock_retry.go). The statement holds the
+	// schedule rows and then, at its end, asks for each monitor FOR KEY SHARE (the foreign-key check of
+	// its expected_runs inserts); a monitor's deletion holds the monitor and then asks for the schedule
+	// row. No tenant lock is added on this hot path (iter-0220); the retry answers that cycle instead.
+	out, err := retryOnDeadlockValue(ctx, s, func() ([]ExpectationReservation, error) {
+		rows, err := s.pool.Query(ctx, reserveExpectationsSQL,
+			monitorIDs, jobIDs, skipReasons, nextDue, intervals,
+			now, gapCap, retentionFloor, carriers, expectedDue, expectedRev, regions, confirming, reservedAt)
+		if err != nil {
+			return nil, fmt.Errorf("store: reserve expectations: %w", err)
 		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		// The rows are the RESULT, so a failure part-way through reading them is a failure to know
-		// what was reserved — and a caller that publishes on a partial read is the defect this
-		// return type exists to remove.
-		return nil, nil, fmt.Errorf("store: reserve expectations: %w", err)
+		defer rows.Close()
+		out := make([]ExpectationReservation, 0, len(items))
+		for rows.Next() {
+			var r ExpectationReservation
+			if err := rows.Scan(&r.MonitorID, &r.DueAt); err != nil {
+				return nil, fmt.Errorf("store: scan reservation: %w", err)
+			}
+			out = append(out, r)
+		}
+		if err := rows.Err(); err != nil {
+			// The rows are the RESULT, so a failure part-way through reading them is a failure to know
+			// what was reserved — and a caller that publishes on a partial read is the defect this
+			// return type exists to remove.
+			return nil, fmt.Errorf("store: reserve expectations: %w", err)
+		}
+		return out, nil
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 	return out, rejected, nil
 }
@@ -650,10 +661,44 @@ func (s *Store) ConfirmExpectations(ctx context.Context, now time.Time, items []
 			issuedAt[i] = now.UTC()
 		}
 	}
+	// The jobs are already published, so a confirm lost to a deadlock would leave windows whose run
+	// left the process reading `reserved` (iter-0220): a victim is run again, whole, from Begin.
+	return retryOnDeadlockValue(ctx, s, func() (int, error) {
+		return s.confirmExpectationsOnce(ctx, monitorIDs, dueAt, jobIDs, reasons, issuedAt)
+	})
+}
+
+// confirmScheduleLockSQL takes the schedule rows the confirm may write BEFORE the window rows, in
+// monitor id order. A monitor's deletion cascades into monitor_schedule before expected_runs (their
+// foreign keys' ON DELETE triggers on monitors fire in that order, read from pg_trigger on a fresh
+// database: monitor_schedule_monitor_id_project_id_fkey, then expected_runs_monitor_id_project_id_fkey),
+// and the reserve and the configuration write lock the schedule row first too. In the statement
+// alone the window row came first and the schedule row second: against a deletion holding the
+// schedule row and waiting for the window row, that was 40P01. FOR NO KEY UPDATE is what the
+// statement's own UPDATE takes, so the lock adds no conflict the confirm did not already have. A
+// withheld confirm does not move the schedule; its row is locked anyway, for one order.
+const confirmScheduleLockSQL = `SELECT 1 FROM monitor_schedule
+ WHERE monitor_id = ANY($1::uuid[]) ORDER BY monitor_id FOR NO KEY UPDATE`
+
+// confirmExpectationsOnce is one attempt of ConfirmExpectations: the schedule lock and the confirm
+// statement, in one transaction.
+func (s *Store) confirmExpectationsOnce(ctx context.Context, monitorIDs []string, dueAt []time.Time,
+	jobIDs, reasons []string, issuedAt []time.Time) (int, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("store: begin confirm expectations: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	if _, err := tx.Exec(ctx, confirmScheduleLockSQL, monitorIDs); err != nil {
+		return 0, fmt.Errorf("store: confirm expectations: lock schedule: %w", err)
+	}
 	var confirmed int
-	if err := s.pool.QueryRow(ctx, confirmExpectationsSQL,
+	if err := tx.QueryRow(ctx, confirmExpectationsSQL,
 		monitorIDs, dueAt, jobIDs, reasons, issuedAt).Scan(&confirmed); err != nil {
 		return 0, fmt.Errorf("store: confirm expectations: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("store: commit confirm expectations: %w", err)
 	}
 	return confirmed, nil
 }

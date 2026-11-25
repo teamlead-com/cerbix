@@ -213,6 +213,11 @@ func (s *Store) CreateProjectSecret(ctx context.Context, actor SecretActor, proj
 		`SELECT pg_advisory_xact_lock(hashtext('project_secrets_quota'), hashtext($1))`, projID); err != nil {
 		return ProjectSecret{}, fmt.Errorf("store: create secret: quota lock: %w", err)
 	}
+	// The tenant after the advisory lock, before the insert holds the project and the audit row asks
+	// for the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projID); err != nil {
+		return ProjectSecret{}, err
+	}
 	var n int
 	if err := tx.QueryRow(ctx,
 		`SELECT count(*) FROM project_secrets WHERE project_id = $1`, projID).Scan(&n); err != nil {
@@ -295,6 +300,11 @@ func (s *Store) UpdateProjectSecret(ctx context.Context, actor SecretActor, proj
 
 	projID, orgID, err := canonicalProject(ctx, tx, projectID)
 	if err != nil {
+		return false, false, 0, err
+	}
+	// The tenant before the secret row and the monitors it fences: DeleteProject reaches the monitors
+	// before the secrets, and the audit row asks for the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projID); err != nil {
 		return false, false, 0, err
 	}
 	var id, curName string
@@ -547,6 +557,10 @@ func (s *Store) DeleteProjectSecret(ctx context.Context, actor SecretActor, proj
 
 	projID, orgID, err := canonicalProject(ctx, tx, projectID)
 	if err != nil {
+		return err
+	}
+	// The tenant before the secret row: the audit row asks for the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projID); err != nil {
 		return err
 	}
 	var id string

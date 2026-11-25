@@ -51,7 +51,15 @@ func (s *Store) GetOrganization(ctx context.Context, id string) (domain.Organiza
 // ErrManagedByFile when the org owns file-provider-managed projects/monitors (deleting it
 // would leave the reconcile unable to resolve its tenant on every pass — spec
 // func-org-deletion §7.2). The ownership check and the delete share one transaction.
+//
+// A deadlock victim (40P01) is run again from Begin, at most deadlockAttempts times in all
+// (deadlock_retry.go): the whole transaction is one unit, so a re-run sees the tree as it is then.
 func (s *Store) DeleteOrganization(ctx context.Context, orgID string) error {
+	return s.retryOnDeadlock(ctx, func() error { return s.deleteOrganizationOnce(ctx, orgID) })
+}
+
+// deleteOrganizationOnce is one attempt of DeleteOrganization: its whole transaction.
+func (s *Store) deleteOrganizationOnce(ctx context.Context, orgID string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: delete organization: begin: %w", err)

@@ -349,6 +349,12 @@ func (s *Store) LinkMonitorChannel(ctx context.Context, monitorID, channelID str
 		return fmt.Errorf("store: begin link monitor channel: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The monitor's tenant first (iter-0220, lock_order.go): the statement below key-shares the
+	// monitor, then the channel — siblings under the project that a deletion of the project reaches
+	// in the order of its cascade triggers' names, which an upgraded database does not keep.
+	if err := keyShareMonitorTenantTx(ctx, tx, reference.MonitorID); err != nil {
+		return err
+	}
 
 	var projectID string
 	err = tx.QueryRow(ctx,

@@ -109,6 +109,14 @@ func (h *Handler) deleteAdminUser(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "get_user", err)
 		return
 	}
+	// The path segment is any spelling the database accepts for the id (upper case, braces, no
+	// hyphens), so the self-check above alone could be walked around: compare the row's own id, and
+	// act on that id from here on.
+	if u.ID == p.UserID {
+		writeError(w, http.StatusBadRequest, "cannot delete your own account")
+		return
+	}
+	userID = u.ID
 	if u.IsGlobalAdmin {
 		n, err := h.store.CountGlobalAdmins(r.Context())
 		if err != nil {

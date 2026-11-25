@@ -111,6 +111,13 @@ func (s *Store) ConfirmComponentConversion(
 	} else if err != nil {
 		return domain.Component{}, fmt.Errorf("store: locate component page: %w", err)
 	}
+	// The tenant before the page (lock_order.go): the update key-shares the target's project and
+	// monitor or service while the page is held, the audit row asks for the organization, and the
+	// component's CURRENT project — the one a conversion to manual keeps as its dormant binding's,
+	// or leaves — deletes this component in its cascade before it bumps the page.
+	if err := keyShareComponentTenantTx(ctx, tx, pageID, target.MonitorID, target.ServiceID, componentID); err != nil {
+		return domain.Component{}, err
+	}
 	var gen int64
 	if err := tx.QueryRow(ctx,
 		`SELECT component_generation FROM status_pages WHERE id = $1 FOR UPDATE`, pageID).Scan(&gen); err != nil {
@@ -422,6 +429,11 @@ func lockComponentPageTx(ctx context.Context, tx pgx.Tx, componentID, orgID stri
 	}
 	if err != nil {
 		return fmt.Errorf("store: locate component page: %w", err)
+	}
+	// The tenant before the page (lock_order.go): the page's organization and the component's
+	// current project, whose deletion deletes this component before it bumps the page.
+	if err := keyShareComponentTenantTx(ctx, tx, pageID, "", "", componentID); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(ctx,
 		`SELECT 1 FROM status_pages WHERE id = $1 FOR UPDATE`, pageID); err != nil {

@@ -349,7 +349,7 @@ func TestPhoneFallbackWritesDoNotDeadlockWithDeleteProject(t *testing.T) {
 		var werr, derr error
 		wg.Add(2)
 		go func() { defer wg.Done(); <-start; werr = writer() }()
-		go func() { defer wg.Done(); <-start; derr = w.st.DeleteProject(w.ctx, w.org, proj.ID) }()
+		go func() { defer wg.Done(); <-start; derr = w.st.deleteProjectOnce(w.ctx, w.org, proj.ID) }()
 		close(start)
 		wg.Wait()
 		raceOutcome(t, i, label, werr, ErrNotFound, domain.ErrPhoneFallbackNotFound)
@@ -746,7 +746,7 @@ func TestPhoneChannelWritersDoNotDeadlockWithDeleteOrganization(t *testing.T) {
 			deleted := make(chan error, 1)
 			phoneChannelBeforeAudit = func(ctx context.Context, tx pgx.Tx) error {
 				phoneChannelBeforeAudit = nil
-				go func() { deleted <- w.st.DeleteOrganization(w.ctx, org.ID) }()
+				go func() { deleted <- w.st.deleteOrganizationOnce(w.ctx, org.ID) }()
 				waitForPhoneLockWait(t, w, label, "true")
 				return nil
 			}

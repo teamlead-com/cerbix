@@ -195,11 +195,12 @@ func TestPhoneAckGateAgainstADeleteOfItsProject(t *testing.T) {
 			inc := openManualFixture(t, w.st, w.ctx, domain.Incident{ProjectID: w.project, Title: "delete " + what,
 				Status: domain.IncidentInvestigating, Impact: domain.ImpactMajor, Source: domain.SourceManual})
 			in := w.stepSMS(t, inc.ID, w.uuid(t))
-			stmt := `DELETE FROM projects WHERE`
-			del := func() error { return w.st.DeleteProject(w.ctx, w.org, w.project) }
+			// DeleteProject locks the project's row before it deletes it (deleteProjectLockSQL).
+			stmts := []string{`DELETE FROM projects WHERE`, deleteProjectLockSQL}
+			del := func() error { return w.st.deleteProjectOnce(w.ctx, w.org, w.project) }
 			if what == "organization" {
-				stmt = `DELETE FROM organizations WHERE`
-				del = func() error { return w.st.DeleteOrganization(w.ctx, w.org) }
+				stmts = []string{`DELETE FROM organizations WHERE`}
+				del = func() error { return w.st.deleteOrganizationOnce(w.ctx, w.org) }
 			}
 			deleted := make(chan error, 1)
 			phoneReserveStep = func(eventID, step string) {
@@ -207,7 +208,7 @@ func TestPhoneAckGateAgainstADeleteOfItsProject(t *testing.T) {
 					return
 				}
 				go func() { deleted <- del() }()
-				waitLockWaitOf(t, w.st, w.ctx, stmt)
+				waitLockWaitOf(t, w.st, w.ctx, stmts...)
 			}
 			t.Cleanup(func() { phoneReserveStep = nil })
 			res, err := w.st.ReservePhoneDelivery(w.ctx, in)
@@ -224,13 +225,15 @@ func TestPhoneAckGateAgainstADeleteOfItsProject(t *testing.T) {
 }
 
 // waitLockWaitOf waits until a backend whose statement starts with prefix waits for a lock.
-func waitLockWaitOf(t *testing.T, st *Store, ctx context.Context, prefix string) {
+// waitLockWaitOf waits until a backend whose statement starts with one of prefixes waits for a lock.
+func waitLockWaitOf(t *testing.T, st *Store, ctx context.Context, prefixes ...string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		var n int
 		if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
-			 WHERE wait_event_type = 'Lock' AND starts_with(query, $1)`, prefix).Scan(&n); err != nil {
+			 WHERE wait_event_type = 'Lock' AND EXISTS (SELECT 1 FROM unnest($1::text[]) p WHERE starts_with(query, p))`,
+			prefixes).Scan(&n); err != nil {
 			t.Error(err)
 			return
 		}

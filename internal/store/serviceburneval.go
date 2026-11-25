@@ -184,8 +184,15 @@ func (s *Store) evaluateServiceBurnAlertsOn(
 	// for an open episode before this transaction opened one. Under REPEATABLE READ the locking read
 	// raises a serialization failure instead of handing back the replaced configuration.
 	serviceIDs := make([]string, 0, len(slice))
+	projectIDs := make([]string, 0, len(slice))
 	for _, c := range slice {
 		serviceIDs = append(serviceIDs, c.serviceID)
+		projectIDs = append(projectIDs, c.projectID)
+	}
+	// The tenants first (iter-0220, lock_order.go), as in the live evaluation: an onset's episode
+	// key-shares the project while the services and targets are held.
+	if err := keyShareTenantsTx(ctx, tx, projectIDs); err != nil {
+		return out, err
 	}
 	if err := lockAlertConfigRowsTx(ctx, tx, serviceIDs, targetIDs); err != nil {
 		return out, err

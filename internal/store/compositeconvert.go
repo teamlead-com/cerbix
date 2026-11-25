@@ -99,6 +99,11 @@ func (s *Store) ConvertCompositeToService(
 	if err := lockServiceMembership(ctx, tx, projectID); err != nil {
 		return CompositeConversion{}, err
 	}
+	// Then the tenant, before the composite and its children: DeleteProject's cascade deletes the
+	// project's monitors in its own order, and the audit row asks for the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return CompositeConversion{}, err
+	}
 	row := tx.QueryRow(ctx,
 		`SELECT `+monitorColumns+` FROM monitors WHERE id = $1 AND project_id = $2 FOR UPDATE`,
 		monitorID, projectID)

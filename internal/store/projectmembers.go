@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/teamlead-com/cerbix/internal/domain"
@@ -99,12 +100,18 @@ func (s *Store) CreateProjectMembership(ctx context.Context, projectID, userID s
 	if !role.ValidForScope(domain.ScopeProject) {
 		return domain.Membership{}, fmt.Errorf("store: %q is not a project role", role)
 	}
-	row := s.pool.QueryRow(ctx,
-		`INSERT INTO memberships (user_id, org_id, project_id, role)
-		 SELECT $2, p.org_id, p.id, $3 FROM projects p WHERE p.id = $1
-		 RETURNING `+membershipColumns,
-		projectID, userID, string(role))
-	m, err := scanMembership(row)
+	// The project's organization first (iter-0220, insertUnderOrgTx): the grant checks the
+	// organization and the project in one statement.
+	var m domain.Membership
+	err := s.insertUnderOrgTx(ctx, "", projectID, func(tx pgx.Tx) error {
+		var err error
+		m, err = scanMembership(tx.QueryRow(ctx,
+			`INSERT INTO memberships (user_id, org_id, project_id, role)
+			 SELECT $2, p.org_id, p.id, $3 FROM projects p WHERE p.id = $1
+			 RETURNING `+membershipColumns,
+			projectID, userID, string(role)))
+		return err
+	})
 	switch {
 	case noRows(err):
 		return domain.Membership{}, ErrNotFound

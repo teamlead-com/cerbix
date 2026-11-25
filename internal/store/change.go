@@ -811,6 +811,14 @@ func (s *Store) LinkPrecedingChanges(ctx context.Context, incidentID string, win
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
+	// The tenant before the incident (lock_order.go). A deletion reaches the incident (a child of the
+	// project) before any change row (a grandchild), so this transaction's own cycle with one is not
+	// reachable today; the lock keeps the writer inside the store-wide rule (code review of iter-0220),
+	// so that a change to the cascade cannot open one. An id that is not a uuid locks nothing, and the
+	// incident's read below skips it as before.
+	if err := keyShareIncidentTenantTx(ctx, tx, incidentID); err != nil {
+		return ChangeCorrelation{}, err
+	}
 	var (
 		projectID, status string
 		serviceID         *string
@@ -926,6 +934,22 @@ func (s *Store) LinkPrecedingChanges(ctx context.Context, incidentID string, win
 		}
 		return a.ExternalID < b.ExternalID
 	})
+	// The anchors' change rows FOR KEY SHARE, in id order, before the first link (code review of
+	// iter-0220). Each link's foreign key key-shares its change row at the end of its INSERT, and the
+	// links go in the note's order (nearest the open first) — an order no other writer shares, so a
+	// writer that locks several of these rows in id order could hold the one this transaction asks
+	// for next while it waits for one this transaction already holds. Taken up front in id order, the
+	// order of every multi-row lock in the store, each later key-share is one already held. A change
+	// row deleted meanwhile is skipped here, and its link then fails its foreign key exactly as it
+	// would have without this statement.
+	changeIDs := make([]string, 0, len(links))
+	for _, l := range links {
+		changeIDs = append(changeIDs, l.ChangeID)
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM service_changes WHERE id = ANY($1::uuid[]) ORDER BY id FOR KEY SHARE`,
+		changeIDs); err != nil {
+		return ChangeCorrelation{}, fmt.Errorf("store: key-share the preceding changes: %w", err)
+	}
 	for _, l := range links {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO incident_changes (incident_id, change_id, project_id, role, occurred_at, lag_seconds)

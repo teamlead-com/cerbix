@@ -108,7 +108,7 @@ func TestPhoneCallbacksAgainstDeletesOfTheirProjects(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				record(st.DeleteOrganization(ctx, org.ID))
+				record(st.deleteOrganizationOnce(ctx, org.ID))
 			}()
 		} else {
 			for _, p := range projects {
@@ -116,7 +116,7 @@ func TestPhoneCallbacksAgainstDeletesOfTheirProjects(t *testing.T) {
 				go func(p string) {
 					defer wg.Done()
 					<-start
-					record(st.DeleteProject(ctx, org.ID, p))
+					record(st.deleteProjectOnce(ctx, org.ID, p))
 				}(p)
 			}
 		}

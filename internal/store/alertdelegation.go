@@ -422,6 +422,12 @@ func (s *Store) RecordSuppression(
 		return fmt.Errorf("store: begin record suppression: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The tenant first (iter-0220, lock_order.go): the rows key-share the monitor and the services,
+	// the note the open incident — siblings under the project that a deletion of the project reaches
+	// in the order of its cascade triggers' names, which an upgraded database does not keep.
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return err
+	}
 
 	names := make([]string, 0, len(owners))
 	for _, o := range owners {

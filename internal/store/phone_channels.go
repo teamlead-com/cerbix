@@ -229,25 +229,6 @@ func shareChannelProjectTx(ctx context.Context, tx pgx.Tx, id string) error {
 	return shareProjectForTelephonyTx(ctx, tx, projectID)
 }
 
-// keyShareProjectOrgTx takes the organization of projectID FOR KEY SHARE — the VERY FIRST lock of
-// every phone channel writer that audits (T3 review, a reproduced 40P01). The audit row's foreign key
-// takes that same lock; met only there, it waits for a DeleteOrganization that holds the organization
-// FOR UPDATE while its cascade waits for the project or the channel this writer holds. Taken first,
-// the deletion waits for the writer instead (T2's lockProjectForTelephonyTx does the same). An unknown
-// or malformed project locks nothing: the writer's own reads then refuse it.
-func keyShareProjectOrgTx(ctx context.Context, tx pgx.Tx, projectID string) error {
-	var one int
-	err := tx.QueryRow(ctx, `SELECT 1 FROM organizations o JOIN projects p ON p.org_id = o.id
-		 WHERE p.id = $1 FOR KEY SHARE OF o`, projectID).Scan(&one)
-	if noRows(err) || isInvalidTextRepresentation(err) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("store: key-share the project's organization: %w", err)
-	}
-	return nil
-}
-
 // keyShareChannelOrgTx is keyShareProjectOrgTx for the project of channel id (a channel's project never
 // changes, so the unlocked read is the one the writer then locks). No channel: nothing to lock.
 func keyShareChannelOrgTx(ctx context.Context, tx pgx.Tx, id string) error {
@@ -286,20 +267,6 @@ func keyShareChannelProjectTx(ctx context.Context, tx pgx.Tx, id string) error {
 		return fmt.Errorf("store: read the channel's project: %w", err)
 	}
 	return keyShareProjectTx(ctx, tx, projectID)
-}
-
-// keyShareProjectTx takes a project's row FOR KEY SHARE: what keeps DeleteProject — and so the cascade
-// into the project's channels — waiting for this transaction. An unknown project locks nothing.
-func keyShareProjectTx(ctx context.Context, tx pgx.Tx, projectID string) error {
-	var one int
-	err := tx.QueryRow(ctx, `SELECT 1 FROM projects WHERE id = $1 FOR KEY SHARE`, projectID).Scan(&one)
-	if isInvalidTextRepresentation(err) {
-		return ErrNotFound
-	}
-	if err != nil && !noRows(err) {
-		return fmt.Errorf("store: key-share the project: %w", err)
-	}
-	return nil
 }
 
 // phoneChannelFallbackReference is the tenant reference a phone channel's fallback is

@@ -39,6 +39,11 @@ func (s *Store) ReplaceMonitorDependencies(ctx context.Context, monitorID, proje
 		`SELECT pg_advisory_xact_lock(hashtext('monitor_dependencies'), hashtext($1))`, projectID); err != nil {
 		return fmt.Errorf("store: lock dependency graph: %w", err)
 	}
+	// Then the tenant: the monitor's dependency rows are deleted before the inserts key-share the
+	// monitor, and DeleteProject holds the monitor while its cascade deletes them (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return err
+	}
 
 	if len(parents) > 0 {
 		// Same-project membership (and implicitly: existence).

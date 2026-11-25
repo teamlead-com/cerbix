@@ -81,6 +81,12 @@ func (s *Store) CorrelateIncident(ctx context.Context, incidentID string) ([]dom
 	if err := lockServiceGraph(ctx, tx, projectID); err != nil {
 		return nil, 0, err
 	}
+	// Then the tenant (iter-0220, lock_order.go): the incidents are locked, then the links key-share
+	// services — siblings a deletion of the project reaches in the order of its cascade triggers'
+	// names, which an upgraded database does not keep.
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return nil, 0, err
+	}
 
 	// The anchor's OWN services — where the walk starts. A monitor resolves through
 	// monitors[] membership (role 'context', never 'sli'); a SERVICE anchor is its own,

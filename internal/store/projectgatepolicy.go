@@ -116,6 +116,10 @@ func (s *Store) PutProjectGatePolicy(ctx context.Context, projectID string, expe
 		return 0, false, fmt.Errorf("store: begin project gate policy write: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	// The organization before the project's row: the audit row below needs it (lock_order.go).
+	if err := keyShareOrgOfProjectTx(ctx, tx, projectID); err != nil {
+		return 0, false, err
+	}
 	if err := lockProjectRowTx(ctx, tx, projectID); err != nil {
 		return 0, false, err
 	}
@@ -175,6 +179,10 @@ func (s *Store) DeleteProjectGatePolicy(ctx context.Context, projectID string, e
 		return fmt.Errorf("store: begin project gate policy delete: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	// The organization before the project's row: the audit row below needs it (lock_order.go).
+	if err := keyShareOrgOfProjectTx(ctx, tx, projectID); err != nil {
+		return err
+	}
 	if err := lockProjectRowTx(ctx, tx, projectID); err != nil {
 		return err
 	}

@@ -116,11 +116,12 @@ func TestPhoneActionAgainstADeleteOfItsProject(t *testing.T) {
 		for _, what := range []string{"project", "organization"} {
 			t.Run(action+"/"+what+"/phone action first", func(t *testing.T) {
 				r := newPhoneActionRig(t, action)
-				stmt := `DELETE FROM projects WHERE`
-				del := func() error { return r.st.DeleteProject(r.ctx, r.org, r.project) }
+				// DeleteProject locks the project's row before it deletes it (deleteProjectLockSQL).
+				stmts := []string{`DELETE FROM projects WHERE`, deleteProjectLockSQL}
+				del := func() error { return r.st.deleteProjectOnce(r.ctx, r.org, r.project) }
 				if what == "organization" {
-					stmt = `DELETE FROM organizations WHERE`
-					del = func() error { return r.st.DeleteOrganization(r.ctx, r.org) }
+					stmts = []string{`DELETE FROM organizations WHERE`}
+					del = func() error { return r.st.deleteOrganizationOnce(r.ctx, r.org) }
 				}
 				deleted := make(chan error, 1)
 				phoneActionStep = func(incidentID, step string) {
@@ -129,7 +130,7 @@ func TestPhoneActionAgainstADeleteOfItsProject(t *testing.T) {
 					}
 					go func() { deleted <- del() }()
 					// The delete has started and waits for a lock this action holds.
-					waitLockWaitOf(t, r.st, r.ctx, stmt)
+					waitLockWaitOf(t, r.st, r.ctx, stmts...)
 				}
 				t.Cleanup(func() { phoneActionStep = nil })
 				actErr := r.act()

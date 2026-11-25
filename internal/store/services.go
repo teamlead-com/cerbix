@@ -72,6 +72,11 @@ func (s *Store) CreateService(ctx context.Context, svc domain.Service) (domain.S
 	if err := lockServiceMembership(ctx, tx, svc.ProjectID); err != nil {
 		return domain.Service{}, err
 	}
+	// Then the tenant: the owner's routing rows are key-shared before the insert key-shares the
+	// project, and DeleteProject holds the project while it deletes them (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, svc.ProjectID); err != nil {
+		return domain.Service{}, err
+	}
 
 	out, err := createServiceCoreTx(ctx, s, tx, svc)
 	if err != nil {
@@ -147,6 +152,11 @@ func (s *Store) CreateServiceWithDependencies(
 	if err := lockServiceGraph(ctx, tx, svc.ProjectID); err != nil {
 		return domain.Service{}, err
 	}
+	// Then the tenant, as CreateService; the edges' audit row asks for the organization too
+	// (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, svc.ProjectID); err != nil {
+		return domain.Service{}, err
+	}
 	out, err := createServiceCoreTx(ctx, s, tx, svc)
 	if err != nil {
 		return domain.Service{}, err
@@ -201,7 +211,15 @@ func (s *Store) ListServices(ctx context.Context, projectID string) ([]domain.Se
 // DeleteService removes a service and, by cascade, its declarations, epochs, facts, ingest
 // rows, late arrivals and repair ranges — in one transaction, so nothing is left pointing
 // at a service that no longer exists.
+//
+// A deadlock victim (40P01) is run again from Begin, at most deadlockAttempts times in all
+// (deadlock_retry.go): the whole transaction is one unit, so a re-run sees the tree as it is then.
 func (s *Store) DeleteService(ctx context.Context, projectID, id string) error {
+	return s.retryOnDeadlock(ctx, func() error { return s.deleteServiceOnce(ctx, projectID, id) })
+}
+
+// deleteServiceOnce is one attempt of DeleteService: its whole transaction.
+func (s *Store) deleteServiceOnce(ctx context.Context, projectID, id string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: begin delete service: %w", err)
@@ -218,6 +236,25 @@ func (s *Store) DeleteService(ctx context.Context, projectID, id string) error {
 	// edges, so it is an edge-mutating path and serializes with every other one.
 	if err := lockServiceGraph(ctx, tx, projectID); err != nil {
 		return err
+	}
+	// Then the tenant: the audit row asks for the organization, and DeleteProject reaches the
+	// project's status pages before its services (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return err
+	}
+	// Then the monitors a composite conversion pointed at this service (iter-0220): the DELETE below
+	// clears their superseded_by_service_id through its foreign key's SET NULL, an UPDATE of each
+	// such monitor's row taken while the service is held. Recording a result holds its monitor FOR
+	// UPDATE and then key-shares every service whose SLI names it, so a superseded monitor in this
+	// service's SLI closed a cycle with that UPDATE. Locked here, in id order and in the mode the
+	// cascade writes them in, the deletion waits for the result holding no service. Malformed ids
+	// reach no query: the service lock below answers for them exactly as before.
+	if pgUUIDText(id) && pgUUIDText(projectID) {
+		if _, err := tx.Exec(ctx,
+			`SELECT 1 FROM monitors WHERE superseded_by_service_id = $1 AND project_id = $2
+			  ORDER BY id FOR NO KEY UPDATE`, id, projectID); err != nil {
+			return fmt.Errorf("store: lock superseded monitors: %w", err)
+		}
 	}
 
 	// Then the row, so a file apply claiming ownership serializes behind this check rather
@@ -430,6 +467,10 @@ func (s *Store) PutServiceDeclaration(
 
 	// §15.4 lock order, outermost first. Nothing below may be taken before these.
 	if err := lockServiceMembership(ctx, tx, projectID); err != nil {
+		return domain.DefinitionRevision{}, domain.EvaluationEpoch{}, err
+	}
+	// Then the tenant, before every row: the audit row asks for the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
 		return domain.DefinitionRevision{}, domain.EvaluationEpoch{}, err
 	}
 	// Only the UI path guards ownership: the file apply reaches putServiceDeclarationTx

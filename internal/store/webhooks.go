@@ -46,11 +46,17 @@ func (s *Store) CreateWebhook(ctx context.Context, h domain.Webhook) (domain.Web
 	if err != nil {
 		return domain.Webhook{}, fmt.Errorf("store: encrypt webhook secret: %w", err)
 	}
-	row := s.pool.QueryRow(ctx,
-		`INSERT INTO webhooks (org_id, project_id, url, secret, enabled, created_by)
-		 VALUES ($1,$2,$3,$4,$5,$6) RETURNING `+webhookColumns,
-		h.OrgID, projID, h.URL, encSecret, h.Enabled, h.CreatedBy)
-	created, err := s.scanWebhook(row)
+	// The organization first (iter-0220, insertUnderOrgTx): a project's webhook checks the
+	// organization and the project in one statement.
+	var created domain.Webhook
+	err = s.insertUnderOrgTx(ctx, h.OrgID, "", func(tx pgx.Tx) error {
+		var err error
+		created, err = s.scanWebhook(tx.QueryRow(ctx,
+			`INSERT INTO webhooks (org_id, project_id, url, secret, enabled, created_by)
+			 VALUES ($1,$2,$3,$4,$5,$6) RETURNING `+webhookColumns,
+			h.OrgID, projID, h.URL, encSecret, h.Enabled, h.CreatedBy))
+		return err
+	})
 	if err != nil {
 		return domain.Webhook{}, fmt.Errorf("store: create webhook: %w", err)
 	}

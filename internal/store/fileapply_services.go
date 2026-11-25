@@ -68,6 +68,17 @@ func (s *Store) applyBundleServicesTx(
 	}
 	sort.Strings(slugs)
 
+	// Every monitor any declared service names, FOR KEY SHARE and in id order, before the first
+	// service row is locked (iter-0220). Recording a result holds its monitor FOR UPDATE and then
+	// key-shares each service whose SLI it is (the ingest mark's foreign key). Taking a service
+	// FOR UPDATE below and only then its monitors — in putServiceDeclarationTx, or for the next slug —
+	// closed that cycle on any database: no deletion is needed. Unknown slugs are skipped here; the
+	// loop reports them exactly as before. Monitors phase 1 created or rewrote are this
+	// transaction's own rows, and a transaction's locks never conflict with each other.
+	if err := keyShareDeclaredMonitorsTx(ctx, tx, projID, slugs, desired.Services, slugToID); err != nil {
+		return counts, err
+	}
+
 	seen := map[string]bool{}
 	for _, slug := range slugs {
 		svc := desired.Services[slug]
@@ -258,6 +269,37 @@ func resolveMemberSlugs(serviceSlug string, slugs []string, byslug map[string]st
 		out = append(out, id)
 	}
 	return out, nil
+}
+
+// keyShareDeclaredMonitorsTx takes, FOR KEY SHARE and in id order, every monitor of this project
+// that one of the services names as a member or an SLI input. A slug that resolves to nothing is
+// left out: resolveMemberSlugs refuses it later, in the order the caller reports errors in.
+func keyShareDeclaredMonitorsTx(
+	ctx context.Context, tx pgx.Tx, projID string, slugs []string,
+	services map[string]fileprovider.DesiredService, slugToID map[string]string,
+) error {
+	ids := make([]string, 0)
+	seen := map[string]bool{}
+	for _, slug := range slugs {
+		svc := services[slug]
+		for _, list := range [][]string{svc.Monitors, svc.SLI} {
+			for _, monitorSlug := range list {
+				if id, ok := slugToID[monitorSlug]; ok && !seen[id] {
+					seen[id] = true
+					ids = append(ids, id)
+				}
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx,
+		`SELECT 1 FROM monitors WHERE id = ANY($1) AND project_id = $2 ORDER BY id FOR KEY SHARE`,
+		ids, projID); err != nil {
+		return fmt.Errorf("store: lock the bundle's declared monitors: %w", err)
+	}
+	return nil
 }
 
 func lookupServiceBySlug(ctx context.Context, tx pgx.Tx, projID, slug string) (string, error) {

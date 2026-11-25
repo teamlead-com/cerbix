@@ -221,6 +221,10 @@ func (s *Store) PutGatePolicy(
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
+	// The tenant before the service's row: the audit row below needs the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return 0, false, err
+	}
 	if err := lockServiceRowTx(ctx, tx, projectID, serviceID); err != nil {
 		return 0, false, err
 	}
@@ -323,6 +327,10 @@ func (s *Store) DeleteGatePolicy(ctx context.Context, projectID, serviceID strin
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
+	// The tenant before the service's row: the audit row below needs the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return err
+	}
 	if err := lockServiceRowTx(ctx, tx, projectID, serviceID); err != nil {
 		return err
 	}

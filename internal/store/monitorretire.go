@@ -64,6 +64,10 @@ func (s *Store) SetMonitorSuccessor(ctx context.Context, projectID, monitorID, s
 		return domain.Monitor{}, fmt.Errorf("store: begin set successor: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The tenant before the monitor's row: the audit row asks for the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return domain.Monitor{}, err
+	}
 
 	if err := assertCompositeTx(ctx, tx, projectID, monitorID); err != nil {
 		return domain.Monitor{}, err
@@ -117,6 +121,10 @@ func (s *Store) RetireMonitor(ctx context.Context, projectID, monitorID string, 
 		return domain.Monitor{}, fmt.Errorf("store: begin retire monitor: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The tenant before the monitor's row: the audit row asks for the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return domain.Monitor{}, err
+	}
 
 	// The row is locked before the check so two concurrent retires cannot both audit an act only
 	// one of them performed.
@@ -200,6 +208,10 @@ func (s *Store) ReactivateMonitor(ctx context.Context, projectID, monitorID stri
 		return domain.Monitor{}, fmt.Errorf("store: begin reactivate monitor: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The tenant before the monitor's row: the audit row asks for the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return domain.Monitor{}, err
+	}
 
 	var retired *string
 	err = tx.QueryRow(ctx,

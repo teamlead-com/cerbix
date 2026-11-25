@@ -58,6 +58,11 @@ type fakeStore struct {
 	// its principal, which is the property FR-026 exists for.
 	auditActors []string
 
+	// userAliases maps another spelling of a user's id to the id as stored: the database's uuid
+	// input accepts upper case, braces and no hyphens, so GetUser finds a row under any of them.
+	// DeleteUser does not resolve them — a handler must act on the stored id.
+	userAliases map[string]string
+
 	// projectDefaultActors records the actor of every project default-impact write.
 	projectDefaultActors []store.AuditActor
 
@@ -532,6 +537,9 @@ func (f *fakeStore) CountOrgAdmins(_ context.Context, orgID string) (int, error)
 	return n, nil
 }
 func (f *fakeStore) GetUser(_ context.Context, id string) (domain.User, error) {
+	if stored, ok := f.userAliases[id]; ok {
+		id = stored
+	}
 	u, ok := f.users[id]
 	if !ok {
 		return domain.User{}, store.ErrNotFound

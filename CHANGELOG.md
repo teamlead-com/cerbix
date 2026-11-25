@@ -113,6 +113,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - **The production example config starts again.** `docker/config.prod.yaml` mentioned `${VAR}` in a comment, and because the config loader expands variables everywhere in the file, comments included, startup failed with `undefined environment variable(s): VAR`. The comment is now escaped. `docker/config.example.yaml` had the same comment (`${ENV_VAR}`), so `cerbix serve --config docker/config.example.yaml` failed the same way; it is fixed too.
 - **The new-monitor form no longer resets a timeout or interval you typed.** The instance's monitor defaults arrive a moment after the form opens; when they arrived after you had typed, they replaced your values. They now fill only the fields you have not changed.
 - **An SSO sign-in returns to the page that asked for it.** Opening a link while signed out and signing in with SSO landed on the dashboard; it now returns to the link, as the password sign-in already did.
+- **Deleting an organization, a project, a monitor, a service or a user fails far less often while the system works in it.** A deletion could meet a concurrent write in the same organization or project and end in a database deadlock. One of the two then answered with an internal error. Three changes cover this:
+  - **Writes made by people wait.** Their order of database locks is now the deletion's, so one simply waits for the other:
+    - incident updates and postmortems, and an incident resolved automatically;
+    - monitor, secret, service and component settings;
+    - gate policies and overrides;
+    - maintenance windows and repair ranges;
+    - new members, tokens, webhooks and status pages;
+    - deleting a status page or a component;
+    - other writes that record an audit entry.
+  - **The deletions and the frequent background writes run again.** Such a write is the scheduler's bookkeeping, the daily rollup, an agent's backfill, or recording a check result or a push heartbeat. On a deadlock, it and the deletion are now run again, up to three times, instead of failing.
+  - **Applying a Monitoring-as-Code bundle that declares services no longer collides with check results.** On any installation, such an apply could deadlock with a result of one of the service's monitors, and then either the apply failed or the result was lost. The apply, deleting a monitor that services use, and deleting a service now take their monitors first.
+  - **What remains.** A check result is lost only if it is chosen as the deadlock victim three times in a row. A push heartbeat lost this way is still answered with success, so the monitor may later be marked down although the ping arrived.
+
+  Phone channels already had this fix earlier in this release.
+- **Switching organizations in Settings no longer shows the previous organization's data.**
+  - **Late answers.** A slow answer for the organization you had just left could land on the new one: its members, audit notes, API tokens and webhooks, a refusal, or a "loading" state that ended too early.
+  - **Open forms.** An open invite form, token form, gate-policy editor or deletion dialog stayed open with the previous organization's values. Save in the gate-policy editor would have sent the old project's policy to the new one.
+  - **Now.** Everything held for the previous organization is cleared at the switch, and its late answers are ignored.
+  - **No project.** The release gate policy and phone settings tabs no longer send requests or offer Configure when the organization has no project selected; they say so instead.
+  - **Deletion dialogs** keep showing the organization or project they were opened for, and keep their error visible.
+  - **One case to know.** If you create a token or webhook and switch away before the answer arrives, it is still created in the organization you left, and its one-time secret is not shown. A notice names that organization: revoke the token or webhook there and create it again.
 
 ### Upgrade notes
 

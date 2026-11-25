@@ -459,8 +459,8 @@ func TestUncodedRowGainingAnIncidentAgainstADeleteOfItsProject(t *testing.T) {
 			w, in, rowID := setup(t)
 			deleted := make(chan error, 1)
 			startDelete := func() {
-				go func() { deleted <- w.st.DeleteProject(w.ctx, w.org, w.project) }()
-				waitLockWaitOf(t, w.st, w.ctx, `DELETE FROM projects WHERE`)
+				go func() { deleted <- w.st.deleteProjectOnce(w.ctx, w.org, w.project) }()
+				waitLockWaitOf(t, w.st, w.ctx, `DELETE FROM projects WHERE`, deleteProjectLockSQL)
 			}
 			wrote := make(chan error, 1)
 			if wr.name == "re-arm" {

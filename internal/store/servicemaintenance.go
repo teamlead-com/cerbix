@@ -468,6 +468,11 @@ func (s *Store) CreateMaintenanceWindowChecked(
 	if err := lockServiceMembership(ctx, tx, w.ProjectID); err != nil {
 		return domain.MaintenanceWindow{}, err
 	}
+	// Then the tenant: a confirmed preview's row is locked, and the audit row and the window's insert
+	// then ask for the organization and the project (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, w.ProjectID); err != nil {
+		return domain.MaintenanceWindow{}, err
+	}
 	services, err := servicesAffectedByWindow(ctx, tx, w.ProjectID, w.MonitorID, w.StartsAt, w.EndsAt)
 	if err != nil {
 		return domain.MaintenanceWindow{}, err
@@ -529,6 +534,11 @@ func (s *Store) ArchiveMaintenanceWindow(ctx context.Context, projectID, id stri
 		return fmt.Errorf("store: begin archive window: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The tenant before the window: the generation's upsert asks for the project and the audit row
+	// for the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return err
+	}
 	tag, err := tx.Exec(ctx,
 		`UPDATE maintenance_windows
 		    SET archived_at = statement_timestamp(),
@@ -596,6 +606,11 @@ func (s *Store) AnnulMaintenanceWindow(ctx context.Context, projectID, id, previ
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
 	if err := lockServiceMembership(ctx, tx, projectID); err != nil {
+		return err
+	}
+	// Then the tenant, before the window: the generation's upsert asks for the project and the audit
+	// row for the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
 		return err
 	}
 	var monitorID string

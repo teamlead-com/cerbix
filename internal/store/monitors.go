@@ -652,6 +652,11 @@ func (s *Store) createMonitor(ctx context.Context, m domain.Monitor, audit monit
 		return domain.Monitor{}, fmt.Errorf("store: begin create monitor: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The tenant before the secret rows and the monitor's insert, the audit row's organization among
+	// them (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, m.ProjectID); err != nil {
+		return domain.Monitor{}, err
+	}
 	bindings, err := s.monitorSecretBindings(ctx, tx, m.ProjectID, m)
 	if err != nil {
 		return domain.Monitor{}, err
@@ -702,7 +707,19 @@ func (s *Store) GetMonitorByPushToken(ctx context.Context, token string) (domain
 // or NULL), advances last_result_ts = receivedAt (so the dead-man CAS sees fresh pings),
 // and applies the status change. A bad client clock never rejects a push — the heartbeat
 // IS the liveness signal. observedAt is the optional raw client timestamp (zero = absent).
+//
+// A deadlock victim (40P01) is run again from Begin, at most deadlockAttempts times in all
+// (deadlock_retry.go; iter-0220): recordPushResultOnce is one whole transaction, every write it
+// makes — heartbeat, ingest mark, status, outbox event, the confirm NOTIFY — is inside it, and
+// receivedAt is the ingress instant captured before the store, the same on every run.
 func (s *Store) RecordPushResult(ctx context.Context, monitorID string, up bool, msg string, receivedAt time.Time, observedAt time.Time) (ResultOutcome, error) {
+	return retryOnDeadlockValue(ctx, s, func() (ResultOutcome, error) {
+		return s.recordPushResultOnce(ctx, monitorID, up, msg, receivedAt, observedAt)
+	})
+}
+
+// recordPushResultOnce is one attempt of RecordPushResult: its whole transaction.
+func (s *Store) recordPushResultOnce(ctx context.Context, monitorID string, up bool, msg string, receivedAt time.Time, observedAt time.Time) (ResultOutcome, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return ResultOutcome{}, fmt.Errorf("store: begin push result: %w", err)
@@ -788,6 +805,10 @@ func (s *Store) updateMonitor(ctx context.Context, m domain.Monitor, audit monit
 		return domain.Monitor{}, fmt.Errorf("store: begin update monitor: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The tenant before the secret rows and the monitor's row (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, m.ProjectID); err != nil {
+		return domain.Monitor{}, err
+	}
 	// A partial update that omitted the credential slot keeps whatever the row already has,
 	// and that may be a REFERENCE rather than an inline value. The reference has to be
 	// restored HERE — before the bindings are resolved — or the stored config would keep a
@@ -1541,7 +1562,19 @@ func (o ResultOutcome) withMissing(b bool) ResultOutcome { o.MissingRevisionObse
 // This ordering is what simultaneously gives gate-before-insert, redelivery idempotency,
 // and the guarantee that a future- or out-of-window row is never persisted. now is the DB
 // statement_timestamp() (statement-scope, current even after the FOR UPDATE wait).
+//
+// A deadlock victim (40P01) is run again from Begin, at most deadlockAttempts times in all
+// (deadlock_retry.go; iter-0220). recordScheduledResultOnce is one whole transaction: the canary
+// release, the ledger fill or refusal, the metric event, the heartbeat, the ingest mark, the status
+// change with its outbox event and confirm NOTIFY all commit or roll back together, and hb is a copy
+// the body only reads. A re-run reads a fresh statement_timestamp(), which is correct: the clock
+// stands for the instant of the run that commits, and the failed run left nothing behind.
 func (s *Store) RecordScheduledResult(ctx context.Context, hb domain.Heartbeat) (ResultOutcome, error) {
+	return retryOnDeadlockValue(ctx, s, func() (ResultOutcome, error) { return s.recordScheduledResultOnce(ctx, hb) })
+}
+
+// recordScheduledResultOnce is one attempt of RecordScheduledResult: its whole transaction.
+func (s *Store) recordScheduledResultOnce(ctx context.Context, hb domain.Heartbeat) (ResultOutcome, error) {
 	// Step 1 — a scheduled result MUST carry a timestamp; a zero wire ts is fail-closed.
 	if hb.Ts.IsZero() {
 		return ResultOutcome{Reason: ReasonMissingTimestamp}, nil
@@ -1563,7 +1596,16 @@ func (s *Store) RecordScheduledResult(ctx context.Context, hb domain.Heartbeat) 
 	// tick would then start a third run beside the second. A result carrying no run key — any other
 	// monitor type, or an executor older than this release — matches nothing and releases nothing,
 	// and the TTL remains the backstop it always was.
+	//
+	// A release takes the monitor's tenant first (iter-0220, lock_order.go): the slot is the
+	// monitor's child, and a deletion of the project or the organization holds the monitor while its
+	// cascade deletes the slot — released first and then waiting for the monitor below, this closed
+	// the cycle. The slot still comes before the monitor, the order ClaimCanaryInflight's sweep
+	// takes them in. A result without a run key takes no extra lock.
 	if hb.CanaryRunKey != "" {
+		if err := keyShareMonitorTenantTx(ctx, tx, hb.MonitorID); err != nil {
+			return ResultOutcome{}, err
+		}
 		if _, err := tx.Exec(ctx,
 			`DELETE FROM canary_inflight WHERE monitor_id = $1 AND run_key = $2`,
 			hb.MonitorID, hb.CanaryRunKey); err != nil {
@@ -1870,6 +1912,10 @@ func (s *Store) deleteMonitor(ctx context.Context, id string, audit monitorAudit
 	if err := lockServiceMembership(ctx, tx, projectID); err != nil {
 		return err
 	}
+	// The tenant after the advisory lock and before the monitor's row (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return err
+	}
 
 	// The row is locked AND read in one statement: what the audit names — tenant, slug, type,
 	// region — comes from the row being deleted, under its lock, never from a caller's copy of it
@@ -1958,13 +2004,43 @@ func (s *Store) retireMonitorFromServicesTx(ctx context.Context, tx pgx.Tx, proj
 		}
 	}
 
+	// Every remaining member of every affected service, FOR KEY SHARE and in id order, before the
+	// first service row is locked (iter-0220, as applyBundleServicesTx does). Each
+	// putServiceDeclarationTx below takes its own service FOR UPDATE and only its own members, so the
+	// second service's members used to be asked for while the first service was held — and recording
+	// a result holds its monitor FOR UPDATE and then key-shares every service whose SLI governing the
+	// heartbeat's minute names it, which for a minute after an edit can be a revision that no longer
+	// names the monitor as current. The declarations are read unlocked: the membership advisory lock
+	// this path holds keeps every declaration writer out until it commits.
+	type retiredDeclaration struct {
+		monitors, sli []string
+		policies      domain.ServicePolicies
+		revision      int64
+	}
+	decls := make([]retiredDeclaration, 0, len(serviceIDs))
+	var remaining []string
 	for _, serviceID := range serviceIDs {
 		monitors, sli, policies, revision, err := currentDeclarationTx(ctx, tx, serviceID)
 		if err != nil {
 			return err
 		}
+		d := retiredDeclaration{without(monitors, monitorID), without(sli, monitorID), policies, revision}
+		decls = append(decls, d)
+		remaining = append(remaining, d.monitors...)
+		remaining = append(remaining, d.sli...)
+	}
+	if remaining = dedupeIDs(remaining); len(remaining) > 0 {
+		if _, err := tx.Exec(ctx,
+			`SELECT 1 FROM monitors WHERE id = ANY($1) AND project_id = $2 ORDER BY id FOR KEY SHARE`,
+			remaining, projectID); err != nil {
+			return fmt.Errorf("store: lock remaining members: %w", err)
+		}
+	}
+
+	for i, serviceID := range serviceIDs {
+		d := decls[i]
 		if _, _, err := s.putServiceDeclarationTx(ctx, tx, projectID, serviceID,
-			without(monitors, monitorID), without(sli, monitorID), policies, revision,
+			d.monitors, d.sli, d.policies, d.revision,
 			DeclarationOptions{CreatedBy: "system:monitor-deleted"}); err != nil {
 			return err
 		}

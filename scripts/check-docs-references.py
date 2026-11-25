@@ -30,7 +30,7 @@ Brace shorthand is expanded: `store/{users,sessions}.go` checks both files.
 Anything intentionally unresolvable lives in ALLOWED below, each with a reason.
 """
 import glob
-import os, re, sys, glob, itertools
+import os, re, sys, glob, itertools, subprocess
 from pathlib import Path
 
 
@@ -1994,6 +1994,47 @@ LINE_CITE_RE = re.compile(
 # whitespace or a closing delimiter.
 _EMPTY_ANCHOR = {'', '}', ')', '{', '})', '},', '),', ');', '`', '`,', '],', ']'}
 
+# A citation PINNED to a commit — `path.go:NNN` (at `<sha>`) — names the line as it was in that
+# commit, not in the tree: a security finding cites the code it was found in, and later edits above
+# that line must not turn the record into a false alarm (iter-0220: `sec-hardening-3.md` cites
+# `monitors.go:766-775` (at `7744e95`), and a lock added above it moved the tree's line 766 into
+# a blank). A marker pins ONLY the citation it directly follows (after the citation's closing
+# backtick and spaces): an unmarked citation later followed by another's pin is still read in the
+# tree (code review P2-5 — a cell-wide pin silently moved four live citations off HEAD).
+# Such a citation is checked against the file in that commit. Without git history (a non-git
+# checkout) there is nothing to check it against, so it is skipped; in a git checkout a pin to a
+# commit or path that does not exist is reported.
+PIN_AT_RE = re.compile(r'`?\s*\(at `([0-9a-f]{7,40})`\)')
+_GIT_CACHE = {}
+
+
+def _git_available():
+    key = ('repo', os.getcwd())
+    if key not in _GIT_CACHE:
+        try:
+            r = subprocess.run(['git', 'rev-parse', '--is-inside-work-tree'],
+                               capture_output=True, text=True)
+            _GIT_CACHE[key] = r.returncode == 0 and r.stdout.strip() == 'true'
+        except OSError:
+            _GIT_CACHE[key] = False
+    return _GIT_CACHE[key]
+
+
+def _lines_at(sha, path):
+    """The file's lines in commit sha, or None when that commit or path does not exist."""
+    key = (os.getcwd(), sha, path)
+    if key not in _GIT_CACHE:
+        r = subprocess.run(['git', 'show', '%s:%s' % (sha, path)], capture_output=True, text=True)
+        _GIT_CACHE[key] = r.stdout.splitlines() if r.returncode == 0 else None
+    return _GIT_CACHE[key]
+
+
+def _pin_after(line, end):
+    """The commit a citation ending at `end` is pinned to, or None: only a marker that directly
+    follows the citation counts."""
+    m = PIN_AT_RE.match(line, end)
+    return m.group(1) if m else None
+
 
 def check_line_citations():
     """A `file.go:NNN` citation must land on a line that says something.
@@ -2014,19 +2055,33 @@ def check_line_citations():
         if not os.path.exists(doc):
             continue
         for n, line in enumerate(read(doc).splitlines(), 1):
-            for path, num in LINE_CITE_RE.findall(line):
-                if not os.path.exists(path):
-                    continue  # the path guard above already reports it
-                lines = read(path).splitlines()
+            for m in LINE_CITE_RE.finditer(line):
+                path, num = m.group(1), m.group(2)
+                pin = _pin_after(line, m.end())
+                if pin is not None:
+                    if not _git_available():
+                        continue  # no history to check a pinned citation against
+                    lines = _lines_at(pin, path)
+                    if lines is None:
+                        bad.append((doc, n, 'line-cite',
+                                    '%s is pinned to %s, which has no such commit or file' % (path, pin)))
+                        continue
+                    where = '%s:%s (at %s)' % (path, num, pin)
+                else:
+                    if not os.path.exists(path):
+                        continue  # the path guard above already reports it
+                    lines = read(path).splitlines()
+                    where = None
                 num = int(num)
                 if num < 1 or num > len(lines):
                     bad.append((doc, n, 'line-cite',
-                                '%s:%d is past end of file (%d lines)' % (path, num, len(lines))))
+                                '%s is past end of file (%d lines)'
+                                % (where or '%s:%d' % (path, num), len(lines))))
                     continue
                 if lines[num - 1].strip() in _EMPTY_ANCHOR:
                     bad.append((doc, n, 'line-cite',
-                                '%s:%d is blank or a bare delimiter — the code it named has moved'
-                                % (path, num)))
+                                '%s is blank or a bare delimiter — the code it named has moved'
+                                % (where or '%s:%d' % (path, num))))
     return bad
 
 

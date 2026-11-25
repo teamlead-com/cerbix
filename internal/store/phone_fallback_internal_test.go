@@ -391,7 +391,7 @@ func TestPhoneFallbackFinishRacesDeletes(t *testing.T) {
 					if what == "channel" {
 						deleteErr = w.st.DeleteNotificationChannel(w.ctx, w.slack)
 					} else {
-						deleteErr = w.st.DeleteProject(w.ctx, w.org, w.project)
+						deleteErr = w.st.deleteProjectOnce(w.ctx, w.org, w.project)
 					}
 				}
 				wg.Add(2)

@@ -198,8 +198,17 @@ func (s *Store) evaluateServiceAlertsOn(
 	// closes) the episode; if the writer committed first, this statement raises a serialization
 	// failure and the whole evaluation rolls back BEFORE it can emit anything.
 	lockIDs := make([]string, 0, len(slice))
+	projectIDs := make([]string, 0, len(slice))
 	for _, c := range slice {
 		lockIDs = append(lockIDs, c.serviceID)
+		projectIDs = append(projectIDs, c.projectID)
+	}
+	// The tenants first (iter-0220, lock_order.go), as every configuration writer now takes them
+	// before the service: an onset below inserts its incident and its episode, whose foreign keys
+	// key-share the project, while the services are held — and DeleteProject or DeleteOrganization
+	// holds the project while its cascade waits for those services.
+	if err := keyShareTenantsTx(ctx, tx, projectIDs); err != nil {
+		return out, err
 	}
 	if err := lockAlertConfigRowsTx(ctx, tx, lockIDs); err != nil {
 		return out, err

@@ -153,7 +153,9 @@ func phoneQuotaLimitsTx(ctx context.Context, q queryer, projectID string) (phone
 		return phoneQuotaLimits{}, err
 	}
 	var block *domain.ProjectTelephony
-	if projectID != "" {
+	// A malformed id has no block, decided before the query: its 22P02 would abort a caller's
+	// transaction (lockPhoneQuotaLimitsTx's).
+	if projectID != "" && pgUUIDText(projectID) {
 		var raw []byte
 		err := q.QueryRow(ctx, `SELECT telephony FROM project_telephony WHERE project_id = $1`, projectID).Scan(&raw)
 		switch {
@@ -196,9 +198,12 @@ func keyShareInstanceTelephonyTx(ctx context.Context, tx pgx.Tx) error {
 // record — takes it here; a caller that already holds a row such a cascade reaches — a fixed-number
 // channel's code holds the channel's row — must have taken the project before that row
 // (SendChannelVerificationCode), and re-taking it here is free. An unknown or malformed project locks
-// nothing, as its block's read below then finds nothing.
+// nothing, as its block's read below then finds nothing. A malformed one is decided before any query
+// (pgUUIDText): its 22P02 would abort the caller's transaction, and every statement after it would
+// answer 25P02.
 func lockPhoneQuotaLimitsTx(ctx context.Context, tx pgx.Tx, projectID string) (phoneQuotaLimits, error) {
-	if projectID != "" {
+	lockProject := projectID != "" && pgUUIDText(projectID)
+	if lockProject {
 		var one int
 		err := tx.QueryRow(ctx, `SELECT 1 FROM projects WHERE id = $1 FOR KEY SHARE`, projectID).Scan(&one)
 		if err != nil && !noRows(err) && !isInvalidTextRepresentation(err) {
@@ -208,7 +213,7 @@ func lockPhoneQuotaLimitsTx(ctx context.Context, tx pgx.Tx, projectID string) (p
 	if err := keyShareInstanceTelephonyTx(ctx, tx); err != nil {
 		return phoneQuotaLimits{}, err
 	}
-	if projectID != "" {
+	if lockProject {
 		var one int
 		err := tx.QueryRow(ctx, `SELECT 1 FROM project_telephony WHERE project_id = $1 FOR SHARE`, projectID).Scan(&one)
 		if err != nil && !noRows(err) && !isInvalidTextRepresentation(err) {

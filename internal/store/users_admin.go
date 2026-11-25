@@ -97,9 +97,13 @@ const deleteUserAttempts = 5
 
 // DeleteUser removes a user; memberships, sessions, TOTP state and reset
 // tokens go with it via ON DELETE CASCADE, audit entries keep a NULL actor.
+//
+// Two kinds of restart, each bounded on its own: a NOWAIT miss (55P03, below, with a backoff), and a
+// deadlock victim (40P01), which each attempt runs again from Begin at most deadlockAttempts times in
+// all (deadlock_retry.go).
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
 	for attempt := 1; ; attempt++ {
-		err := s.deleteUserOnce(ctx, id)
+		err := s.retryOnDeadlock(ctx, func() error { return s.deleteUserOnce(ctx, id) })
 		if !isLockNotAvailable(err) || attempt == deleteUserAttempts {
 			return err
 		}
@@ -140,6 +144,12 @@ func (s *Store) deleteUserOnce(ctx context.Context, id string) error {
 			return fmt.Errorf("store: disable deleted user's channels: %w", err)
 		}
 		return nil
+	}
+	// The person's tenants first (iter-0220, lock_order.go): the channels below and the memberships
+	// the user's deletion cascades into are rows a deletion of their organization or project reaches
+	// through its own cascade, holding the organization or the project.
+	if err := keyShareUserTenantsTx(ctx, tx, id); err != nil {
+		return err
 	}
 	if err := disable(); err != nil {
 		return err

@@ -64,6 +64,13 @@ func (s *Store) DeleteMonitorByPrincipal(ctx context.Context, id string, actor A
 	if err := actor.valid(); err != nil {
 		return err
 	}
+	// A deadlock victim (40P01) is run again from Begin, at most deadlockAttempts times in all
+	// (deadlock_retry.go); deleteMonitor is one whole transaction.
+	return s.retryOnDeadlock(ctx, func() error { return s.deleteMonitorByPrincipalOnce(ctx, id, actor) })
+}
+
+// deleteMonitorByPrincipalOnce is one attempt of DeleteMonitorByPrincipal: its whole transaction.
+func (s *Store) deleteMonitorByPrincipalOnce(ctx context.Context, id string, actor AuditActor) error {
 	return s.deleteMonitor(ctx, id, func(ctx context.Context, tx pgx.Tx, locked domain.Monitor, _ bool) error {
 		return insertProjectAudit(ctx, tx, locked.ProjectID, actor, string(MonitorAuditDelete), MonitorDeleteTarget(actor, locked))
 	})

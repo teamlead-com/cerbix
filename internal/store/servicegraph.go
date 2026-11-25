@@ -156,6 +156,11 @@ func (s *Store) ReplaceServiceDependencies(
 	if err := lockServiceGraph(ctx, tx, projectID); err != nil {
 		return ServiceGraphView{}, err
 	}
+	// Then the tenant, before the service and the parents it key-shares: DeleteProject deletes the
+	// project's services in its own order, and the audit row asks for the organization (lock_order.go).
+	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+		return ServiceGraphView{}, err
+	}
 	var gen int64
 	err = tx.QueryRow(ctx,
 		`SELECT graph_generation FROM services WHERE id = $1 AND project_id = $2 FOR UPDATE`,

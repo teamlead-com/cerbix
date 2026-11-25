@@ -790,6 +790,9 @@ const PILL_OFF = "bg-inset text-ink-3";
 
 <template>
   <div v-if="loading" class="text-[13px] text-ink-3">Loading…</div>
+  <!-- No project (an organization without projects, or the workspace still resolving): nothing is
+       read, so the usage would wait for an answer that never comes. -->
+  <div v-else-if="!projectId" class="text-[13px] text-ink-3" data-testid="project-telephony-no-project">Select a project to manage its phone settings.</div>
   <section v-else class="flex flex-col gap-4 rounded border border-border bg-surface p-[18px] shadow-card" data-testid="project-telephony-panel">
     <div class="flex items-center justify-between gap-3">
       <h2 class="text-[14px] font-semibold" data-testid="project-telephony-title">{{ showBlock ? "This project's own provider" : "Phone alerts for this project" }}</h2>

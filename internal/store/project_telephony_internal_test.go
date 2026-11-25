@@ -922,7 +922,7 @@ func TestProjectTelephonyWritersDoNotDeadlockWithDeleteProject(t *testing.T) {
 		var werr, derr error
 		wg.Add(2)
 		go func() { defer wg.Done(); <-start; werr = writer() }()
-		go func() { defer wg.Done(); <-start; derr = w.st.DeleteProject(w.ctx, w.org, proj.ID) }()
+		go func() { defer wg.Done(); <-start; derr = w.st.deleteProjectOnce(w.ctx, w.org, proj.ID) }()
 		close(start)
 		wg.Wait()
 		raceOutcome(t, i, "block writer", werr, ErrNotFound, ErrTelephonyNotConfigured)
@@ -992,7 +992,7 @@ func TestProjectTelephonyBarrierDoesNotDeadlock(t *testing.T) {
 			<-start
 			_, eerr = pw.patch(ch.ID, PhoneChannelPatch{Enabled: ptr(true)})
 		}()
-		go func() { defer wg.Done(); <-start; derr = pw.st.DeleteProject(pw.ctx, pw.org, proj.ID) }()
+		go func() { defer wg.Done(); <-start; derr = pw.st.deleteProjectOnce(pw.ctx, pw.org, proj.ID) }()
 		close(start)
 		wg.Wait()
 		raceOutcome(t, i, "enable", eerr, ErrNotFound)
@@ -1062,7 +1062,7 @@ func TestProjectTelephonyWritersDoNotDeadlockWithDeleteOrganization(t *testing.T
 
 			deleted := make(chan error, 1)
 			projectTelephonyBeforeAfter = func(ctx context.Context, tx pgx.Tx) error {
-				go func() { deleted <- w.st.DeleteOrganization(w.ctx, org.ID) }()
+				go func() { deleted <- w.st.deleteOrganizationOnce(w.ctx, org.ID) }()
 				waitForWaiter(label)
 				return nil
 			}

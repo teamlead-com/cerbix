@@ -75,8 +75,8 @@ func TestChangeCorrelationIgnoresPhasesRecordedAfterTheOpenHoweverTheyAreDated(t
 // A phase that commits while the delivery is parked between its candidate SELECT and its link
 // INSERT: the link anchors the row the SELECT saw, its occurred_at and lag are that row's, the
 // foreign key holds, and the group's live phases show the newcomer beside the anchor. The
-// delivery is parked at its INSERT by a FOR UPDATE on the anchor row (the FK check needs KEY
-// SHARE on it).
+// delivery is parked before its INSERT by a FOR UPDATE on the anchor row (the key-share of the
+// anchors' rows before the links, and the FK check, need KEY SHARE on it).
 func TestChangeCorrelationAnchorsTheRowItSelectedWhenAPhaseCommitsMidDelivery(t *testing.T) {
 	st, ctx := declStore(t)
 	f := changeService(t, st, ctx)
@@ -103,8 +103,11 @@ func TestChangeCorrelationAnchorsTheRowItSelectedWhenAPhaseCommitsMidDelivery(t 
 		done <- outcome{res, err}
 	}()
 	blocked := waitForBlockedBackends(t, st, ctx, 1)
-	if !strings.Contains(blocked[0].query, "INSERT INTO incident_changes") {
-		t.Fatalf("the delivery is parked at %+v, want its link INSERT", blocked[0])
+	// Parked after the candidate SELECT and before the link INSERT: at the key-share of the anchors'
+	// change rows that precedes the links (iter-0220 code review), or at the INSERT's own check.
+	if !strings.Contains(blocked[0].query, "INSERT INTO incident_changes") &&
+		!strings.Contains(blocked[0].query, "SELECT 1 FROM service_changes WHERE id = ANY") {
+		t.Fatalf("the delivery is parked at %+v, want its change-row key-share or its link INSERT", blocked[0])
 	}
 	// The newcomer commits now — after the SELECT, before the INSERT.
 	terminal := mustRecord(t, st, ctx, changeInput(f, "run-1", domain.ChangePhaseSucceeded, opened.Add(-time.Second)))

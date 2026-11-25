@@ -441,7 +441,7 @@ func TestPhoneFallbackSweepRacesDeletes(t *testing.T) {
 				remove := func() error {
 					switch what {
 					case "project":
-						return w.st.DeleteProject(w.ctx, w.org, w.project)
+						return w.st.deleteProjectOnce(w.ctx, w.org, w.project)
 					case "phone channel":
 						return w.st.DeletePhoneChannel(w.ctx, channels[i%len(channels)], w.actor, nil)
 					default:

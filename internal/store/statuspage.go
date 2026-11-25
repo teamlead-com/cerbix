@@ -36,11 +36,17 @@ func (s *Store) CreateStatusPage(ctx context.Context, sp domain.StatusPage) (dom
 	if sp.ProjectID != "" {
 		projID = &sp.ProjectID
 	}
-	row := s.pool.QueryRow(ctx,
-		`INSERT INTO status_pages (org_id, project_id, slug, title, visibility, unlisted_token)
-		 VALUES ($1,$2,$3,$4,$5,$6) RETURNING `+statusPageColumns,
-		sp.OrgID, projID, sp.Slug, sp.Title, sp.Visibility, sp.UnlistedToken)
-	created, err := scanStatusPage(row)
+	// The organization first (iter-0220, insertUnderOrgTx): a project's page checks the
+	// organization and the project in one statement.
+	var created domain.StatusPage
+	err := s.insertUnderOrgTx(ctx, sp.OrgID, "", func(tx pgx.Tx) error {
+		var err error
+		created, err = scanStatusPage(tx.QueryRow(ctx,
+			`INSERT INTO status_pages (org_id, project_id, slug, title, visibility, unlisted_token)
+			 VALUES ($1,$2,$3,$4,$5,$6) RETURNING `+statusPageColumns,
+			sp.OrgID, projID, sp.Slug, sp.Title, sp.Visibility, sp.UnlistedToken))
+		return err
+	})
 	if err != nil {
 		return domain.StatusPage{}, fmt.Errorf("store: create status page: %w", err)
 	}
@@ -70,13 +76,29 @@ func (s *Store) UpdateStatusPage(ctx context.Context, sp domain.StatusPage) (dom
 
 // DeleteStatusPage removes a status page; its components cascade (FK ON DELETE
 // CASCADE). Returns ErrNotFound if nothing was deleted.
+//
+// The page's tenant first (lock_order.go): its organization, then every project its components are
+// sourced from (and its own, for a project's page). Deleting such a project deletes those components
+// before it bumps this page, so a deletion of the page that held the page and then cascaded into the
+// components closed a cycle with it.
 func (s *Store) DeleteStatusPage(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM status_pages WHERE id = $1`, id)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("store: begin delete status page: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	if err := keyShareStatusPageDeletionTenantTx(ctx, tx, id); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM status_pages WHERE id = $1`, id)
 	if err != nil {
 		return fmt.Errorf("store: delete status page: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("store: commit delete status page: %w", err)
 	}
 	return nil
 }
@@ -169,6 +191,13 @@ func (s *Store) CreateComponent(ctx context.Context, c domain.Component) (domain
 		return domain.Component{}, fmt.Errorf("store: begin create component: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+
+	// The tenant before the page (lock_order.go): the insert key-shares the binding's project and
+	// monitor or service while the page is held, and a deletion of either holds them before it
+	// reaches the page.
+	if err := keyShareComponentTenantTx(ctx, tx, c.StatusPageID, c.MonitorID, c.ServiceID, ""); err != nil {
+		return domain.Component{}, err
+	}
 
 	// The page row is locked first: the ceiling check is otherwise a check-then-act, and two
 	// concurrent creates could both pass it.
@@ -346,6 +375,11 @@ func (s *Store) DeleteComponent(ctx context.Context, id string) error {
 	}
 	if err != nil {
 		return fmt.Errorf("store: locate component page: %w", err)
+	}
+	// The tenant before the page (lock_order.go): the page's organization and the component's
+	// current project, whose deletion deletes this component before it bumps the page.
+	if err := keyShareComponentTenantTx(ctx, tx, pageID, "", "", id); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM status_pages WHERE id = $1 FOR UPDATE`, pageID); err != nil {
 		return fmt.Errorf("store: lock component page: %w", err)

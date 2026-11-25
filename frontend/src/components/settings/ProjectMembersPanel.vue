@@ -72,19 +72,60 @@ function apiError(err: unknown, fallback: string): string {
   return (err as { error?: string } | undefined)?.error || fallback;
 }
 
+// ── The project a request belongs to ────────────────────────────────────────────────────────────
+// iter-0220: a project is a tenant boundary (and an organization switch always changes it). Every
+// request captures the project and a generation when it is sent; a switch moves the generation on,
+// and an answer, an error or a `finally` of an older one changes nothing. On a switch the previous
+// project's members, notes, confirmation and invite draft are dropped at once, before the new
+// answer (the model is ProjectTelephonyPanel.vue's project scope).
+let generation = 0;
+interface RequestScope {
+  pid: string;
+  gen: number;
+}
+function beginRequest(): RequestScope {
+  return { pid: ws.projectId, gen: generation };
+}
+function isCurrent(r: RequestScope): boolean {
+  return r.gen === generation && r.pid === ws.projectId;
+}
+/** Everything the panel holds of one project, dropped at once on a switch. */
+function resetProjectState() {
+  generation += 1;
+  members.value = [];
+  inherited.value = [];
+  error.value = "";
+  actionError.value = "";
+  confirmRemoveId.value = "";
+  showInvite.value = false;
+  invite.email = "";
+  invite.role = "editor";
+  inviting.value = false;
+  inviteError.value = "";
+}
+function projectChanged() {
+  resetProjectState();
+  void load();
+}
+
 async function load() {
+  const gen = generation;
   loading.value = true;
   error.value = "";
   try {
     await ws.init();
-    if (!ws.projectId) {
+    // The workspace may have moved to another project meanwhile: that switch loads it.
+    if (gen !== generation) return;
+    const req = beginRequest();
+    if (!req.pid) {
       members.value = [];
       inherited.value = [];
       return;
     }
     const res = await api.GET("/api/v1/projects/{projectID}/members", {
-      params: { path: { projectID: ws.projectId } },
+      params: { path: { projectID: req.pid } },
     });
+    if (!isCurrent(req)) return;
     if (res.error || !res.data) {
       error.value = "You need project-admin rights to manage this project's members.";
       members.value = [];
@@ -94,19 +135,22 @@ async function load() {
     members.value = res.data.members ?? [];
     inherited.value = res.data.inherited ?? [];
   } catch {
-    error.value = "Could not load the project's members.";
+    if (gen === generation) error.value = "Could not load the project's members.";
   } finally {
-    loading.value = false;
+    // A previous project's load never ends the current one's loading.
+    if (gen === generation) loading.value = false;
   }
 }
 
 async function changeRole(m: Member, role: ProjectRole) {
   if (role === m.role) return;
   actionError.value = "";
+  const req = beginRequest();
   const res = await api.PATCH("/api/v1/projects/{projectID}/members/{membershipID}", {
-    params: { path: { projectID: ws.projectId, membershipID: m.id! } },
+    params: { path: { projectID: req.pid, membershipID: m.id! } },
     body: { role },
   });
+  if (!isCurrent(req)) return;
   if (res.error || !res.data) {
     actionError.value = apiError(res.error, "Could not change the role.");
     await load(); // revert the <select> to server truth
@@ -122,9 +166,11 @@ async function changeRole(m: Member, role: ProjectRole) {
 
 async function removeMember(m: Member) {
   actionError.value = "";
+  const req = beginRequest();
   const res = await api.DELETE("/api/v1/projects/{projectID}/members/{membershipID}", {
-    params: { path: { projectID: ws.projectId, membershipID: m.id! } },
+    params: { path: { projectID: req.pid, membershipID: m.id! } },
   });
+  if (!isCurrent(req)) return;
   confirmRemoveId.value = "";
   if (res.error) {
     actionError.value = apiError(res.error, "Could not remove the member.");
@@ -145,13 +191,15 @@ const canInvite = computed(() => !!invite.email.trim() && !inviting.value);
 
 async function sendInvite() {
   if (!canInvite.value || !ws.projectId) return;
+  const req = beginRequest();
   inviting.value = true;
   inviteError.value = "";
   try {
     const res = await api.POST("/api/v1/projects/{projectID}/members", {
-      params: { path: { projectID: ws.projectId } },
+      params: { path: { projectID: req.pid } },
       body: { email: invite.email.trim(), role: invite.role },
     });
+    if (!isCurrent(req)) return;
     if (res.error || !res.data) {
       inviteError.value = apiError(res.error, "Could not add the member.");
       return;
@@ -161,14 +209,14 @@ async function sendInvite() {
     showInvite.value = false;
     await load();
   } catch {
-    inviteError.value = "Could not add the member.";
+    if (isCurrent(req)) inviteError.value = "Could not add the member.";
   } finally {
-    inviting.value = false;
+    if (isCurrent(req)) inviting.value = false;
   }
 }
 
 onMounted(load);
-watch(() => ws.projectId, load);
+watch(() => ws.projectId, projectChanged);
 </script>
 
 <template>

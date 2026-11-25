@@ -57,6 +57,13 @@ func (s *Store) ClaimCanaryInflight(ctx context.Context, monitorID, region, runK
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
+	// The monitor's tenant first (lock_order.go): the sweep below deletes expired slots — this
+	// monitor's own among them — before the insert key-shares the monitor, while a deletion of the
+	// project or the organization holds the monitor and cascades into those slots.
+	if err := keyShareMonitorTenantTx(ctx, tx, monitorID); err != nil {
+		return err
+	}
+
 	if _, err := tx.Exec(ctx, `DELETE FROM canary_inflight WHERE expires_at <= now()`); err != nil {
 		return fmt.Errorf("store: expire canary in-flight: %w", err)
 	}

@@ -104,7 +104,29 @@ func (s *Store) UpsertHumanUserByOIDCIdentity(ctx context.Context, issuer, sub, 
 			id, kind string
 			admin    bool
 		)
-		err := tx.QueryRow(ctx,
+		// A machine's tenants before its row, in the order DeleteUser takes them (lock_order.go,
+		// keyShareUserTenantsTx): the flip deletes the machine's memberships and audits per
+		// organization while it holds the user's row. This brings the path in line with the
+		// store-wide rule; it does not fix a deadlock anyone reproduced. The three-party cycle the
+		// review described (this transaction behind a DeleteOrganization that waits for DeleteUser's
+		// FOR KEY SHARE on the organization) does not close: PostgreSQL grants a compatible FOR KEY
+		// SHARE at once, even while a DELETE waits on the row, so the flip passes the waiting
+		// deletion (TestMachineFlipTakesItsTenantsBeforeItsUserRow pins the new order and says so).
+		// The read is unlocked: the kind it sees decides only whether to take these locks,
+		// and the FOR UPDATE below decides everything else, as before. A human row (it stays human
+		// for good) and a new identity take nothing.
+		var seen string
+		err := tx.QueryRow(ctx, `SELECT id::text FROM users
+			  WHERE oidc_issuer = $1 AND oidc_sub = $2 AND kind = 'machine'`, issuer, sub).Scan(&seen)
+		if err != nil && !noRows(err) {
+			return domain.User{}, HumanFlip{}, fmt.Errorf("store: read oidc user: %w", err)
+		}
+		if err == nil {
+			if err := keyShareUserTenantsTx(ctx, tx, seen); err != nil {
+				return domain.User{}, HumanFlip{}, err
+			}
+		}
+		err = tx.QueryRow(ctx,
 			`SELECT id, kind, is_global_admin FROM users
 			  WHERE oidc_issuer = $1 AND oidc_sub = $2 FOR UPDATE`, issuer, sub).Scan(&id, &kind, &admin)
 		if noRows(err) {
@@ -157,6 +179,16 @@ func (s *Store) UpsertHumanUserByOIDCIdentity(ctx context.Context, issuer, sub, 
 // organization's own audit log shows what its machine integration lost. The actor is the user.
 func stripMachineGrants(ctx context.Context, tx pgx.Tx, userID, email string, wasAdmin bool) (HumanFlip, error) {
 	flip := HumanFlip{Flipped: true, WasGlobalAdmin: wasAdmin}
+	// The organizations of the grants FOR KEY SHARE and in id order (iter-0220, lock_order.go): each
+	// organization's audit row below asks for its organization after the grants are deleted, and
+	// DeleteOrganization holds the organization while its cascade waits for them. The caller took
+	// them already, before the user's row (keyShareUserTenantsTx), and re-taking a held lock is free;
+	// this statement still covers a grant committed between that lock and the user's row.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM organizations
+		 WHERE id IN (SELECT org_id FROM memberships WHERE user_id = $1)
+		 ORDER BY id FOR KEY SHARE`, userID); err != nil {
+		return HumanFlip{}, fmt.Errorf("store: key-share the grants' organizations: %w", err)
+	}
 	rows, err := tx.Query(ctx, `DELETE FROM memberships WHERE user_id = $1 RETURNING `+membershipColumns, userID)
 	if err != nil {
 		return HumanFlip{}, fmt.Errorf("store: revoke machine grants: %w", err)

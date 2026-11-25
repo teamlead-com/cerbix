@@ -1456,6 +1456,83 @@ class LineCitationsLandOnSomething(unittest.TestCase):
             self.run_guard("See `internal/store/gone.go:3`.\n", self.CODE), [])
 
 
+class PinnedLineCitationsAreReadAtTheirCommit(unittest.TestCase):
+    """A citation followed by (at `<sha>`) names the line as it was in that commit (iter-0220).
+
+    `sec-hardening-3.md` cites `monitors.go:766-775` (at `7744e95`): the code a finding was found
+    in. A lock added above that line moved the tree's line 766 onto a blank, and the guard reported
+    a historical record as drift. A pinned citation is therefore read from its commit, and only from
+    it: it must still land on something THERE, and a pin to a commit that does not exist is a defect
+    of its own. A marker pins only the citation it directly follows (code review P2-5).
+    """
+
+    CODE = "package store\n\nfunc Thing() {\n\treturn\n}\n"
+    MOVED = "package store\n\n\n\nfunc Thing() {\n\treturn\n}\n"
+
+    def run_guard(self, doc_text, git=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            code = root / "internal" / "store" / "sample.go"
+            code.parent.mkdir(parents=True)
+            code.write_text(self.CODE, encoding="utf-8")
+            sha = "0000000"
+            if git:
+                import subprocess
+                run = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                                 *a], cwd=root, check=True, capture_output=True, text=True)
+                run("init", "-q")
+                run("add", ".")
+                run("commit", "-q", "-m", "pin")
+                sha = run("rev-parse", "--short=7", "HEAD").stdout.strip()
+            code.write_text(self.MOVED, encoding="utf-8")  # the tree moves on after the pin
+            (root / "docs").mkdir()
+            (root / "docs" / "runbook.md").write_text(doc_text.replace("SHA", sha), encoding="utf-8")
+            cwd, living = os.getcwd(), cdr.LIVING
+            try:
+                os.chdir(root)
+                cdr.LIVING = ["docs/runbook.md"]
+                return [m for (_, _, _, m) in cdr.check_line_citations()]
+            finally:
+                cdr.LIVING = living
+                os.chdir(cwd)
+
+    def test_a_pinned_citation_is_read_at_its_commit_not_in_the_tree(self):
+        # Line 3 is `func Thing() {` in the commit and blank in the tree.
+        self.assertEqual(self.run_guard("| x | `internal/store/sample.go:3-4` (at `SHA`) |\n"), [])
+
+    def test_the_same_citation_unpinned_is_still_flagged(self):
+        found = self.run_guard("| x | `internal/store/sample.go:3-4` |\n")
+        self.assertEqual(len(found), 1, found)
+
+    def test_a_pinned_citation_on_a_blank_line_of_its_commit_is_flagged(self):
+        found = self.run_guard("| x | `internal/store/sample.go:2` (at `SHA`) |\n")
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("(at ", found[0])
+
+    def test_a_pin_covers_only_the_citation_it_directly_follows(self):
+        # Code review P2-5: an unmarked citation followed, in the same cell, by another one's pin
+        # is read in the TREE — line 3 there is blank, so it is flagged; the pinned one passes.
+        found = self.run_guard("| x | `internal/store/sample.go:3`, "
+                               "`internal/store/sample.go:4` (at `SHA`) |\n")
+        self.assertEqual(len(found), 1, found)
+        self.assertNotIn("(at ", found[0])
+        self.assertIn("sample.go:3", found[0])
+
+    def test_an_unmarked_citation_after_a_pinned_one_is_read_in_the_tree(self):
+        found = self.run_guard("See `internal/store/sample.go:4` (at `SHA`) and "
+                               "`internal/store/sample.go:3`.\n")
+        self.assertEqual(len(found), 1, found)
+        self.assertNotIn("(at ", found[0])
+
+    def test_a_pin_to_a_commit_that_does_not_exist_is_flagged(self):
+        found = self.run_guard("| x | `internal/store/sample.go:3` (at `abcdef1`) |\n")
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("no such commit", found[0])
+
+    def test_without_history_a_pinned_citation_is_skipped(self):
+        self.assertEqual(self.run_guard("| x | `internal/store/sample.go:3` (at `SHA`) |\n", git=False), [])
+
+
 class TheLivingSpecCitesNoDeadLine(unittest.TestCase):
     """The guard applied to the tree, so a future edit that reintroduces the drift fails here."""
 

@@ -55,12 +55,33 @@ func (s *Store) GetProject(ctx context.Context, id string) (domain.Project, erro
 // owned by a file provider (a reconcile would recreate it — remove the provider's files
 // instead, §7.3). The ownership check and the delete share one transaction so a concurrent
 // file apply cannot claim ownership between the check and the delete.
+//
+// A deadlock victim (40P01) is run again from Begin, at most deadlockAttempts times in all
+// (deadlock_retry.go): the whole transaction is one unit, so a re-run sees the tree as it is then.
 func (s *Store) DeleteProject(ctx context.Context, orgID, projectID string) error {
+	return s.retryOnDeadlock(ctx, func() error { return s.deleteProjectOnce(ctx, orgID, projectID) })
+}
+
+// deleteProjectLockSQL is DeleteProject's lock on the project's row, before the pages of its components
+// and before its cascade: the statement a writer holding the project FOR KEY SHARE makes it wait at.
+const deleteProjectLockSQL = `SELECT 1 FROM projects WHERE id = $1 AND org_id = $2 FOR UPDATE`
+
+// deleteProjectOnce is one attempt of DeleteProject: its whole transaction, from Begin to Commit.
+func (s *Store) deleteProjectOnce(ctx context.Context, orgID, projectID string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: delete project: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// The organization first (lock_order.go): a DeleteOrganization that comes in between then waits
+	// for this deletion at its first row, or this one for it holding nothing. Without it, on a
+	// database whose cascade from the organization reaches its status pages before its projects, the
+	// organization's deletion held a page this cascade bumps at the end of its statement, and waited
+	// for the project this deletion holds.
+	if err := keyShareOrgTx(ctx, tx, orgID); err != nil {
+		return err
+	}
 
 	var one int
 	err = tx.QueryRow(ctx,
@@ -72,6 +93,26 @@ func (s *Store) DeleteProject(ctx context.Context, orgID, projectID string) erro
 	}
 	if !noRows(err) {
 		return fmt.Errorf("store: delete project: ownership check: %w", err)
+	}
+
+	// The project, then — before the cascade — every status page that shows a component sourced from
+	// it, FOR UPDATE and in id order. The cascade otherwise takes those pages in an order of its own:
+	// a monitor's deletion locks the pages that show the monitor (monitor_delete_release_components,
+	// migration 00081), and the components it deletes bump their pages at the end of the statement,
+	// after it already holds those components. Two such deletions over the same organization pages,
+	// or a page writer that took the page before the component, met it in the other order. The
+	// project comes first because every writer of a component takes the project FOR KEY SHARE before
+	// the page (keyShareComponentTenantTx): a page held here before the project would be the other
+	// half of that cycle. No new component can be sourced from the project while this holds it.
+	if err := tx.QueryRow(ctx, deleteProjectLockSQL, projectID, orgID).Scan(&one); noRows(err) {
+		return ErrNotFound
+	} else if err != nil {
+		return fmt.Errorf("store: delete project: lock the project: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM status_pages
+		 WHERE id IN (SELECT status_page_id FROM components WHERE source_project = $1)
+		 ORDER BY id FOR UPDATE`, projectID); err != nil {
+		return fmt.Errorf("store: delete project: lock the pages of its components: %w", err)
 	}
 
 	tag, err := tx.Exec(ctx, `DELETE FROM projects WHERE id = $1 AND org_id = $2`, projectID, orgID)
@@ -148,6 +189,10 @@ func (s *Store) SetProjectDefaultIncidentImpact(ctx context.Context, projectID s
 		return domain.Project{}, fmt.Errorf("store: begin set project default impact: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The organization before the project's row: the audit row below needs it (lock_order.go).
+	if err := keyShareOrgOfProjectTx(ctx, tx, projectID); err != nil {
+		return domain.Project{}, err
+	}
 
 	cur, err := scanProject(tx.QueryRow(ctx,
 		`SELECT `+projectColumns+` FROM projects WHERE id = $1 FOR UPDATE`, projectID))

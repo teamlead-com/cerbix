@@ -310,7 +310,7 @@ No other probe builds a DSN or URL by concatenating a config value:
 | websocket, http, synthetic, canary | parsed targets (`internal/domain/targets.go`, H-2). Headers go through `net/http`, which refuses CR/LF |
 | tls, dns, tcp, icmp, ssh, grpc | host and port only, through the guard |
 
-Outside the probes, `internal/notify/notify.go:198` formats `bot_token` into the Telegram URL path.
+Outside the probes, `internal/notify/notify.go:198` (at `c089ceea`) formats `bot_token` into the Telegram URL path.
 The host is the variable `telegramAPI` (`:23`, a constant in production), so the value cannot change
 where the request goes. §7 lists it.
 
@@ -793,7 +793,7 @@ build request: parse "https://hooks.example/x?token=SECRET\x7f": net/url: invali
 | --- | --- | --- |
 | the deliverers' return value, joined per channel or hook as `channel <id>: …` / `webhook <id>: …` | `internal/notify/notify.go:56-185` (at `f848602`), `internal/webhook/webhook.go:70-76` | the outbox worker |
 | `outbox_events.last_error` | `FailOutbox` (`internal/outbox/outbox.go:328`, `internal/store/outbox.go:317`). Kept until the event is delivered or replayed (`internal/store/outbox.go:211`, `:280`, `:297`) | anyone who reads the database |
-| the log lines `outbox_delivery_retry` and `outbox_dead` | `internal/outbox/outbox.go:349`, `:338` | anyone who reads the process log, outside the database's access control |
+| the log lines `outbox_delivery_retry` and `outbox_dead` | `internal/outbox/outbox.go:349` (at `c089ceea`), `:338` (at `c089ceea`) | anyone who reads the process log, outside the database's access control |
 | `GET /api/v1/admin/outbox/dead`, shown in Admin → Outbox | `internal/api/handlers_outbox.go:25-41` returns `ListDeadOutbox` rows unchanged | global admins |
 
 **What leaks.** A channel's `url` (Slack, webhook) and `bot_token` (Telegram) are write-only in the
@@ -1364,7 +1364,7 @@ Delivered rows already have an empty `last_error` (`internal/store/outbox.go:211
 - **Per-channel delivery state.** One failing channel retries the whole event and re-sends to the
   healthy ones (§3.3). That is today's design; changing it is an outbox change with its own spec.
 - **Found on the way, left alone:**
-  - **Telegram `bot_token` in the URL path** (`internal/notify/notify.go:198`): formatted, not escaped.
+  - **Telegram `bot_token` in the URL path** (`internal/notify/notify.go:198` (at `c089ceea`)): formatted, not escaped.
     The host is fixed, so it cannot redirect delivery elsewhere.
   - **Recipient addresses in SMTP error text.** A server's reply can quote a recipient's address.
     It then reaches `last_error` (channel and confirmation mail) or the `subscriber_email_failed` log

@@ -3,7 +3,13 @@ package api_test
 import (
 	"encoding/json"
 	"net/http"
+	"os"
+	"slices"
+	"sort"
+	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
@@ -67,5 +73,96 @@ func TestDeadOutboxReplay(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &got)
 	if got.Replayed != 2 || len(fs.deadOutbox) != 0 {
 		t.Fatalf("replay-all count = %d, remaining = %d, want 2/0", got.Replayed, len(fs.deadOutbox))
+	}
+}
+
+// FR-045 §4.4: every dead event carries delivered_targets — the number of its records in
+// outbox_deliveries — present on every event, 0 included (no omitempty), and the response is what
+// openapi.yaml's OutboxEvent declares: every key a declared property, every required one present,
+// delivered_targets a required integer with minimum 0, and the topic and status enums the binary's.
+func TestDeadOutboxListsDeliveredTargetsAsTheContractSays(t *testing.T) {
+	fs := seededStore()
+	fs.deadOutbox["e1"] = domain.OutboxEventView{ID: "e1", Topic: domain.TopicIncidentEvent, Status: "dead", Attempts: 10,
+		Payload: json.RawMessage(`{}`), DeliveredTargets: 3}
+	fs.deadOutbox["e2"] = domain.OutboxEventView{ID: "e2", Topic: domain.TopicMonitorTransition, Status: "dead", Attempts: 10,
+		Payload: json.RawMessage(`{}`)}
+	h := newHandler(fs)
+
+	rec := do(h, globalAdmin, http.MethodGet, "/api/v1/admin/outbox/dead", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list dead = %d, want 200", rec.Code)
+	}
+	var listed []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil || len(listed) != 2 {
+		t.Fatalf("listed %d events (%v), want 2: %s", len(listed), err, rec.Body.String())
+	}
+	want := map[string]float64{"e1": 3, "e2": 0}
+	for _, e := range listed {
+		id, _ := e["id"].(string)
+		v, ok := e["delivered_targets"]
+		if !ok {
+			t.Fatalf("event %s has no delivered_targets: %v", id, e)
+		}
+		if n, _ := v.(float64); n != want[id] {
+			t.Fatalf("event %s: delivered_targets %v, want %v", id, v, want[id])
+		}
+	}
+
+	data, err := os.ReadFile("../../openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Components struct {
+			Schemas map[string]struct {
+				Required   []string                  `yaml:"required"`
+				Properties map[string]map[string]any `yaml:"properties"`
+			} `yaml:"schemas"`
+		} `yaml:"components"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	schema, ok := doc.Components.Schemas["OutboxEvent"]
+	if !ok {
+		t.Fatal("openapi.yaml has no OutboxEvent schema")
+	}
+	for _, e := range listed {
+		for k := range e {
+			if _, ok := schema.Properties[k]; !ok {
+				t.Errorf("the response carries %q, which OutboxEvent does not declare", k)
+			}
+		}
+		for _, r := range schema.Required {
+			if _, ok := e[r]; !ok {
+				t.Errorf("event %v lacks the required %q", e["id"], r)
+			}
+		}
+	}
+	dt := schema.Properties["delivered_targets"]
+	if !slices.Contains(schema.Required, "delivered_targets") || dt["type"] != "integer" || dt["minimum"] != 0 {
+		t.Errorf("delivered_targets is %v (required %v), want a required integer with minimum 0", dt, schema.Required)
+	}
+	desc, _ := dt["description"].(string)
+	if !strings.Contains(desc, "outbox_deliveries") || !strings.Contains(desc, "phone") {
+		t.Errorf("delivered_targets' description must name outbox_deliveries and say phone deliveries are not counted: %q", desc)
+	}
+	enum := func(prop string) []string {
+		var out []string
+		raw, _ := schema.Properties[prop]["enum"].([]any)
+		for _, v := range raw {
+			s, _ := v.(string)
+			out = append(out, s)
+		}
+		sort.Strings(out)
+		return out
+	}
+	topics := domain.AllTopics()
+	sort.Strings(topics)
+	if got := enum("topic"); !slices.Equal(got, topics) {
+		t.Errorf("OutboxEvent.topic enum %v, want the binary's %v", got, topics)
+	}
+	if got := enum("status"); !slices.Equal(got, []string{"dead", "delivered", "pending", "pending_fenced"}) {
+		t.Errorf("OutboxEvent.status enum %v, want pending, pending_fenced, delivered, dead", got)
 	}
 }

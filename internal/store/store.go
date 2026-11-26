@@ -449,7 +449,7 @@ func (s *Store) TruncateAll(ctx context.Context) error {
 		return fmt.Errorf("store: refusing TruncateAll on non-test database %q (name must contain \"test\")", dbName)
 	}
 	_, err := s.pool.Exec(ctx,
-		`TRUNCATE instance_settings, phone_verifications, phone_deliveries, phone_quota_usage, user_phones, oidc_settings, region_worker_alerts, escalation_policies, oncall_schedules, oncall_overrides, pull_jobs, pull_tests, agent_heartbeats, agent_tokens, outbox_events, heartbeats_daily, monitor_notifications, notification_channels, webhooks, api_tokens, components, status_pages, postmortems, incident_updates, incidents, sla_targets, maintenance_windows, heartbeats, monitors, sessions, auth_flows, memberships, projects, users, organizations RESTART IDENTITY CASCADE`)
+		`TRUNCATE instance_settings, phone_verifications, phone_deliveries, outbox_deliveries, phone_quota_usage, user_phones, oidc_settings, region_worker_alerts, escalation_policies, oncall_schedules, oncall_overrides, pull_jobs, pull_tests, agent_heartbeats, agent_tokens, outbox_events, heartbeats_daily, monitor_notifications, notification_channels, webhooks, api_tokens, components, status_pages, postmortems, incident_updates, incidents, sla_targets, maintenance_windows, heartbeats, monitors, sessions, auth_flows, memberships, projects, users, organizations RESTART IDENTITY CASCADE`)
 	if err != nil {
 		return fmt.Errorf("store: truncate all: %w", err)
 	}

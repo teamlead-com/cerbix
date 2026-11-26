@@ -51,7 +51,7 @@
 | H-9b | P2 | No `X-Content-Type-Options`, `X-Frame-Options` or CSP on any surface | `internal/web/web.go:28-53`, `frontend/index.html` | — |
 | H-10 | P2 | `branding.support_url` accepts any string and is rendered as `<a :href>` | `internal/domain/settings.go:35-56`, `frontend/src/views/LoginView.vue` | — |
 | H-11 | P2 | `/metrics` and the raw `readyz` error text are unauthenticated on the application port | pre-iter-0212 `readyz` and the single mux in `httpsrv.New` (now `internal/httpsrv/server.go:146`) | — |
-| H-12 | P2 | `/readyz` ignores `brokerUp` although the registry tracks it | `internal/metrics/metrics.go:949-954` | — |
+| H-12 | P2 | `/readyz` ignores `brokerUp` although the registry tracks it | `internal/metrics/metrics.go:949-954` (at `c089ceea`) | — |
 | H-14 | P2 | Subscribers of a page later made `internal` keep receiving incident mail | `internal/store/subscribers.go:96-103` (no visibility predicate) | — |
 
 Severity: P0 — an authentication or tenant boundary is crossed, or arbitrary bytes reach the private

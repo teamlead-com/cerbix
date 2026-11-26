@@ -156,7 +156,8 @@ flowchart LR
 | `notify` | Delivery of transitions/alerts to channels (webhook/Slack/Telegram/email). Follows no redirect, names a failure without its URL, and builds every mail through `mailer.BuildMessage` (D-0280). Bounds every finished text by its channel's limit before it is sent (D-0287). |
 | `alerttext` | The limits of FR-044 in one place, and the functions that clean and cut a name written into an outbound text, cut a value a machine door supplies, and bound a finished text per channel. A leaf package: standard library only (D-0287). |
 | `webhook` | Outbound incident webhooks (signed). Follows no redirect; a failure never quotes the URL (D-0280). |
-| `outbox` | Transactional outbox: durable event delivery with retry/backoff/dead-letter, `SKIP LOCKED`. |
+| `outbox` | Transactional outbox: durable event delivery with retry/backoff/dead-letter, `SKIP LOCKED`. One record per event and text target that accepted it (`outbox_deliveries`); a retry or a replay goes only to the targets without one (D-0289). |
+| `incidentfanout` | The deliverer of an `incident_event`: the incident webhooks, then the status-page subscribers; only the webhooks' error fails the event (moved out of `cli`, D-0289). |
 | `settings` | Instance settings (branding/auth-policy/alerting/monitor-defaults/mail) — atomic snapshot, resolver DB→config→defaults. |
 | `secret` | AES-256-GCM keyring (encrypt/decrypt, rotation). |
 | `mailer` | SMTP sending (live, resolves settings per-send). |
@@ -305,6 +306,19 @@ renders: Telegram 4,096 UTF-16 units, Slack and a webhook's `text` 4,000 charact
 XML within the provider's 4,000 characters (facts twice, else once, else without the keypress offer); a
 reply naming a person cuts that name to 60. So an over-long name no longer fails a delivery and no
 longer makes the outbox resend the alert to every other channel (D-0287).
+
+**One delivery per target (FR-045 / NFR-038, iter-0224).** An outbox event still succeeds or fails as a
+whole — the same attempts, backoff, lease and dead-letter after ten — but each text target that accepted
+it is recorded in `outbox_deliveries` (migration 00123): a notification channel and an incident webhook by
+id, a status-page subscriber by the SHA-256 of the address, never the address. The worker reads an event's
+records once per attempt, immediately before the text fan-out and after every gate, and hands the attempt
+a recorder in the context (`internal/outbox/recorder.go`); the loops of `notify`, `webhook` and
+`subscribe` skip a target that has a record and report each send, so a retry, or an operator's replay of
+a dead event, goes only to the targets without one. A service alert counts a recorded channel as
+delivered even if it was disabled or deleted since. A failed read sends to no text target at that
+attempt; a record is written within one second and a failed write fails nothing. The phone half keeps its
+own records in `phone_deliveries`, unchanged. An event whose every target accepts at the first attempt is
+sent byte for byte as before; delivery stays at-least-once per target (D-0289; operations in the runbook).
 
 **Services (FR-021, phase 1).** A `Service` is the unit whose reliability is *explicitly
 declared*, and it sits BESIDE monitors rather than above them: a monitor may contribute to

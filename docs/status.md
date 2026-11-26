@@ -3,7 +3,15 @@
 Statuses: `TODO`, `IN_PROGRESS`, `DONE`. `DEFERRED` is not permitted. Every `DONE` links to code,
 tests, and metrics.
 
-## Latest closed iteration (iter-0223 — the organization and project switch on the main pages: the defect iter-0220 fixed in Settings, on every other page and shared component, frontend only, no spec; OPENED 2026-11-26, CLOSED 2026-11-26 by the owner after the external code review (CHANGES REQUIRED 0/4/3/3 at `193a189` and 0/0/3/2 at `2f11c41`, all answered; APPROVED 0/0/0/0 at `f1f80da`); D-0288; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0223](iterations/iter-0223.md). iter-0222, closed the same day, changed test fixtures and the docs guard only and has no row here)
+## Latest closed iteration (iter-0224 — FR-045 / NFR-038: a retried outbox event goes only to the targets it has not reached, built to the approved spec revision 3 with no mock (no SPA change, the owner's decision); OPENED 2026-11-26, CLOSED 2026-11-26 by the owner after the external code review (CHANGES REQUIRED 0/0/2/3 at `82fb8701`, answered; APPROVED 0/0/0/0 at `0f6e8e20`); D-0289; migration 00123; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0224](iterations/iter-0224.md))
+
+| ID | Acceptance criterion | Status | Evidence |
+| --- | --- | --- | --- |
+| FR-045 | An outbox event retried after a partial delivery, and a dead event replayed, is sent only to the text targets that have not accepted it — notification channels, incident webhooks, status-page subscribers; one record per event and target in `outbox_deliveries`, read once per attempt after every gate; the dead-letter list carries `delivered_targets`. | DONE | The tests named in [traceability](traceability.md) (FR-045), on the fakes and on PostgreSQL in both storage modes; D-0289. |
+| NFR-038 | An event delivered at the first attempt is sent exactly as before and writes one record per target; a failed record read sends nothing, a failed or stalled record write costs at most one second and never sends twice by itself; no subscriber address is stored or logged. | DONE | The goldens and the I8 / D8 tests named in [traceability](traceability.md) (NFR-038); D-0289. |
+| DoD-0224 | The build is DONE when `make race-both` in both modes, `make docs-check`, the SPA build, vitest and `make dev-test` are green and the reviews are answered. | DONE | Gates recorded in [`iter-0224.md`](iterations/iter-0224.md) § 5 and § 8: 37 packages ok in each mode, vitest 179 / 2297, `make dev-test` 112 passed + 1 skipped. |
+
+## Previous closed iteration (iter-0223 — the organization and project switch on the main pages: the defect iter-0220 fixed in Settings, on every other page and shared component, frontend only, no spec; OPENED 2026-11-26, CLOSED 2026-11-26 by the owner after the external code review (CHANGES REQUIRED 0/4/3/3 at `193a189` and 0/0/3/2 at `2f11c41`, all answered; APPROVED 0/0/0/0 at `f1f80da`); D-0288; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0223](iterations/iter-0223.md). iter-0222, closed the same day, changed test fixtures and the docs guard only and has no row here)
 
 | ID | Acceptance criterion | Status | Evidence |
 | --- | --- | --- | --- |

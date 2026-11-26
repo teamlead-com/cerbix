@@ -68,9 +68,23 @@ func (d *Dispatcher) Deliver(ctx context.Context, ev domain.IncidentEvent) error
 		return fmt.Errorf("webhook: list for %s: %w", ev.Incident.ProjectID, err)
 	}
 	var errs []error
+	// FR-045 §4.3: with the attempt's recorder in ctx, a webhook that accepted this event at an earlier
+	// attempt is skipped, and each one sent to is told as accepted or failed. Without one, as before.
+	rec := domain.DeliveryRecorderFrom(ctx)
 	for _, h := range hooks {
-		if err := d.post(ctx, h, ev.Type, body); err != nil {
+		if rec != nil && rec.Skip(domain.TargetWebhook, h.ID) {
+			continue
+		}
+		err := d.post(ctx, h, ev.Type, body)
+		if err != nil {
 			errs = append(errs, fmt.Errorf("webhook %s: %w", h.ID, err))
+		}
+		switch {
+		case rec == nil:
+		case err != nil:
+			rec.Failed(domain.TargetWebhook)
+		default:
+			rec.Accepted(domain.TargetWebhook, h.ID)
 		}
 	}
 	return errors.Join(errs...)

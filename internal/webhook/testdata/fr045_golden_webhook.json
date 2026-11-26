@@ -1,0 +1,230 @@
+{
+  "incident_event/legacy_no_seq": {
+    "ordered": true,
+    "sends": [
+      {
+        "target": "wh-project-a",
+        "method": "POST",
+        "url": "https://a.example.test/hooks/cerbix",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.opened",
+          "X-Cerbix-Signature": "sha256=be3b27b469daa0315f640b7d966aff6220e66d51adf95af89146e4710054e936"
+        },
+        "body": "{\"event\":\"incident.opened\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"}}"
+      },
+      {
+        "target": "wh-org",
+        "method": "POST",
+        "url": "https://org.example.test/incidents?src=cerbix",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.opened",
+          "X-Cerbix-Signature": "sha256=e12b4916163a0da5286282e32d449a215acb5af582df69e5c133087b0b993cf1"
+        },
+        "body": "{\"event\":\"incident.opened\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"}}"
+      },
+      {
+        "target": "wh-project-b",
+        "method": "POST",
+        "url": "https://b.example.test/in",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.opened",
+          "X-Cerbix-Signature": "sha256=0531d7cb736c2677c701ac05be6676a74dc70fce4a0fd1924f9405ed4366771f"
+        },
+        "body": "{\"event\":\"incident.opened\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"}}"
+      }
+    ]
+  },
+  "incident_event/opened": {
+    "ordered": true,
+    "sends": [
+      {
+        "target": "wh-project-a",
+        "method": "POST",
+        "url": "https://a.example.test/hooks/cerbix",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.opened",
+          "X-Cerbix-Signature": "sha256=6987bdf52d7e0caff80b507b4940cfb9c81b1c113dc5e578e6aa0433533733d6"
+        },
+        "body": "{\"event\":\"incident.opened\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"},\"update\":{\"id\":\"u1\",\"incident_id\":\"i1\",\"status\":\"investigating\",\"body\":\"We are looking into it.\\nSecond line.\",\"author\":\"\",\"created_at\":\"2026-11-25T10:04:05Z\"},\"seq\":1}"
+      },
+      {
+        "target": "wh-org",
+        "method": "POST",
+        "url": "https://org.example.test/incidents?src=cerbix",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.opened",
+          "X-Cerbix-Signature": "sha256=a9e1374c9a335fc98cfeea776a871d24d19fe2b6832943889c759c17ffd9df33"
+        },
+        "body": "{\"event\":\"incident.opened\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"},\"update\":{\"id\":\"u1\",\"incident_id\":\"i1\",\"status\":\"investigating\",\"body\":\"We are looking into it.\\nSecond line.\",\"author\":\"\",\"created_at\":\"2026-11-25T10:04:05Z\"},\"seq\":1}"
+      },
+      {
+        "target": "wh-project-b",
+        "method": "POST",
+        "url": "https://b.example.test/in",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.opened",
+          "X-Cerbix-Signature": "sha256=0fb3195a6e5b94b19ead267f8019dd1785349c909e7827237414da036d074eab"
+        },
+        "body": "{\"event\":\"incident.opened\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"},\"update\":{\"id\":\"u1\",\"incident_id\":\"i1\",\"status\":\"investigating\",\"body\":\"We are looking into it.\\nSecond line.\",\"author\":\"\",\"created_at\":\"2026-11-25T10:04:05Z\"},\"seq\":1}"
+      }
+    ]
+  },
+  "incident_event/raised_critical": {
+    "ordered": true,
+    "sends": [
+      {
+        "target": "wh-project-a",
+        "method": "POST",
+        "url": "https://a.example.test/hooks/cerbix",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.updated",
+          "X-Cerbix-Signature": "sha256=c168c2427ddd58342f8173261f5f0a6572fd7e921bc2cf24983dc88a79bb1972"
+        },
+        "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"},\"update\":{\"id\":\"u1\",\"incident_id\":\"i1\",\"status\":\"investigating\",\"body\":\"We are looking into it.\\nSecond line.\",\"author\":\"\",\"created_at\":\"2026-11-25T10:04:05Z\"},\"seq\":4,\"impact_raised\":{\"from\":\"major\",\"to\":\"critical\"}}"
+      },
+      {
+        "target": "wh-org",
+        "method": "POST",
+        "url": "https://org.example.test/incidents?src=cerbix",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.updated",
+          "X-Cerbix-Signature": "sha256=be7c5988b2c3cebe2e3ae44505746bda5d70049179d497518ea854e684971542"
+        },
+        "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"},\"update\":{\"id\":\"u1\",\"incident_id\":\"i1\",\"status\":\"investigating\",\"body\":\"We are looking into it.\\nSecond line.\",\"author\":\"\",\"created_at\":\"2026-11-25T10:04:05Z\"},\"seq\":4,\"impact_raised\":{\"from\":\"major\",\"to\":\"critical\"}}"
+      },
+      {
+        "target": "wh-project-b",
+        "method": "POST",
+        "url": "https://b.example.test/in",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.updated",
+          "X-Cerbix-Signature": "sha256=e2320a48517944dabc4e7920d489811bc5ef71fba0f31bef5ec727dceb360da0"
+        },
+        "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"},\"update\":{\"id\":\"u1\",\"incident_id\":\"i1\",\"status\":\"investigating\",\"body\":\"We are looking into it.\\nSecond line.\",\"author\":\"\",\"created_at\":\"2026-11-25T10:04:05Z\"},\"seq\":4,\"impact_raised\":{\"from\":\"major\",\"to\":\"critical\"}}"
+      }
+    ]
+  },
+  "incident_event/raised_major": {
+    "ordered": true,
+    "sends": [
+      {
+        "target": "wh-project-a",
+        "method": "POST",
+        "url": "https://a.example.test/hooks/cerbix",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.updated",
+          "X-Cerbix-Signature": "sha256=cb7572acb2bd2464fc48cfab35211337d2589f66896e5baf6eea1a5354bb1e57"
+        },
+        "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"},\"seq\":3,\"impact_raised\":{\"from\":\"minor\",\"to\":\"major\"}}"
+      },
+      {
+        "target": "wh-org",
+        "method": "POST",
+        "url": "https://org.example.test/incidents?src=cerbix",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.updated",
+          "X-Cerbix-Signature": "sha256=8659b1678d51a2aab108ab8aba4126b49e007835580a3ddbf4218e2bca7ffc5f"
+        },
+        "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"},\"seq\":3,\"impact_raised\":{\"from\":\"minor\",\"to\":\"major\"}}"
+      },
+      {
+        "target": "wh-project-b",
+        "method": "POST",
+        "url": "https://b.example.test/in",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.updated",
+          "X-Cerbix-Signature": "sha256=46ba8f10575257ee1eef9e09de7288257e690944c910af8fae50e2f5f311f252"
+        },
+        "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"},\"seq\":3,\"impact_raised\":{\"from\":\"minor\",\"to\":\"major\"}}"
+      }
+    ]
+  },
+  "incident_event/resolved": {
+    "ordered": true,
+    "sends": [
+      {
+        "target": "wh-project-a",
+        "method": "POST",
+        "url": "https://a.example.test/hooks/cerbix",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.resolved",
+          "X-Cerbix-Signature": "sha256=7575841caaca42ee55bdab64e079ddb80655aa9dc05d306bb321fa9f30d46ab2"
+        },
+        "body": "{\"event\":\"incident.resolved\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"resolved\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"},\"seq\":5}"
+      },
+      {
+        "target": "wh-org",
+        "method": "POST",
+        "url": "https://org.example.test/incidents?src=cerbix",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.resolved",
+          "X-Cerbix-Signature": "sha256=79b31135569d635724de72b96efab028bfae805d9455e237bb0423fea33751d7"
+        },
+        "body": "{\"event\":\"incident.resolved\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"resolved\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"},\"seq\":5}"
+      },
+      {
+        "target": "wh-project-b",
+        "method": "POST",
+        "url": "https://b.example.test/in",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.resolved",
+          "X-Cerbix-Signature": "sha256=61b1931284de587280c26ba22dd47661efba94c256760dccd16abc14ae250a56"
+        },
+        "body": "{\"event\":\"incident.resolved\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"resolved\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"},\"seq\":5}"
+      }
+    ]
+  },
+  "incident_event/updated": {
+    "ordered": true,
+    "sends": [
+      {
+        "target": "wh-project-a",
+        "method": "POST",
+        "url": "https://a.example.test/hooks/cerbix",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.updated",
+          "X-Cerbix-Signature": "sha256=3c4ef6641e4da28255640096390aacc5be94fc8314cf91dfeebb5172e5414d36"
+        },
+        "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"},\"update\":{\"id\":\"u1\",\"incident_id\":\"i1\",\"status\":\"investigating\",\"body\":\"We are looking into it.\\nSecond line.\",\"author\":\"\",\"created_at\":\"2026-11-25T10:04:05Z\"},\"seq\":2}"
+      },
+      {
+        "target": "wh-org",
+        "method": "POST",
+        "url": "https://org.example.test/incidents?src=cerbix",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.updated",
+          "X-Cerbix-Signature": "sha256=bdd239f576525d6ab3212f786b6ef498795723be0b8c5607a920cceb3b895765"
+        },
+        "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"},\"update\":{\"id\":\"u1\",\"incident_id\":\"i1\",\"status\":\"investigating\",\"body\":\"We are looking into it.\\nSecond line.\",\"author\":\"\",\"created_at\":\"2026-11-25T10:04:05Z\"},\"seq\":2}"
+      },
+      {
+        "target": "wh-project-b",
+        "method": "POST",
+        "url": "https://b.example.test/in",
+        "header": {
+          "Content-Type": "application/json",
+          "X-Cerbix-Event": "incident.updated",
+          "X-Cerbix-Signature": "sha256=2b219266906e1db3bfd12a6d034533b769c6e4e3dfac00b04810f0890256fb52"
+        },
+        "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"i1\",\"project_id\":\"p1\",\"title\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"\",\"started_at\":\"2026-11-25T10:04:05Z\",\"created_at\":\"0001-01-01T00:00:00Z\",\"updated_at\":\"0001-01-01T00:00:00Z\"},\"update\":{\"id\":\"u1\",\"incident_id\":\"i1\",\"status\":\"investigating\",\"body\":\"We are looking into it.\\nSecond line.\",\"author\":\"\",\"created_at\":\"2026-11-25T10:04:05Z\"},\"seq\":2}"
+      }
+    ]
+  }
+}

@@ -54,9 +54,25 @@ func (n *Notifier) Deliver(ctx context.Context, ev domain.IncidentEvent) error {
 	}
 	subject, body := render(ev)
 	var firstErr error
+	// FR-045 §4.3: with the attempt's recorder in ctx, an address mailed at an earlier attempt is
+	// skipped, and each one mailed is told as accepted or failed — keyed by the hash of the address
+	// exactly as listed, so the record holds no address. The mail itself is sent as before, on
+	// Sender.Send's own context: the delivery budget does not bound it (D3).
+	rec := domain.DeliveryRecorderFrom(ctx)
 	for _, to := range emails {
-		if err := n.mailer.Send(to, subject, body); err != nil && firstErr == nil {
+		if rec != nil && rec.Skip(domain.TargetSubscriber, domain.SubscriberTargetKey(to)) {
+			continue
+		}
+		err := n.mailer.Send(to, subject, body)
+		if err != nil && firstErr == nil {
 			firstErr = err
+		}
+		switch {
+		case rec == nil:
+		case err != nil:
+			rec.Failed(domain.TargetSubscriber)
+		default:
+			rec.Accepted(domain.TargetSubscriber, domain.SubscriberTargetKey(to))
 		}
 	}
 	return firstErr

@@ -336,25 +336,45 @@ func TestFR044OIDCUpsertsCutTheDisplayName(t *testing.T) {
 // fr044LastMigration is the newest migration when FR-044 was built: the feature adds none (§5, I9).
 const fr044LastMigration = 122
 
-// I9: no migration is added, and a database migrated to the newest migration has exactly the schema
-// fingerprint of one migrated to 00122 — FR-044 changes no column, constraint, index or function.
+// fr044LaterMigrations are the migrations later features added after FR-044, each with the one table
+// it owns: the only schema lines that may differ from 00122's are lines of those tables, added.
+var fr044LaterMigrations = map[int64]string{
+	123: "outbox_deliveries", // FR-045 (iter-0224)
+}
+
+// fr044LineOfTable reports whether a schemaFingerprint line is one of table's own: its column
+// ("column <table>.<col> ..."), its constraint ("constraint <table> <name> ...") or an index on it
+// ("index CREATE ... INDEX <name> ON public.<table> USING ..."). A substring match would also let a
+// line of another table that merely names this one — a foreign key to it, an index whose name
+// contains it, a column of a table whose name extends it — pass as owned.
+func fr044LineOfTable(line, table string) bool {
+	switch {
+	case strings.HasPrefix(line, "column "+table+"."):
+		return true
+	case strings.HasPrefix(line, "constraint "+table+" "):
+		return true
+	case strings.HasPrefix(line, "index "):
+		return strings.Contains(line, " ON public."+table+" ")
+	}
+	return false
+}
+
+// I9: FR-044 adds no migration, and a database migrated to the newest migration has exactly the schema
+// fingerprint of one migrated to 00122 — FR-044 changes no column, constraint, index or function —
+// except for the tables later features' migrations (fr044LaterMigrations) added, which only add lines.
 func TestFR044NoMigrationAndSchemaUnchanged(t *testing.T) {
 	entries, err := fs.ReadDir(migrationsFS, "migrations")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var newest int64
 	for _, e := range entries {
 		v, err := goose.NumericComponent(path.Base(e.Name()))
 		if err != nil {
 			continue
 		}
-		if v > newest {
-			newest = v
+		if _, later := fr044LaterMigrations[v]; v > fr044LastMigration && !later {
+			t.Fatalf("migration %05d is newer than 00122 and is not a later feature's; FR-044 adds none", v)
 		}
-	}
-	if newest != fr044LastMigration {
-		t.Fatalf("the newest migration is %05d; FR-044 adds none (newest was %05d)", newest, fr044LastMigration)
 	}
 
 	st, _ := serviceSchemaStore(t)
@@ -365,8 +385,20 @@ func TestFR044NoMigrationAndSchemaUnchanged(t *testing.T) {
 	if err := goose.UpContext(ctx, db, "migrations"); err != nil {
 		t.Fatalf("migrate to the newest: %v", err)
 	}
-	if after := schemaFingerprint(t, ctx, db); after != at122 {
-		t.Fatalf("the schema changed after 00122:\n--- only at 122\n%s\n--- only now\n%s",
-			linesMissingFrom(at122, after), linesMissingFrom(after, at122))
+	after := schemaFingerprint(t, ctx, db)
+	if gone := linesMissingFrom(at122, after); gone != "" {
+		t.Fatalf("the schema lost or changed lines after 00122:\n%s", gone)
+	}
+	for _, l := range strings.Split(linesMissingFrom(after, at122), "\n") {
+		if l == "" {
+			continue
+		}
+		owned := false
+		for _, table := range fr044LaterMigrations {
+			owned = owned || fr044LineOfTable(l, table)
+		}
+		if !owned {
+			t.Fatalf("the schema gained a line after 00122 that no later feature's table owns: %s", l)
+		}
 	}
 }

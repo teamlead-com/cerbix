@@ -165,6 +165,10 @@ type OutboxEventView struct {
 	Payload   json.RawMessage `json:"payload"`
 	CreatedAt time.Time       `json:"created_at"`
 	UpdatedAt time.Time       `json:"updated_at"`
+	// DeliveredTargets is the number of the event's records in outbox_deliveries (FR-045 §4.4):
+	// the text targets recorded as having accepted it. It does not count phone deliveries, and it is
+	// 0 for an event only ever delivered by a process without FR-045. Always present, 0 included.
+	DeliveredTargets int `json:"delivered_targets"`
 }
 
 // MonitorTransition is the payload for a TopicMonitorTransition outbox event: a

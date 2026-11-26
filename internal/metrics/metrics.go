@@ -120,6 +120,9 @@ type Registry struct {
 	change         changeMetrics
 	auditRetention auditRetentionMetrics
 	phone          phoneMetrics // FR-041a phone delivery surface (phone.go): closed-label counters
+	// FR-045 per-target outbox delivery surface (outboxdelivery.go): closed-label counters, every
+	// series exported from the start.
+	outboxDelivery outboxDeliveryMetrics
 	now            func() time.Time
 }
 
@@ -1043,6 +1046,7 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 	change := r.change.snapshot()
 	auditRetention := r.auditRetention.snapshot()
 	phone := r.phone.snapshot()
+	outboxDelivery := r.outboxDelivery.snapshot()
 	uptime := r.now().Sub(r.startTime).Seconds()
 	r.mu.RUnlock()
 	out := prometheusWriter{w: w}
@@ -1157,6 +1161,8 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 	out.println("# HELP cerbix_outbox_dead_total Total outbox events parked as dead after exhausting retries.")
 	out.println("# TYPE cerbix_outbox_dead_total counter")
 	out.printf("cerbix_outbox_dead_total %d\n", outboxDead)
+
+	outboxDelivery.write(&out)
 
 	if len(impactLinks) > 0 || impactFailures > 0 || impactWitnessOverflow > 0 {
 		out.println("# HELP cerbix_service_impact_links_total Newly inserted incident-service impact links, by role (FR-021 §14).")

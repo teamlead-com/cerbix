@@ -1320,9 +1320,11 @@ How to act on the result:
 no redirect.
 - **What fails.** A URL that answers 3xx fails with `non-2xx status 30x`; it is retried and dead-lettered.
 - **The fix.** Set the URL to its `Location`. An agent's `--server` must be the URL core answers on.
-- **Duplicates.** While one channel of a monitor fails, every other channel of that monitor receives the
-  alert again on each retry, up to 10 attempts. The same holds for the webhooks and the status-page
-  subscribers of one incident event. Fix the URL or disable the failing channel.
+- **Retries.** While one channel of a monitor fails, the event is retried, up to 10 attempts, and since
+  FR-045 (iter-0224) each retry goes only to the channels that have not accepted it; the others are not
+  sent the alert again. The same holds for the webhooks and the status-page subscribers of one incident
+  event (§ Outbox: one delivery per target). Fix the URL or disable the failing channel: the event is
+  dead-lettered after its tenth attempt.
 
 **Failure text.** Where to read it:
 - a dead-letter's `last_error` in Admin → Outbox (`GET /api/v1/admin/outbox/dead`);
@@ -1435,9 +1437,127 @@ UTF-16 units, Slack and a webhook's `text` 4,000 characters, a mail subject 200 
 cut). A call cuts each name to 60 characters and each sentence to 250 and always fits the provider's 4,000
 characters (§ Phone alerts); a reply naming a person cuts that name to 60.
 
-**What is unchanged.** One failing channel still makes the outbox send the event again to every channel
-of the monitor (§ Delivery redirects and failure text); since FR-044 an over-long text is no longer a
-reason for such a failure.
+**A failing channel.** Since FR-044 an over-long text is no longer a reason for a channel to fail. A
+channel that fails for another reason still makes the outbox retry the event; since FR-045 (iter-0224)
+the retry goes only to the channels that have not accepted it (§ Outbox: one delivery per target).
+
+## Outbox: one delivery per target (FR-045 / NFR-038)
+
+Since iter-0224 the outbox records each text target that accepted an event, and a retry or a replay of
+the event goes only to the targets without a record. The contract is
+[`func-outbox-per-target.md`](specs/func-outbox-per-target.md) (D-0289). A target is:
+
+| Kind | Key | Delivered by |
+| --- | --- | --- |
+| `channel` | the notification channel's id (a mail channel is one target for its whole `to` list) | monitor transitions, burn alerts, service alerts, escalation steps, SLA reports, region worker alerts |
+| `webhook` | the webhook's id, a project's or an organization-wide one | incident events |
+| `subscriber` | the SHA-256, lower-case hex, of the address as listed — never the address | incident events |
+
+The records live in `outbox_deliveries` (migration 00123) and go with their event: when a delivered event
+is purged after seven days, never before for a dead one. Phone deliveries keep their own records in
+`phone_deliveries`, as before, and are not in this table.
+
+### What a retry sends
+
+- **The event still succeeds or fails as a whole.** Its attempts, backoff, lease and dead-letter after ten
+  attempts are unchanged; what changed is who each attempt sends to.
+- **Every attempt lists the targets again.** A channel linked or enabled between two attempts receives
+  the event at the next one; a channel deleted or disabled is not sent to. A channel edited after it
+  accepted the event (a new URL, another `to` list) is not sent to again.
+- **The records are read once per attempt,** immediately before the text fan-out and after every gate
+  (silence, the notify policy, a deleted monitor, the staleness and ordering gates, delegation, dependency
+  and maintenance suppression, an empty recipient snapshot). An event a gate ends reads nothing.
+- **A service alert** counts a requested channel that has a record as resolved and delivered, even if it
+  has been disabled or deleted since: it received the announcement. Coverage credit and the
+  "undeliverable" decision are therefore those of one clean attempt.
+- **Subscriber mail keeps its rule.** A failed subscriber mail does not fail the event and is not retried
+  on its own account; it is tried once more only when the event is retried for a webhook. A subscriber
+  who was mailed is not mailed again. Two spellings of one mailbox (`A@x.org`, `a@x.org`) stay two
+  subscribers, as before.
+- **When the records cannot be read,** nothing is sent to a text target at that attempt and the event is
+  retried; the event's `last_error` reads `outbox: read delivery records: …`. A phone half beside it
+  still runs. For an incident event, change correlation still runs.
+- **When a record cannot be written** after its target accepted, the delivery is not failed and not
+  slowed: a write has one second, and after the first write of an attempt that fails or times out no
+  further write is tried at that attempt. Each target left without a record is logged and counted, and
+  receives the event again only if the event is retried for another reason.
+
+### The dead-letter list and a replay
+
+`GET /api/v1/admin/outbox/dead` (Admin → Outbox) carries `delivered_targets` on every event: the number
+of its records in `outbox_deliveries`, always present, `0` included. It does **not** count phone
+deliveries, and it is `0` for an event that was only ever delivered by a process without this change.
+
+A replay (`POST /api/v1/admin/outbox/dead/{eventID}/replay`, `…/dead/replay-all`) keeps the records, so
+the replayed event goes **only to the targets without a record** — after you fix a channel, to that
+channel and to nobody who already has it. A dead event from before the upgrade has no records and goes
+to every target once more.
+
+To see which targets an event reached, and whether a subscriber was mailed:
+
+```sql
+SELECT target_kind, target_key, delivered_at
+  FROM outbox_deliveries
+ WHERE outbox_event_id = '<event id>'
+ ORDER BY delivered_at;
+
+-- a subscriber's key is the SHA-256 of the address exactly as stored on the subscription
+SELECT delivered_at FROM outbox_deliveries
+ WHERE outbox_event_id = '<event id>' AND target_kind = 'subscriber'
+   AND target_key = encode(sha256(convert_to('<address as stored>', 'UTF8')), 'hex');
+```
+
+### When a target can still receive an event twice
+
+Delivery stays at-least-once per target. A target is sent an event twice only in these cases (spec D8):
+
+1. the process stops, or the database refuses the record's write, between the target's acceptance and
+   its record — and the event is retried for some reason (`outbox_delivery_unrecorded` names the
+   target);
+2. a worker that lost its lease is still sending while the new owner sends (the subscriber mail is not
+   bounded by the lease at all, as before), or the new owner read the records before the old one wrote a
+   record for a send it had completed;
+3. the receiver accepted and the sender did not learn it: a response lost on the way, or an SMTP session
+   that failed at `QUIT` after the server had answered the `DATA`;
+4. across an upgrade or a rollback, when an attempt of the event ran on a process without this change
+   (below).
+
+Nothing here is exactly-once.
+
+### Metrics and logs
+
+- `cerbix_outbox_target_deliveries_total{kind,result}` — every text target of an event at an attempt,
+  `kind` `channel`, `webhook` or `subscriber`, `result` `sent` (accepted, whether or not its record was
+  written), `skipped` (it had a record) or `failed`. Every series is exported from the start, at 0.
+- `cerbix_outbox_delivery_record_errors_total{op}` — `op="read"`: an event's records could not be read
+  and nothing was sent to a text target at that attempt; `op="write"`: a target was sent to and has no
+  record (the write failed, or was not tried after an earlier failure of the same attempt). Exported from
+  the start, at 0.
+- `outbox_delivery_skipped` (debug) — a target skipped because it has a record: `id`, `topic`, `kind`,
+  `key`.
+- `outbox_delivery_unrecorded` (warn) — a target accepted the event and has no record: `id`, `topic`,
+  `kind`, `key`, `error`. It receives the event again if the event is retried.
+- `outbox_delivery_records_unread` (warn) — the read before a fan-out failed: `id`, `topic`, `error`.
+  The attempt then fails and `outbox_delivery_retry` follows.
+
+These lines name a target by kind and key only; a subscriber's key is the hash, never the address.
+
+Suggested alert: `increase(cerbix_outbox_delivery_record_errors_total[15m]) > 0` — the database is
+refusing the records, and retries may again reach targets that already have the event.
+
+### Upgrading and rolling back
+
+- **Migration 00123** creates `outbox_deliveries`. Nothing else in the schema changes.
+- **Upgrade the outbox-delivering roles together:** `all`, `api` and `scheduler`. A process without this
+  change neither reads nor writes records. While both kinds deliver, an event the old process retries is
+  sent to everyone again, as before; an event delivered in part by either kind and retried by the other
+  is sent to everyone again. Nothing is lost in any of these.
+- **Events pending or dead at the upgrade have no records:** each is sent to every target once more at its
+  next attempt or replay.
+- **Rolling back:** bring the binaries of `all`, `api` and `scheduler` back **first**, and only then apply
+  the Down migration (`DROP TABLE IF EXISTS outbox_deliveries`). With the table dropped under a running
+  process of this release, every read of records fails and every text fan-out stops — no channel,
+  webhook or subscriber is sent anything — until its events die.
 
 ## Monitor recovery threshold (FR-043 / NFR-036)
 
@@ -2171,12 +2291,15 @@ Suggested alert: `sum by (provider, reason) (increase(cerbix_phone_deliveries_to
 for `provider_unreachable`, `provider_rejected` and `outcome_unknown` — a phone that should ring and
 does not.
 
-### Known limitation: text channels receive a retried event again
+### A retried event and its text channels
 
-When the phone provider is unreachable, the event is retried and the text channels receive it again,
-just as when any text channel fails. A phone channel the provider accepted is not sent again for that event (D19). A phone channel
-left `provider_unreachable` is called again on the retry. Closing this needs a per-channel delivery record for text channels, a change of the
-outbox for every project, outside FR-041a.
+When the phone provider is unreachable, the event is retried. A phone channel the provider accepted is
+not sent again for that event (D19); a phone channel left `provider_unreachable` is called again on the
+retry. Until FR-045 the text channels received the event again on every such retry — the known
+limitation of FR-041a. Since FR-045 (iter-0224) a text channel that accepted the event has a record and
+is skipped at the retry (§ Outbox: one delivery per target). A text channel that is also a phone
+channel's fallback receives the ordinary message once and the fallback message once: the two are
+recorded apart, and neither stops the other.
 
 ### The dev stack: the `phone` profile and the reset seed
 

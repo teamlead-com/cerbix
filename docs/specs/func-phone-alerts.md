@@ -2127,6 +2127,7 @@ reviewer and answered:
   as an event retried for one unanswering text channel always was. Phone channels do not repeat
   (D33). Closing it means a per-channel delivery record for text channels — a change of the outbox
   for every project, outside FR-041a; the runbook and the changelog say so.
+  **Removed by FR-045 ([iter-0224](../iterations/iter-0224.md), D-0289):** a text channel that accepted the event is not sent it again at a retry ([`func-outbox-per-target.md`](func-outbox-per-target.md)).
 
 Not covered by either pass: a live provider, and the SPA.
 

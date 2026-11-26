@@ -12572,9 +12572,9 @@ export interface components {
             /** Format: uuid */
             id?: string;
             /** @enum {string} */
-            topic?: "incident_event" | "monitor_transition";
+            topic?: "incident_event" | "monitor_transition" | "slo_burn_alert" | "sla_report" | "region_worker_alert" | "escalation_step" | "subscriber_confirm" | "incident_correlation" | "service_alert";
             /** @enum {string} */
-            status?: "pending" | "delivered" | "dead";
+            status?: "pending" | "pending_fenced" | "delivered" | "dead";
             attempts?: number;
             last_error?: string;
             /** @description Raw event payload (topic-specific). */
@@ -12583,6 +12583,8 @@ export interface components {
             created_at?: string;
             /** Format: date-time */
             updated_at?: string;
+            /** @description The number of targets recorded in `outbox_deliveries` as having accepted this event: notification channels, incident webhooks and status-page subscribers (FR-045). A retry or a replay of the event is sent only to the targets that are not counted here. It does not count phone deliveries, and it is 0 for an event only ever delivered by a process without this change. Always present, 0 included. */
+            delivered_targets: number;
         };
         /** @description One search result, scoped to what the caller may see. */
         SearchHit: {

@@ -8392,15 +8392,28 @@ components:
     OutboxEvent:
       type: object
       description: A durably-queued outbound event (dead-letter view).
+      required: [delivered_targets]
       properties:
         id: { type: string, format: uuid }
-        topic: { type: string, enum: [incident_event, monitor_transition] }
-        status: { type: string, enum: [pending, delivered, dead] }
+        topic:
+          type: string
+          enum: [incident_event, monitor_transition, slo_burn_alert, sla_report, region_worker_alert,
+                 escalation_step, subscriber_confirm, incident_correlation, service_alert]
+        status: { type: string, enum: [pending, pending_fenced, delivered, dead] }
         attempts: { type: integer }
         last_error: { type: string }
         payload: { type: object, description: 'Raw event payload (topic-specific).' }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+        delivered_targets:
+          type: integer
+          minimum: 0
+          description: >
+            The number of targets recorded in `outbox_deliveries` as having accepted this event:
+            notification channels, incident webhooks and status-page subscribers (FR-045). A retry or
+            a replay of the event is sent only to the targets that are not counted here. It does not
+            count phone deliveries, and it is 0 for an event only ever delivered by a process without
+            this change. Always present, 0 included.
     SearchHit:
       type: object
       description: One search result, scoped to what the caller may see.

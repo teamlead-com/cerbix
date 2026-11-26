@@ -69,23 +69,52 @@ func (d *Dispatcher) Deliver(ctx context.Context, monitor domain.Monitor, up boo
 		return fmt.Errorf("notify: list channels for %s: %w", monitor.ID, err)
 	}
 	var errs []error
+	rec := domain.DeliveryRecorderFrom(ctx)
 	for _, ch := range channels {
-		if ch.Type == domain.ChannelEmail {
-			if err := d.sendEmail(ctx, ch, monitor, up, recovery); err != nil {
-				errs = append(errs, fmt.Errorf("channel %s: %w", ch.ID, err))
-			}
-			continue
+		if rec != nil && rec.Skip(domain.TargetChannel, ch.ID) {
+			continue // FR-045: it accepted this event at an earlier attempt
 		}
-		target, body, contentType, err := render(ch, monitor, up, recovery)
+		err := d.sendTo(ctx, ch, func() error { return d.sendEmail(ctx, ch, monitor, up, recovery) },
+			func() (string, []byte, string, error) { return render(ch, monitor, up, recovery) })
+		tell(rec, ch, err)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("channel %s render: %w", ch.ID, err))
-			continue
-		}
-		if err := d.post(ctx, ch, target, contentType, body); err != nil {
-			errs = append(errs, fmt.Errorf("channel %s: %w", ch.ID, err))
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// sendTo sends to one channel: a mail channel through mail, any other through the request render
+// builds. Its error names the channel, as the loops always did.
+func (d *Dispatcher) sendTo(ctx context.Context, ch domain.NotificationChannel, mail func() error,
+	render func() (string, []byte, string, error)) error {
+	if ch.Type == domain.ChannelEmail {
+		if err := mail(); err != nil {
+			return fmt.Errorf("channel %s: %w", ch.ID, err)
+		}
+		return nil
+	}
+	target, body, contentType, err := render()
+	if err != nil {
+		return fmt.Errorf("channel %s render: %w", ch.ID, err)
+	}
+	if err := d.post(ctx, ch, target, contentType, body); err != nil {
+		return fmt.Errorf("channel %s: %w", ch.ID, err)
+	}
+	return nil
+}
+
+// tell reports a channel's outcome to the attempt's recorder (FR-045 §4.3), when the context carries
+// one: accepted — a completed SMTP send, a status below 300 — or failed, a render error included. A
+// mail channel is one target, told once for its whole recipient list.
+func tell(rec domain.DeliveryRecorder, ch domain.NotificationChannel, err error) {
+	switch {
+	case rec == nil:
+	case err != nil:
+		rec.Failed(domain.TargetChannel)
+	default:
+		rec.Accepted(domain.TargetChannel, ch.ID)
+	}
 }
 
 // DeliverText sends an arbitrary text message (e.g. an SLO burn-rate alert) to
@@ -97,20 +126,16 @@ func (d *Dispatcher) DeliverText(ctx context.Context, monitor domain.Monitor, te
 		return fmt.Errorf("notify: list channels for %s: %w", monitor.ID, err)
 	}
 	var errs []error
+	rec := domain.DeliveryRecorderFrom(ctx)
 	for _, ch := range channels {
-		if ch.Type == domain.ChannelEmail {
-			if err := d.sendMail(ctx, ch, text); err != nil {
-				errs = append(errs, fmt.Errorf("channel %s: %w", ch.ID, err))
-			}
-			continue
+		if rec != nil && rec.Skip(domain.TargetChannel, ch.ID) {
+			continue // FR-045: it accepted this event at an earlier attempt
 		}
-		target, body, contentType, err := renderText(ch, monitor, text)
+		err := d.sendTo(ctx, ch, func() error { return d.sendMail(ctx, ch, text) },
+			func() (string, []byte, string, error) { return renderText(ch, monitor, text) })
+		tell(rec, ch, err)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("channel %s render: %w", ch.ID, err))
-			continue
-		}
-		if err := d.post(ctx, ch, target, contentType, body); err != nil {
-			errs = append(errs, fmt.Errorf("channel %s: %w", ch.ID, err))
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
@@ -124,20 +149,16 @@ func (d *Dispatcher) DeliverProjectText(ctx context.Context, projectID, text str
 		return fmt.Errorf("notify: list channels for project %s: %w", projectID, err)
 	}
 	var errs []error
+	rec := domain.DeliveryRecorderFrom(ctx)
 	for _, ch := range channels {
-		if ch.Type == domain.ChannelEmail {
-			if err := d.sendMail(ctx, ch, text); err != nil {
-				errs = append(errs, fmt.Errorf("channel %s: %w", ch.ID, err))
-			}
-			continue
+		if rec != nil && rec.Skip(domain.TargetChannel, ch.ID) {
+			continue // FR-045: it accepted this event at an earlier attempt
 		}
-		target, body, contentType, err := renderProjectText(ch, projectID, text)
+		err := d.sendTo(ctx, ch, func() error { return d.sendMail(ctx, ch, text) },
+			func() (string, []byte, string, error) { return renderProjectText(ch, projectID, text) })
+		tell(rec, ch, err)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("channel %s render: %w", ch.ID, err))
-			continue
-		}
-		if err := d.post(ctx, ch, target, contentType, body); err != nil {
-			errs = append(errs, fmt.Errorf("channel %s: %w", ch.ID, err))
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
@@ -162,27 +183,46 @@ func (d *Dispatcher) DeliverChannelsReporting(
 	}
 	out.Resolved = len(channels)
 	var errs []error
+	rec := domain.DeliveryRecorderFrom(ctx)
 	for _, ch := range channels {
-		if ch.Type == domain.ChannelEmail {
-			if err := d.sendMail(ctx, ch, text); err != nil {
-				errs = append(errs, fmt.Errorf("channel %s: %w", ch.ID, err))
-				continue
-			}
-			out.Delivered++
+		if rec != nil && rec.Skip(domain.TargetChannel, ch.ID) {
+			out.Delivered++ // FR-045 D6: it received this announcement at an earlier attempt
 			continue
 		}
-		target, body, contentType, err := renderAlertText(ch, text)
+		err := d.sendTo(ctx, ch, func() error { return d.sendMail(ctx, ch, text) },
+			func() (string, []byte, string, error) { return renderAlertText(ch, text) })
+		tell(rec, ch, err)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("channel %s render: %w", ch.ID, err))
-			continue
-		}
-		if err := d.post(ctx, ch, target, contentType, body); err != nil {
-			errs = append(errs, fmt.Errorf("channel %s: %w", ch.ID, err))
+			errs = append(errs, err)
 			continue
 		}
 		out.Delivered++
 	}
+	if rec != nil {
+		recordedNotRead(rec, channelIDs, channels, &out)
+	}
 	return out, errors.Join(errs...)
+}
+
+// recordedNotRead is FR-045 D6 for the requested ids the read did not return — a channel disabled or
+// deleted since it accepted this announcement at an earlier attempt: each distinct one that has a
+// record is counted resolved and delivered, so the counts are those of one clean attempt. It asks
+// the bare question, which moves no counter and writes no line.
+func recordedNotRead(rec domain.DeliveryRecorder, requested []string, read []domain.NotificationChannel, out *domain.ChannelDelivery) {
+	seen := make(map[string]bool, len(requested)+len(read))
+	for _, ch := range read {
+		seen[ch.ID] = true
+	}
+	for _, id := range requested {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if rec.HasRecord(domain.TargetChannel, id) {
+			out.Resolved++
+			out.Delivered++
+		}
+	}
 }
 
 // renderAlertText produces the (url, body, content-type) for a context-free alert

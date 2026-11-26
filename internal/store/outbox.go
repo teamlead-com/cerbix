@@ -2,11 +2,13 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
@@ -238,13 +240,15 @@ func (s *Store) PurgeDeliveredOutbox(ctx context.Context, olderThan time.Duratio
 }
 
 // ListDeadOutbox returns dead-lettered events (delivery gave up after max
-// attempts), newest failure first, for operator inspection.
+// attempts), newest failure first, for operator inspection. Each carries the number of its
+// outbox_deliveries records (FR-045 §4.4); phone deliveries are not among them.
 func (s *Store) ListDeadOutbox(ctx context.Context, limit int) ([]domain.OutboxEventView, error) {
 	if limit <= 0 {
 		limit = 100
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, topic, status, attempts, last_error, payload, created_at, updated_at
+		SELECT id, topic, status, attempts, last_error, payload, created_at, updated_at,
+		       (SELECT count(*) FROM outbox_deliveries d WHERE d.outbox_event_id = outbox_events.id)
 		  FROM outbox_events
 		 WHERE status = 'dead'
 		 ORDER BY updated_at DESC
@@ -256,7 +260,8 @@ func (s *Store) ListDeadOutbox(ctx context.Context, limit int) ([]domain.OutboxE
 	var out []domain.OutboxEventView
 	for rows.Next() {
 		var e domain.OutboxEventView
-		if err := rows.Scan(&e.ID, &e.Topic, &e.Status, &e.Attempts, &e.LastError, &e.Payload, &e.CreatedAt, &e.UpdatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.Topic, &e.Status, &e.Attempts, &e.LastError, &e.Payload, &e.CreatedAt, &e.UpdatedAt,
+			&e.DeliveredTargets); err != nil {
 			return nil, fmt.Errorf("store: scan dead outbox: %w", err)
 		}
 		out = append(out, e)
@@ -323,4 +328,50 @@ func (s *Store) FailOutbox(ctx context.Context, id, claimToken, lastErr string, 
 	}
 	// applied=false → the CAS lost (row re-claimed elsewhere); don't count a dead-letter.
 	return tag.RowsAffected() > 0, nil
+}
+
+// OutboxDeliveredTargets returns an event's outbox_deliveries records by kind (FR-045 §4.2): the text
+// targets recorded as having accepted it. An event without records — or without a row — reads as a
+// non-nil empty set. One read by the primary key's first column.
+func (s *Store) OutboxDeliveredTargets(ctx context.Context, eventID string) (domain.DeliveredTargets, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT target_kind, target_key FROM outbox_deliveries WHERE outbox_event_id = $1`, eventID)
+	if err != nil {
+		return nil, fmt.Errorf("store: outbox delivered targets: %w", err)
+	}
+	defer rows.Close()
+	out := domain.DeliveredTargets{}
+	for rows.Next() {
+		var kind, key string
+		if err := rows.Scan(&kind, &key); err != nil {
+			return nil, fmt.Errorf("store: scan outbox delivered target: %w", err)
+		}
+		out.Add(domain.DeliveryTargetKind(kind), key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate outbox delivered targets: %w", err)
+	}
+	return out, nil
+}
+
+// RecordOutboxDelivery records that a text target accepted an event (FR-045 §4.2): one INSERT … ON
+// CONFLICT DO NOTHING, outside any transaction, so a second record of the same target is a no-op. It
+// takes outbox_events(id) FOR KEY SHARE through the foreign key and reads no tenant row, so the lock
+// order of lock_order.go is not involved (§4.1).
+//
+// An event row that no longer exists — purged while its attempt was still sending — is not an error:
+// ON CONFLICT does not cover a foreign-key violation, so 23503 on outbox_deliveries_event_fkey is
+// answered nil here. Every other error is returned.
+func (s *Store) RecordOutboxDelivery(ctx context.Context, eventID string, kind domain.DeliveryTargetKind, key string) error {
+	_, err := s.pool.Exec(ctx,
+		`INSERT INTO outbox_deliveries (outbox_event_id, target_kind, target_key) VALUES ($1, $2, $3)
+		 ON CONFLICT DO NOTHING`, eventID, string(kind), key)
+	if err == nil {
+		return nil
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == "outbox_deliveries_event_fkey" {
+		return nil
+	}
+	return fmt.Errorf("store: record outbox delivery: %w", err)
 }

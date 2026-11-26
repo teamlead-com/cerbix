@@ -56,6 +56,11 @@ type Store interface {
 	MarkServiceAlertUndeliverable(ctx context.Context, a domain.ServiceAlert) error
 	RecordSuppression(ctx context.Context, eventID, monitorID, projectID, topic string, owners []store.DelegationOwner) error
 	PhoneStore // what the phone half of a delivery reads beside the payload (FR-041a; phone.go)
+	// FR-045 §4.2: an event's records of the text targets that accepted it, read once before a text
+	// fan-out, and the write of one record after a target accepted. Only this interface grows: the
+	// dispatchers reach the records through the attempt's domain.DeliveryRecorder.
+	OutboxDeliveredTargets(ctx context.Context, eventID string) (domain.DeliveredTargets, error)
+	RecordOutboxDelivery(ctx context.Context, eventID string, kind domain.DeliveryTargetKind, key string) error
 }
 
 // WebhookDeliverer delivers an incident event to a project's webhooks.
@@ -120,6 +125,22 @@ type ChangeCorrelationMetrics interface {
 	RecordChangeCorrelationError()
 }
 
+// DeliveryRecordMetrics counts FR-045's per-target outcomes (§4.4:
+// cerbix_outbox_target_deliveries_total{kind,result}, cerbix_outbox_delivery_record_errors_total{op}).
+// Optional, and deliberately NOT part of Metrics, so Metrics' fakes do not grow: New picks it up from
+// its metrics argument by type assertion — the registry satisfies it — and otherwise counts nothing.
+type DeliveryRecordMetrics interface {
+	// RecordOutboxTargetDelivery: kind is a domain.DeliveryTargetKind, result sent|skipped|failed.
+	RecordOutboxTargetDelivery(kind, result string)
+	// RecordOutboxDeliveryRecordError: op is read|write.
+	RecordOutboxDeliveryRecordError(op string)
+}
+
+type noopDeliveryRecordMetrics struct{}
+
+func (noopDeliveryRecordMetrics) RecordOutboxTargetDelivery(string, string) {}
+func (noopDeliveryRecordMetrics) RecordOutboxDeliveryRecordError(string)    {}
+
 type noopChangeMetrics struct{}
 
 func (noopChangeMetrics) RecordChangeCorrelations(string, int) {}
@@ -146,6 +167,9 @@ type Worker struct {
 	changeNoteMax int
 	changeMetrics ChangeCorrelationMetrics
 	phone         phoneConfig // FR-041a: the phone half's links (phone.go)
+	// recMetrics counts FR-045's per-target outcomes and record errors; the metrics argument of New
+	// when it implements DeliveryRecordMetrics, else a no-op. Never nil.
+	recMetrics DeliveryRecordMetrics
 }
 
 // WithChangeCorrelation sets FR-025 D7's bounds (`change.correlation_window`,
@@ -192,10 +216,14 @@ func New(st Store, webhooks WebhookDeliverer, notifs NotifyDeliverer, metrics Me
 	if metrics == nil {
 		metrics = noopMetrics{}
 	}
+	var recMetrics DeliveryRecordMetrics = noopDeliveryRecordMetrics{}
+	if m, ok := metrics.(DeliveryRecordMetrics); ok {
+		recMetrics = m
+	}
 	return &Worker{
 		store: st, webhooks: webhooks, notifs: notifs, metrics: metrics, logger: logger,
 		changeWindow: defaultChangeCorrelationWindow, changeNoteMax: defaultChangeCorrelationNoteMax,
-		changeMetrics: noopChangeMetrics{}, phone: defaultPhoneConfig(),
+		changeMetrics: noopChangeMetrics{}, phone: defaultPhoneConfig(), recMetrics: recMetrics,
 	}
 }
 
@@ -594,7 +622,14 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		// incident's history.
 		derr := errors.New("no webhook deliverer configured")
 		if w.webhooks != nil {
-			derr = w.webhooks.Deliver(ctx, ev)
+			// FR-045 §4.3: the records are read immediately before the fan-out. A failed read is the
+			// notification's error, with no call of the deliverer (D9) — and, like every other one,
+			// it does not skip the change correlation below.
+			if rctx, rerr := w.withRecorder(ctx, settleCtx, e); rerr != nil {
+				derr = rerr
+			} else {
+				derr = w.webhooks.Deliver(rctx, ev)
+			}
 		}
 		// Change correlation (FR-025 D7) is attempted for the OPENED event whatever the
 		// notification did. It used to sit after an early return, which made it conditional on a
@@ -696,7 +731,13 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		msg := domain.TransitionEventMessage(mt, monitor)
 		var phoneErr error
 		textErr := w.alongside(ctx, e, func(textCtx context.Context) error {
-			return w.notifs.Deliver(textCtx, msg.Monitor, msg.Up, msg.Recovery)
+			// FR-045 §4.3: the records are read inside the text half, after every gate; a failed read
+			// is this half's failure, and the phone half starts from its own read of the phone channels.
+			rctx, err := w.withRecorder(textCtx, settleCtx, e)
+			if err != nil {
+				return err
+			}
+			return w.notifs.Deliver(rctx, msg.Monitor, msg.Up, msg.Recovery)
 		}, w.monitorPhoneIDs(monitor.ID), func(ids []string, _ bool) {
 			ps, perr := w.monitorPhone(ctx, e, monitor, ids)
 			_, phoneErr = w.sendPhone(ctx, ps, perr, msg)
@@ -736,7 +777,11 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		msg := domain.BurnEventMessage(a, monitor) // the text half's and the fallback's (FR-041c O1)
 		var phoneErr error
 		textErr := w.alongside(ctx, e, func(textCtx context.Context) error {
-			return w.notifs.DeliverText(textCtx, msg.Monitor, msg.Text)
+			rctx, err := w.withRecorder(textCtx, settleCtx, e) // FR-045 §4.3, as for a transition
+			if err != nil {
+				return err
+			}
+			return w.notifs.DeliverText(rctx, msg.Monitor, msg.Text)
 		}, w.monitorPhoneIDs(monitor.ID), func(ids []string, _ bool) {
 			ps, perr := w.monitorPhone(ctx, e, monitor, ids)
 			_, phoneErr = w.sendPhone(ctx, ps, perr, msg)
@@ -801,8 +846,14 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		var textRead bool
 		msg := domain.ServiceAlertEventMessage(a) // the text half's and the fallback's (FR-041c O1)
 		textRead, err = w.alongsideRead(ctx, e, func(textCtx context.Context) error {
-			var terr error
-			res, terr = w.notifs.DeliverChannelsReporting(textCtx, a.Recipients, msg.Text)
+			// FR-045 §4.3: a failed read of the records is the text half's failure, so textRead is
+			// false and the counts are unknown, exactly as when the channel read fails. D6: a
+			// requested channel that has a record counts as resolved and delivered.
+			rctx, terr := w.withRecorder(textCtx, settleCtx, e)
+			if terr != nil {
+				return terr
+			}
+			res, terr = w.notifs.DeliverChannelsReporting(rctx, a.Recipients, msg.Text)
 			return terr
 		}, w.phoneIDsAmong(a.Recipients), func(ids []string, known bool) {
 			countsKnown = known
@@ -856,8 +907,9 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		// Independent of `err` on purpose. A partial delivery — three channels reached, a fourth
 		// timing out — IS an announcement people received, and D-0179's contract is "at least one
 		// recipient", not "a clean call"; the error below still fails the event so the fourth is
-		// retried. The credit is monotonic and sequence-guarded, so the retry's re-delivery to
-		// everyone changes nothing the second time.
+		// retried. The credit is monotonic and sequence-guarded, so crediting again at the retry —
+		// which sends only to the channels without a record, and counts those with one as delivered
+		// (FR-045 D6) — changes nothing the second time.
 		//
 		// A CLOSE never counts. Coverage is about an announcement that is LIVE, and crediting an
 		// ending would arm a service whose alert is over. The store refuses one too — a safety
@@ -882,7 +934,11 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		if w.notifs == nil {
 			return errors.New("no notification deliverer configured")
 		}
-		return w.notifs.DeliverProjectText(ctx, rep.ProjectID, rep.Message())
+		rctx, err := w.withRecorder(ctx, settleCtx, e) // FR-045 §4.3: immediately before the fan-out
+		if err != nil {
+			return err
+		}
+		return w.notifs.DeliverProjectText(rctx, rep.ProjectID, rep.Message())
 
 	case domain.TopicRegionWorkerAlert:
 		var a domain.RegionWorkerAlert
@@ -895,7 +951,11 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		if w.notifs == nil {
 			return errors.New("no notification deliverer configured")
 		}
-		return w.notifs.DeliverProjectText(ctx, a.ProjectID, a.Message())
+		rctx, err := w.withRecorder(ctx, settleCtx, e) // FR-045 §4.3: after the silence gate
+		if err != nil {
+			return err
+		}
+		return w.notifs.DeliverProjectText(rctx, a.ProjectID, a.Message())
 
 	case domain.TopicEscalationStep:
 		var a domain.EscalationStepAlert
@@ -929,7 +989,11 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		msg := domain.EscalationStepEventMessage(a) // the text half's and the fallback's (FR-041c O1)
 		var phoneErr error
 		textErr := w.alongside(ctx, e, func(textCtx context.Context) error {
-			return w.notifs.DeliverChannels(textCtx, a.ChannelIDs, msg.Text)
+			rctx, err := w.withRecorder(textCtx, settleCtx, e) // FR-045 §4.3, as for a transition
+			if err != nil {
+				return err
+			}
+			return w.notifs.DeliverChannels(rctx, a.ChannelIDs, msg.Text)
 		}, w.phoneIDsAmong(a.ChannelIDs), func(ids []string, _ bool) {
 			ps, perr := w.stepPhone(ctx, e, a, ids)
 			_, phoneErr = w.sendPhone(ctx, ps, perr, msg)

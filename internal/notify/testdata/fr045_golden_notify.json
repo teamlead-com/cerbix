@@ -1,0 +1,516 @@
+{
+  "escalation_step/monitor": {
+    "ordered": false,
+    "sends": [
+      {
+        "target": "ch-webhook",
+        "method": "POST",
+        "url": "https://hooks.example.test/cerbix",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"event\":\"escalation\",\"text\":\"🚨 Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is DOWN — on-call escalation step 1. Acknowledge the incident to stop escalation.\"}"
+      },
+      {
+        "target": "ch-slack",
+        "method": "POST",
+        "url": "https://chat.example.test/services/T0/B0/x",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"text\":\"🚨 Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is DOWN — on-call escalation step 1. Acknowledge the incident to stop escalation.\"}"
+      },
+      {
+        "target": "ch-telegram",
+        "method": "POST",
+        "url": "https://api.telegram.org/bot123456:golden-token/sendMessage",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"chat_id\":\"-100777\",\"text\":\"🚨 Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is DOWN — on-call escalation step 1. Acknowledge the incident to stop escalation.\"}"
+      },
+      {
+        "target": "ch-mail",
+        "addr": "smtp.example.test:2525",
+        "from": "cerbix@example.test",
+        "to": [
+          "ops@example.test",
+          "oncall@example.test"
+        ],
+        "msg": "From: cerbix@example.test\r\nTo: ops@example.test, oncall@example.test\r\nSubject:\r\n =?utf-8?q?=F0=9F=9A=A8_Payments_\"EU\"_API_&_<db>_is_DOWN_=E2=80=94_on-call?=\r\n =?utf-8?q?_escalation_step_1._Acknowledge_the_incident_to_stop_escalation?=\r\n =?utf-8?q?.?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n🚨 Payments \"EU\" API & <db> is DOWN — on-call escalation step 1. Acknowledge the incident to stop escalation.\r\n"
+      }
+    ]
+  },
+  "escalation_step/service_repeat": {
+    "ordered": false,
+    "sends": [
+      {
+        "target": "ch-webhook",
+        "method": "POST",
+        "url": "https://hooks.example.test/cerbix",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"event\":\"escalation\",\"text\":\"🚨 Still unacknowledged: Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is DOWN (escalation step 3). Acknowledge the incident to stop escalation.\"}"
+      },
+      {
+        "target": "ch-slack",
+        "method": "POST",
+        "url": "https://chat.example.test/services/T0/B0/x",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"text\":\"🚨 Still unacknowledged: Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is DOWN (escalation step 3). Acknowledge the incident to stop escalation.\"}"
+      },
+      {
+        "target": "ch-telegram",
+        "method": "POST",
+        "url": "https://api.telegram.org/bot123456:golden-token/sendMessage",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"chat_id\":\"-100777\",\"text\":\"🚨 Still unacknowledged: Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is DOWN (escalation step 3). Acknowledge the incident to stop escalation.\"}"
+      },
+      {
+        "target": "ch-mail",
+        "addr": "smtp.example.test:2525",
+        "from": "cerbix@example.test",
+        "to": [
+          "ops@example.test",
+          "oncall@example.test"
+        ],
+        "msg": "From: cerbix@example.test\r\nTo: ops@example.test, oncall@example.test\r\nSubject:\r\n =?utf-8?q?=F0=9F=9A=A8_Still_unacknowledged:_Payments_\"EU\"_API_&_<db>_is_?=\r\n =?utf-8?q?DOWN_(escalation_step_3)._Acknowledge_the_incident_to_stop_esca?=\r\n =?utf-8?q?lation.?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n🚨 Still unacknowledged: Payments \"EU\" API & <db> is DOWN (escalation step 3). Acknowledge the incident to stop escalation.\r\n"
+      }
+    ]
+  },
+  "monitor_transition/down": {
+    "ordered": true,
+    "sends": [
+      {
+        "target": "ch-webhook",
+        "method": "POST",
+        "url": "https://hooks.example.test/cerbix",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"event\":\"monitor.transition\",\"monitor\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e\",\"monitor_id\":\"m1\",\"project_id\":\"p1\",\"text\":\"🔴 Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is DOWN.\",\"up\":false}"
+      },
+      {
+        "target": "ch-slack",
+        "method": "POST",
+        "url": "https://chat.example.test/services/T0/B0/x",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"text\":\"🔴 Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is DOWN.\"}"
+      },
+      {
+        "target": "ch-telegram",
+        "method": "POST",
+        "url": "https://api.telegram.org/bot123456:golden-token/sendMessage",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"chat_id\":\"-100777\",\"text\":\"🔴 Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is DOWN.\"}"
+      },
+      {
+        "target": "ch-mail",
+        "addr": "smtp.example.test:2525",
+        "from": "cerbix@example.test",
+        "to": [
+          "ops@example.test",
+          "oncall@example.test"
+        ],
+        "msg": "From: cerbix@example.test\r\nTo: ops@example.test, oncall@example.test\r\nSubject: =?utf-8?q?=F0=9F=94=B4_Payments_\"EU\"_API_&_<db>_is_DOWN.?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n🔴 Payments \"EU\" API & <db> is DOWN.\r\n"
+      }
+    ]
+  },
+  "monitor_transition/up": {
+    "ordered": true,
+    "sends": [
+      {
+        "target": "ch-webhook",
+        "method": "POST",
+        "url": "https://hooks.example.test/cerbix",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"event\":\"monitor.transition\",\"monitor\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e\",\"monitor_id\":\"m1\",\"project_id\":\"p1\",\"text\":\"🟢 Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e recovered — it is back UP.\",\"up\":true}"
+      },
+      {
+        "target": "ch-slack",
+        "method": "POST",
+        "url": "https://chat.example.test/services/T0/B0/x",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"text\":\"🟢 Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e recovered — it is back UP.\"}"
+      },
+      {
+        "target": "ch-telegram",
+        "method": "POST",
+        "url": "https://api.telegram.org/bot123456:golden-token/sendMessage",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"chat_id\":\"-100777\",\"text\":\"🟢 Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e recovered — it is back UP.\"}"
+      },
+      {
+        "target": "ch-mail",
+        "addr": "smtp.example.test:2525",
+        "from": "cerbix@example.test",
+        "to": [
+          "ops@example.test",
+          "oncall@example.test"
+        ],
+        "msg": "From: cerbix@example.test\r\nTo: ops@example.test, oncall@example.test\r\nSubject:\r\n =?utf-8?q?=F0=9F=9F=A2_Payments_\"EU\"_API_&_<db>_recovered_=E2=80=94_it_is?=\r\n =?utf-8?q?_back_UP.?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n🟢 Payments \"EU\" API & <db> recovered — it is back UP.\r\n"
+      }
+    ]
+  },
+  "monitor_transition/up_recovery": {
+    "ordered": true,
+    "sends": [
+      {
+        "target": "ch-webhook",
+        "method": "POST",
+        "url": "https://hooks.example.test/cerbix",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"event\":\"monitor.transition\",\"monitor\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e\",\"monitor_id\":\"m1\",\"project_id\":\"p1\",\"text\":\"🟢 Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e recovered — it is back UP. Recovered: 3/3 consecutive checks passed; first OK at 2026-11-25T10:04:05Z\",\"up\":true}"
+      },
+      {
+        "target": "ch-slack",
+        "method": "POST",
+        "url": "https://chat.example.test/services/T0/B0/x",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"text\":\"🟢 Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e recovered — it is back UP. Recovered: 3/3 consecutive checks passed; first OK at 2026-11-25T10:04:05Z\"}"
+      },
+      {
+        "target": "ch-telegram",
+        "method": "POST",
+        "url": "https://api.telegram.org/bot123456:golden-token/sendMessage",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"chat_id\":\"-100777\",\"text\":\"🟢 Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e recovered — it is back UP. Recovered: 3/3 consecutive checks passed; first OK at 2026-11-25T10:04:05Z\"}"
+      },
+      {
+        "target": "ch-mail",
+        "addr": "smtp.example.test:2525",
+        "from": "cerbix@example.test",
+        "to": [
+          "ops@example.test",
+          "oncall@example.test"
+        ],
+        "msg": "From: cerbix@example.test\r\nTo: ops@example.test, oncall@example.test\r\nSubject:\r\n =?utf-8?q?=F0=9F=9F=A2_Payments_\"EU\"_API_&_<db>_recovered_=E2=80=94_it_is?=\r\n =?utf-8?q?_back_UP.?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n🟢 Payments \"EU\" API & <db> recovered — it is back UP. Recovered: 3/3 consecutive checks passed; first OK at 2026-11-25T10:04:05Z\r\n"
+      }
+    ]
+  },
+  "region_worker_alert/back": {
+    "ordered": true,
+    "sends": [
+      {
+        "target": "ch-webhook",
+        "method": "POST",
+        "url": "https://hooks.example.test/cerbix",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"event\":\"sla.report\",\"project_id\":\"p1\",\"text\":\"Region \\\"eu-west\\\" has a live worker again — 3 monitor(s) in this project resumed checking.\"}"
+      },
+      {
+        "target": "ch-slack",
+        "method": "POST",
+        "url": "https://chat.example.test/services/T0/B0/x",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"text\":\"Region \\\"eu-west\\\" has a live worker again — 3 monitor(s) in this project resumed checking.\"}"
+      },
+      {
+        "target": "ch-telegram",
+        "method": "POST",
+        "url": "https://api.telegram.org/bot123456:golden-token/sendMessage",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"chat_id\":\"-100777\",\"text\":\"Region \\\"eu-west\\\" has a live worker again — 3 monitor(s) in this project resumed checking.\"}"
+      },
+      {
+        "target": "ch-mail",
+        "addr": "smtp.example.test:2525",
+        "from": "cerbix@example.test",
+        "to": [
+          "ops@example.test",
+          "oncall@example.test"
+        ],
+        "msg": "From: cerbix@example.test\r\nTo: ops@example.test, oncall@example.test\r\nSubject:\r\n =?utf-8?q?Region_\"eu-west\"_has_a_live_worker_again_=E2=80=94_3_monitor(s)?=\r\n =?utf-8?q?_in_this_project_resumed_checking.?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nRegion \"eu-west\" has a live worker again — 3 monitor(s) in this project resumed checking.\r\n"
+      }
+    ]
+  },
+  "region_worker_alert/missing": {
+    "ordered": true,
+    "sends": [
+      {
+        "target": "ch-webhook",
+        "method": "POST",
+        "url": "https://hooks.example.test/cerbix",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"event\":\"sla.report\",\"project_id\":\"p1\",\"text\":\"Region \\\"eu-west\\\" has no live worker — 3 monitor(s) in this project are not being checked. Start a worker with --region eu-west.\"}"
+      },
+      {
+        "target": "ch-slack",
+        "method": "POST",
+        "url": "https://chat.example.test/services/T0/B0/x",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"text\":\"Region \\\"eu-west\\\" has no live worker — 3 monitor(s) in this project are not being checked. Start a worker with --region eu-west.\"}"
+      },
+      {
+        "target": "ch-telegram",
+        "method": "POST",
+        "url": "https://api.telegram.org/bot123456:golden-token/sendMessage",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"chat_id\":\"-100777\",\"text\":\"Region \\\"eu-west\\\" has no live worker — 3 monitor(s) in this project are not being checked. Start a worker with --region eu-west.\"}"
+      },
+      {
+        "target": "ch-mail",
+        "addr": "smtp.example.test:2525",
+        "from": "cerbix@example.test",
+        "to": [
+          "ops@example.test",
+          "oncall@example.test"
+        ],
+        "msg": "From: cerbix@example.test\r\nTo: ops@example.test, oncall@example.test\r\nSubject:\r\n =?utf-8?q?Region_\"eu-west\"_has_no_live_worker_=E2=80=94_3_monitor(s)_in_t?=\r\n =?utf-8?q?his_project_are_not_being_checked._Start_a_worker_with_--region?=\r\n =?utf-8?q?_eu-west.?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nRegion \"eu-west\" has no live worker — 3 monitor(s) in this project are not being checked. Start a worker with --region eu-west.\r\n"
+      }
+    ]
+  },
+  "service_alert/health_close": {
+    "ordered": false,
+    "sends": [
+      {
+        "target": "ch-webhook",
+        "method": "POST",
+        "url": "https://hooks.example.test/cerbix",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"event\":\"escalation\",\"text\":\"✅ Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e: alert closed (recovered).\"}"
+      },
+      {
+        "target": "ch-slack",
+        "method": "POST",
+        "url": "https://chat.example.test/services/T0/B0/x",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"text\":\"✅ Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e: alert closed (recovered).\"}"
+      },
+      {
+        "target": "ch-telegram",
+        "method": "POST",
+        "url": "https://api.telegram.org/bot123456:golden-token/sendMessage",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"chat_id\":\"-100777\",\"text\":\"✅ Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e: alert closed (recovered).\"}"
+      },
+      {
+        "target": "ch-mail",
+        "addr": "smtp.example.test:2525",
+        "from": "cerbix@example.test",
+        "to": [
+          "ops@example.test",
+          "oncall@example.test"
+        ],
+        "msg": "From: cerbix@example.test\r\nTo: ops@example.test, oncall@example.test\r\nSubject:\r\n =?utf-8?q?=E2=9C=85_Payments_\"EU\"_API_&_<db>:_alert_closed_(recovered).?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n✅ Payments \"EU\" API & <db>: alert closed (recovered).\r\n"
+      }
+    ],
+    "delivery": {
+      "Requested": 6,
+      "Resolved": 4,
+      "Delivered": 4
+    }
+  },
+  "service_alert/health_down": {
+    "ordered": false,
+    "sends": [
+      {
+        "target": "ch-webhook",
+        "method": "POST",
+        "url": "https://hooks.example.test/cerbix",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"event\":\"escalation\",\"text\":\"🚨 Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down — 2 of 5 reliability inputs failing (confirmed over 3 evaluations).\"}"
+      },
+      {
+        "target": "ch-slack",
+        "method": "POST",
+        "url": "https://chat.example.test/services/T0/B0/x",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"text\":\"🚨 Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down — 2 of 5 reliability inputs failing (confirmed over 3 evaluations).\"}"
+      },
+      {
+        "target": "ch-telegram",
+        "method": "POST",
+        "url": "https://api.telegram.org/bot123456:golden-token/sendMessage",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"chat_id\":\"-100777\",\"text\":\"🚨 Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is down — 2 of 5 reliability inputs failing (confirmed over 3 evaluations).\"}"
+      },
+      {
+        "target": "ch-mail",
+        "addr": "smtp.example.test:2525",
+        "from": "cerbix@example.test",
+        "to": [
+          "ops@example.test",
+          "oncall@example.test"
+        ],
+        "msg": "From: cerbix@example.test\r\nTo: ops@example.test, oncall@example.test\r\nSubject:\r\n =?utf-8?q?=F0=9F=9A=A8_Payments_\"EU\"_API_&_<db>_is_down_=E2=80=94_2_of_5_?=\r\n =?utf-8?q?reliability_inputs_failing_(confirmed_over_3_evaluations).?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n🚨 Payments \"EU\" API & <db> is down — 2 of 5 reliability inputs failing (confirmed over 3 evaluations).\r\n"
+      }
+    ],
+    "delivery": {
+      "Requested": 6,
+      "Resolved": 4,
+      "Delivered": 4
+    }
+  },
+  "sla_report": {
+    "ordered": true,
+    "sends": [
+      {
+        "target": "ch-webhook",
+        "method": "POST",
+        "url": "https://hooks.example.test/cerbix",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"event\":\"sla.report\",\"project_id\":\"p1\",\"text\":\"📊 Weekly SLA report — Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e\\n  24h: 99.950% (1999/2000 checks)\\n  7d : no data\\n  30d: 100.000% (43200/43200 checks)\"}"
+      },
+      {
+        "target": "ch-slack",
+        "method": "POST",
+        "url": "https://chat.example.test/services/T0/B0/x",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"text\":\"📊 Weekly SLA report — Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e\\n  24h: 99.950% (1999/2000 checks)\\n  7d : no data\\n  30d: 100.000% (43200/43200 checks)\"}"
+      },
+      {
+        "target": "ch-telegram",
+        "method": "POST",
+        "url": "https://api.telegram.org/bot123456:golden-token/sendMessage",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"chat_id\":\"-100777\",\"text\":\"📊 Weekly SLA report — Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e\\n  24h: 99.950% (1999/2000 checks)\\n  7d : no data\\n  30d: 100.000% (43200/43200 checks)\"}"
+      },
+      {
+        "target": "ch-mail",
+        "addr": "smtp.example.test:2525",
+        "from": "cerbix@example.test",
+        "to": [
+          "ops@example.test",
+          "oncall@example.test"
+        ],
+        "msg": "From: cerbix@example.test\r\nTo: ops@example.test, oncall@example.test\r\nSubject:\r\n =?utf-8?q?=F0=9F=93=8A_Weekly_SLA_report_=E2=80=94_Payments_\"EU\"_API_&_<d?=\r\n =?utf-8?q?b>?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n📊 Weekly SLA report — Payments \"EU\" API & <db>\n  24h: 99.950% (1999/2000 checks)\n  7d : no data\n  30d: 100.000% (43200/43200 checks)\r\n"
+      }
+    ]
+  },
+  "slo_burn_alert/clear": {
+    "ordered": true,
+    "sends": [
+      {
+        "target": "ch-webhook",
+        "method": "POST",
+        "url": "https://hooks.example.test/cerbix",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"event\":\"monitor.alert\",\"monitor\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e\",\"monitor_id\":\"m1\",\"project_id\":\"p1\",\"text\":\"✅ [page] Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e error-budget burn is back to normal (0.4× over 1h ∧ 5m).\"}"
+      },
+      {
+        "target": "ch-slack",
+        "method": "POST",
+        "url": "https://chat.example.test/services/T0/B0/x",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"text\":\"✅ [page] Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e error-budget burn is back to normal (0.4× over 1h ∧ 5m).\"}"
+      },
+      {
+        "target": "ch-telegram",
+        "method": "POST",
+        "url": "https://api.telegram.org/bot123456:golden-token/sendMessage",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"chat_id\":\"-100777\",\"text\":\"✅ [page] Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e error-budget burn is back to normal (0.4× over 1h ∧ 5m).\"}"
+      },
+      {
+        "target": "ch-mail",
+        "addr": "smtp.example.test:2525",
+        "from": "cerbix@example.test",
+        "to": [
+          "ops@example.test",
+          "oncall@example.test"
+        ],
+        "msg": "From: cerbix@example.test\r\nTo: ops@example.test, oncall@example.test\r\nSubject:\r\n =?utf-8?q?=E2=9C=85_[page]_Payments_\"EU\"_API_&_<db>_error-budget_burn_is_?=\r\n =?utf-8?q?back_to_normal_(0.4=C3=97_over_1h_=E2=88=A7_5m).?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n✅ [page] Payments \"EU\" API & <db> error-budget burn is back to normal (0.4× over 1h ∧ 5m).\r\n"
+      }
+    ]
+  },
+  "slo_burn_alert/page": {
+    "ordered": true,
+    "sends": [
+      {
+        "target": "ch-webhook",
+        "method": "POST",
+        "url": "https://hooks.example.test/cerbix",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"event\":\"monitor.alert\",\"monitor\":\"Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e\",\"monitor_id\":\"m1\",\"project_id\":\"p1\",\"text\":\"🔥 [page] Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is burning its SLO error budget fast — 14.4× over 1h ∧ 5m (objective 99.9%).\"}"
+      },
+      {
+        "target": "ch-slack",
+        "method": "POST",
+        "url": "https://chat.example.test/services/T0/B0/x",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"text\":\"🔥 [page] Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is burning its SLO error budget fast — 14.4× over 1h ∧ 5m (objective 99.9%).\"}"
+      },
+      {
+        "target": "ch-telegram",
+        "method": "POST",
+        "url": "https://api.telegram.org/bot123456:golden-token/sendMessage",
+        "header": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"chat_id\":\"-100777\",\"text\":\"🔥 [page] Payments \\\"EU\\\" API \\u0026 \\u003cdb\\u003e is burning its SLO error budget fast — 14.4× over 1h ∧ 5m (objective 99.9%).\"}"
+      },
+      {
+        "target": "ch-mail",
+        "addr": "smtp.example.test:2525",
+        "from": "cerbix@example.test",
+        "to": [
+          "ops@example.test",
+          "oncall@example.test"
+        ],
+        "msg": "From: cerbix@example.test\r\nTo: ops@example.test, oncall@example.test\r\nSubject:\r\n =?utf-8?q?=F0=9F=94=A5_[page]_Payments_\"EU\"_API_&_<db>_is_burning_its_SLO?=\r\n =?utf-8?q?_error_budget_fast_=E2=80=94_14.4=C3=97_over_1h_=E2=88=A7_5m_(o?=\r\n =?utf-8?q?bjective_99.9%).?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n🔥 [page] Payments \"EU\" API & <db> is burning its SLO error budget fast — 14.4× over 1h ∧ 5m (objective 99.9%).\r\n"
+      }
+    ]
+  }
+}

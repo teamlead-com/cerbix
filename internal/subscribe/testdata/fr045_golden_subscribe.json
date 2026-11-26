@@ -1,0 +1,106 @@
+{
+  "incident_event/opened": {
+    "ordered": false,
+    "sends": [
+      {
+        "to": "first@example.org",
+        "subject": "[investigating] Payments \"EU\" API & <db> is down",
+        "body": "Incident opened: Payments \"EU\" API & <db> is down\n\nStatus: investigating\nImpact: major\n\nWe are looking into it.\nSecond line.\n"
+      },
+      {
+        "to": "Case.Sensitive@Example.org",
+        "subject": "[investigating] Payments \"EU\" API & <db> is down",
+        "body": "Incident opened: Payments \"EU\" API & <db> is down\n\nStatus: investigating\nImpact: major\n\nWe are looking into it.\nSecond line.\n"
+      },
+      {
+        "to": "case.sensitive@example.org",
+        "subject": "[investigating] Payments \"EU\" API & <db> is down",
+        "body": "Incident opened: Payments \"EU\" API & <db> is down\n\nStatus: investigating\nImpact: major\n\nWe are looking into it.\nSecond line.\n"
+      },
+      {
+        "to": "third@example.net",
+        "subject": "[investigating] Payments \"EU\" API & <db> is down",
+        "body": "Incident opened: Payments \"EU\" API & <db> is down\n\nStatus: investigating\nImpact: major\n\nWe are looking into it.\nSecond line.\n"
+      }
+    ]
+  },
+  "incident_event/raised_critical": {
+    "ordered": false,
+    "sends": [
+      {
+        "to": "first@example.org",
+        "subject": "[critical] Payments \"EU\" API & <db> is down",
+        "body": "Incident impact raised to critical: Payments \"EU\" API & <db> is down\n\nStatus: investigating\nImpact: critical (was major)\n\nWe are looking into it.\nSecond line.\n"
+      },
+      {
+        "to": "Case.Sensitive@Example.org",
+        "subject": "[critical] Payments \"EU\" API & <db> is down",
+        "body": "Incident impact raised to critical: Payments \"EU\" API & <db> is down\n\nStatus: investigating\nImpact: critical (was major)\n\nWe are looking into it.\nSecond line.\n"
+      },
+      {
+        "to": "case.sensitive@example.org",
+        "subject": "[critical] Payments \"EU\" API & <db> is down",
+        "body": "Incident impact raised to critical: Payments \"EU\" API & <db> is down\n\nStatus: investigating\nImpact: critical (was major)\n\nWe are looking into it.\nSecond line.\n"
+      },
+      {
+        "to": "third@example.net",
+        "subject": "[critical] Payments \"EU\" API & <db> is down",
+        "body": "Incident impact raised to critical: Payments \"EU\" API & <db> is down\n\nStatus: investigating\nImpact: critical (was major)\n\nWe are looking into it.\nSecond line.\n"
+      }
+    ]
+  },
+  "incident_event/raised_major": {
+    "ordered": false,
+    "sends": null
+  },
+  "incident_event/resolved": {
+    "ordered": false,
+    "sends": [
+      {
+        "to": "first@example.org",
+        "subject": "[resolved] Payments \"EU\" API & <db> is down",
+        "body": "Incident resolved: Payments \"EU\" API & <db> is down\n\nStatus: resolved\nImpact: major\n"
+      },
+      {
+        "to": "Case.Sensitive@Example.org",
+        "subject": "[resolved] Payments \"EU\" API & <db> is down",
+        "body": "Incident resolved: Payments \"EU\" API & <db> is down\n\nStatus: resolved\nImpact: major\n"
+      },
+      {
+        "to": "case.sensitive@example.org",
+        "subject": "[resolved] Payments \"EU\" API & <db> is down",
+        "body": "Incident resolved: Payments \"EU\" API & <db> is down\n\nStatus: resolved\nImpact: major\n"
+      },
+      {
+        "to": "third@example.net",
+        "subject": "[resolved] Payments \"EU\" API & <db> is down",
+        "body": "Incident resolved: Payments \"EU\" API & <db> is down\n\nStatus: resolved\nImpact: major\n"
+      }
+    ]
+  },
+  "incident_event/updated": {
+    "ordered": false,
+    "sends": [
+      {
+        "to": "first@example.org",
+        "subject": "[investigating] Payments \"EU\" API & <db> is down",
+        "body": "Incident updated: Payments \"EU\" API & <db> is down\n\nStatus: investigating\nImpact: major\n\nWe are looking into it.\nSecond line.\n"
+      },
+      {
+        "to": "Case.Sensitive@Example.org",
+        "subject": "[investigating] Payments \"EU\" API & <db> is down",
+        "body": "Incident updated: Payments \"EU\" API & <db> is down\n\nStatus: investigating\nImpact: major\n\nWe are looking into it.\nSecond line.\n"
+      },
+      {
+        "to": "case.sensitive@example.org",
+        "subject": "[investigating] Payments \"EU\" API & <db> is down",
+        "body": "Incident updated: Payments \"EU\" API & <db> is down\n\nStatus: investigating\nImpact: major\n\nWe are looking into it.\nSecond line.\n"
+      },
+      {
+        "to": "third@example.net",
+        "subject": "[investigating] Payments \"EU\" API & <db> is down",
+        "body": "Incident updated: Payments \"EU\" API & <db> is down\n\nStatus: investigating\nImpact: major\n\nWe are looking into it.\nSecond line.\n"
+      }
+    ]
+  }
+}

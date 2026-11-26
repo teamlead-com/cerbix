@@ -27,6 +27,7 @@ import (
 	"github.com/teamlead-com/cerbix/internal/events"
 	fpruntime "github.com/teamlead-com/cerbix/internal/fileprovider/runtime"
 	"github.com/teamlead-com/cerbix/internal/httpsrv"
+	"github.com/teamlead-com/cerbix/internal/incidentfanout"
 	"github.com/teamlead-com/cerbix/internal/ingest"
 	"github.com/teamlead-com/cerbix/internal/logging"
 	"github.com/teamlead-com/cerbix/internal/mailer"
@@ -609,7 +610,7 @@ func serveRuntime(opts serveOptions, stdout, stderr io.Writer) int {
 		egress := notificationEgressGuard(cfg)
 		mailer.SetEgressDial(egress.EgressDialContext())
 		subs := subscribe.New(st, mail)
-		deliverer := incidentFanout{hooks: webhook.New(st, egress.HTTPClient(10*time.Second)), subs: subs, logger: logger}
+		deliverer := incidentfanout.New(webhook.New(st, egress.HTTPClient(10*time.Second)), subs, logger)
 		// FR-041c §6.5: a project's own block is read from the store at each use.
 		telSvc = newTelephonyService(settingsSvc, egress).WithProjects(st)
 		notifier := notify.New(st, egress.HTTPClient(10*time.Second)).WithPhone(st, telSvc, registry, logger).
@@ -1176,25 +1177,6 @@ func pingDatabase(ctx context.Context, st pinger, every time.Duration, reg *metr
 			reg.SetDatabaseUp(true)
 		}
 	}
-}
-
-// incidentFanout delivers an incident outbox event to webhooks (whose result
-// governs retry) and, best-effort, to confirmed status-page subscribers. It
-// satisfies outbox.WebhookDeliverer.
-type incidentFanout struct {
-	hooks  *webhook.Dispatcher
-	subs   *subscribe.Notifier // nil when mail is not configured
-	logger *slog.Logger
-}
-
-func (f incidentFanout) Deliver(ctx context.Context, ev domain.IncidentEvent) error {
-	err := f.hooks.Deliver(ctx, ev)
-	if f.subs != nil {
-		if e := f.subs.Deliver(ctx, ev); e != nil {
-			f.logger.Warn("subscriber_email_failed", "error", e.Error())
-		}
-	}
-	return err
 }
 
 // startFileProviders launches the Monitoring-as-Code file providers for an api/all process

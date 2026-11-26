@@ -10506,3 +10506,122 @@ API or migration change. Evidence and the per-file verdicts are in
 before; its flag is reset. `CreateDialog` does not close itself on a tenant change; it resets its busy flag
 and error instead. A mutation refused after a switch is silent until a shared notice surface exists
 (item 3).
+
+## D-0289 — an outbox event keeps one record per text target that accepted it, and a retry or a replay goes only to the targets without one; the records are read once per attempt after every gate, each written within a second, and neither a failed read nor a failed write sends to a target twice by itself (FR-045 / NFR-038, iter-0224, 2026-11-26)
+
+**Context.** [`func-outbox-per-target.md`](specs/func-outbox-per-target.md), revision 3, approved by the
+external review on 2026-11-26 (third pass, 0/0/0/0); the owner approved revision 1 on 2026-11-26 and
+answered its three questions as recommended (§10). An outbox event is delivered to several targets and has
+one status for all of them: when one failed, every one of up to ten attempts was sent again to every
+target, also to those that had accepted it. A Slack channel with an expired token made Telegram and mail
+receive a DOWN up to ten times; a webhook answering 500 made the other webhooks, and every subscriber of
+the status page, receive each incident event up to ten times; an unreachable telephony provider made the
+text channels repeat (the known limitation of D-0283 and FR-041a). D-0287 (item 6) left the per-channel
+record to a task of its own, before the release; this is it. The spec's §3 is the contract and is not
+repeated; this record keeps what was built inside it. Details and evidence are in
+[`iter-0224.md`](iterations/iter-0224.md).
+
+**Decision.**
+1. **D1 — one record per event and target**, in `outbox_deliveries` (migration 00123, exactly the table
+   of §4.1: primary key `(outbox_event_id, target_kind, target_key)`, `outbox_deliveries_event_fkey` with
+   `ON DELETE CASCADE`, `outbox_deliveries_kind_check`, no other index, no tenant column, no key to a
+   target; `TruncateAll` names it). A loop about to send asks whether the target has a record and skips it
+   if so; after the target accepts, its record is written. The event's status, attempts, backoff, lease
+   and dead-lettering are unchanged.
+2. **D2 — a target is** a `channel` (its id), a `webhook` (its id, a project's or an organisation-wide
+   one) or a `subscriber` (`domain.SubscriberTargetKey`: the SHA-256, lower-case hex, of the address
+   exactly as the fan-out iterates it — not trimmed again, not lower-cased). The table holds no address.
+   A mail channel is one target, asked and told once for its whole `to` list.
+3. **D3 — the subscriber mail keeps its rule and loses its repeats.** It is still sent through
+   `Sender.Send` on the context it had, which the delivery budget does not bound; its error still does not
+   fail the event. A subscriber with a record is skipped; one whose mail failed has none and is tried
+   again only when the event is retried for a webhook.
+4. **D4 — the phone half is not touched.** `phone_deliveries`, the fallback and its sweep keep every rule
+   of FR-041. The text loops read their channel lists first and skip after, so the phone half learns its
+   channels at a retry exactly as before; a text channel that is also a phone channel's fallback has two
+   independent records.
+5. **D5 — a target is the one that exists at the attempt.** Each attempt lists the targets again; no
+   record is removed because its target changed.
+6. **D6 — a service alert** counts every distinct requested id that has a record as resolved and
+   delivered, whether the channel was read at this attempt or has been disabled or deleted since
+   (`recordedNotRead` in `internal/notify/notify.go`, through the recorder's bare `HasRecord`, which moves
+   no counter and writes no line). The cumulative counters still move at every attempt.
+7. **D7 — a replay keeps the records** (`ReplayDeadOutbox`, `ReplayAllDeadOutbox` are unchanged): a
+   replayed dead event goes only to the targets without a record; one from before the upgrade goes to
+   everyone once more.
+8. **D8 — at-least-once per target,** with exactly the four cases of the spec in which a target can
+   receive an event twice; the runbook names them.
+9. **D9 — a failed read sends to no text target** and fails the attempt; a failed write is logged and
+   counted and fails nothing (below).
+10. **D10 — the records live as long as their event:** the cascade deletes them with a purged delivered
+    event; a dead event's stay.
+
+**How it was built.**
+- **The recorder lives in the context** (`internal/outbox/recorder.go`, `attemptRecorder`), as
+  `domain.WithPhoneChannelsSeen` puts its value: `domain.DeliveryRecorder` with the four operations of
+  §4.3 (`Skip`, `HasRecord`, `Accepted`, `Failed`), carried by `domain.WithDeliveryRecorder` and read by
+  `domain.DeliveryRecorderFrom`. It holds the event's id and topic, the set read, the store, the settling
+  context, the logger and the metrics; it is safe for concurrent use because the text half runs beside
+  the phone half. The dispatchers' exported signatures and store interfaces do not change; a context
+  without a recorder behaves exactly as before. Only `outbox.Store` grows
+  (`OutboxDeliveredTargets`, `RecordOutboxDelivery`), and its fakes with it.
+- **Where the read happens, per topic** (`Worker.withRecorder`): for `monitor_transition`,
+  `slo_burn_alert`, `service_alert` and `escalation_step` inside the text half that `alongside` /
+  `alongsideRead` runs, on its context, so a failed read is that half's failure (a service alert's counts
+  are then unknown, as when its channel read fails); for `sla_report` and `region_worker_alert`
+  immediately before `DeliverProjectText`; for `incident_event` immediately before the deliverer, a failed
+  read becoming the notification's error `derr` without a call, and change correlation still running. In
+  every case after every gate, so an event a gate ends reads nothing.
+- **The write** is one `INSERT … ON CONFLICT DO NOTHING` on the settling context with a timeout of
+  **one second** (`recordWriteTimeout`), which with the settling update fits `leaseHeadroom`. After the
+  first write of an attempt that fails or times out the recorder writes nothing more at that attempt: each
+  later acceptance is warned about and counted at once (`errWritesStopped`). A foreign-key violation on
+  `outbox_deliveries_event_fkey` (an event purged under its attempt) returns nil.
+- **The loops.** The four fan-outs of `internal/notify/notify.go` share `sendTo` (the mail-or-post choice
+  they each had) and `tell` (accepted or failed to the recorder; a render error counts as failed); the
+  loops of `internal/webhook/webhook.go` and `internal/subscribe/subscribe.go` gain the skip and the
+  report only. Texts, bodies, headers and order of the sends are unchanged (I3's goldens).
+- **`incidentFanout` moved** out of `internal/cli` into `internal/incidentfanout` (`Fanout`, `New`)
+  unchanged, so the worker's tests run I4 and I5 on the real wiring.
+- **Metrics are picked up by an optional interface:** `outbox.DeliveryRecordMetrics` is deliberately not
+  part of `outbox.Metrics`, whose fakes therefore do not grow; `outbox.New` takes it from its metrics
+  argument by type assertion — `metrics.Registry` satisfies it (`internal/metrics/outboxdelivery.go`) —
+  and otherwise counts nothing. Both families have closed label sets and export every series from the
+  start, at 0, like `cerbix_outbox_delivered_total`.
+- **The API:** `domain.OutboxEventView.DeliveredTargets` (`delivered_targets`, no `omitempty`) is a
+  correlated `count(*)` in `ListDeadOutbox`. In `openapi.yaml`'s `OutboxEvent` it is the only required
+  property; the stale `topic` and `status` enums were brought up to date, and the TypeScript schema
+  regenerated. No SPA change (owner, §10).
+
+**Interpretations made by the build, inside the spec.**
+- **Log line names.** The spec names only `outbox_delivery_unrecorded`. The skip's debug line is
+  `outbox_delivery_skipped` (event id, topic, kind, key) and the failed read's warning
+  `outbox_delivery_records_unread` (event id, topic, error).
+- **Every metric series is exported from the start at 0**, as `cerbix_outbox_delivered_total` is, so a
+  rate over `skipped` or `write` does not wait for the first one.
+- **I6's "both directions"** for a text channel that is also a phone channel's fallback is read as the
+  order across attempts: the ordinary message at the first attempt and the fallback at the retry, and the
+  reverse.
+- **I8's one second** is asserted with a bound of 1.3 s for scheduling slack; the measured cost was about
+  1.0 s.
+
+**Supersedes** D-0287 item 6 ("not changed here") and the known limitation of D-0283 ("the text channels
+receive it again"); `func-phone-alerts.md` §14 says so in one line.
+
+**Accepted.**
+- The four cases of D8, and the two narrow cases the third review pass accepted while the database is
+  degraded: a failed read delays a subscriber's mail to the retry; and when the webhooks take nearly the
+  whole budget of a first attempt and a record write then stalls for its second, the subscriber list —
+  still read on the delivery context — is not read, and that event's mail is not sent.
+- A record's write takes `outbox_events(id)` `FOR KEY SHARE` through the foreign key, and `ClaimDueOutbox`
+  locks its candidates `FOR UPDATE SKIP LOCKED`, which conflicts with it. While the writing attempt's lease
+  holds they never meet: the claim's `next_attempt_at <= now()` leaves the row out before any lock is
+  asked for. They meet only when a write comes after the lease ran out — a long subscriber mail, the
+  trailing write of a worker that lost its lease, a write just after `ReplayDeadOutbox` — and then the
+  claim skips the row for that statement: the re-claim is delayed by at most one `pollInterval` (2 s), and
+  the event is not lost.
+
+**Not done.** A separate attempt budget or dead letter per target, the causal fence of a dead incident
+event (owner, §10: a task of its own may follow), retrying a failed subscriber mail on its own account
+and bringing it under the delivery budget, treating two spellings of one mailbox as one subscriber, and
+making the cumulative service-alert counters once-per-event — all outside the spec (§7).

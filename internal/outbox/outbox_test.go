@@ -93,6 +93,8 @@ type fakeStore struct {
 	changeLinkBounded  bool
 
 	phoneFake // FR-041a: the phone half's reads (phone_fakes_test.go)
+
+	deliveryFake // FR-045: the outbox_deliveries records and their knobs (delivery_fakes_test.go)
 }
 
 func (f *fakeStore) LinkPrecedingChanges(ctx context.Context, incidentID string, window time.Duration, noteMax int) (store.ChangeCorrelation, error) {

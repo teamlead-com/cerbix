@@ -1540,6 +1540,98 @@ class TheLivingSpecCitesNoDeadLine(unittest.TestCase):
         self.assertEqual([m for (_, _, _, m) in cdr.check_line_citations()], [])
 
 
+class ProviderAccountIdsAreAssembledFromParts(unittest.TestCase):
+    """No tracked file holds a provider account identifier ("AC" + 32 hex) written out whole (iter-0222).
+
+    Every value here is built from parts, so this file does not hold one either. A finding must name
+    the file and the line and never the value: a guard that reprinted what it forbids would put it
+    straight back into CI logs.
+    """
+
+    PREFIX = "A" + "C"
+    HEX = "0123456789abcdef" * 2
+    WHOLE = PREFIX + HEX
+
+    def run_guard(self, files, git):
+        """Lay `files` (path -> text or bytes) out in a fresh tree and run the guard there."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for rel, body in files.items():
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                if isinstance(body, bytes):
+                    p.write_bytes(body)
+                else:
+                    p.write_text(body, encoding="utf-8")
+            if git:
+                import subprocess
+                subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+                subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True)
+            cwd = os.getcwd()
+            try:
+                os.chdir(root)
+                return cdr.check_provider_account_ids()
+            finally:
+                os.chdir(cwd)
+
+    def lines(self, found):
+        # The shape main() prints a finding in.
+        return [f"{doc}:{n}  [{kind}]  {tok}" for doc, n, kind, tok in found]
+
+    def assert_caught_without_value(self, git):
+        found = self.run_guard({"internal/x/a_test.go": 'package x\n\n\nconst sid = "' + self.WHOLE + '"\n'}, git)
+        self.assertEqual([(d, n) for d, n, _, _ in found], [("internal/x/a_test.go", 4)], found)
+        out = "\n".join(self.lines(found))
+        self.assertIn("internal/x/a_test.go:4", out)
+        self.assertNotIn(self.WHOLE, out)
+        self.assertNotIn(self.HEX, out)
+
+    def test_a_whole_identifier_is_caught_by_file_and_line_not_value(self):
+        self.assert_caught_without_value(git=True)
+
+    def test_without_git_the_tree_is_walked_and_it_is_still_caught(self):
+        self.assert_caught_without_value(git=False)
+
+    def test_an_identifier_assembled_from_parts_is_not_caught(self):
+        go = 'package x\n\nconst sid = "' + self.PREFIX + '" + "' + self.HEX + '"\n'
+        ts = 'const SID = "' + self.PREFIX + '" + "' + self.HEX + '";\n'
+        for git in (True, False):
+            self.assertEqual(self.run_guard({"internal/x/a_test.go": go, "frontend/src/a.spec.ts": ts}, git), [])
+
+    def test_the_spa_snapshot_is_not_read(self):
+        files = {"internal/web/dist/assets/index.js": "var s='" + self.WHOLE + "';\n"}
+        for git in (True, False):
+            self.assertEqual(self.run_guard(files, git), [])
+
+    def test_a_binary_file_is_skipped_and_non_utf8_text_is_still_read(self):
+        found = self.run_guard({
+            "docs/blob.png": b"\x89PNG\x00\x01" + self.WHOLE.encode(),
+            "docs/latin1.txt": b"caf\xe9 " + self.WHOLE.encode() + b"\n",
+        }, git=True)
+        self.assertEqual([(d, n) for d, n, _, _ in found], [("docs/latin1.txt", 1)], found)
+
+    def test_in_a_git_checkout_an_untracked_file_is_not_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            import subprocess
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+            (root / "scratch.txt").write_text(self.WHOLE + "\n", encoding="utf-8")
+            cwd = os.getcwd()
+            try:
+                os.chdir(root)
+                self.assertEqual(cdr.check_provider_account_ids(), [])
+            finally:
+                os.chdir(cwd)
+
+    def test_the_tree_holds_none(self):
+        cwd = os.getcwd()
+        try:
+            os.chdir(os.path.dirname(HERE))
+            self.assertEqual(self.lines(cdr.check_provider_account_ids()), [])
+        finally:
+            os.chdir(cwd)
+
+
 
 class IterationFindingCountTest(unittest.TestCase):
     """`check_iteration_finding_counts` — an iteration's count, derived from its own table.

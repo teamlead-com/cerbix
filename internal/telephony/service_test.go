@@ -50,7 +50,7 @@ func genericSettings(url string) domain.TelephonySettings {
 func twilioSettings() domain.TelephonySettings {
 	ts := domain.TelephonySettings{
 		Configured: true, Enabled: true, Provider: domain.TelephonyProviderTwilio,
-		Twilio: domain.TelephonyTwilio{AccountSID: "AC0123456789abcdef0123456789abcdef", AuthToken: "tok", From: "+15005550006"},
+		Twilio: domain.TelephonyTwilio{AccountSID: testSID, AuthToken: "tok", From: "+15005550006"},
 	}
 	ts.Normalize()
 	return ts

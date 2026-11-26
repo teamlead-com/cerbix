@@ -20,6 +20,10 @@ import (
 	"github.com/teamlead-com/cerbix/internal/telephony"
 )
 
+// p14AccountSID is a provider account identifier of the right shape for the saved telephony; it is
+// spelled in two parts so the tree holds no string that reads as a real one (iter-0222).
+const p14AccountSID = "AC" + "0123456789abcdef0123456789abcdef"
+
 // Final review M-6: TestP14NoPhoneProjectGolden was captured, and still runs, over a dispatcher with
 // no phone wiring and telephony off. This twin runs the SAME outage against the SAME golden with the
 // wiring cli.serveRuntime builds: an at-rest key, telephony saved ENABLED through settings.Service,
@@ -90,7 +94,7 @@ func TestP14NoPhoneProjectGoldenProductionWiring(t *testing.T) {
 			}
 			if err := settingsSvc.SaveTelephony(ctx, domain.TelephonySettings{
 				Enabled: true, Provider: domain.TelephonyProviderTwilio, PublicBaseURL: "https://cerbix.p14.example",
-				Twilio: domain.TelephonyTwilio{AccountSID: "AC0123456789abcdef0123456789abcdef",
+				Twilio: domain.TelephonyTwilio{AccountSID: p14AccountSID,
 					AuthToken: "p14-token", From: "+15005550006"},
 			}, domain.TelephonySaveOptions{}); err != nil {
 				t.Fatalf("save telephony: %v", err)

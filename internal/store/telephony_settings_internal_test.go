@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	tsAccountSID = "AC0123456789abcdef0123456789abcdef"
+	tsAccountSID = "AC" + "0123456789abcdef0123456789abcdef"
 	tsAuthToken  = "twilio-auth-token-plaintext"
 	tsHeaderVal  = "gateway-header-plaintext"
 )

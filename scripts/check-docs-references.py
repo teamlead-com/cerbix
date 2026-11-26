@@ -616,6 +616,59 @@ def check_customer_names():
     return bad
 
 
+# A telephony provider's account identifier is "AC" and 32 hex digits. Test fixtures carried three
+# such values written out whole (iter-0222): not secrets, but a reader — or a secret scanner —
+# cannot tell a made-up one from a real one. The owner's rule is that a fixture value of this shape
+# is ASSEMBLED from parts (`"AC" + "<32 hex>"`), so no committed file holds one as a single string.
+# The prefix is built from parts here too, so this file does not match its own pattern. A finding
+# names the file and the line and never the value: the guard must not reprint what it forbids.
+# internal/web/dist/ is a build snapshot of the SPA, not source; it is not read.
+ACCOUNT_ID_RE = re.compile('A' 'C' r'[0-9a-fA-F]{32}')
+ACCOUNT_ID_SKIP = ('internal/web/dist/',)
+# The walk used without git also leaves out the local caches (`.cache/` holds GOCACHE and race logs).
+ACCOUNT_ID_PRUNED = PRUNED_DIRS | {'.cache'}
+
+
+def tracked_files():
+    """Repo-relative paths of the files the tree is made of.
+
+    In a git checkout that is `git ls-files`, so an untracked scratch file never fails the gate. A
+    non-git checkout (CLAUDE.md: the repo may be one) has no index to ask, so the tree is walked
+    instead, leaving out the same build, dependency and cache directories the other guards skip.
+    """
+    if _git_available():
+        r = subprocess.run(['git', 'ls-files', '-z'], capture_output=True)
+        if r.returncode == 0:
+            return [p for p in r.stdout.decode('utf-8', 'surrogateescape').split('\0') if p]
+    out = []
+    for root, dirs, files in os.walk('.'):
+        dirs[:] = sorted(d for d in dirs if d not in ACCOUNT_ID_PRUNED)
+        for f in sorted(files):
+            out.append(os.path.relpath(os.path.join(root, f), '.').replace(os.sep, '/'))
+    return out
+
+
+def check_provider_account_ids():
+    """No file in the tree holds a provider account identifier written out whole."""
+    bad = []
+    for path in tracked_files():
+        if path.startswith(ACCOUNT_ID_SKIP):
+            continue
+        try:
+            data = Path(path).read_bytes()
+        except OSError:
+            continue  # deleted in the work tree, a submodule, unreadable
+        if b'\0' in data[:8192]:
+            continue  # binary
+        # The pattern is ASCII, so text that is not UTF-8 is still read, with its odd bytes replaced.
+        for n, line in enumerate(data.decode('utf-8', 'replace').split('\n'), 1):
+            if ACCOUNT_ID_RE.search(line):
+                bad.append((path, n, 'account-id',
+                            'a provider account identifier written out whole — assemble it from '
+                            'parts ("AC" + "<32 hex>")'))
+    return bad
+
+
 def check_spec_banners():
     """No spec says it is unbuilt while status.md marks one of its requirements DONE."""
     status_path = 'docs/status.md'
@@ -2114,6 +2167,7 @@ def main():
     bad += check_gate_stale_spellings()
     bad += check_change_stale_spellings()
     bad += check_customer_names()
+    bad += check_provider_account_ids()
     bad += check_enumerations()
     bad += check_partial_claims()
     bad += check_line_citations()
@@ -2124,6 +2178,7 @@ def main():
               'the spec, plus 24 scenarios; FR-022: 16+16, FR-023: 16+19; FR-025: §6 as a SET + 9 '
               'scenario groups, its retired spellings refused; FR-026 and FR-029: §6 as a SET); '
               'no real customer name appears in example data; '
+              'no tracked file holds a provider account identifier written out whole; '
               'every requirement row states one of the three statuses, and no spec calls itself '
               'unbuilt while its requirement is DONE; and every hand-written enumeration about the '
               'tree agrees with it — the check-type count, the column-list ON DELETE SET NULL '

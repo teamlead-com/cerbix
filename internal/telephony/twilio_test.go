@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	testSID   = "AC0123456789abcdef0123456789abcdef"
+	testSID   = "AC" + "0123456789abcdef0123456789abcdef"
 	testToken = "tok3n-secret"
 	testTo    = "+12025550147"
 	testFrom  = "+12025550100"

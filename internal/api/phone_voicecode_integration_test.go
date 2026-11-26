@@ -162,7 +162,7 @@ func newVoiceCodeDB(t *testing.T) *voiceCodeDB {
 func (d *voiceCodeDB) saveTelephony(from string) {
 	d.t.Helper()
 	ts := domain.TelephonySettings{Enabled: true, Provider: domain.TelephonyProviderTwilio,
-		Twilio: domain.TelephonyTwilio{AccountSID: "AC0123456789abcdef0123456789abcdef", AuthToken: "tok", From: from}}
+		Twilio: domain.TelephonyTwilio{AccountSID: telephonyAccountSID, AuthToken: "tok", From: from}}
 	if from == "" {
 		ts = domain.TelephonySettings{Enabled: true, Provider: domain.TelephonyProviderGenericHTTP,
 			GenericHTTP: domain.TelephonyGenericHTTP{Method: "POST", URL: "https://sms.example/send",

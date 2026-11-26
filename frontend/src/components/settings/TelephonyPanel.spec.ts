@@ -35,13 +35,17 @@ vi.mock("@/stores/session", async () => {
 type View = Record<string, unknown>;
 type Body = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
+// A provider account identifier of the right shape, spelled in two parts so the tree holds no
+// string that reads as a real one (iter-0222).
+const ACCOUNT_SID = "AC" + "7f3e0c1b9a4d6e2f8a0b3c5d7e9f1a2b";
+
 function twilioView(over: View = {}): View {
   return {
     configured: true,
     encryption_key_configured: true,
     enabled: true,
     provider: "twilio",
-    twilio: { account_sid: "AC7f3e0c1b9a4d6e2f8a0b3c5d7e9f1a2b", auth_token_set: true, auth_token_unreadable: false, from: "+15550100" },
+    twilio: { account_sid: ACCOUNT_SID, auth_token_set: true, auth_token_unreadable: false, from: "+15550100" },
     generic_http: { method: "POST", url: "", headers_set: false, headers_unreadable: false, content_type: "application/json", body_template: "", from: "", response_code_field: "" },
     public_base_url: "",
     voice_language: "en-US",
@@ -180,7 +184,7 @@ describe("TelephonyPanel · 1b secrets and the whole-group body", () => {
     expect((token.element as HTMLInputElement).value).toBe("");
     await save(w);
     const [body] = putBodies();
-    expect(body.twilio).toEqual({ account_sid: "AC7f3e0c1b9a4d6e2f8a0b3c5d7e9f1a2b", from: "+15550100" });
+    expect(body.twilio).toEqual({ account_sid: ACCOUNT_SID, from: "+15550100" });
     expect("auth_token" in body.twilio).toBe(false);
     // both provider blocks travel, so switching provider never wipes the other's stored fields
     expect(body.generic_http).toEqual({
@@ -222,7 +226,7 @@ describe("TelephonyPanel · 1b secrets and the whole-group body", () => {
 
 describe("TelephonyPanel · unreadable secrets", () => {
   it("a token the keys cannot open is not shown as stored and healthy", async () => {
-    telephonyView = twilioView({ twilio: { account_sid: "AC7f3e0c1b9a4d6e2f8a0b3c5d7e9f1a2b", auth_token_set: true, auth_token_unreadable: true, from: "+15550100" } });
+    telephonyView = twilioView({ twilio: { account_sid: ACCOUNT_SID, auth_token_set: true, auth_token_unreadable: true, from: "+15550100" } });
     const w = await mountPanel();
     const mark = tid(w, "twilio-auth-token-stored");
     expect(norm(mark.text())).toBe("stored · cannot be read");
@@ -747,7 +751,7 @@ describe("TelephonyPanel · 1i Send test SMS", () => {
 
 describe("TelephonyPanel · after a save", () => {
   it("re-reads /me, shows '✓ Saved' and takes the server's view", async () => {
-    apiMock.PUT.mockResolvedValue(ok(twilioView({ twilio: { account_sid: "AC7f3e0c1b9a4d6e2f8a0b3c5d7e9f1a2b", auth_token_set: true, from: "+15550199" } })));
+    apiMock.PUT.mockResolvedValue(ok(twilioView({ twilio: { account_sid: ACCOUNT_SID, auth_token_set: true, from: "+15550199" } })));
     const w = await mountPanel();
     await tid(w, "twilio-from").setValue("+15550199");
     await save(w);

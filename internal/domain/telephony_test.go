@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	testAccountSID = "AC0123456789abcdef0123456789abcdef"
+	testAccountSID = "AC" + "0123456789abcdef0123456789abcdef"
 	testServiceSID = "MG0123456789abcdef0123456789abcdef"
 )
 

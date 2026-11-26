@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
 )
@@ -64,9 +65,11 @@ func (h *Handler) subscribe(w http.ResponseWriter, r *http.Request) {
 	base := h.mailer.BaseURL()
 	confirm := fmt.Sprintf("%s/status/%s?confirm=%s", base, sp.Slug, created.ConfirmToken)
 	unsub := fmt.Sprintf("%s/status/%s?unsubscribe=%s", base, sp.Slug, created.ConfirmToken)
-	msg := fmt.Sprintf("Confirm your subscription to %s status updates:\n\n%s\n\nIf you didn't request this, ignore this email or unsubscribe:\n%s\n", sp.Title, confirm, unsub)
+	// The page's title is cleaned to one line and cut to alerttext.NameMax characters (FR-044 D4).
+	title := alerttext.Name(sp.Title, alerttext.NameMax)
+	msg := fmt.Sprintf("Confirm your subscription to %s status updates:\n\n%s\n\nIf you didn't request this, ignore this email or unsubscribe:\n%s\n", title, confirm, unsub)
 	payload, err := json.Marshal(domain.SubscriberConfirm{
-		To: created.Email, Subject: "Confirm your subscription to " + sp.Title, Body: msg,
+		To: created.Email, Subject: "Confirm your subscription to " + title, Body: msg,
 	})
 	if err != nil {
 		h.serverError(w, "encode_confirm_email", err)

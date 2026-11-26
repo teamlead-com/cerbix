@@ -32,6 +32,7 @@ import {
   type CanaryForm,
 } from "@/lib/canaryWorkflow";
 import { MAX_MONITOR_DESCRIPTION, descriptionLength } from "@/lib/monitorBounds";
+import { NAME_MAX, checkBound, textLength } from "@/lib/textBounds";
 import { createdMonitorDestination } from "@/lib/onboarding";
 import { dependencyHintShown, hasRecoveryThreshold, soakWarning } from "@/lib/monitorRun";
 import AppShell from "@/components/AppShell.vue";
@@ -655,8 +656,20 @@ const session = useSession();
 const writeAllowed = computed(() => session.canProjectWrite(ws.orgId, ws.projectId));
 const descriptionCount = computed(() => descriptionLength(form.description.trim()));
 const descriptionOver = computed(() => descriptionCount.value > MAX_MONITOR_DESCRIPTION);
+// FR-044 (func-alert-text-bounds.md D1, D3, §8): the name is counted in code points of what is sent
+// (trimmed). The multi-region wizard sends `<name> @ <region>` per member, so the longest of those is
+// what is checked; on edit, the stored name read by loadForEdit decides whether an over-long one is
+// an old name left as it is (kept, with the hint) or a change (refused).
+const loadedName = ref<string | null>(null);
+const sentName = computed(() => {
+  const n = form.name.trim();
+  if (isEdit.value || !multiRegion.value || !mrEligible.value) return n;
+  return [...mrRegions.value].map((r) => `${n} @ ${r}`).reduce((a, b) => (textLength(b) > textLength(a) ? b : a), n);
+});
+const nameBound = computed(() => checkBound("name", NAME_MAX, sentName.value, isEdit.value ? loadedName.value : null));
 const canSubmit = computed(() => {
   if (!writeAllowed.value || !form.name.trim() || submitting.value) return false;
+  if (nameBound.value.state === "blocked") return false;
   // FR-030: the refusal is met at the field; Create/Save stays disabled while the description is over.
   if (descriptionOver.value) return false;
   if (form.type === "push") return true;
@@ -833,6 +846,7 @@ async function loadForEdit() {
   }
   prefilling.value = true;
   form.name = m.name ?? "";
+  loadedName.value = m.name ?? "";
   form.description = m.description ?? "";
   form.type = (m.type as MonitorType) ?? "http";
   form.target = m.target ?? "";
@@ -1110,6 +1124,7 @@ const selectCls =
               <label class="flex flex-col gap-[6px]">
                 <span class="text-[12px] font-semibold text-ink-2">Name</span>
                 <input v-model="form.name" type="text" placeholder="payments-callback" :class="[inputCls, 'font-mono']" />
+                <span v-if="nameBound.hint" class="text-[12px] text-ink-3" data-testid="monitor-name-bound-hint">{{ nameBound.hint }}</span>
               </label>
               <!-- FR-030 (D-0234): what the monitor is FOR, for the reader who did not create it. Optional,
                    200 code points, counted here exactly as the server counts; the refusal is met at the
@@ -2124,6 +2139,7 @@ const selectCls =
           </section>
 
           <div v-if="!writeAllowed" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] text-ink-3">You don't have permission to write in this project.</div>
+          <div v-if="nameBound.error" class="rounded-sm border border-down/40 bg-down-weak px-3 py-2 text-[13px] text-down" data-testid="monitor-name-bound-error">{{ nameBound.error }}</div>
           <div v-if="error" class="rounded-sm border border-down/40 bg-down-weak px-3 py-2 text-[13px] text-down">{{ error }}</div>
 
           <!-- test connection result -->

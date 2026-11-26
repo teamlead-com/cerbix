@@ -172,10 +172,9 @@ func (a *Authenticator) CallbackHandler(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "invalid claims", http.StatusUnauthorized)
 		return
 	}
-	displayName := claims.Name
-	if displayName == "" {
-		displayName = claims.PreferredUsername
-	}
+	// FR-044 §4.1: each candidate trimmed before the fall-back to the next, so a name of spaces does
+	// not hide the username; then cut to alerttext.DisplayNameMax — a sign-in is never refused for it.
+	displayName := domain.SignInDisplayName(claims.Name, claims.PreferredUsername)
 	pol := a.authPolicy()
 	// Instance policy: restrict which email domains may sign in via SSO. When an
 	// allowlist is configured it is FAIL-CLOSED — a token with no email, an

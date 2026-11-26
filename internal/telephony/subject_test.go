@@ -108,9 +108,9 @@ func TestRepliesWithoutASubject(t *testing.T) {
 		{ReplySnoozed(45, ref, ""), "Snoozed for 45 minutes: incident X7K2P9QM."},
 		{ReplySnoozed(1, ref, ""), "Snoozed for 1 minute: incident X7K2P9QM."},
 		{ReplySnoozeShortened(12, ref, ""), "Snoozed for 12 minutes - the 4 hour limit is reached: incident X7K2P9QM."},
-		{ReplySeveralOpen("ACK", 2, []OpenCodeLabel{{"482193", ""}, {"551020", "checkout"}}), "2 open: ACK 482193, ACK 551020 checkout"},
-		{ReplySeveralOpen("SNOOZE", 2, []OpenCodeLabel{{"482193", "service checkout"}, {"551020", ""}}), "2 open: SNOOZE 482193 service checkout, SNOOZE 551020"},
-		{ReplySeveralOpen("ACK", 5, []OpenCodeLabel{{"610447", ""}, {"551020", ""}, {"482193", ""}}), "5 open: ACK 610447, ACK 551020, ACK 482193 and 2 more"},
+		{ReplySeveralOpen("ACK", 2, []OpenCodeLabel{{"482193", "", false}, {"551020", "checkout", false}}), "2 open: ACK 482193, ACK 551020 checkout"},
+		{ReplySeveralOpen("SNOOZE", 2, []OpenCodeLabel{{"482193", "checkout", true}, {"551020", "", false}}), "2 open: SNOOZE 482193 service checkout, SNOOZE 551020"},
+		{ReplySeveralOpen("ACK", 5, []OpenCodeLabel{{"610447", "", false}, {"551020", "", false}, {"482193", "", false}}), "5 open: ACK 610447, ACK 551020, ACK 482193 and 2 more"},
 		// with a label they stay as they were
 		{ReplyNothingToAck("payments-api"), "Nothing to acknowledge: payments-api has no open incident."},
 		{ReplyNothingToSnooze("service checkout"), "Nothing to snooze: service checkout has no open incident."},

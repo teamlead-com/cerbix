@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/authz"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
@@ -41,6 +42,9 @@ func (h *Handler) createEscalationPolicy(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	p := domain.EscalationPolicy{ProjectID: proj.ID, Name: body.Name, RepeatLast: body.RepeatLast, Steps: body.Steps}
+	if !textWithin(w, domain.TextFieldName, p.Name, alerttext.NameMax) { // FR-044
+		return
+	}
 	if err := p.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -61,7 +65,11 @@ func (h *Handler) updateEscalationPolicy(w http.ResponseWriter, r *http.Request)
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	p.Name, p.RepeatLast, p.Steps = body.Name, body.RepeatLast, body.Steps
+	name, ok := textChange(w, domain.TextFieldName, body.Name, p.Name, alerttext.NameMax) // FR-044 D3
+	if !ok {
+		return
+	}
+	p.Name, p.RepeatLast, p.Steps = name, body.RepeatLast, body.Steps
 	if err := p.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -137,6 +145,9 @@ func (h *Handler) createOnCallSchedule(w http.ResponseWriter, r *http.Request) {
 		ProjectID: proj.ID, Name: body.Name, ShiftSeconds: body.ShiftSeconds,
 		AnchorAt: body.AnchorAt, Participants: body.Participants,
 	}
+	if !textWithin(w, domain.TextFieldName, sc.Name, alerttext.NameMax) { // FR-044
+		return
+	}
 	if err := sc.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -157,7 +168,11 @@ func (h *Handler) updateOnCallSchedule(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	sc.Name, sc.ShiftSeconds, sc.AnchorAt, sc.Participants = body.Name, body.ShiftSeconds, body.AnchorAt, body.Participants
+	name, ok := textChange(w, domain.TextFieldName, body.Name, sc.Name, alerttext.NameMax) // FR-044 D3
+	if !ok {
+		return
+	}
+	sc.Name, sc.ShiftSeconds, sc.AnchorAt, sc.Participants = name, body.ShiftSeconds, body.AnchorAt, body.Participants
 	if err := sc.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

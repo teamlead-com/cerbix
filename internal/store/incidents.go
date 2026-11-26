@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
 
@@ -284,6 +285,11 @@ func (s *Store) CreateIncidentBySystem(ctx context.Context, inc domain.Incident,
 		return domain.Incident{}, fmt.Errorf("%w: the system door takes a monitor-anchored auto incident with no impact",
 			ErrWrongIncidentDoor)
 	}
+	// FR-044 D2: what the system composes (`<monitor> is down`, `Automatically opened: <message>`) is
+	// cut, never refused — a refusal here would leave an outage without its incident. A value within
+	// its limit is stored as it is.
+	inc.Title = alerttext.Cut(inc.Title, alerttext.TitleMax)
+	openingBody = alerttext.Cut(openingBody, alerttext.BodyMax)
 	return s.createIncident(ctx, inc, domain.ImpactBasisProjectDefault, openingBody, author, nil)
 }
 
@@ -634,6 +640,8 @@ func (s *Store) AddIncidentUpdateByPrincipal(ctx context.Context, upd domain.Inc
 }
 
 func (s *Store) AddIncidentUpdateBySystem(ctx context.Context, upd domain.IncidentUpdate) (domain.IncidentUpdate, error) {
+	// FR-044 D2: a body the system composes is cut to alerttext.BodyMax, never refused.
+	upd.Body = alerttext.Cut(upd.Body, alerttext.BodyMax)
 	return s.addIncidentUpdate(ctx, upd, nil)
 }
 

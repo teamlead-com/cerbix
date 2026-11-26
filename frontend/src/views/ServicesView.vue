@@ -8,6 +8,7 @@ import AppShell from "@/components/AppShell.vue";
 import { useSession } from "@/stores/session";
 import { useWorkspace } from "@/stores/workspace";
 import { lagLabel, sealedLabel } from "@/lib/services";
+import { NAME_MAX, checkBound } from "@/lib/textBounds";
 
 type Summary = components["schemas"]["ServiceSummary"];
 
@@ -57,8 +58,11 @@ function openCreate() {
   creating.value = true;
 }
 
+// FR-044 D1: the name as it is sent (trimmed), in code points; a service is not renamed here (D3).
+const nameBound = computed(() => checkBound("name", NAME_MAX, newName.value.trim()));
+
 async function create() {
-  if (saving.value) return;
+  if (saving.value || nameBound.value.state === "blocked") return;
   saving.value = true;
   createError.value = "";
   const res = await api.POST("/api/v1/projects/{projectID}/services", {
@@ -232,10 +236,11 @@ watch(() => ws.projectId, load);
               Project-unique and immutable — it is what a bundle and a dashboard both reference.
             </span>
           </label>
+          <p v-if="nameBound.error" class="text-[12.5px] text-down" data-testid="service-create-name-bound-error">{{ nameBound.error }}</p>
           <p v-if="createError" class="text-[12.5px] text-down">{{ createError }}</p>
           <div class="mt-1 flex justify-end gap-2">
             <button type="button" class="h-[32px] rounded-sm border border-border px-3 text-[13px] text-ink-2 hover:border-border-strong" @click="creating = false">Cancel</button>
-            <button type="submit" :disabled="saving" data-testid="service-create-submit" class="h-[32px] rounded-sm bg-accent px-3 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-60">
+            <button type="submit" :disabled="saving || nameBound.state === 'blocked'" data-testid="service-create-submit" class="h-[32px] rounded-sm bg-accent px-3 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-60">
               {{ saving ? "Creating…" : "Create service" }}
             </button>
           </div>

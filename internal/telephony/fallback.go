@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
 
@@ -40,10 +41,11 @@ const FallbackQuietHoursLine = "📵 Not phoned: quiet hours. Sent here as a fal
 const FallbackMaxLines = 10
 
 // FallbackMaxNameRunes is how many characters — Unicode code points, never bytes — a channel's name
-// takes in a fallback line at most (§6.3, revision 15): a channel's name has no limit of its own, and
-// ten lines of long names would not fit a chat message either. A longer name is its first
-// FallbackMaxNameRunes-1 characters and "…", so FallbackMaxNameRunes in all.
-const FallbackMaxNameRunes = 60
+// takes in a fallback line at most (§6.3, revision 15): a stored name may be longer than any door's
+// limit (FR-044 D1: old rows keep their length), and ten lines of long names would not fit a chat
+// message either. A longer name is its first FallbackMaxNameRunes-1 characters and "…", so
+// FallbackMaxNameRunes in all. It is FR-044's phone bound, alerttext.PhoneNameMaxChars.
+const FallbackMaxNameRunes = alerttext.PhoneNameMaxChars
 
 // fallbackLineName is a name as a fallback line carries it: normalised as a name is in an alert text,
 // then cut at FallbackMaxNameRunes characters, at a rune boundary, ending in "…".

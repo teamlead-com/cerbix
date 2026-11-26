@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/authz"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
@@ -226,6 +227,9 @@ func (h *Handler) createPhoneChannel(w http.ResponseWriter, r *http.Request, pro
 		writePhoneChannelError(w, domain.ErrPhoneFallbackNotFound) // only null (or no field) names none
 		return
 	}
+	if !textWithin(w, domain.TextFieldName, ch.Name, alerttext.NameMax) { // FR-044, counted trimmed as stored
+		return
+	}
 	if err := ch.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -306,6 +310,20 @@ func (h *Handler) updatePhoneChannel(w http.ResponseWriter, r *http.Request, ch 
 	if patch.Name != nil && strings.TrimSpace(*patch.Name) == "" {
 		writeError(w, http.StatusBadRequest, "notification channel: name is required")
 		return
+	}
+	if patch.Name != nil {
+		// FR-044 D3, counted trimmed as the store stores it, and answered here as 400. When rule 2 keeps
+		// the stored name the patch leaves the name alone, so the store's trim cannot touch its bytes.
+		trimmed := strings.TrimSpace(*patch.Name)
+		name, ok := textChange(w, domain.TextFieldName, trimmed, ch.Name, alerttext.NameMax)
+		if !ok {
+			return
+		}
+		if name != trimmed {
+			patch.Name = nil
+		} else {
+			patch.Name = &trimmed
+		}
 	}
 	authority := phoneChannelAuthority(p, proj)
 	authorize := func(stored domain.NotificationChannel) error {

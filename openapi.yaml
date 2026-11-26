@@ -2716,7 +2716,10 @@ paths:
         bearer token in its http_config. The body may be up to 16 MiB (every other
         authenticated API route is capped at 1 MiB). Alerts are correlated by fingerprint: a
         firing alert opens an incident (idempotent per fingerprint), a resolved alert
-        closes the incident it opened.
+        closes the incident it opened. An incident's title longer than 200 characters and an
+        opening body longer than 10000 (Unicode code points) are cut, never refused: the white
+        space at their ends is removed and, when still too long, the first 199 (or 9999)
+        characters are kept followed by "…".
       requestBody:
         required: true
         content:
@@ -5090,7 +5093,7 @@ components:
       additionalProperties: false
       properties:
         slug: { type: string, pattern: '^[a-z][a-z0-9-]{0,62}$' }
-        name: { type: string, description: Defaults to the slug when omitted. }
+        name: { type: string, maxLength: 120, description: 'Defaults to the slug when omitted. At most 120 characters (Unicode code points); a longer name is refused with 400 `name must be at most 120 characters`.' }
         description: { type: string }
         escalation_policy_id: { type: string, format: uuid }
         oncall_schedule_id: { type: string, format: uuid }
@@ -6206,7 +6209,7 @@ components:
       required: [slug, name]
       properties:
         slug: { type: string }
-        name: { type: string }
+        name: { type: string, maxLength: 120, description: 'At most 120 characters (Unicode code points), as sent.' }
     Project:
       type: object
       properties:
@@ -6235,7 +6238,7 @@ components:
       required: [slug, name]
       properties:
         slug: { type: string }
-        name: { type: string }
+        name: { type: string, maxLength: 120, description: 'At most 120 characters (Unicode code points), as sent.' }
     Membership:
       type: object
       properties:
@@ -6455,7 +6458,7 @@ components:
       type: object
       required: [name, type]
       properties:
-        name: { type: string }
+        name: { type: string, maxLength: 120, description: 'At most 120 characters (Unicode code points), as sent; a longer name is refused with 400 `name must be at most 120 characters`.' }
         description: { type: string, maxLength: 200, description: 'Optional, at most 200 characters (code points); omitted means none; whitespace is trimmed.' }
         type: { type: string, enum: [http, tcp, icmp, dns, tls, grpc, composite, postgres, mysql, redis, promql, rabbitmq, websocket, ssh, synthetic, async_canary, push] }
         target: { type: string, description: 'Per type: http — an http(s) URL with a host; promql — the Prometheus base URL (http(s), a host, no query or fragment; a path prefix is kept); websocket — a ws, wss, http or https URL; ssh, redis, rabbitmq in amqp mode — host or host:port (port optional, 1–65535); rabbitmq in management mode — host[:port] or an http(s) base URL with a host and no userinfo, query or fragment, https when config.tls is "true". No type accepts a control character, and none accepts URL userinfo (user:password@). A refusal is a 400 that names the rule and never repeats the target.' }
@@ -6486,7 +6489,7 @@ components:
       type: object
       description: Partial update; omitted fields are unchanged. Type is immutable.
       properties:
-        name: { type: string }
+        name: { type: string, description: 'At most 120 characters (Unicode code points), as sent; a longer name is refused with 400 `name must be at most 120 characters` — unless the stored name is itself longer (an older value) and this one equals it once the white space at the ends is removed: then the stored name is kept as it is.' }
         description: { type: string, maxLength: 200, description: 'Optional; omitted leaves it unchanged, "" clears it; at most 200 characters (code points).' }
         target: { type: string, description: 'The rules of CreateMonitor.target. The whole monitor is validated on update, so a stored target that breaks them is refused until it is corrected.' }
         method: { type: string, enum: [GET, POST, HEAD, PUT, DELETE] }
@@ -7276,7 +7279,7 @@ components:
       type: object
       required: [name, steps]
       properties:
-        name: { type: string }
+        name: { type: string, description: 'At most 120 characters (Unicode code points), as sent; a longer name is refused with 400 `name must be at most 120 characters`. On the PUT of an existing policy, a stored name that is itself longer (an older value) is kept as it is when this one equals it once the white space at the ends is removed.' }
         repeat_last: { type: boolean }
         steps: { type: array, items: { $ref: '#/components/schemas/EscalationStep' } }
     OnCallSchedule:
@@ -7294,7 +7297,7 @@ components:
       type: object
       required: [name, shift_seconds, anchor_at, participants]
       properties:
-        name: { type: string }
+        name: { type: string, description: 'At most 120 characters (Unicode code points), as sent; a longer name is refused with 400 `name must be at most 120 characters`. On the PUT of an existing schedule, a stored name that is itself longer (an older value) is kept as it is when this one equals it once the white space at the ends is removed.' }
         shift_seconds: { type: integer }
         anchor_at: { type: string, format: date-time }
         participants: { type: array, items: { type: string } }
@@ -7913,10 +7916,10 @@ components:
       type: object
       required: [title]
       properties:
-        title: { type: string }
+        title: { type: string, maxLength: 200, description: 'At most 200 characters (Unicode code points), as sent; a longer title is refused with 400 `title must be at most 200 characters`.' }
         status: { $ref: '#/components/schemas/IncidentStatus' }
         impact: { $ref: '#/components/schemas/IncidentImpact' }
-        body: { type: string, description: 'Opening timeline message (markdown).' }
+        body: { type: string, maxLength: 10000, description: 'Opening timeline message (markdown). At most 10000 characters (Unicode code points); a longer body is refused with 400 `body must be at most 10000 characters`.' }
         monitor_id: { type: string, format: uuid, description: 'Optional affected monitor; must belong to this project.' }
     IncidentUpdate:
       type: object
@@ -7931,7 +7934,7 @@ components:
       type: object
       properties:
         status: { $ref: '#/components/schemas/IncidentStatus', description: 'Omit to keep the current status (a plain comment).' }
-        body: { type: string, description: 'Markdown.' }
+        body: { type: string, maxLength: 10000, description: 'Markdown. At most 10000 characters (Unicode code points); a longer body is refused with 400 `body must be at most 10000 characters`.' }
     Postmortem:
       type: object
       properties:
@@ -8023,14 +8026,14 @@ components:
       required: [slug, title]
       properties:
         slug: { type: string }
-        title: { type: string }
+        title: { type: string, maxLength: 120, description: 'At most 120 characters (Unicode code points), as sent; a longer title is refused with 400 `title must be at most 120 characters`.' }
         visibility: { $ref: '#/components/schemas/Visibility' }
         project_id: { type: string, format: uuid, description: 'Omit for an org-level page.' }
     UpdateStatusPage:
       type: object
       description: 'Partial update; slug and org are immutable. Switching to unlisted mints a token, switching away clears it.'
       properties:
-        title: { type: string }
+        title: { type: string, description: 'At most 120 characters (Unicode code points), as sent; a longer title is refused with 400 `title must be at most 120 characters` — unless the stored title is itself longer (an older value) and this one equals it once the white space at the ends is removed: then the stored title is kept as it is.' }
         visibility: { $ref: '#/components/schemas/Visibility' }
     Component:
       type: object
@@ -8057,7 +8060,7 @@ components:
         The source is DERIVED from the bindings server-side, never taken from the caller; a
         service binding wins over a leftover monitor one. `manual_status` may not be `no_data`.
       properties:
-        name: { type: string }
+        name: { type: string, maxLength: 120, description: 'At most 120 characters (Unicode code points), as sent.' }
         description: { type: string }
         group: { type: string }
         position: { type: integer }
@@ -8072,7 +8075,7 @@ components:
         CAS-fenced conversion, and `manual_status` is ignored unless the source is `manual` — so an
         edit form that does not show a dormant status cannot destroy it.
       properties:
-        name: { type: string }
+        name: { type: string, description: 'At most 120 characters (Unicode code points), as sent; a longer name is refused with 400 `name must be at most 120 characters` — unless the stored name is itself longer (an older value) and this one equals it once the white space at the ends is removed: then the stored name is kept as it is.' }
         description: { type: string }
         group: { type: string }
         position: { type: integer }
@@ -8360,7 +8363,7 @@ components:
       required: [type, name]
       properties:
         type: { type: string, enum: [webhook, slack, telegram, email, sms, voice] }
-        name: { type: string }
+        name: { type: string, description: 'At most 120 characters (Unicode code points), as the channel stores it: as sent for the text types, with the white space at the ends removed for sms and voice. A longer name is refused with 400 `name must be at most 120 characters`.' }
         config: { type: object, additionalProperties: { type: string }, description: Required by the four non-phone types; absent or empty for sms and voice. }
         enabled: { type: boolean, default: true, description: 'Ignored for a `number` channel, which is created disabled.' }
         recipient: { type: string, enum: [user, number], description: sms and voice only. }
@@ -8379,7 +8382,7 @@ components:
         other key is stored exactly as sent, so an optional field is cleared by sending it
         empty. The merged config must still satisfy the channel type's required keys.
       properties:
-        name: { type: string }
+        name: { type: string, description: 'At most 120 characters (Unicode code points), after the white space at the ends is removed (the channel stores it so); a longer name is refused with 400 `name must be at most 120 characters` — unless the stored name is itself longer (an older value) and this one equals it once trimmed: then the stored name is kept as it is.' }
         config: { type: object, additionalProperties: { type: string } }
         enabled: { type: boolean }
         recipient: { type: string, enum: [user, number], description: 'sms and voice: accepted only when it is the stored mode (`recipient_fixed`).' }

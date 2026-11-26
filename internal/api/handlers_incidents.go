@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/authz"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
@@ -116,6 +117,11 @@ func (h *Handler) createIncident(w http.ResponseWriter, r *http.Request) {
 		Status:    domain.IncidentStatus(body.Status),
 		Impact:    domain.IncidentImpact(body.Impact),
 		Source:    source,
+	}
+	// FR-044: a person's title and opening body are refused over their limits, stored as sent.
+	if !textWithin(w, domain.TextFieldTitle, inc.Title, alerttext.TitleMax) ||
+		!textWithin(w, domain.TextFieldBody, body.Body, alerttext.BodyMax) {
+		return
 	}
 	if err := inc.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -268,6 +274,9 @@ func (h *Handler) addIncidentUpdate(w http.ResponseWriter, r *http.Request) {
 		Status:     domain.IncidentStatus(body.Status),
 		Body:       body.Body,
 		Author:     p.UserID,
+	}
+	if !textWithin(w, domain.TextFieldBody, upd.Body, alerttext.BodyMax) { // FR-044
+		return
 	}
 	if err := upd.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

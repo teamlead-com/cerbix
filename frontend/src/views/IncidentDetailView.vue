@@ -32,6 +32,7 @@ import { utcClockLabel } from "@/lib/wallclock";
 import { forwardStatuses, impactBadge, impactBasisForm, impactPhrase, relTime, statusBadge, systemNoteKind } from "@/lib/incident";
 import { PM_SECTIONS, emptySections, parsePostmortem, renderSections, serializePostmortem } from "@/lib/postmortem";
 import { sealedLabel } from "@/lib/services";
+import { BODY_MAX, checkBound } from "@/lib/textBounds";
 import { type IncidentSnooze, type PhoneAction, type PhoneDelivery, snoozeHeaderChip } from "@/lib/phone";
 
 type Incident = components["schemas"]["AuthedIncident"];
@@ -351,9 +352,12 @@ const updateError = ref("");
 // posting will actually change it — drives the segmented picker + button label.
 const nextStatus = computed(() => composer.status || incident.value?.status || "investigating");
 const willChangeStatus = computed(() => !!composer.status && composer.status !== incident.value?.status);
+// FR-044 D1: the update's body as sent, in code points. Resolve sends the same body, so it is held too.
+const bodyBound = computed(() => checkBound("body", BODY_MAX, composer.body));
+const bodyBlocked = computed(() => bodyBound.value.state === "blocked");
 
 async function addUpdate(forceResolve = false) {
-  if (!incident.value || ws.transitionPending) return;
+  if (!incident.value || ws.transitionPending || bodyBlocked.value) return;
   const ticket = loadTicket;
   const generation = workspaceGeneration();
   const projectID = incident.value.project_id ?? "";
@@ -456,7 +460,7 @@ watch(
         v-if="incident && !isResolved && canWrite"
         type="button"
         class="h-[34px] rounded-sm border border-border px-[13px] text-[13px] text-ink-2 hover:border-up/60 hover:text-up disabled:opacity-50"
-        :disabled="posting"
+        :disabled="posting || bodyBlocked"
         @click="addUpdate(true)"
       >
         Resolve
@@ -691,9 +695,10 @@ watch(
           >{{ statusBadge(s).label }}</button>
         </div>
         <textarea v-model="composer.body" rows="3" data-testid="update-body" placeholder="What changed (optional, markdown)." class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13.5px] outline-none focus:border-accent"></textarea>
+        <div v-if="bodyBound.error" class="text-[12.5px] text-down" data-testid="update-body-bound-error">{{ bodyBound.error }}</div>
         <div v-if="updateError" class="text-[12.5px] text-down">{{ updateError }}</div>
         <div>
-          <button type="button" :disabled="posting" data-testid="update-post" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="addUpdate(false)">
+          <button type="button" :disabled="posting || bodyBlocked" data-testid="update-post" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="addUpdate(false)">
             {{ posting ? "Posting…" : willChangeStatus ? `Change to ${statusBadge(composer.status).label}` : "Post update" }}
           </button>
         </div>

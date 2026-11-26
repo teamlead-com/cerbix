@@ -361,6 +361,9 @@ func (h *Handler) inboundSMS(w http.ResponseWriter, r *http.Request, req inbound
 	ctx := r.Context()
 	reply := func(result, text string) {
 		h.recordInbound(inboundSMS, result)
+		// FR-044 D4: a reply is at most one provider message (1,600 characters), bounded before it is
+		// charged, so the segments counted are those of the text sent.
+		text = telephony.BoundReply(text)
 		// FR-041c §6.1: a reply is a message the instance — or the project's own account — pays for,
 		// counted in its route key's scope after the act it confirms committed; one that does not fit
 		// is not sent, and the act stands.
@@ -436,7 +439,7 @@ func (h *Handler) inboundSMS(w http.ResponseWriter, r *http.Request, req inbound
 	case len(codes) > 1 && !oneOpenIncident(codes):
 		labels := make([]telephony.OpenCodeLabel, len(codes))
 		for i, c := range codes {
-			labels[i] = telephony.OpenCodeLabel{Code: c.Code, Subject: replySubject(c.SubjectName, c.SubjectAsSent, c.IsService, req.settings)}
+			labels[i] = telephony.OpenCodeLabel{Code: c.Code, Name: replyName(c.SubjectName, c.SubjectAsSent, req.settings), IsService: c.IsService}
 		}
 		reply(inSeveralOpen, telephony.ReplySeveralOpen(cmd.verb, len(codes), labels))
 		return
@@ -471,13 +474,19 @@ func (h *Handler) inboundSMS(w http.ResponseWriter, r *http.Request, req inbound
 
 // replySubject is how a reply names a delivery's subject (§5.2 revision 12): exactly as the alert SMS
 // carrying the code named it when the row recorded that name (asSent) — shortened as it was shortened —
-// and otherwise the current name rendered as the instance renders a name now (ts), whole. A name that
-// is not ASCII has no label: the reply names the incident's reference alone, a list entry its code.
+// and otherwise the current name rendered as the instance renders a name now (ts), cut to 60 characters
+// (FR-044 D4). A name that is not ASCII has no label: the reply names the incident's reference alone.
 func replySubject(name string, asSent, isService bool, ts domain.TelephonySettings) string {
+	return telephony.SubjectLabel(replyName(name, asSent, ts), isService)
+}
+
+// replyName is the subject's name before its label: the recorded one as it was sent, or the current one
+// rendered by telephony.ReplySubjectName. A list reply labels it itself, cutting each name to 60.
+func replyName(name string, asSent bool, ts domain.TelephonySettings) string {
 	if !asSent {
-		name = telephony.RenderSubjectName(name, telephony.EncodingOf(ts))
+		name = telephony.ReplySubjectName(name, telephony.EncodingOf(ts))
 	}
-	return telephony.SubjectLabel(name, isService)
+	return name
 }
 
 // logPhoneAcknowledged writes the API's `incident_acknowledged` event for an acknowledgement by phone

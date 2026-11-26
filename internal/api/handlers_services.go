@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/authz"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
@@ -246,6 +247,9 @@ func (h *Handler) createService(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Name == "" {
 		req.Name = req.Slug
+	}
+	if !textWithin(w, domain.TextFieldName, req.Name, alerttext.NameMax) { // FR-044
+		return
 	}
 	// Create-with-edges crosses the SAME transport fence as the replace-set PUT
 	// ([292]): the shared store mutator reaches a uuid-typed query, so a malformed

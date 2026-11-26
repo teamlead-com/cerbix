@@ -4734,7 +4734,7 @@ export interface paths {
         put?: never;
         /**
          * Alertmanager webhook receiver — firing opens incidents, resolved closes them (editor+)
-         * @description Point a Prometheus Alertmanager webhook_config here with a service-account bearer token in its http_config. The body may be up to 16 MiB (every other authenticated API route is capped at 1 MiB). Alerts are correlated by fingerprint: a firing alert opens an incident (idempotent per fingerprint), a resolved alert closes the incident it opened.
+         * @description Point a Prometheus Alertmanager webhook_config here with a service-account bearer token in its http_config. The body may be up to 16 MiB (every other authenticated API route is capped at 1 MiB). Alerts are correlated by fingerprint: a firing alert opens an incident (idempotent per fingerprint), a resolved alert closes the incident it opened. An incident's title longer than 200 characters and an opening body longer than 10000 (Unicode code points) are cut, never refused: the white space at their ends is removed and, when still too long, the first 199 (or 9999) characters are kept followed by "…".
          */
         post: {
             parameters: {
@@ -9438,7 +9438,7 @@ export interface components {
         };
         CreateServiceRequest: {
             slug: string;
-            /** @description Defaults to the slug when omitted. */
+            /** @description Defaults to the slug when omitted. At most 120 characters (Unicode code points); a longer name is refused with 400 `name must be at most 120 characters`. */
             name?: string;
             description?: string;
             /** Format: uuid */
@@ -10252,6 +10252,7 @@ export interface components {
         };
         CreateOrganization: {
             slug: string;
+            /** @description At most 120 characters (Unicode code points), as sent. */
             name: string;
         };
         Project: {
@@ -10274,6 +10275,7 @@ export interface components {
         };
         CreateProject: {
             slug: string;
+            /** @description At most 120 characters (Unicode code points), as sent. */
             name: string;
         };
         Membership: {
@@ -10540,6 +10542,7 @@ export interface components {
             };
         };
         CreateMonitor: {
+            /** @description At most 120 characters (Unicode code points), as sent; a longer name is refused with 400 `name must be at most 120 characters`. */
             name: string;
             /** @description Optional, at most 200 characters (code points); omitted means none; whitespace is trimmed. */
             description?: string;
@@ -10609,6 +10612,7 @@ export interface components {
         };
         /** @description Partial update; omitted fields are unchanged. Type is immutable. */
         UpdateMonitor: {
+            /** @description At most 120 characters (Unicode code points), as sent; a longer name is refused with 400 `name must be at most 120 characters` — unless the stored name is itself longer (an older value) and this one equals it once the white space at the ends is removed: then the stored name is kept as it is. */
             name?: string;
             /** @description Optional; omitted leaves it unchanged, "" clears it; at most 200 characters (code points). */
             description?: string;
@@ -11491,6 +11495,7 @@ export interface components {
             updated_at?: string;
         };
         CreateEscalationPolicy: {
+            /** @description At most 120 characters (Unicode code points), as sent; a longer name is refused with 400 `name must be at most 120 characters`. On the PUT of an existing policy, a stored name that is itself longer (an older value) is kept as it is when this one equals it once the white space at the ends is removed. */
             name: string;
             repeat_last?: boolean;
             steps: components["schemas"]["EscalationStep"][];
@@ -11516,6 +11521,7 @@ export interface components {
             updated_at?: string;
         };
         CreateOnCallSchedule: {
+            /** @description At most 120 characters (Unicode code points), as sent; a longer name is refused with 400 `name must be at most 120 characters`. On the PUT of an existing schedule, a stored name that is itself longer (an older value) is kept as it is when this one equals it once the white space at the ends is removed. */
             name: string;
             shift_seconds: number;
             /** Format: date-time */
@@ -12055,10 +12061,11 @@ export interface components {
         /** @description The mapping in force when the incident was classified. Authenticated incident detail only (FR-042 D15). */
         ImpactBasis: components["schemas"]["ImpactBasisServiceMapping"] | components["schemas"]["ImpactBasisOther"];
         CreateIncident: {
+            /** @description At most 200 characters (Unicode code points), as sent; a longer title is refused with 400 `title must be at most 200 characters`. */
             title: string;
             status?: components["schemas"]["IncidentStatus"];
             impact?: components["schemas"]["IncidentImpact"];
-            /** @description Opening timeline message (markdown). */
+            /** @description Opening timeline message (markdown). At most 10000 characters (Unicode code points); a longer body is refused with 400 `body must be at most 10000 characters`. */
             body?: string;
             /**
              * Format: uuid
@@ -12080,7 +12087,7 @@ export interface components {
         AddIncidentUpdate: {
             /** @description Omit to keep the current status (a plain comment). */
             status?: components["schemas"]["IncidentStatus"];
-            /** @description Markdown. */
+            /** @description Markdown. At most 10000 characters (Unicode code points); a longer body is refused with 400 `body must be at most 10000 characters`. */
             body?: string;
         };
         Postmortem: {
@@ -12150,6 +12157,7 @@ export interface components {
         };
         CreateStatusPage: {
             slug: string;
+            /** @description At most 120 characters (Unicode code points), as sent; a longer title is refused with 400 `title must be at most 120 characters`. */
             title: string;
             visibility?: components["schemas"]["Visibility"];
             /**
@@ -12160,6 +12168,7 @@ export interface components {
         };
         /** @description Partial update; slug and org are immutable. Switching to unlisted mints a token, switching away clears it. */
         UpdateStatusPage: {
+            /** @description At most 120 characters (Unicode code points), as sent; a longer title is refused with 400 `title must be at most 120 characters` — unless the stored title is itself longer (an older value) and this one equals it once the white space at the ends is removed: then the stored title is kept as it is. */
             title?: string;
             visibility?: components["schemas"]["Visibility"];
         };
@@ -12206,6 +12215,7 @@ export interface components {
         };
         /** @description The source is DERIVED from the bindings server-side, never taken from the caller; a service binding wins over a leftover monitor one. `manual_status` may not be `no_data`. */
         CreateComponent: {
+            /** @description At most 120 characters (Unicode code points), as sent. */
             name: string;
             description?: string;
             group?: string;
@@ -12218,6 +12228,7 @@ export interface components {
         };
         /** @description Presentation only. A component's SOURCE changes exclusively through the previewed, CAS-fenced conversion, and `manual_status` is ignored unless the source is `manual` — so an edit form that does not show a dormant status cannot destroy it. */
         UpdateComponent: {
+            /** @description At most 120 characters (Unicode code points), as sent; a longer name is refused with 400 `name must be at most 120 characters` — unless the stored name is itself longer (an older value) and this one equals it once the white space at the ends is removed: then the stored name is kept as it is. */
             name: string;
             description?: string;
             group?: string;
@@ -12501,6 +12512,7 @@ export interface components {
         CreateNotificationChannel: {
             /** @enum {string} */
             type: "webhook" | "slack" | "telegram" | "email" | "sms" | "voice";
+            /** @description At most 120 characters (Unicode code points), as the channel stores it: as sent for the text types, with the white space at the ends removed for sms and voice. A longer name is refused with 400 `name must be at most 120 characters`. */
             name: string;
             /** @description Required by the four non-phone types; absent or empty for sms and voice. */
             config?: {
@@ -12531,6 +12543,7 @@ export interface components {
         };
         /** @description A partial edit. Every field is optional, but a body naming none of them is a 400. `type` is NOT editable — another type requires another config, which is a new channel; a body carrying one is refused as an unknown field. Secret config values (`url`, `bot_token`, `smtp_password`) are never returned by the API, so an omitted or empty secret KEEPS the stored value and only a non-empty one replaces it; every other key is stored exactly as sent, so an optional field is cleared by sending it empty. The merged config must still satisfy the channel type's required keys. */
         UpdateNotificationChannel: {
+            /** @description At most 120 characters (Unicode code points), after the white space at the ends is removed (the channel stores it so); a longer name is refused with 400 `name must be at most 120 characters` — unless the stored name is itself longer (an older value) and this one equals it once trimmed: then the stored name is kept as it is. */
             name?: string;
             config?: {
                 [key: string]: string;

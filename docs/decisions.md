@@ -10207,7 +10207,8 @@ accepted as it is.
   timeline, the status page, a feed, an incident event's webhook or subscriber mail (P19); a webhook
   that is a fallback receives the line inside `text`.
 - **Accepted.** A Telegram fallback can still exceed 4096 characters when the event's own text is long
-  (a monitor's name has no limit); a second call may be up to two minutes late; the sweep's six hours;
+  (a monitor's name has no limit) — **superseded by D-0287**, which bounds every name and every finished
+  text; a second call may be up to two minutes late; the sweep's six hours;
   a warning lost to SMTP.
 - **Not done.** An external pass over the fixes of the SPA's review (iter-0219, pass 4); the
   check on a live provider; the organisation-switch race in `MembersPanel.vue` (iter-0219 § Not done); the `DeleteOrganization` deadlocks outside the phone paths (D-0284 item 7).
@@ -10336,3 +10337,126 @@ Details, the path table and the evidence are in [`iter-0220.md`](iterations/iter
 - **Against `DeleteUser`:** `ResetPasswordWithToken` and `ReplaceRecoveryCodes`.
 - **Organization-switch races outside Settings,** a separate task: `ServicesView`, `StatusPagesView`,
   `MonitorsView`, `IncidentsView`, `EscalationView`.
+
+## D-0287 — a typed name has a length, refused where a person or a file supplies it and cut where a machine does; an old longer name is left alone; every name in an outbound text is cleaned and cut where the text is built, and every finished text is bounded by its channel (FR-044 / NFR-037, iter-0221, 2026-11-26)
+
+**Context.** [`func-alert-text-bounds.md`](specs/func-alert-text-bounds.md), revision 5, approved by the
+external review on 2026-11-25 (fifth pass, 0/0/0/0); its D1–D6 were approved by the owner on 2026-11-25
+(§10). Twelve typed fields had no maximum of their own, and no chat or webhook text was cut: a monitor
+named with about 4,000 characters made every Telegram send of its alerts fail, and because the outbox
+retries an event as a whole, every other chat, mail and webhook channel of that monitor received the same
+alert on each of up to ten attempts. FR-041c met the same fault in a phone channel's fallback message and
+accepted it (D-0285 "Accepted"); the owner put it here. The spec's §3 is the contract and is not
+repeated; this record keeps what was built inside it. Details and evidence are in
+[`iter-0221.md`](iterations/iter-0221.md).
+
+**Decision.**
+1. **D1 — the limits,** in Unicode code points of the value as the door stores it: 120 for the names of a
+   monitor, a service, a project, an organisation, a notification channel, a status page (its title), a
+   component, an escalation policy and an on-call schedule, and for a user's display name; 200 for an
+   incident's title; 10000 for an incident update's body, the opening one included. They are constants in
+   one leaf package, `internal/alerttext` (`limits.go`), with the channel bounds of D5 beside them, each
+   named after what it bounds and with its source. The limit is a rule of the doors, not of the column: no
+   migration, no `CHECK`, and the schema's fingerprint is unchanged.
+2. **D2 — refused where a person or a file supplied the value, cut where a machine did.**
+   - **The refusal** is `400 {"error": "<field> must be at most <N> characters"}`, `<field>` exactly
+     `name`, `title` or `body`. Two checks in `internal/domain/textbounds.go`, outside every `Validate()`:
+     `CheckNewText` for a new value and `CheckTextChange` for a change (D3); `TextTooLongError` carries the
+     sentence. Each door calls them itself (`internal/api/textbounds.go`: `textWithin`, `textChange`).
+   - **The cut** (`alerttext.Cut`): the Alertmanager receiver's title (200) and opening body (10000); the
+     titles and bodies the system composes (`CreateIncidentBySystem`, `AddIncidentUpdateBySystem`, the
+     service incident's title); a display name from an OIDC sign-in or a machine client
+     (`SignInDisplayName`: each candidate trimmed before the fall-back, then cut to 120); the service a
+     composite monitor is converted to, and the description that names it.
+   - **Monitoring-as-Code refuses** a bundle, as it refuses an empty name: a service's name where the
+     bundle is decoded, now in characters (it was 120 bytes); a monitor's name where the bundle is applied,
+     every declared monitor in uid order before anything is written, with `domain_invalid [<uid>]: …`.
+3. **D3 — rows that are already too long are left alone.** At a write to an existing entity a value within
+   the limit is accepted; a value over the limit is accepted only when the stored value is itself over the
+   limit and the two are equal once the white space at their ends is removed — and then **the stored value
+   is kept**, not the one sent; any other value over the limit is refused. On the seven update doors
+   (monitor, status page, component, text channel, phone channel, escalation policy, on-call schedule) and
+   for a managed monitor in a bundle, whether it is updated, unchanged or restored. A service may refer to a
+   policy or a schedule by an old long name: references get no limit.
+4. **D4 — every name in an outbound text is cleaned and cut where the text is built**, independent of
+   D1–D3, so old rows and any door ever missed are covered. `alerttext.Name(s, max)`: a run of control
+   characters and of U+2028/U+2029 becomes one space; format characters are dropped except U+200C and
+   U+200D; ordinary spaces are left as they are; a name with nothing visible reads `?`; a longer name keeps
+   `max − 1` characters and `…`. It is called in `notify.Message`, the `Message` methods of
+   `SLOBurnAlert`, `EscalationStepAlert`, `SLAReport` and `ServiceAlert`, the subscriber mails (an
+   incident's title at 200), the subscription confirmation mail and the phone quota warning mail. Phone
+   texts keep their own rules, with three new bounds of 60 characters without `…`: the subject's and the
+   project's name in a call, the person's name in a spoken answer, and the person's name in an SMS reply
+   after transliteration, ending in ASCII `...` so the reply stays GSM-7. After the first code review
+   (spec `08dce993`) a reply bounds the subject too: the monitor's or service's name a reply renders
+   itself — the delivery recorded none — is cut to 60 after transliteration, ending in ASCII `...`
+   (`telephony.ReplySubjectName`); each of the up to three names of the list reply is cut to 60 the same
+   way, a name the alert SMS recorded included (`ReplySeveralOpen`); and every finished reply is at most
+   1,600 characters, the provider's limit for one message (`alerttext.SMSReplyMaxChars`,
+   `telephony.BoundReply`), cut ending in ASCII `...` before its segments are charged. A name the alert
+   SMS recorded is repeated as it was sent in a single reply. **Machine-readable values are
+   never changed:** a webhook channel's `monitor` key carries the stored name, its `text` key the cleaned
+   one; a project webhook's incident event is the stored bytes.
+5. **D5 — a finished text is bounded once more, per channel,** in the four `render*` functions of
+   `internal/notify/notify.go` (`boundText`), which every chat and webhook text passes, the phone fallback
+   message included: Telegram 4,096 UTF-16 code units, Slack and a webhook's `text` 4,000 characters, each
+   ending in `…` and never splitting a character or a surrogate pair; a mail's subject 200 characters, as
+   before (`mailer` now reads the same constant). A fallback message is bounded as one text, so the cut
+   takes the end of the event's text and never a reason line. **A call** (`RenderVoice`): each sentence at
+   most 250 characters before escaping, cut without `…`; the finished XML at most 4,000 characters — the
+   facts said twice, else once, and when even that does not fit the keypress offer is left out and the call
+   is rendered as a call without keys.
+6. **D6 — not changed here.** That one failing channel makes the outbox send the event again to every
+   channel is how the outbox works; a delivery record per channel is a task of its own, before the release
+   (owner, 2026-11-25). What FR-044 removes is an over-long text as a cause of such a failure.
+
+**Supersedes** the residue D-0285 accepted: "a Telegram fallback can still exceed 4096 characters when the
+event's own text is long (a monitor's name has no limit)". A channel's and a monitor's name now have a
+limit, and the fallback message is bounded as one text; `func-phone-alerts.md` §4.4, §5.1, §5.2, §6.3
+and §14 and the runbook are corrected with the code, as the spec's §4.4 asked.
+
+**No UI mock, by the owner's decision** (spec §8, §10 answer 5) — **an exception to the mock rule** of the
+documentation process. The feature adds no screen and no element: each form of §8 shows D2's sentence with
+a capital where it already shows its errors and blocks its submit, and under a field whose loaded value is
+already over the limit says `This name is longer than <N> characters. Shorten it to change it.` (`This
+title …` for a status page). Lengths are counted in code points (`frontend/src/lib/textBounds.ts`), never
+by the HTML `maxlength` attribute, and a Go test compares the SPA's limits with the server's.
+
+**Interpretations made by the build, inside the spec.**
+- **The machine cut returns a value within the limit as it is,** and a longer value trimmed when it fits
+  after trimming; only a value still too long after trimming ends in `…`. So a machine door stores what it
+  stored before for every value that fits.
+- **The refusal prints N without separators** (`10000`), in the server's sentence and in the SPA's.
+- **A status page's refusal word is `title`,** with the limit of a name (120): the request field is
+  `title`, and D2 allows `name`, `title` or `body`.
+- **The display name is cut in the store too** (`UpsertHumanUserByOIDCIdentity`,
+  `UpsertMachineUserByOIDCIdentity`), behind the sign-in handlers: a belt for any other caller; a value
+  within 120 is unchanged.
+- **A bundle's service-name refusal** is now D2's sentence (`domain_invalid [<slug>]: name must be at most
+  120 characters`); it replaces the message ``service `name` exceeds 120 characters``.
+- **D4 step 1 is applied before step 2:** a zero-width space between two line breaks ends the first run
+  before it is dropped, so `"\n\u200b\n"` becomes two spaces.
+- **A call that cannot offer its keys** is rendered exactly as a call without keys: the facts twice when
+  that fits, else once.
+- **The Alertmanager test gives each alert a fingerprint:** without one the receiver uses the `alertname`
+  as `external_key`, and a key of 50,000 bytes is the index overflow the spec's §9 leaves to another task.
+
+**The spec was clarified (`c836584a`, 2026-11-26).** The build found that I2 asked for a write which
+**omits** the name to succeed on a policy and a schedule too, whose doors are a `PUT` of the whole object
+(§4.1's own table), where an omitted name decodes as empty and is refused today (`name is required`). The
+architect clarified I2 and its row in §7: the omitted-name case belongs to the five doors that take a
+partial object. No behaviour changed; the I2 test runs the omit case on the five `PATCH` doors and every
+other case on all seven entities, as built.
+
+**Accepted.**
+- An automatic incident's title cut to 200 no longer holds the whole of an old over-long name, so a search
+  by the end of that name finds the monitor and not the incident; `impact_basis` keeps the full name.
+- A call and a reply that name a person within 120 but over 60 characters now shorten that name: a new
+  bound, stated in the changelog (NFR-037). So does a reply that renders a subject's current name, and the
+  list reply each name it shows.
+- A name whose ends are U+FEFF or U+0085 can be judged differently by the SPA (JavaScript `trim`) and by the
+  server (Go `strings.TrimSpace`) under D3's rule 2; the server's answer stands.
+
+**Not done.**
+- The per-channel delivery record (D6) and the other unbounded fields of the spec's §9 — both tasks of
+  their own, before the release (owner).

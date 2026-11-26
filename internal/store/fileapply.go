@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/fileprovider"
 )
@@ -164,7 +165,7 @@ func (s *Store) applyBundleTx(ctx context.Context, tx pgx.Tx, providerID string,
 		return ApplyResult{}, fmt.Errorf("store: apply clock: %w", err)
 	}
 
-	current, idByUID, orphanedAt, enabledByUID, err := s.readManagedSet(ctx, tx, providerID, orgID, projID)
+	current, idByUID, orphanedAt, enabledByUID, nameByUID, err := s.readManagedSet(ctx, tx, providerID, orgID, projID)
 	if err != nil {
 		return ApplyResult{}, err
 	}
@@ -172,6 +173,15 @@ func (s *Store) applyBundleTx(ctx context.Context, tx pgx.Tx, providerID string,
 	plan, err := fileprovider.Plan(desired, current)
 	if err != nil {
 		return ApplyResult{}, err // typed *fileprovider.BundleError (e.g. type_change) — bundle rejected, LKG kept
+	}
+
+	// FR-044 §4.1: every declared monitor's name, in uid order, BEFORE anything is written — a new one
+	// as a new value, a managed one (updated, restored or unchanged) against its stored name (D3). A
+	// refusal rejects the bundle and the last applied state stays. keepName holds the stored names that
+	// D3's rule 2 keeps instead of the declared ones.
+	keepName, err := checkBundleMonitorNames(desired, nameByUID)
+	if err != nil {
+		return ApplyResult{}, err
 	}
 
 	// max_managed_monitors quota (spec §4/§17): only creates grow the provider's owned set.
@@ -285,6 +295,9 @@ func (s *Store) applyBundleTx(ctx context.Context, tx pgx.Tx, providerID string,
 			id := idByUID[e.UID]
 			m := desired.Monitors[e.UID].Monitor
 			m.ID, m.ProjectID = id, projID
+			if kept, ok := keepName[e.UID]; ok {
+				m.Name = kept
+			}
 			bindings := bindingsByUID[e.UID]
 			if _, uerr := updateMonitorTx(ctx, tx, s, m, bindings); uerr != nil {
 				return ApplyResult{}, uerr
@@ -308,6 +321,9 @@ func (s *Store) applyBundleTx(ctx context.Context, tx pgx.Tx, providerID string,
 			if enabledByUID[e.UID] != desired.Monitors[e.UID].Monitor.Enabled || desired.Monitors[e.UID].Hash != curHash[e.UID] {
 				m := desired.Monitors[e.UID].Monitor
 				m.ID, m.ProjectID = id, projID
+				if kept, ok := keepName[e.UID]; ok {
+					m.Name = kept
+				}
 				bindings := bindingsByUID[e.UID]
 				if _, uerr := updateMonitorTx(ctx, tx, s, m, bindings); uerr != nil {
 					return ApplyResult{}, uerr
@@ -697,12 +713,14 @@ func (s *Store) FileProviderCounts(ctx context.Context, providerID string) (mana
 }
 
 // readManagedSet reads the provider's owned monitors for one tenant into fileprovider
-// current-state values (plus id/orphan/enabled lookups the apply needs), inside the tx.
+// current-state values (plus id/orphan/enabled/name lookups the apply needs), inside the tx. The read
+// takes no lock: the stored name is what FR-044's D3 compares a declared name with.
 func (s *Store) readManagedSet(ctx context.Context, tx pgx.Tx, providerID, orgID, projID string) (
-	current []fileprovider.CurrentMonitor, idByUID map[string]string, orphanedAt map[string]time.Time, enabledByUID map[string]bool, err error,
+	current []fileprovider.CurrentMonitor, idByUID map[string]string, orphanedAt map[string]time.Time, enabledByUID map[string]bool,
+	nameByUID map[string]string, err error,
 ) {
 	rows, err := tx.Query(ctx,
-		`SELECT mm.source_uid, m.type, mm.spec_hash, m.id::text, mm.orphaned_at, m.enabled,
+		`SELECT mm.source_uid, m.type, mm.spec_hash, m.id::text, mm.orphaned_at, m.enabled, m.name,
 		        COALESCE(array_remove(array_agg(dep_mm.source_uid), NULL), '{}')
 		   FROM managed_monitors mm
 		   JOIN monitors m ON m.id = mm.monitor_id
@@ -710,34 +728,72 @@ func (s *Store) readManagedSet(ctx context.Context, tx pgx.Tx, providerID, orgID
 		   LEFT JOIN managed_monitors dep_mm ON dep_mm.monitor_id = d.depends_on_id
 		        AND dep_mm.provider_id = mm.provider_id AND dep_mm.org_id = mm.org_id AND dep_mm.project_id = mm.project_id
 		  WHERE mm.provider_id=$1 AND mm.org_id=$2 AND mm.project_id=$3
-		  GROUP BY mm.source_uid, m.type, mm.spec_hash, m.id, mm.orphaned_at, m.enabled`,
+		  GROUP BY mm.source_uid, m.type, mm.spec_hash, m.id, mm.orphaned_at, m.enabled, m.name`,
 		providerID, orgID, projID)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("store: read managed set: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("store: read managed set: %w", err)
 	}
 	defer rows.Close()
 	idByUID = map[string]string{}
 	orphanedAt = map[string]time.Time{}
 	enabledByUID = map[string]bool{}
+	nameByUID = map[string]string{}
 	for rows.Next() {
 		var (
-			uid, typ, hash, id string
-			orph               *time.Time
-			enabled            bool
-			deps               []string
+			uid, typ, hash, id, name string
+			orph                     *time.Time
+			enabled                  bool
+			deps                     []string
 		)
-		if err := rows.Scan(&uid, &typ, &hash, &id, &orph, &enabled, &deps); err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("store: scan managed set: %w", err)
+		if err := rows.Scan(&uid, &typ, &hash, &id, &orph, &enabled, &name, &deps); err != nil {
+			return nil, nil, nil, nil, nil, fmt.Errorf("store: scan managed set: %w", err)
 		}
 		cm := fileprovider.CurrentMonitor{UID: uid, Type: typ, Hash: hash, DependsOn: sortUniq(deps), Orphaned: orph != nil}
 		current = append(current, cm)
 		idByUID[uid] = id
 		enabledByUID[uid] = enabled
+		nameByUID[uid] = name
 		if orph != nil {
 			orphanedAt[uid] = *orph
 		}
 	}
-	return current, idByUID, orphanedAt, enabledByUID, rows.Err()
+	return current, idByUID, orphanedAt, enabledByUID, nameByUID, rows.Err()
+}
+
+// checkBundleMonitorNames is FR-044's check of a bundle's monitor names (§4.1, D3), run before the
+// apply writes anything. Every declared monitor is checked in uid order, so the first refusal is the
+// same on every scan: a uid the provider does not manage yet is a new value (domain.CheckNewText); a
+// managed one — updated, restored or unchanged — is a change against its stored name
+// (domain.CheckTextChange). The refusal is the existing bundle error, `domain_invalid [<uid>]: …`,
+// bound to the bundle's tenant. The answer maps each uid whose stored name D3's rule 2 keeps — over
+// the limit, and equal to the declared one once trimmed — to that stored name, which the write uses
+// instead of the declared one.
+func checkBundleMonitorNames(desired *fileprovider.DesiredProject, storedByUID map[string]string) (map[string]string, error) {
+	uids := make([]string, 0, len(desired.Monitors))
+	for uid := range desired.Monitors {
+		uids = append(uids, uid)
+	}
+	sort.Strings(uids)
+	keep := map[string]string{}
+	for _, uid := range uids {
+		declared := desired.Monitors[uid].Monitor.Name
+		var err error
+		if stored, managed := storedByUID[uid]; managed {
+			var name string
+			if name, err = domain.CheckTextChange(domain.TextFieldName, declared, stored, alerttext.NameMax); err == nil && name != declared {
+				keep[uid] = name
+			}
+		} else {
+			err = domain.CheckNewText(domain.TextFieldName, declared, alerttext.NameMax)
+		}
+		if err != nil {
+			return nil, &fileprovider.BundleError{
+				Reason: fileprovider.ReasonDomainInvalid, UID: uid, Msg: err.Error(),
+				Org: desired.Organization, Project: desired.Project,
+			}
+		}
+	}
+	return keep, nil
 }
 
 // insertMonitorTx inserts a monitor inside an existing transaction (mirrors CreateMonitor's

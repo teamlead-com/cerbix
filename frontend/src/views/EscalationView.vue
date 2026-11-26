@@ -7,6 +7,7 @@ import { useSession } from "@/stores/session";
 import { useWorkspace } from "@/stores/workspace";
 import { instantRangeLabel, localInputRangeZoneHint, localInputValue, localInputZoneHint } from "@/lib/wallclock";
 import { isoInstant } from "@/lib/datekeys";
+import { NAME_MAX, checkBound } from "@/lib/textBounds";
 
 type Channel = components["schemas"]["NotificationChannel"];
 type Policy = components["schemas"]["EscalationPolicy"];
@@ -101,6 +102,11 @@ const policyForm = reactive<{ name: string; repeat_last: boolean; steps: DraftSt
 });
 const savingPolicy = ref(false);
 const policyError = ref("");
+// FR-044 D1/D3: the name as sent (trimmed), in code points; on edit, `editingPolicyName` (the stored
+// name the composer was filled from) decides whether an over-long one is kept or refused.
+const policyNameBound = computed(() =>
+  checkBound("name", NAME_MAX, policyForm.name.trim(), editingPolicyId.value ? editingPolicyName.value : null),
+);
 
 function addStep() {
   const last = policyForm.steps[policyForm.steps.length - 1];
@@ -163,6 +169,7 @@ async function createPolicy() {
     policyError.value = "Name is required.";
     return;
   }
+  if (policyNameBound.value.state === "blocked") return;
   if (policyForm.steps.some((s) => s.targets.length === 0 || s.targets.some((t) => !t.id))) {
     policyError.value = "Every step needs at least one target.";
     return;
@@ -203,6 +210,10 @@ const scheduleForm = reactive<{ name: string; shift_seconds: number; anchor_at: 
 });
 const savingSchedule = ref(false);
 const scheduleError = ref("");
+// FR-044 D1/D3, as for a policy: `editingScheduleName` is the stored name the composer was filled from.
+const scheduleNameBound = computed(() =>
+  checkBound("name", NAME_MAX, scheduleForm.name.trim(), editingScheduleId.value ? editingScheduleName.value : null),
+);
 function toggleParticipant(id: string) {
   const i = scheduleForm.participants.indexOf(id);
   if (i >= 0) scheduleForm.participants.splice(i, 1);
@@ -238,6 +249,7 @@ async function createSchedule() {
     scheduleError.value = "Name and at least one participant are required.";
     return;
   }
+  if (scheduleNameBound.value.state === "blocked") return;
   const anchor = scheduleForm.anchor_at ? isoInstant(new Date(scheduleForm.anchor_at)) : isoInstant(new Date());
   savingSchedule.value = true;
   const body = {
@@ -332,6 +344,7 @@ const selectCls =
               <RouterLink :to="{ name: 'settings' }" class="text-accent hover:underline">Settings</RouterLink> first.
             </div>
             <input v-model="policyForm.name" :class="inputCls" placeholder="Policy name (e.g. payments on-call)" />
+            <p v-if="policyNameBound.hint" class="-mt-1 text-[11.5px] text-ink-3" data-testid="policy-name-bound-hint">{{ policyNameBound.hint }}</p>
             <div v-for="(step, si) in policyForm.steps" :key="si" class="rounded-sm border border-border bg-surface p-[10px]">
               <div class="flex items-center gap-2 text-[12px]">
                 <span class="text-ink-3">After</span>
@@ -374,9 +387,10 @@ const selectCls =
                 ladder ends at the last step.
               </p>
             </div>
+            <p v-if="policyNameBound.error" class="text-[12.5px] text-down" data-testid="policy-name-bound-error">{{ policyNameBound.error }}</p>
             <p v-if="policyError" class="text-[12.5px] text-down">{{ policyError }}</p>
             <div class="flex items-center gap-2">
-              <button type="submit" :disabled="savingPolicy" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50">
+              <button type="submit" :disabled="savingPolicy || policyNameBound.state === 'blocked'" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50">
                 {{ savingPolicy ? "Saving…" : editingPolicyId ? "Save changes" : "Create policy" }}
               </button>
               <button v-if="editingPolicyId" type="button" class="h-[34px] rounded-sm border border-border px-3 text-[13px] text-ink-2 hover:border-border-strong" @click="resetPolicyForm">Cancel</button>
@@ -443,6 +457,7 @@ const selectCls =
               <span v-if="editingScheduleId" class="rounded-full bg-accent-weak px-[8px] py-px text-[10px] font-bold text-accent">editing</span>
             </div>
             <input v-model="scheduleForm.name" :class="inputCls" placeholder="Schedule name (e.g. primary rotation)" />
+            <p v-if="scheduleNameBound.hint" class="-mt-1 text-[11.5px] text-ink-3" data-testid="schedule-name-bound-hint">{{ scheduleNameBound.hint }}</p>
             <div class="flex items-center gap-2 text-[12.5px]">
               <span class="text-ink-3">Rotate</span>
               <select v-model.number="scheduleForm.shift_seconds" :class="selectCls">
@@ -466,9 +481,10 @@ const selectCls =
                 </p>
               </div>
             </div>
+            <p v-if="scheduleNameBound.error" class="text-[12.5px] text-down" data-testid="schedule-name-bound-error">{{ scheduleNameBound.error }}</p>
             <p v-if="scheduleError" class="text-[12.5px] text-down">{{ scheduleError }}</p>
             <div class="flex items-center gap-2">
-              <button type="submit" :disabled="savingSchedule" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50">
+              <button type="submit" :disabled="savingSchedule || scheduleNameBound.state === 'blocked'" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50">
                 {{ savingSchedule ? "Saving…" : editingScheduleId ? "Save changes" : "Create schedule" }}
               </button>
               <button v-if="editingScheduleId" type="button" class="h-[34px] rounded-sm border border-border px-3 text-[13px] text-ink-2 hover:border-border-strong" @click="resetScheduleForm">Cancel</button>

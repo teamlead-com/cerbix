@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
 
@@ -117,8 +118,10 @@ func (s *Scheduler) purgeOrphanPhoneQuota(ctx context.Context) {
 // phoneQuotaWarningMail is a warning's subject and body (mock 1p, 6v-1…3): what was used of which limit
 // in the month, what stops and until when, and where the limit is set — never a number, a code or a
 // secret. A project's mail names the project; one on the instance's provider says the limit is the
-// global admin's.
+// global admin's. The project's name is cleaned to one line and cut to alerttext.NameMax characters
+// (FR-044 D4).
 func phoneQuotaWarningMail(w domain.PhoneQuotaWarning, baseURL string) (subject, body string) {
+	w.ProjectName = alerttext.Name(w.ProjectName, alerttext.NameMax)
 	limitWord, unit, verb := "SMS", "SMS segments", "texted"
 	if w.Kind == domain.PhoneQuotaCallMinutes {
 		limitWord, unit, verb = "call-minute", "call minutes", "called"

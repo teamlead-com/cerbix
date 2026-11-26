@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
 
@@ -189,9 +190,13 @@ func (s *Store) ConvertCompositeToService(
 	// The SHARED creator, not a second INSERT: it owns the project cap, the routing-owner
 	// checks in §15.4 order, and the COALESCE that keeps nullable owner ids scannable. A private
 	// insert here would be the copy that drifts.
+	// FR-044 D2: the service's name is the monitor's, cut to alerttext.NameMax when the monitor's is
+	// an old longer one (a machine door: the conversion is not refused for it), and the description
+	// names the monitor by that same cut name.
+	name := alerttext.Cut(composite.Name, alerttext.NameMax)
 	svc, err := createServiceCoreTx(ctx, s, tx, domain.Service{
-		ProjectID: projectID, Slug: slug, Name: composite.Name,
-		Description: "Converted from the composite monitor " + composite.Name + ".",
+		ProjectID: projectID, Slug: slug, Name: name,
+		Description: "Converted from the composite monitor " + name + ".",
 	})
 	if err != nil {
 		return CompositeConversion{}, err

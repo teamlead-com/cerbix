@@ -910,6 +910,15 @@ payments-api in prod."), without a state — the step's data holds none, and "is
 guess. Names are XML-escaped inside `<Say>`; a name
 containing markup is spoken, never interpreted.
 
+**A call is bounded** (FR-044, [`func-alert-text-bounds.md`](func-alert-text-bounds.md) D4, D5;
+corrected with that feature). The subject's name and the project's are each cut to 60 characters,
+and each spoken sentence to 250 characters before XML escaping, both **without** `…`, which would
+be read aloud. The facts are said twice and the keys are offered **unless** the finished XML would
+pass the provider's 4,000 characters: then the facts are said once; and when even that does not
+fit — only a public address of thousands of characters can cause it — the keypress offer is left
+out and the call is placed as a call without keys, saying the alert. A call's XML therefore always
+fits.
+
 **`generic_http`.** The destination is taken from the verified number and from nowhere else.
 Placeholders are substituted as **values** in the body's content type: JSON string escaping for
 `application/json`, percent-encoding for form bodies. A monitor named
@@ -1039,8 +1048,9 @@ One place for the consequences of D31, D20 and D33, because they are spread over
 - Voice: the Calls resource with the call's TwiML passed **inline** in the `Twiml` parameter — no
   URL for the provider to fetch, so no fourth endpoint and no window in which the script is missing.
   The script is `<Say>` twice; when inbound is active it is wrapped in
-  `<Gather numDigits="1" action="…/voice/gather?d=<delivery id>">`. `StatusCallback` is
-  `…/status?d=<delivery id>`.
+  `<Gather numDigits="1" action="…/voice/gather?d=<delivery id>">`, **unless** the XML would not
+  fit the provider's 4,000 characters: then `<Say>` once, and when even that does not fit, no
+  `<Gather>` (FR-044 D5; §4.4). `StatusCallback` is `…/status?d=<delivery id>`.
 - Every callback URL carries `d`, the id of the delivery row reserved before the call (D33). The
   signature covers the full URL, so `d` cannot be altered; and because the row is committed first,
   a `failed` or `busy` callback that reaches the API before the delivering process has stored the
@@ -1206,15 +1216,23 @@ storm guard.
     the guessing limit, whatever the minutes say.
   - One minute is "1 minute".
   - "Already acknowledged" names who did it only when that person still exists and has a name;
-    otherwise it says only that.
+    otherwise it says only that. The person's name is **at most 60 characters** (FR-044 D4): in an
+    SMS reply it is cut after transliteration and ends in ASCII `...`, so the reply stays GSM-7; in
+    a spoken answer it is cut without `…`, which would be read aloud.
   - A list of open codes holds at most three, newest first, then "and N more": a provider caps
-    one message at 1600 characters.
+    one message at 1600 characters. Each name in the list is **at most 60 characters** (FR-044
+    D4), the one the alert SMS recorded too, cut ending in ASCII `...`.
   - A monitor or a service is named in a reply exactly as the alert SMS named it (§4.4), so that
     the reply can be matched against the message on the person's screen. A name that SMS
     shortened is shortened the same way in the reply. With `sms_encoding: unicode` a name that is
     not ASCII is **left out**, not transliterated: the reply then names the incident's reference
     alone, and an entry of a list its code alone — a transliteration is a name the person never
-    saw, and replies stay ASCII.
+    saw, and replies stay ASCII. When the delivery recorded no name of its own, the reply renders
+    the current name itself; that name is **at most 60 characters** (FR-044 D4), cut after
+    transliteration and ending in ASCII `...`.
+  - **A reply is at most 1,600 characters** (FR-044 D4), the provider's limit for one message; a
+    reply over it is cut there, ending in ASCII `...`, and stays GSM-7. The segments it is charged
+    are those of the text sent.
   - A person whose permission was withdrawn, replying about an alert that has **no open
     incident**, gets the reply a person with the permission gets — there is nothing to
     acknowledge, or to snooze. It names nothing beyond the alert they hold, and silence reads as
@@ -1532,7 +1550,11 @@ fallback once. A fallback that is also a direct recipient of the event still get
 message beside its own: it says something the ordinary one does not.
 
 **The message.** The reason lines, then a line break, then the channel's ordinary text of the
-event, byte for byte. One line per phone channel, in the order of the channels' names:
+event — the text the channel would receive on its own, its names cleaned and cut as in every alert
+text (FR-044 D4). The whole message is then bounded **as one text** by the channel's limit
+(FR-044 D5: 4,096 UTF-16 units in Telegram, 4,000 characters in Slack and a webhook's `text`); the
+reason lines are at the top, so a cut takes the end of the event's text and never a reason. One
+line per phone channel, in the order of the channels' names:
 
 | Reason | Line |
 | --- | --- |
@@ -1547,8 +1569,8 @@ event, byte for byte. One line per phone channel, in the order of the channels' 
 `<name>` is the phone channel's name, normalised as a name is in an alert text. **At most ten
 lines**, then `📵 … and N more phone channels were not phoned.`: a chat channel caps one message
 (4096 characters in Telegram), and a message that never fits would fail on every attempt. For the
-same reason a `<name>` longer than 60 characters is cut to 60 and ends in `…` — a channel's name
-has no limit of its own. The quiet-hours line, when there is one, is the **first** of the ten, so
+same reason a `<name>` longer than 60 characters is cut to 60 and ends in `…`. A channel's name is
+at most 120 characters at the doors since FR-044, and an older one may be longer. The quiet-hours line, when there is one, is the **first** of the ten, so
 that it is never among the "N more". No line carries a
 number, a window, a time zone, a quota figure or a code. The words say "for this project" and "the
 provider in use", never "this instance": under a project's own block the other would be false,
@@ -2413,3 +2435,15 @@ pass) and a real provider.
 
 **Closed by the owner on 2026-11-24** and merged into `main` on his order. The check of parts (b)
 and (c) on a live provider was **not made**: the owner put it after the merge.
+
+**Corrected with FR-044 (2026-11-26, [iter-0221](../iterations/iter-0221.md),
+[D-0287](../decisions.md)).** [`func-alert-text-bounds.md`](func-alert-text-bounds.md) §4.4 asked
+for these corrections of this text, made with its code; nothing of FR-041's behaviour changes
+otherwise. A channel's name and a monitor's now have a limit, 120 characters at every door, and an
+old longer one is left alone; the residue accepted above and in D-0285 — a Telegram fallback that
+exceeds 4,096 characters because the event's own text carries an unbounded name — is gone: every
+name in a chat, mail or webhook text is cleaned and cut, and the finished message is bounded per
+channel (§6.3). A call says the facts twice and offers its keys unless its XML would not fit (§4.4,
+§5.1), and the person's name in a reply and in a spoken answer is at most 60 characters (§5.2); so
+is a subject's name a reply renders itself and each name in the list reply, and a reply is at most
+1,600 characters (§5.2, after the first code review of FR-044).

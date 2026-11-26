@@ -63,6 +63,7 @@ import {
   sendRefusalMessage,
 } from "@/lib/phone";
 import { fallbackHint, fallbackPicker, fallbackWarning } from "@/lib/phoneFallbackPicker";
+import { NAME_MAX, checkBound } from "@/lib/textBounds";
 import { useSession } from "@/stores/session";
 
 type Channel = components["schemas"]["NotificationChannel"];
@@ -193,8 +194,14 @@ const selfLine = computed(() => {
 const effectiveRecipient = computed(() => (isAdmin.value ? recipientId.value : selfId.value));
 const picked = computed(() => recipients.value.find((r) => r.user_id === effectiveRecipient.value) ?? null);
 
+// FR-044 D1/D3 (func-alert-text-bounds.md §8): the phone door trims the name before counting it. The
+// shared Name input above this form has no error line or button for a phone type, so the refusal is
+// said here and holds this form's own submit; an over-long name equal to the stored one is kept.
+const nameBound = computed(() => checkBound("name", NAME_MAX, props.name.trim(), props.channel?.name ?? null));
+
 const canSubmit = computed(() => {
   if (!props.name.trim() || busy.value) return false;
+  if (nameBound.value.state === "blocked") return false;
   if (isEdit.value) return canHold.value;
   return mode.value === "user" ? effectiveRecipient.value !== "" : typed.value.trim() !== "";
 });
@@ -540,6 +547,7 @@ const SEG = "relative cursor-pointer border-r border-border px-3 py-[7px] text-[
       </div>
 
       <div v-if="!canHold" :class="HINT" data-testid="phone-edit-forbidden">As an editor you can edit only your own phone channels.</div>
+      <div v-if="nameBound.error" :class="ERR" data-testid="phone-channel-name-bound-error">{{ nameBound.error }}</div>
       <div v-if="error" :class="ERR" data-testid="phone-channel-error">{{ error }}</div>
       <div class="flex items-center gap-2">
         <button v-if="canHold" type="button" :disabled="!canSubmit" :class="BTN_PRI" data-testid="phone-channel-submit" @click="submit">

@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
 
@@ -325,6 +327,14 @@ func renderText(s string, enc Encoding) string {
 // any shortening: what a reply names when the delivery recorded no name of its own (§5.2 revision 12).
 func RenderSubjectName(name string, enc Encoding) string { return displayName(name, enc) }
 
+// ReplySubjectName is the current name an SMS reply renders itself when the delivery recorded none
+// (§5.2 revision 12, FR-044 D4): RenderSubjectName's, then cut to alerttext.PhoneNameMaxChars characters
+// ending in ASCII "..." — after transliteration, so a reply stays GSM-7. Within the limit it is
+// RenderSubjectName's byte for byte.
+func ReplySubjectName(name string, enc Encoding) string {
+	return shorten([]rune(RenderSubjectName(name, enc)), alerttext.PhoneNameMaxChars)
+}
+
 // displayName is renderText for a name, which is never empty: a name that
 // normalises or transliterates to nothing is rendered "?".
 func displayName(s string, enc Encoding) string {
@@ -337,6 +347,13 @@ func displayName(s string, enc Encoding) string {
 // RenderVoice renders the TwiML of a call: the facts in words, said twice
 // (§4.4). Every user-chosen value is normalised and XML-escaped, so markup in
 // a name is spoken, never interpreted. Without Keys the call offers no keypress (part (a)).
+//
+// The call always fits the provider (FR-044 D4, D5): the subject's and the project's names are each
+// cut to alerttext.PhoneNameMaxChars characters and the spoken sentence to
+// alerttext.VoiceSentenceMaxChars, before escaping and without "…" (it would be read aloud). When the
+// finished XML would pass alerttext.VoiceXMLMaxChars, the facts are said once instead of twice; when it
+// would even then — only a public address of thousands of characters can do that — the keypress offer
+// is left out, as an SMS leaves out a link that does not fit, and the call says the alert.
 func RenderVoice(a PhoneAlert, language string) string {
 	isService := a.IsService
 	switch a.Kind {
@@ -345,11 +362,11 @@ func RenderVoice(a PhoneAlert, language string) string {
 	case KindMonitorDown, KindMonitorRecovered, KindMonitorBurn:
 		isService = false
 	}
-	subject := displayName(a.SubjectName, EncodingUnicode)
+	subject := alerttext.CutPlain(displayName(a.SubjectName, EncodingUnicode), alerttext.PhoneNameMaxChars)
 	if isService {
 		subject = "service " + subject
 	}
-	if p := normaliseName(a.ProjectName); p != "" {
+	if p := alerttext.CutPlain(normaliseName(a.ProjectName), alerttext.PhoneNameMaxChars); p != "" {
 		subject += " in " + p
 	}
 
@@ -378,17 +395,33 @@ func RenderVoice(a PhoneAlert, language string) string {
 		facts = subject + "."
 	}
 
-	say := sayTag("cerbix alert. "+facts, language)
-	if a.Keys == nil {
-		return "<Response>" + say + say + "</Response>"
+	say := sayTag(alerttext.CutPlain("cerbix alert. "+facts, alerttext.VoiceSentenceMaxChars), language)
+	plain := func(facts string) string { return "<Response>" + facts + "</Response>" }
+	if a.Keys != nil {
+		prompt := "Press 1 to acknowledge."
+		if a.Keys.Snooze {
+			prompt += " Press 2 to snooze for 30 minutes."
+		}
+		keyed := func(facts string) string {
+			return `<Response><Gather numDigits="1" action="` + xmlEscape(a.Keys.GatherURL) + `">` +
+				facts + sayTag(prompt, language) + "</Gather></Response>"
+		}
+		if x := keyed(say + say); voiceFits(x) {
+			return x
+		}
+		if x := keyed(say); voiceFits(x) {
+			return x
+		}
+		// Even said once the offer does not fit: the call goes without it, as part (a)'s call.
 	}
-	prompt := "Press 1 to acknowledge."
-	if a.Keys.Snooze {
-		prompt += " Press 2 to snooze for 30 minutes."
+	if x := plain(say + say); voiceFits(x) {
+		return x
 	}
-	return `<Response><Gather numDigits="1" action="` + xmlEscape(a.Keys.GatherURL) + `">` +
-		say + say + sayTag(prompt, language) + "</Gather></Response>"
+	return plain(say)
 }
+
+// voiceFits reports whether a call's finished XML is within the provider's limit (FR-044 D5).
+func voiceFits(twiml string) bool { return utf8.RuneCountInString(twiml) <= alerttext.VoiceXMLMaxChars }
 
 func sayTag(text, language string) string {
 	return `<Say language="` + xmlEscape(language) + `">` + xmlEscape(text) + `</Say>`

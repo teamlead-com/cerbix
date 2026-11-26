@@ -7,6 +7,7 @@ import AppShell from "@/components/AppShell.vue";
 import { useSession } from "@/stores/session";
 import { useWorkspace } from "@/stores/workspace";
 import { IMPACT_ORDER, STATUS_ORDER, impactBadge, statusBadge } from "@/lib/incident";
+import { BODY_MAX, TITLE_MAX, checkBound } from "@/lib/textBounds";
 
 type CreateIncident = components["schemas"]["CreateIncident"];
 type Monitor = components["schemas"]["Monitor"];
@@ -28,7 +29,12 @@ const submitting = ref(false);
 const error = ref("");
 const session = useSession();
 const writeAllowed = computed(() => !!form.projectId && session.canProjectWrite(ws.orgId, form.projectId));
-const canSubmit = computed(() => writeAllowed.value && !!form.title.trim() && !submitting.value);
+// FR-044 D1: the title as sent (trimmed) and the opening body as sent, in code points. An incident has
+// no door that edits either, so there is no stored value to keep (D3).
+const titleBound = computed(() => checkBound("title", TITLE_MAX, form.title.trim()));
+const bodyBound = computed(() => checkBound("body", BODY_MAX, form.body));
+const boundsBlocked = computed(() => titleBound.value.state === "blocked" || bodyBound.value.state === "blocked");
+const canSubmit = computed(() => writeAllowed.value && !!form.title.trim() && !boundsBlocked.value && !submitting.value);
 // The affected monitor list follows the chosen project.
 async function loadMonitors() {
   form.monitorId = "";
@@ -121,6 +127,8 @@ watch(() => form.projectId, loadMonitors);
         </label>
 
         <div v-if="form.projectId && !writeAllowed" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] text-ink-3">You don't have permission to write in this project.</div>
+        <div v-if="titleBound.error" class="rounded-sm border border-down/40 bg-down-weak px-3 py-2 text-[13px] text-down" data-testid="incident-title-bound-error">{{ titleBound.error }}</div>
+        <div v-if="bodyBound.error" class="rounded-sm border border-down/40 bg-down-weak px-3 py-2 text-[13px] text-down" data-testid="incident-body-bound-error">{{ bodyBound.error }}</div>
         <div v-if="error" class="rounded-sm border border-down/40 bg-down-weak px-3 py-2 text-[13px] text-down">{{ error }}</div>
 
         <div class="flex items-center gap-2">

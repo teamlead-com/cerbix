@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
 
@@ -48,6 +49,9 @@ func claimLegacyOIDCUser(ctx context.Context, tx pgx.Tx, issuer, sub string) err
 // transaction rolls back, so a refusal changes no row — not even the legacy issuer claim. It never
 // grants global admin.
 func (s *Store) UpsertMachineUserByOIDCIdentity(ctx context.Context, issuer, sub, email, displayName string) (domain.User, error) {
+	// FR-044 D2: a display name from a token is cut, never refused (the sign-in trims and falls back
+	// first, domain.SignInDisplayName); the cut here holds for any caller.
+	displayName = alerttext.Cut(displayName, alerttext.DisplayNameMax)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return domain.User{}, fmt.Errorf("store: begin upsert machine user: %w", err)
@@ -90,6 +94,7 @@ func (s *Store) UpsertMachineUserByOIDCIdentity(ctx context.Context, issuer, sub
 // machine and strips it. (ON CONFLICT DO UPDATE SET kind = 'human' would flip the row while
 // skipping the strip and the audit.)
 func (s *Store) UpsertHumanUserByOIDCIdentity(ctx context.Context, issuer, sub, email, displayName string) (domain.User, HumanFlip, error) {
+	displayName = alerttext.Cut(displayName, alerttext.DisplayNameMax) // FR-044 D2, as for a machine
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return domain.User{}, HumanFlip{}, fmt.Errorf("store: begin upsert human user: %w", err)

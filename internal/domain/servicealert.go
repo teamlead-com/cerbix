@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"sort"
 	"time"
+
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 )
 
 // FR-021 §16 — alerting ownership.
@@ -364,32 +366,34 @@ const SuppressionServiceDelegation AlertSuppressionReason = "service_delegation"
 
 // Message renders the human-readable notification. It states which signal it is, because the two
 // have different latencies and an operator holding a page must know whether it describes now or a
-// budget over sealed time.
+// budget over sealed time. The service's name is cleaned to one line and cut to alerttext.NameMax
+// characters (FR-044 D4).
 func (a ServiceAlert) Message() string {
+	name := alerttext.Name(a.ServiceName, alerttext.NameMax)
 	if a.Signal == ServiceSignalBurn {
 		// `Window` is the TARGET's window name ("30d"), the same field the monitor burn payload
 		// carries — and the reason two targets of one service whose rules are identical still read
 		// as two different pages.
 		if !a.Firing {
 			return fmt.Sprintf("✅ %s: error-budget burn back under %.0f× (%s window, %s).",
-				a.ServiceName, a.Threshold, a.Window, a.closeSuffix())
+				name, a.Threshold, a.Window, a.closeSuffix())
 		}
 		basis := "sealed facts"
 		if a.SealedThrough != nil {
 			basis = "facts sealed through " + a.SealedThrough.UTC().Format("15:04 MST")
 		}
 		return fmt.Sprintf("🔥 %s is burning its %s budget %.1f× too fast (objective %.3f%%, %s — this signal trails the seal watermark).",
-			a.ServiceName, a.Window, a.BurnRate, a.Objective, basis)
+			name, a.Window, a.BurnRate, a.Objective, basis)
 	}
 	if !a.Firing {
-		return fmt.Sprintf("✅ %s: alert closed (%s).", a.ServiceName, a.closeSuffix())
+		return fmt.Sprintf("✅ %s: alert closed (%s).", name, a.closeSuffix())
 	}
 	inputs := ""
 	if a.TotalInputs > 0 {
 		inputs = fmt.Sprintf(" — %d of %d reliability inputs failing", a.FailingInputs, a.TotalInputs)
 	}
 	return fmt.Sprintf("🚨 %s is %s%s (confirmed over %d evaluations).",
-		a.ServiceName, a.State, inputs, a.ConfirmedOver)
+		name, a.State, inputs, a.ConfirmedOver)
 }
 
 // closeSuffix renders WHY an announcement ended. Only a return to healthy is a recovery; the others

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/authz"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
@@ -93,7 +94,7 @@ func (h *Handler) openExternalIncident(r *http.Request, projectID, key string, a
 	}
 	inc := domain.Incident{
 		ProjectID:   projectID,
-		Title:       alertTitle(a),
+		Title:       alerttext.Cut(alertTitle(a), alerttext.TitleMax), // FR-044 D2: a machine door cuts
 		Status:      domain.IncidentInvestigating,
 		Impact:      alertImpact(a.Labels["severity"]),
 		Source:      domain.SourceAPI,
@@ -101,7 +102,10 @@ func (h *Handler) openExternalIncident(r *http.Request, projectID, key string, a
 	}
 	// The receiver is a PRINCIPAL write (D1): Alertmanager posts with a project-write token, and that
 	// token is who opened the incident. It comes through the principal door like the manual create.
-	if _, err := h.store.CreateIncidentByPrincipal(r.Context(), inc, domain.ImpactBasisAlertmanager, alertBody(a), author, actor); err != nil {
+	// FR-044 D2: the opening body is cut to alerttext.BodyMax whatever alertBody composed it from —
+	// refusing would lose the alert and the rest of the same request.
+	body := alerttext.Cut(alertBody(a), alerttext.BodyMax)
+	if _, err := h.store.CreateIncidentByPrincipal(r.Context(), inc, domain.ImpactBasisAlertmanager, body, author, actor); err != nil {
 		// D8b: a duplicate delivery that arrives CONCURRENTLY loses the partial unique index rather
 		// than the read above. It is the same event as the sequential duplicate and gets the same
 		// answer — ignored, 200, no incident of its own — instead of the 500 it used to get.

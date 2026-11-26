@@ -7,6 +7,7 @@ import { useSession } from "@/stores/session";
 import { useWorkspace } from "@/stores/workspace";
 import { componentMeta, reasonText, sourceLabel, summaryHeadline } from "@/lib/statuspage";
 import { utcDayLabel } from "@/lib/wallclock";
+import { NAME_MAX, checkBound } from "@/lib/textBounds";
 
 type StatusPage = components["schemas"]["StatusPage"];
 type Component = components["schemas"]["Component"];
@@ -99,7 +100,11 @@ const showCreate = ref(false);
 const pageForm = reactive({ slug: "", title: "", visibility: "internal" as Visibility });
 const creating = ref(false);
 const createError = ref("");
-const canCreatePage = computed(() => !!pageForm.slug.trim() && !!pageForm.title.trim() && !creating.value);
+// FR-044 D1: a page's title, as sent (trimmed), in code points.
+const createTitleBound = computed(() => checkBound("title", NAME_MAX, pageForm.title.trim()));
+const canCreatePage = computed(
+  () => !!pageForm.slug.trim() && !!pageForm.title.trim() && createTitleBound.value.state !== "blocked" && !creating.value,
+);
 
 async function createPage() {
   if (!canCreatePage.value || !ws.orgId) return;
@@ -140,9 +145,11 @@ const compForm = reactive({
 const usedGroups = computed(() => [...new Set(componentsList.value.map((c) => c.group).filter(Boolean))] as string[]);
 const addingComp = ref(false);
 const compError = ref("");
+// FR-044 D1: a component's name, as sent (trimmed), in code points.
+const compNameBound = computed(() => checkBound("name", NAME_MAX, compForm.name.trim()));
 
 async function addComponent() {
-  if (!selected.value || !compForm.name.trim()) return;
+  if (!selected.value || !compForm.name.trim() || compNameBound.value.state === "blocked") return;
   addingComp.value = true;
   compError.value = "";
   const body: components["schemas"]["CreateComponent"] = { name: compForm.name.trim() };
@@ -189,17 +196,22 @@ const editing = ref(false);
 const editForm = reactive({ title: "", visibility: "internal" as Visibility });
 const savingEdit = ref(false);
 const editError = ref("");
+// FR-044 D3: the title as the page was loaded into the edit form decides whether an over-long title is
+// an old one left as it is (kept, with the hint under the row) or a change (refused).
+const editLoadedTitle = ref("");
+const editTitleBound = computed(() => checkBound("title", NAME_MAX, editForm.title.trim(), editLoadedTitle.value));
 
 function startEdit() {
   if (!selected.value) return;
   editForm.title = selected.value.title ?? "";
+  editLoadedTitle.value = selected.value.title ?? "";
   editForm.visibility = (selected.value.visibility as Visibility) ?? "internal";
   editError.value = "";
   editing.value = true;
 }
 
 async function saveEdit() {
-  if (!selected.value || !editForm.title.trim()) return;
+  if (!selected.value || !editForm.title.trim() || editTitleBound.value.state === "blocked") return;
   savingEdit.value = true;
   editError.value = "";
   try {
@@ -425,6 +437,7 @@ watch(() => ws.orgId, loadPages);
             </select>
           </label>
         </div>
+        <div v-if="createTitleBound.error" class="text-[12.5px] text-down" data-testid="page-create-title-bound-error">{{ createTitleBound.error }}</div>
         <div v-if="createError" class="text-[12.5px] text-down">{{ createError }}</div>
         <div>
           <button type="button" :disabled="!canCreatePage" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="createPage">
@@ -485,8 +498,10 @@ watch(() => ws.orgId, loadPages);
                   <option value="unlisted">Unlisted (secret link)</option>
                 </select>
               </label>
-              <button type="button" :disabled="savingEdit || !editForm.title.trim()" class="h-[38px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="saveEdit">{{ savingEdit ? "Saving…" : "Save" }}</button>
+              <button type="button" :disabled="savingEdit || !editForm.title.trim() || editTitleBound.state === 'blocked'" class="h-[38px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="saveEdit">{{ savingEdit ? "Saving…" : "Save" }}</button>
+              <span v-if="editTitleBound.error" class="self-center text-[12.5px] text-down" data-testid="page-edit-title-bound-error">{{ editTitleBound.error }}</span>
               <span v-if="editError" class="self-center text-[12.5px] text-down">{{ editError }}</span>
+              <p v-if="editTitleBound.hint" class="w-full text-[11.5px] text-ink-3" data-testid="page-edit-title-bound-hint">{{ editTitleBound.hint }}</p>
               <p class="w-full text-[11.5px] text-ink-3">The slug (public URL) can't be changed.</p>
             </div>
 
@@ -662,8 +677,9 @@ watch(() => ws.orgId, loadPages);
                 <span class="text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">Position</span>
                 <input v-model.number="compForm.position" type="number" min="0" class="w-[80px] rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent" />
               </label>
-              <button type="button" :disabled="addingComp || !compForm.name.trim()" class="h-[38px] rounded-sm border border-border px-4 text-[13px] hover:border-accent hover:text-accent disabled:opacity-50" @click="addComponent">Add</button>
+              <button type="button" :disabled="addingComp || !compForm.name.trim() || compNameBound.state === 'blocked'" class="h-[38px] rounded-sm border border-border px-4 text-[13px] hover:border-accent hover:text-accent disabled:opacity-50" @click="addComponent">Add</button>
             </div>
+            <div v-if="compNameBound.error" class="px-4 pb-3 text-[12.5px] text-down" data-testid="component-name-bound-error">{{ compNameBound.error }}</div>
             <div v-if="compError" class="px-4 pb-3 text-[12.5px] text-down">{{ compError }}</div>
           </div>
 

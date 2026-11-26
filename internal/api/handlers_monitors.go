@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/authz"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
@@ -427,6 +428,9 @@ func (h *Handler) createMonitor(w http.ResponseWriter, r *http.Request) {
 		EscalationPolicyID:     body.EscalationPolicyID,
 	}
 	m.Normalize()
+	if !textWithin(w, domain.TextFieldName, m.Name, alerttext.NameMax) { // FR-044, stored as sent
+		return
+	}
 	if domain.CredentialedType(m.Type) {
 		if !h.secretsEnabled && m.Config["password_ref"] != "" {
 			writeError(w, http.StatusNotFound, "feature_disabled")
@@ -641,7 +645,12 @@ func (h *Handler) updateMonitor(w http.ResponseWriter, r *http.Request) {
 		mon.Config = next
 	}
 	if body.Name != nil {
-		mon.Name = *body.Name
+		// FR-044 D3: against the stored name; an old long one is kept when sent back unchanged.
+		name, ok := textChange(w, domain.TextFieldName, *body.Name, mon.Name, alerttext.NameMax)
+		if !ok {
+			return
+		}
+		mon.Name = name
 	}
 	if body.Description != nil {
 		mon.Description = *body.Description

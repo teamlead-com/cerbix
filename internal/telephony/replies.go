@@ -3,6 +3,8 @@ package telephony
 import (
 	"strconv"
 	"strings"
+
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 )
 
 // The replies of §5.2: ASCII only, durations and never a time of day. A subject
@@ -39,15 +41,27 @@ func SubjectLabel(name string, isService bool) string {
 	return name
 }
 
-// OpenCodeLabel is one open code in a list reply; Subject is a SubjectLabel, "" for none.
+// OpenCodeLabel is one open code in a list reply. Name is the subject's name as the reply names it — as
+// the alert SMS recorded it, or the current name rendered by ReplySubjectName — and IsService whether
+// the subject is a service; ReplySeveralOpen labels it (SubjectLabel), so a name that is not ASCII, or
+// none, shows the code alone.
 type OpenCodeLabel struct {
-	Code    string
-	Subject string
+	Code      string
+	Name      string
+	IsService bool
 }
 
-// byName renders the acknowledger's name for an SMS ("" when it has none).
+// byName renders the acknowledger's name for an SMS ("" when it has none): transliterated, then cut
+// to alerttext.PhoneNameMaxChars characters ending in ASCII "..." (FR-044 D4), so a reply stays GSM-7.
 func byName(by string) string {
-	return renderText(by, EncodingTransliterate)
+	return shorten([]rune(renderText(by, EncodingTransliterate)), alerttext.PhoneNameMaxChars)
+}
+
+// spokenName renders the acknowledger's name for a spoken answer ("" when it has none): normalised, not
+// transliterated, and cut to alerttext.PhoneNameMaxChars characters without "…", which would be read
+// aloud (FR-044 D4).
+func spokenName(by string) string {
+	return alerttext.CutPlain(normaliseName(by), alerttext.PhoneNameMaxChars)
 }
 
 // incidentOf names an incident by its reference and, when it has a label, its subject.
@@ -86,7 +100,9 @@ func ReplyNothingToAck(subj string) string {
 	return "Nothing to acknowledge: " + subj + " has no open incident."
 }
 
-// ReplySeveralOpen lists at most three codes, newest first as given, then "and N more".
+// ReplySeveralOpen lists at most three codes, newest first as given, then "and N more". Each name is cut
+// to alerttext.PhoneNameMaxChars characters ending in ASCII "..." before it is labelled (FR-044 D4) — a
+// name the alert SMS recorded too, and never the "service " prefix.
 func ReplySeveralOpen(verb string, total int, newestFirst []OpenCodeLabel) string {
 	shown := newestFirst
 	if len(shown) > 3 {
@@ -95,8 +111,8 @@ func ReplySeveralOpen(verb string, total int, newestFirst []OpenCodeLabel) strin
 	parts := make([]string, len(shown))
 	for i, c := range shown {
 		parts[i] = verb + " " + c.Code
-		if c.Subject != "" {
-			parts[i] += " " + c.Subject
+		if subj := SubjectLabel(shorten([]rune(c.Name), alerttext.PhoneNameMaxChars), c.IsService); subj != "" {
+			parts[i] += " " + subj
 		}
 	}
 	s := strconv.Itoa(total) + " open: " + strings.Join(parts, ", ")
@@ -105,6 +121,11 @@ func ReplySeveralOpen(verb string, total int, newestFirst []OpenCodeLabel) strin
 	}
 	return s
 }
+
+// BoundReply bounds a finished SMS reply (FR-044 D4): at most alerttext.SMSReplyMaxChars characters, the
+// provider's limit for one message; a longer reply is cut there, ending in ASCII "...", and stays GSM-7.
+// Every reply the inbound handler sends passes it before its segments are charged.
+func BoundReply(text string) string { return shorten([]rune(text), alerttext.SMSReplyMaxChars) }
 
 func ReplyWrongCode(verb, code string) string {
 	return verb + " " + code + ": no open alert has this code."
@@ -184,7 +205,7 @@ const (
 )
 
 func VoiceAlreadyAcknowledged(by string) string {
-	if b := normaliseName(by); b != "" {
+	if b := spokenName(by); b != "" {
 		return "Already acknowledged by " + b + "."
 	}
 	return "Already acknowledged."
@@ -197,7 +218,7 @@ func VoiceSnoozeShortened(min int) string {
 }
 
 func VoiceSnoozeAlreadyAcknowledged(by string) string {
-	if b := normaliseName(by); b != "" {
+	if b := spokenName(by); b != "" {
 		return "Not snoozed. Already acknowledged by " + b + "."
 	}
 	return "Not snoozed. Already acknowledged."

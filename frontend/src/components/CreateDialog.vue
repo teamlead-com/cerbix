@@ -4,6 +4,7 @@ import { useRouter } from "vue-router";
 import OverlaySurface from "@/components/OverlaySurface.vue";
 import { useUi } from "@/stores/ui";
 import { useWorkspace } from "@/stores/workspace";
+import { NAME_MAX, checkBound } from "@/lib/textBounds";
 
 const ui = useUi();
 const ws = useWorkspace();
@@ -42,7 +43,10 @@ function onSlug(e: Event) {
   form.slug = (e.target as HTMLInputElement).value.toLowerCase().replace(/[^a-z0-9-]/g, "");
 }
 
-const canCreate = computed(() => !!form.name.trim() && !!form.slug.trim() && !busy.value);
+// FR-044 D1: the name as it is sent (trimmed), in code points. Neither has a door that renames it,
+// so there is no stored value to keep (D3).
+const nameBound = computed(() => checkBound("name", NAME_MAX, form.name.trim()));
+const canCreate = computed(() => !!form.name.trim() && !!form.slug.trim() && nameBound.value.state !== "blocked" && !busy.value);
 
 async function submit() {
   if (!canCreate.value) return;
@@ -112,6 +116,7 @@ async function submit() {
             @keydown.enter="submit"
           />
         </label>
+        <div v-if="nameBound.error" class="text-[12.5px] text-down" data-testid="create-dialog-name-bound-error">{{ nameBound.error }}</div>
         <div v-if="error" class="text-[12.5px] text-down">{{ error }}</div>
       </div>
 

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/mailer"
 	"github.com/teamlead-com/cerbix/internal/prober"
@@ -187,6 +188,7 @@ func (d *Dispatcher) DeliverChannelsReporting(
 // renderAlertText produces the (url, body, content-type) for a context-free alert
 // text (e.g. an escalation step) delivered to a specific channel.
 func renderAlertText(ch domain.NotificationChannel, text string) (string, []byte, string, error) {
+	text = boundText(ch.Type, text) // FR-044 D5
 	switch ch.Type {
 	case domain.ChannelWebhook:
 		body, err := json.Marshal(map[string]any{"event": "escalation", "text": text})
@@ -271,12 +273,31 @@ func (d *Dispatcher) post(ctx context.Context, _ domain.NotificationChannel, tar
 	return nil
 }
 
-// Message returns the human-readable transition text.
+// Message returns the human-readable transition text. The monitor's name is cleaned to one line and
+// cut to alerttext.NameMax characters (FR-044 D4): a stored name has no length a text can rely on.
 func Message(monitor domain.Monitor, up bool) string {
+	name := alerttext.Name(monitor.Name, alerttext.NameMax)
 	if up {
-		return fmt.Sprintf("🟢 %s recovered — it is back UP.", monitor.Name)
+		return fmt.Sprintf("🟢 %s recovered — it is back UP.", name)
 	}
-	return fmt.Sprintf("🔴 %s is DOWN.", monitor.Name)
+	return fmt.Sprintf("🔴 %s is DOWN.", name)
+}
+
+// boundText is the belt of FR-044 D5: a finished text, over the limit of the channel type that carries
+// it, loses its tail and ends in "…" — Telegram at 4,096 UTF-16 code units, Slack and a webhook's `text`
+// at 4,000 characters. Every chat and webhook text passes it in the four render functions below, a
+// phone fallback's message included, which is bounded as one text: its reason lines open it, so a cut
+// takes the end of the event's text and never a reason.
+func boundText(t domain.ChannelType, text string) string {
+	switch t {
+	case domain.ChannelTelegram:
+		return alerttext.BoundUTF16(text, alerttext.TelegramMaxUTF16)
+	case domain.ChannelSlack:
+		return alerttext.BoundChars(text, alerttext.SlackMaxChars)
+	case domain.ChannelWebhook:
+		return alerttext.BoundChars(text, alerttext.WebhookTextMaxChars)
+	}
+	return text
 }
 
 // transitionText is the notification text of a transition: Message, plus — for a confirmed recovery
@@ -303,12 +324,13 @@ func render(ch domain.NotificationChannel, monitor domain.Monitor, up bool, reco
 // renderTransition is render with the text given: a phone channel's fallback (FR-041c §6.3) keeps the
 // transition's body and puts its reason lines inside `text` only.
 func renderTransition(ch domain.NotificationChannel, monitor domain.Monitor, up bool, text string) (string, []byte, string, error) {
+	text = boundText(ch.Type, text) // FR-044 D5
 	switch ch.Type {
 	case domain.ChannelWebhook:
 		body, err := json.Marshal(map[string]any{
 			"event":      "monitor.transition",
 			"monitor_id": monitor.ID,
-			"monitor":    monitor.Name,
+			"monitor":    monitor.Name, // the stored name: a machine-readable value is never changed (FR-044 D4)
 			"project_id": monitor.ProjectID,
 			"up":         up,
 			"text":       text,
@@ -329,12 +351,13 @@ func renderTransition(ch domain.NotificationChannel, monitor domain.Monitor, up 
 // renderText produces the (url, body, content-type) for a free-text alert
 // (e.g. an SLO burn-rate alert) that carries no up/down transition.
 func renderText(ch domain.NotificationChannel, monitor domain.Monitor, text string) (string, []byte, string, error) {
+	text = boundText(ch.Type, text) // FR-044 D5
 	switch ch.Type {
 	case domain.ChannelWebhook:
 		body, err := json.Marshal(map[string]any{
 			"event":      "monitor.alert",
 			"monitor_id": monitor.ID,
-			"monitor":    monitor.Name,
+			"monitor":    monitor.Name, // the stored name, as in renderTransition (FR-044 D4)
 			"project_id": monitor.ProjectID,
 			"text":       text,
 		})
@@ -354,6 +377,7 @@ func renderText(ch domain.NotificationChannel, monitor domain.Monitor, text stri
 // renderProjectText produces the (url, body, content-type) for a project-level
 // free-text message (e.g. an SLA report) that has no monitor context.
 func renderProjectText(ch domain.NotificationChannel, projectID, text string) (string, []byte, string, error) {
+	text = boundText(ch.Type, text) // FR-044 D5
 	switch ch.Type {
 	case domain.ChannelWebhook:
 		body, err := json.Marshal(map[string]any{

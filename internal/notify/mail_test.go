@@ -58,9 +58,12 @@ func TestChannelMailCannotAddAHeader(t *testing.T) {
 	if len(names) != 5 || m.Header.Get("Bcc") != "" || m.Header.Get("Content-Type") != "text/plain; charset=UTF-8" {
 		t.Fatalf("headers = %v (Content-Type %q), want exactly the five\n%s", names, m.Header.Get("Content-Type"), s.msg)
 	}
+	// Since FR-044 (D4, I7) the name is one line before it reaches the mail: each run of CR/LF is one
+	// space, so the subject is the whole alert line rather than its text up to the first break.
+	const wantSubject = "🔴 x Bcc: victim@evil.example Content-Type: text/html <p>forged</p> is DOWN."
 	subject, err := new(mime.WordDecoder).DecodeHeader(m.Header.Get("Subject"))
-	if err != nil || subject != "🔴 x" {
-		t.Fatalf("subject = %q (%v), want %q", subject, err, "🔴 x")
+	if err != nil || subject != wantSubject {
+		t.Fatalf("subject = %q (%v), want %q", subject, err, wantSubject)
 	}
 	var body bytes.Buffer
 	_, _ = body.ReadFrom(m.Body)

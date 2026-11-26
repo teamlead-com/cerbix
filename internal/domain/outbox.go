@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 )
 
 // Outbox topics. Each maps to a delivery handler in the outbox worker.
@@ -225,8 +227,10 @@ func (a SLOBurnAlert) sevTag() string {
 	return "[" + a.Severity + "] "
 }
 
-// Message renders the human-readable burn alert for the given monitor name.
+// Message renders the human-readable burn alert for the given monitor name, which is cleaned to one
+// line and cut to alerttext.NameMax characters (FR-044 D4).
 func (a SLOBurnAlert) Message(monitorName string) string {
+	monitorName = alerttext.Name(monitorName, alerttext.NameMax)
 	icon := "🔥"
 	if a.Severity == BurnSeverityTicket {
 		icon = "⚠️"
@@ -314,14 +318,16 @@ func (a EscalationStepAlert) Subject() string {
 	return a.MonitorName
 }
 
-// Message renders the human-readable escalation notification.
+// Message renders the human-readable escalation notification. The subject's name is cleaned to one
+// line and cut to alerttext.NameMax characters (FR-044 D4).
 func (a EscalationStepAlert) Message() string {
+	subject := alerttext.Name(a.Subject(), alerttext.NameMax)
 	if a.Repeat {
 		return fmt.Sprintf("🚨 Still unacknowledged: %s is DOWN (escalation step %d). Acknowledge the incident to stop escalation.",
-			a.Subject(), a.Step+1)
+			subject, a.Step+1)
 	}
 	return fmt.Sprintf("🚨 %s is DOWN — on-call escalation step %d. Acknowledge the incident to stop escalation.",
-		a.Subject(), a.Step+1)
+		subject, a.Step+1)
 }
 
 // SLAReportWindow is one rolling window's availability line in a weekly report.
@@ -341,10 +347,11 @@ type SLAReport struct {
 	GeneratedAt time.Time         `json:"generated_at"`
 }
 
-// Message renders the report as a multi-line text summary.
+// Message renders the report as a multi-line text summary. The project's name is cleaned to one line
+// and cut to alerttext.NameMax characters (FR-044 D4).
 func (r SLAReport) Message() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "📊 Weekly SLA report — %s", r.ProjectName)
+	fmt.Fprintf(&b, "📊 Weekly SLA report — %s", alerttext.Name(r.ProjectName, alerttext.NameMax))
 	for _, w := range r.Windows {
 		if w.Total == 0 {
 			fmt.Fprintf(&b, "\n  %-3s: no data", w.Window)

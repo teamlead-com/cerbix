@@ -12,7 +12,7 @@ const (
 )
 
 func TestRepliesVerbatim(t *testing.T) {
-	three := []OpenCodeLabel{{"610447", "search"}, {"551020", chk}, {"482193", pay}}
+	three := []OpenCodeLabel{{"610447", "search", false}, {"551020", "checkout", true}, {"482193", pay, false}}
 	cases := []struct {
 		got, want string
 		septets   int // 0: not pinned by the mock
@@ -22,10 +22,10 @@ func TestRepliesVerbatim(t *testing.T) {
 		{ReplyAlreadyAcknowledged("", ref, pay), "Already acknowledged: incident X7K2P9QM payments-api.", 53},
 		{ReplyAlreadyResolved(ref, pay), "Already resolved: incident X7K2P9QM payments-api.", 49},
 		{ReplyNothingToAck(pay), "Nothing to acknowledge: payments-api has no open incident.", 58},
-		{ReplySeveralOpen("ACK", 2, []OpenCodeLabel{{"482193", pay}, {"551020", chk}}), "2 open: ACK 482193 payments-api, ACK 551020 service checkout", 60},
+		{ReplySeveralOpen("ACK", 2, []OpenCodeLabel{{"482193", pay, false}, {"551020", "checkout", true}}), "2 open: ACK 482193 payments-api, ACK 551020 service checkout", 60},
 		{ReplySeveralOpen("ACK", 5, three), "5 open: ACK 610447 search, ACK 551020 service checkout, ACK 482193 payments-api and 2 more", 90},
 		{ReplySeveralOpen("ACK", 3, three), "3 open: ACK 610447 search, ACK 551020 service checkout, ACK 482193 payments-api", 0},
-		{ReplySeveralOpen("SNOOZE", 2, []OpenCodeLabel{{"482193", pay}, {"551020", chk}}), "2 open: SNOOZE 482193 payments-api, SNOOZE 551020 service checkout", 66},
+		{ReplySeveralOpen("SNOOZE", 2, []OpenCodeLabel{{"482193", pay, false}, {"551020", "checkout", true}}), "2 open: SNOOZE 482193 payments-api, SNOOZE 551020 service checkout", 66},
 		{ReplyWrongCode("ACK", "482139"), "ACK 482139: no open alert has this code.", 40},
 		{ReplyWrongCode("SNOOZE", "482139"), "SNOOZE 482139: no open alert has this code.", 0},
 		{ReplyNoOpenCode(), "No open alert for this number.", 30},
@@ -82,7 +82,7 @@ func TestRepliesAreASCIIAndNameNoTimeOfDay(t *testing.T) {
 	by := "Чен Ли"
 	all := []string{
 		ReplyAcknowledged(ref, subj), ReplyAlreadyAcknowledged(by, ref, subj), ReplyAlreadyResolved(ref, subj),
-		ReplyNothingToAck(subj), ReplySeveralOpen("SNOOZE", 4, []OpenCodeLabel{{"123456", subj}}),
+		ReplyNothingToAck(subj), ReplySeveralOpen("SNOOZE", 4, []OpenCodeLabel{{"123456", "Платёжный шлюз", true}}),
 		ReplyAckPermissionGone(ref, subj), ReplySnoozePermissionGone(ref, subj), ReplySnoozed(1, ref, subj),
 		ReplySnoozeShortened(12, ref, subj), ReplySnoozeLimit(ref), ReplySnoozeNoLadder(ref),
 		ReplySnoozeAlreadyAcknowledged(ref, by), ReplyNothingToSnooze(subj), ReplyMinutesOutOfRange("123456"),

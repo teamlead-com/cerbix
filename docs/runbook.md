@@ -1398,6 +1398,47 @@ Fix each row where it lives:
 - **Email channel:** edit the channel.
 - **Instance sender:** Settings → Mail.
 
+### Names and alert texts (FR-044 / NFR-037)
+
+**The limits.** Counted in characters (Unicode code points), of the value as the door stores it:
+
+| Field | Maximum |
+| --- | --- |
+| The name of a monitor, a service, a project, an organization, a notification channel, a component, an escalation policy, an on-call schedule; a status page's title | 120 |
+| An incident's title | 200 |
+| An incident update's body, the opening one included | 10000 |
+| A user's display name | 120 |
+
+**Refused or cut.**
+- **Typed by a person or written in a file** (the API, the web app, a Monitoring-as-Code bundle): a longer
+  value is refused with 400 `name must be at most 120 characters` (`title …`, `body …`; the number has no
+  separator). A bundle is refused with `domain_invalid [<uid>]: name must be at most 120 characters` and
+  keeps its last applied state. A bundle's service name is counted in characters now, not bytes.
+- **Supplied by a machine** — the Alertmanager receiver's title and opening body, the titles and bodies of
+  automatic incidents, a display name from an identity provider's token, the service a composite monitor is
+  converted to — the value is cut instead: white space at its ends removed, then the first N − 1 characters
+  and `…`. An alert, an incident or a sign-in is never refused for its length.
+
+**Names that are already longer.** No row is rewritten by the upgrade. An entity whose stored name is over
+the limit keeps it and can still be edited in every other field: a write that sends the name back as it
+is, or with other white space at its ends, keeps the stored bytes. Changing the name itself must bring it
+within the limit. The forms say so under the field (`This name is longer than 120 characters. Shorten it
+to change it.`). A managed monitor in a bundle keeps its old long name for as long as the file does not
+change it.
+
+**What an alert shows.** Every name in a chat, mail or webhook text is one line (a line break or a tab
+becomes a space, invisible format characters are dropped, an emoji sequence stays whole) and at most 120
+characters (an incident's title 200), ending in `…` when cut; a name that is nothing but white space reads
+`?`. The pages and the API still show the stored name in full. A webhook channel's `monitor` key carries
+the stored name; its `text` key the cleaned one. The finished text is bounded per channel: Telegram 4,096
+UTF-16 units, Slack and a webhook's `text` 4,000 characters, a mail subject 200 characters (the body is not
+cut). A call cuts each name to 60 characters and each sentence to 250 and always fits the provider's 4,000
+characters (§ Phone alerts); a reply naming a person cuts that name to 60.
+
+**What is unchanged.** One failing channel still makes the outbox send the event again to every channel
+of the monitor (§ Delivery redirects and failure text); since FR-044 an over-long text is no longer a
+reason for such a failure.
+
 ## Monitor recovery threshold (FR-043 / NFR-036)
 
 Since iter-0214 a monitor declares `recovery_threshold`: how many checks in a row must succeed while it
@@ -1968,9 +2009,11 @@ the phone) nor `not_deliverable` (the channel was never a route).
   it backs; choose another fallback on each, or clear it, first. Deleting the project is not refused.
   **Disabling** it is allowed: the phone channels show it is no longer live, and with telephony off
   they stop being routes.
-- **A long alert** can still exceed a chat's limit (4096 characters in Telegram): the lines are bounded,
-  but the alert's own text carries the monitor's or service's name, which has no limit. Such a message
-  fails on every attempt, as the ordinary alert would; keep names short.
+- **A long alert fits its channel** (FR-044, D-0287). The lines are bounded, every name in the alert's
+  own text is cleaned to one line and cut to 120 characters, and the whole message is bounded once more
+  by its channel's limit (4,096 UTF-16 units in Telegram, 4,000 characters in Slack and a webhook's
+  `text`); the cut takes the end of the alert's text, never a reason line. An old monitor or service
+  name longer than 120 characters no longer makes a Telegram fallback fail (§ Names and alert texts).
 
 ### Quiet hours (FR-041c)
 

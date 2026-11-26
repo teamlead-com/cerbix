@@ -11,6 +11,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/authz"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/sla"
@@ -134,6 +135,9 @@ func (h *Handler) createStatusPage(w http.ResponseWriter, r *http.Request) {
 	if sp.Visibility == domain.VisibilityUnlisted {
 		sp.UnlistedToken = randomToken()
 	}
+	if !textWithin(w, domain.TextFieldTitle, sp.Title, alerttext.NameMax) { // FR-044: a page's title is a name
+		return
+	}
 	if err := sp.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -170,7 +174,11 @@ func (h *Handler) updateStatusPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Title != nil {
-		sp.Title = *body.Title
+		title, ok := textChange(w, domain.TextFieldTitle, *body.Title, sp.Title, alerttext.NameMax) // FR-044 D3
+		if !ok {
+			return
+		}
+		sp.Title = title
 	}
 	if body.Visibility != nil {
 		sp.Visibility = domain.Visibility(*body.Visibility)
@@ -249,6 +257,9 @@ func (h *Handler) createComponent(w http.ResponseWriter, r *http.Request) {
 		MonitorID:    body.MonitorID,
 		ServiceID:    body.ServiceID,
 		ManualStatus: domain.ComponentStatus(body.ManualStatus),
+	}
+	if !textWithin(w, domain.TextFieldName, c.Name, alerttext.NameMax) { // FR-044
+		return
 	}
 	if err := c.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

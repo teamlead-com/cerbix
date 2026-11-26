@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/auth"
 	"github.com/teamlead-com/cerbix/internal/authz"
 	"github.com/teamlead-com/cerbix/internal/buildinfo"
@@ -109,6 +110,9 @@ func (h *Handler) createOrganization(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(body.Slug) == "" || strings.TrimSpace(body.Name) == "" {
 		writeError(w, http.StatusBadRequest, "slug and name are required")
+		return
+	}
+	if !textWithin(w, domain.TextFieldName, body.Name, alerttext.NameMax) { // FR-044, stored as sent
 		return
 	}
 	org, err := h.store.CreateOrganization(r.Context(), body.Slug, body.Name)
@@ -230,6 +234,9 @@ func (h *Handler) createProject(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(body.Slug) == "" || strings.TrimSpace(body.Name) == "" {
 		writeError(w, http.StatusBadRequest, "slug and name are required")
+		return
+	}
+	if !textWithin(w, domain.TextFieldName, body.Name, alerttext.NameMax) { // FR-044, stored as sent
 		return
 	}
 	proj, err := h.store.CreateProject(r.Context(), orgID, body.Slug, body.Name)

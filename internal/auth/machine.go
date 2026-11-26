@@ -120,10 +120,8 @@ func (a *Authenticator) principalFromJWT(ctx context.Context, raw string) (authz
 		return refuse(refusedDelegatedCidSub)
 	}
 
-	display := c.PreferredUsername
-	if display == "" {
-		display = client
-	}
+	// FR-044 §4.1: trimmed before the fall-back to the client id, then cut (never a refusal).
+	display := domain.SignInDisplayName(c.PreferredUsername, client)
 	email := c.Email
 	if email == "" {
 		email = idt.Subject + "@clients" // service accounts often carry no email

@@ -153,7 +153,8 @@ flowchart LR
 | `reliability` | Reliability of a **service** (FR-021): a piecewise reducer over breakpoints producing duration-weighted facts on two conserved axes. Pure — no I/O, no clock. |
 | `incidents`↔`api`/`store` | Incidents, timeline updates, postmortems, external-key correlation (Alertmanager). |
 | `statuspage`/`feed`/`subscribe` | Public status pages, RSS/Atom/JSON feeds, subscribers. A component renders from ONE of three sources under a discriminator (`monitor` / `service` / `manual`, FR-021 §15.0) with the replaced binding kept dormant for revert; the page summary reports worst-of-MEASURED plus an unmeasured count, and measurement ABSENT is the public status `no_data` — never `operational`. |
-| `notify` | Delivery of transitions/alerts to channels (webhook/Slack/Telegram/email). Follows no redirect, names a failure without its URL, and builds every mail through `mailer.BuildMessage` (D-0280). |
+| `notify` | Delivery of transitions/alerts to channels (webhook/Slack/Telegram/email). Follows no redirect, names a failure without its URL, and builds every mail through `mailer.BuildMessage` (D-0280). Bounds every finished text by its channel's limit before it is sent (D-0287). |
+| `alerttext` | The limits of FR-044 in one place, and the functions that clean and cut a name written into an outbound text, cut a value a machine door supplies, and bound a finished text per channel. A leaf package: standard library only (D-0287). |
 | `webhook` | Outbound incident webhooks (signed). Follows no redirect; a failure never quotes the URL (D-0280). |
 | `outbox` | Transactional outbox: durable event delivery with retry/backoff/dead-letter, `SKIP LOCKED`. |
 | `settings` | Instance settings (branding/auth-policy/alerting/monitor-defaults/mail) — atomic snapshot, resolver DB→config→defaults. |
@@ -285,6 +286,25 @@ master switch** of every project's telephony. Lock order on these paths: organis
 any block (D-0285; operations in the runbook). The SPA shows the block on Settings → Project →
 Telephony: usage to a viewer, what is in effect to an editor, the block itself to a project admin. The
 E2E suite `phone-alerts-c.spec.ts` drives part (c) through the provider stub.
+
+**Name limits and alert texts (FR-044 / NFR-037, iter-0221).** Every typed name has a maximum length
+in characters (code points) of the value as the door stores it: 120 for the names of a monitor, a
+service, a project, an organisation, a notification channel, a component, an escalation policy, an
+on-call schedule, a status page's title and a user's display name; 200 for an incident's title; 10000
+for an update's body. A value a person or a Monitoring-as-Code bundle supplies over the limit is refused
+(400 `<field> must be at most <N> characters`); one a machine supplies — Alertmanager, automatic
+incidents, a sign-in's display name, a composite's conversion — is cut with `…`. The checks
+(`domain.CheckNewText`, `domain.CheckTextChange`) are called by each door, outside every `Validate()`,
+and a name already longer than the limit is kept: a write that sends it back, with any white space at its
+ends, keeps the stored bytes, and only a change of the name must bring it within the limit. The limit is
+a rule of the doors, not of the column: no migration, no `CHECK`. Independently of the doors, every name
+written into a chat, mail or webhook text passes `alerttext.Name` (one line, joiners kept, at most 120
+characters, an incident's title 200), and every finished text is bounded per channel in `notify`'s
+renders: Telegram 4,096 UTF-16 units, Slack and a webhook's `text` 4,000 characters; a webhook channel's
+`monitor` key keeps the stored name. A call cuts its names to 60 and each sentence to 250 and keeps its
+XML within the provider's 4,000 characters (facts twice, else once, else without the keypress offer); a
+reply naming a person cuts that name to 60. So an over-long name no longer fails a delivery and no
+longer makes the outbox resend the alert to every other channel (D-0287).
 
 **Services (FR-021, phase 1).** A `Service` is the unit whose reliability is *explicitly
 declared*, and it sits BESIDE monitors rather than above them: a monitor may contribute to

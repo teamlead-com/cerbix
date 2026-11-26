@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/authz"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
@@ -63,8 +64,13 @@ func (h *Handler) updateComponent(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	// FR-044 D3: an omitted name is the stored one, which rule 2 keeps whatever its length.
+	name, ok := textChange(w, domain.TextFieldName, body.Name, c.Name, alerttext.NameMax)
+	if !ok {
+		return
+	}
 	next := domain.Component{
-		ID: c.ID, StatusPageID: c.StatusPageID, Name: body.Name, Description: body.Description,
+		ID: c.ID, StatusPageID: c.StatusPageID, Name: name, Description: body.Description,
 		GroupName: body.Group, Position: body.Position,
 		ManualStatus: domain.ComponentStatus(body.ManualStatus),
 	}

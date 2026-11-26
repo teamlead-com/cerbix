@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
 
@@ -39,6 +40,9 @@ func (s *Store) OpenServiceIncidentTx(
 	// The impact is the mapping's answer for the state that confirmed the onset (FR-042 §4.2), and the
 	// mapping it was classified under is recorded beside it (D8): a later edit of the mapping must not
 	// rewrite why this incident has the impact it has. Nothing is written when the state cannot open one.
+	// FR-044 D2: the title the evaluator composes (`<service> — service <state>`) is cut to
+	// alerttext.TitleMax, never refused; the impact basis below keeps the service's full name.
+	title = alerttext.Cut(title, alerttext.TitleMax)
 	resolved := mapping.Resolved()
 	impact, ok := resolved.For(state)
 	if !ok {

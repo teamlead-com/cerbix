@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
 
@@ -61,8 +62,12 @@ func (n *Notifier) Deliver(ctx context.Context, ev domain.IncidentEvent) error {
 	return firstErr
 }
 
+// render is an event's subject and body. The incident's title is cleaned to one line and cut to
+// alerttext.TitleMax characters (FR-044 D4); an update's body is the mail's body and is neither cleaned
+// nor cut.
 func render(ev domain.IncidentEvent) (string, string) {
 	inc := ev.Incident
+	inc.Title = alerttext.Name(inc.Title, alerttext.TitleMax)
 	if r := ev.ImpactRaised; r != nil {
 		// The rise template (§4.5): the subject leads with the new impact, not the status — the
 		// status did not change, and the rise is the news.

@@ -5,12 +5,14 @@ import (
 	"mime"
 	"strings"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
 
 // maxSubjectRunes bounds the subject (sec-hardening-3 §4.2, P2-3): the first line of the text, at most
-// this many runes; the full text is always in the body.
-const maxSubjectRunes = 200
+// this many runes; the full text is always in the body. The number is FR-044's
+// alerttext.MailSubjectMaxChars, kept in one place with the other channel limits (D5).
+const maxSubjectRunes = alerttext.MailSubjectMaxChars
 
 // maxHeaderLine is RFC 5322's recommended line length, which the folded Subject keeps to wherever
 // whitespace allows.

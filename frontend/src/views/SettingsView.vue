@@ -44,6 +44,7 @@ import {
 } from "@/lib/phone";
 import { fallbackChannel, fallbackInUseChannels, fallbackInUseSentence, fallbackLine, fallbackWarning } from "@/lib/phoneFallbackPicker";
 import { isoInstant, localDatetimeInputValue } from "@/lib/datekeys";
+import { NAME_MAX, checkBound } from "@/lib/textBounds";
 
 type Channel = components["schemas"]["NotificationChannel"];
 type ChannelType = NonNullable<Channel["type"]>;
@@ -534,6 +535,12 @@ const channelForm = reactive<{ type: ChannelType; name: string; config: Record<s
 });
 const channelBusy = ref(false);
 const channelFormError = ref("");
+// FR-044 D1/D3: a channel's door trims the name first, for the text types and for sms / voice alike,
+// so it is counted trimmed. `channelLoadedName` is the stored name an edit opened on (null on create):
+// an over-long name left equal to it is kept, with the hint under the Name input; any other over-long
+// one is refused — by the text form below, or by PhoneChannelForm, which holds a phone channel's submit.
+const channelLoadedName = ref<string | null>(null);
+const channelNameBound = computed(() => checkBound("name", NAME_MAX, channelForm.name.trim(), channelLoadedName.value));
 // The config fields of the picked type; none for a phone type, whose fields are typed.
 const channelTypeFields = computed(() => {
   const t = channelForm.type;
@@ -556,6 +563,7 @@ const phoneChannelType = computed(() => {
 // edit sets it explicitly. Only the per-channel state is cleared.
 function resetChannelForm() {
   channelEditId.value = null;
+  channelLoadedName.value = null;
   channelForm.name = "";
   channelForm.config = {};
   channelFormError.value = "";
@@ -586,6 +594,7 @@ function startEditChannel(c: Channel) {
   channelEditId.value = c.id;
   channelForm.type = t;
   channelForm.name = c.name ?? "";
+  channelLoadedName.value = c.name ?? "";
   if (isPhoneChannel(t)) {
     phoneEditChannel.value = c;
   } else {
@@ -606,6 +615,7 @@ function startVerifyChannel(c: Channel) {
   channelEditId.value = c.id;
   channelForm.type = c.type;
   channelForm.name = c.name ?? "";
+  channelLoadedName.value = c.name ?? "";
   phoneEditChannel.value = c;
   phoneVerifying.value = true;
   phoneVerifyStart.value = true;
@@ -712,7 +722,7 @@ async function loadChannels(opts: { keepRowErrors?: boolean } = {}) {
 
 async function addChannel() {
   const t = channelForm.type;
-  if (!ws.projectId || channelBusy.value || isPhoneChannel(t)) return;
+  if (!ws.projectId || channelBusy.value || isPhoneChannel(t) || channelNameBound.value.state === "blocked") return;
   channelBusy.value = true;
   channelFormError.value = "";
   const config: Record<string, string> = {};
@@ -751,7 +761,7 @@ async function addChannel() {
 async function editChannel() {
   const id = channelEditId.value;
   const t = channelForm.type;
-  if (!id || channelBusy.value || isPhoneChannel(t)) return;
+  if (!id || channelBusy.value || isPhoneChannel(t) || channelNameBound.value.state === "blocked") return;
   channelBusy.value = true;
   channelFormError.value = "";
   const config: Record<string, string> = {};
@@ -1395,6 +1405,7 @@ watch(tab, loadActive);
             <label class="flex flex-col gap-[6px]">
               <span class="text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">Name</span>
               <input v-model="channelForm.name" type="text" data-testid="channel-name" placeholder="e.g. oncall-slack" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent" />
+              <span v-if="channelNameBound.hint" class="text-[11.5px] text-ink-3" data-testid="channel-name-bound-hint">{{ channelNameBound.hint }}</span>
             </label>
           </div>
           <PhoneChannelForm
@@ -1420,9 +1431,10 @@ watch(tab, loadActive);
               <input v-model="channelForm.config[f.key]" type="text" :data-testid="`channel-field-${f.key}`" :placeholder="isChannelEdit && SECRET_CHANNEL_KEYS.has(f.key) ? 'unchanged — type a new value to replace it' : f.placeholder" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent" />
             </label>
           </div>
+          <div v-if="channelNameBound.error" class="text-[12.5px] text-down" data-testid="channel-name-bound-error">{{ channelNameBound.error }}</div>
           <div v-if="channelFormError" class="text-[12.5px] text-down">{{ channelFormError }}</div>
           <div class="flex items-center gap-2">
-            <button type="button" :disabled="!channelForm.name.trim() || channelBusy" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="submitChannelForm">{{ channelBusy ? (isChannelEdit ? "Saving…" : "Creating…") : isChannelEdit ? "Save" : "Create" }}</button>
+            <button type="button" :disabled="!channelForm.name.trim() || channelBusy || channelNameBound.state === 'blocked'" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="submitChannelForm">{{ channelBusy ? (isChannelEdit ? "Saving…" : "Creating…") : isChannelEdit ? "Save" : "Create" }}</button>
             <button type="button" class="h-[34px] rounded-sm border border-border px-4 text-[13px] text-ink-2 hover:border-border-strong" @click="cancelChannelForm">Cancel</button>
           </div>
           </template>

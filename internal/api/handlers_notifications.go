@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/authz"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
@@ -128,6 +129,9 @@ func (h *Handler) createChannel(w http.ResponseWriter, r *http.Request) {
 		Config:    body.Config,
 		Enabled:   enabled,
 	}
+	if !textWithin(w, domain.TextFieldName, ch.Name, alerttext.NameMax) { // FR-044: a text type stores it as sent
+		return
+	}
 	if err := ch.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -183,7 +187,12 @@ func (h *Handler) updateChannel(w http.ResponseWriter, r *http.Request) {
 	if body.Name != nil || body.Config != nil {
 		edited := ch
 		if body.Name != nil {
-			edited.Name = strings.TrimSpace(*body.Name)
+			// FR-044 D3, counted as this door stores it — trimmed; rule 2 keeps the stored bytes.
+			name, ok := textChange(w, domain.TextFieldName, strings.TrimSpace(*body.Name), ch.Name, alerttext.NameMax)
+			if !ok {
+				return
+			}
+			edited.Name = name
 		}
 		if body.Config != nil {
 			edited.Config = domain.MergeChannelConfig(ch.Config, body.Config)

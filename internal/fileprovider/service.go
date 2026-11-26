@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
 
@@ -136,7 +137,6 @@ type DesiredService struct {
 }
 
 const (
-	maxServiceNameLen        = 120
 	maxServiceDescriptionLen = 500
 	maxServiceMembers        = 200
 )
@@ -171,8 +171,10 @@ func decodeService(slug string, rs rawService) (DesiredService, error) {
 	if name == "" {
 		name = slug
 	}
-	if len(name) > maxServiceNameLen {
-		return DesiredService{}, rejectf(ReasonDomainInvalid, slug, "service `name` exceeds %d characters", maxServiceNameLen)
+	// FR-044 §4.1: counted in characters (code points) of the name as stored — trimmed — against the
+	// one limit of a service's name, alerttext.NameMax (it was 120 bytes).
+	if err := domain.CheckNewText(domain.TextFieldName, name, alerttext.NameMax); err != nil {
+		return DesiredService{}, rejectf(ReasonDomainInvalid, slug, "%s", err.Error())
 	}
 	if len(rs.Description) > maxServiceDescriptionLen {
 		return DesiredService{}, rejectf(ReasonDomainInvalid, slug, "service `description` exceeds %d characters", maxServiceDescriptionLen)

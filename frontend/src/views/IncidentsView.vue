@@ -45,8 +45,8 @@ const affected = ref<Monitor | null>(null);
 // N lookups, and a project with no service incidents pays nothing.
 const serviceSlugs = ref<Record<string, string>>({});
 const monitorNames = ref<Record<string, string>>({});
-async function loadSubjectNames(list: Incident[]) {
-  const projectID = ws.projectId;
+async function loadSubjectNames(list: Incident[], scope: ProjectScope) {
+  const projectID = scope.pid;
   if (!projectID) return;
   const wantServices = list.some((i) => i.service_id);
   const wantMonitors = list.some((i) => i.monitor_id);
@@ -58,6 +58,7 @@ async function loadSubjectNames(list: Incident[]) {
       ? api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID } } })
       : Promise.resolve(null),
   ]);
+  if (!isCurrent(scope)) return;
   const s: Record<string, string> = {};
   // The list endpoint returns each service WRAPPED with its rollup counts, so the identity is nested.
   for (const v of svcs?.data ?? []) if (v.service?.id) s[v.service.id] = v.service.slug || v.service.name || "";
@@ -67,6 +68,43 @@ async function loadSubjectNames(list: Incident[]) {
   monitorNames.value = m;
 }
 const detailLoading = ref(false);
+
+// ── The project a request belongs to ────────────────────────────────────────────────────────────
+// A project is a tenant boundary: an answer sent for project A must never be drawn as B's (iter-0223,
+// the pattern of SettingsView's projectScope and MembersPanel's generation). Every request captures
+// the organization, the project and a generation when it is sent; a switch moves the generation on,
+// and an answer, an error or a `finally` of an older one changes nothing. On a switch everything held
+// for the previous project is dropped at once, before the new answer arrives. The Active / Resolved /
+// All filter is a pure view setting and is kept.
+let generation = 0;
+interface ProjectScope {
+  org: string;
+  pid: string;
+  gen: number;
+}
+const projectScope = (): ProjectScope => ({ org: ws.orgId, pid: ws.projectId, gen: generation });
+const isCurrent = (s: ProjectScope) => s.gen === generation && s.org === ws.orgId && s.pid === ws.projectId;
+// A newer selection owns the detail panel: a slower answer for the incident selected before (or for
+// another project's) is dropped, and only the newest selection ends "Loading…".
+let selectSeq = 0;
+function resetProjectState() {
+  generation += 1;
+  selectSeq += 1;
+  incidents.value = [];
+  error.value = "";
+  selectedID.value = null;
+  updates.value = [];
+  postmortem.value = null;
+  affected.value = null;
+  detailLoading.value = false;
+  serviceSlugs.value = {};
+  monitorNames.value = {};
+  resolving.value = false;
+}
+function projectChanged() {
+  resetProjectState();
+  void load();
+}
 
 // --- token-driven badge classes, matching the design system ---
 type Cls = { chip: string; dot: string; label: string };
@@ -107,33 +145,42 @@ function duration(inc: Incident): string {
 }
 
 async function load() {
+  const gen = generation;
   loading.value = true;
   error.value = "";
   try {
     await ws.init();
-    if (!ws.projectId) {
+    // The workspace may have moved to another project meanwhile: that switch loads it.
+    if (gen !== generation) return;
+    const scope = projectScope();
+    if (!scope.pid) {
       incidents.value = [];
       return;
     }
     const res = await api.GET("/api/v1/projects/{projectID}/incidents", {
-      params: { path: { projectID: ws.projectId } },
+      params: { path: { projectID: scope.pid } },
     });
+    if (!isCurrent(scope)) return;
     incidents.value = res.data ?? [];
     // Best-effort: a failed name lookup leaves the chips stating the KIND alone, which is still
     // the answer they exist to give. It must never take the incident list down with it.
-    loadSubjectNames(incidents.value).catch(() => {});
+    loadSubjectNames(incidents.value, scope).catch(() => {});
     // Auto-select the first incident in the current filter.
     const first = shown.value[0];
     if (first?.id) select(first.id);
     else selectedID.value = null;
   } catch {
-    error.value = "Could not load incidents.";
+    if (gen === generation) error.value = "Could not load incidents.";
   } finally {
-    loading.value = false;
+    // A previous project's load never ends the current one's loading.
+    if (gen === generation) loading.value = false;
   }
 }
 
 async function select(id: string) {
+  const scope = projectScope();
+  const seq = ++selectSeq;
+  const mine = () => seq === selectSeq && isCurrent(scope);
   selectedID.value = id;
   detailLoading.value = true;
   updates.value = [];
@@ -145,14 +192,16 @@ async function select(id: string) {
       api.GET("/api/v1/incidents/{incidentID}/updates", { params: { path: { incidentID: id } } }),
       api.GET("/api/v1/incidents/{incidentID}/postmortem", { params: { path: { incidentID: id } } }),
     ]);
+    if (!mine()) return;
     updates.value = u.data ?? [];
     postmortem.value = pm.data ?? null;
     if (inc?.monitor_id) {
       const m = await api.GET("/api/v1/monitors/{monitorID}", { params: { path: { monitorID: inc.monitor_id } } });
+      if (!mine()) return;
       affected.value = m.data ?? null;
     }
   } finally {
-    detailLoading.value = false;
+    if (mine()) detailLoading.value = false;
   }
 }
 
@@ -160,6 +209,9 @@ async function select(id: string) {
 // in IncidentDetailView via "Manage"). Intermediate statuses transition in one
 // click; Resolve is a deliberate, separate action (it's terminal).
 const canWrite = computed(() => !!selected.value && session.canProjectWrite(ws.orgId, selected.value.project_id ?? ""));
+// An incident is declared IN a project: with none selected there is nothing to declare it in, whatever
+// the role (`canProjectWrite` grants an organization admin or editor the empty project id too).
+const canDeclare = computed(() => !!ws.projectId && session.canProjectWrite(ws.orgId, ws.projectId));
 // The working statuses shown as a segmented control (resolve has its own button).
 const workingStatuses = computed(() => forwardStatuses(selected.value?.status));
 const resolving = ref(false);
@@ -167,19 +219,23 @@ async function setStatus(status: string, body = "") {
   const inc = selected.value;
   if (!inc?.id || resolving.value || !ws.projectId || inc.status === status) return;
   const id = inc.id;
+  // A change sent for one project is never applied to, or shown on, the next one (iter-0223).
+  const scope = projectScope();
   resolving.value = true;
   try {
     const res = await api.POST("/api/v1/incidents/{incidentID}/updates", {
       params: { path: { incidentID: id } },
       body: { status: status as IncidentUpdate["status"], body },
     });
+    if (!isCurrent(scope)) return;
     if (!res.error) {
-      const list = await api.GET("/api/v1/projects/{projectID}/incidents", { params: { path: { projectID: ws.projectId } } });
+      const list = await api.GET("/api/v1/projects/{projectID}/incidents", { params: { path: { projectID: scope.pid } } });
+      if (!isCurrent(scope)) return;
       incidents.value = list.data ?? [];
       await select(id); // keep this incident selected to show the new state
     }
   } finally {
-    resolving.value = false;
+    if (isCurrent(scope)) resolving.value = false;
   }
 }
 const resolveSelected = () => setStatus("resolved", "Resolved.");
@@ -194,14 +250,16 @@ watch(filter, () => {
 });
 
 onMounted(load);
-watch(() => ws.projectId, load);
+// The organization is watched too: a project id is the tenant's, and an organization switch must
+// drop what the previous one showed even in the moment its project is not yet published.
+watch(() => [ws.orgId, ws.projectId], projectChanged);
 </script>
 
 <template>
   <AppShell active="incidents" :crumbs="[{ label: ws.orgName || 'cerbix' }, { label: ws.projectName || '…', to: { name: 'dashboard' } }, { label: 'Incidents' }]">
     <template #actions>
       <RouterLink
-        v-if="session.canProjectWrite(ws.orgId, ws.projectId)"
+        v-if="canDeclare"
         :to="{ name: 'incident-new' }"
         class="flex h-[34px] items-center gap-[7px] rounded-sm bg-down px-[13px] text-[13px] font-medium text-white hover:brightness-105"
       >

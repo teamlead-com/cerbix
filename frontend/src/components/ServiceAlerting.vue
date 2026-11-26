@@ -49,7 +49,14 @@ const emit = defineEmits<{
 const saving = ref(false);
 const error = ref("");
 const draft = ref<Alerting | null>(null);
+// The CONTEXT generation: it moves only at a change of project or service and at unmount, never per
+// operation. The declaration save, the policy save and the policy list are independent operations of
+// one context; if each took a new generation, one would silently void another — its busy flag would
+// stay on for ever and its answer would be dropped (iter-0223 review round 2).
 let generation = 0;
+// Policy READS get their own sequence, on the model of `editorOp` in ServiceDependencies.vue: a newer
+// list supersedes an older one, and a context change (the generation) supersedes all of them.
+let policyRead = 0;
 
 // Coverage is the SERVER's answer and it expires: a lease runs out, an evaluation fails, a PATCH
 // bumps the generation and dis-arms the service on the spot. A badge rendered once at page load
@@ -125,13 +132,28 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   stateGeneration++;
+  // A save or a policy read still in flight answers into nothing: no emit, no follow-up read.
+  generation++;
   if (timer) clearInterval(timer);
   // Clearing the interval stops the NEXT read; it does nothing about the one already in flight.
   inflight?.abort();
 });
 watch(
-  () => [props.projectId, props.serviceId],
-  () => {
+  () => [props.projectId, props.serviceId] as const,
+  ([pid], [prevPid]) => {
+    // Every write and read sent for the previous service or project (the declaration save, which
+    // arms or disarms paging, the policy save, the policy list) answers into nothing from here on:
+    // it neither emits, nor fills the form, nor ends this form's busy flag, nor sends a follow-up read.
+    generation++;
+    saving.value = false;
+    policySaving.value = false;
+    policyError.value = "";
+    policyDraft.value = props.escalationPolicyId ?? "";
+    // The policies are the project's: another project's list is dropped at once and read again.
+    if (pid !== prevPid) {
+      policies.value = [];
+      void loadPolicies();
+    }
     // A read for the service the operator just left must not land on the one they are looking at.
     inflight?.abort();
     liveState.value = null;
@@ -165,22 +187,24 @@ const policyDirty = computed(() => policyDraft.value !== (props.escalationPolicy
 // select with only the current value in it — a picker that silently offers one option reads as "this
 // installation has one policy", which is a claim this component cannot make.
 async function loadPolicies() {
-  const mine = ++generation;
+  const gen = generation;
+  const op = ++policyRead;
+  const current = () => gen === generation && op === policyRead;
   try {
     const res = await api.GET("/api/v1/projects/{projectID}/escalation-policies", {
       params: { path: { projectID: props.projectId } },
     });
-    if (mine !== generation) return;
+    if (!current()) return;
     policies.value = res.data ?? [];
     if (res.error) policyError.value = "could not load escalation policies";
   } catch {
-    if (mine === generation) policyError.value = "could not load escalation policies";
+    if (current()) policyError.value = "could not load escalation policies";
   }
 }
 
 async function savePolicy() {
   if (readOnly.value || !policyDirty.value || policySaving.value) return;
-  const mine = ++generation;
+  const mine = generation;
   policySaving.value = true;
   policyError.value = "";
   try {
@@ -362,8 +386,8 @@ function changedFields(): Record<string, unknown> {
 const dirty = computed(() => Object.keys(changedFields()).length > 0);
 
 async function save() {
-  if (!draft.value || readOnly.value || !dirty.value) return;
-  const mine = ++generation;
+  if (!draft.value || readOnly.value || !dirty.value || saving.value) return;
+  const mine = generation;
   saving.value = true;
   error.value = "";
   try {

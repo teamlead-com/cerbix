@@ -20,26 +20,48 @@ const loading = ref(true);
 const rows = ref<Summary[]>([]);
 const error = ref("");
 
-const canWrite = computed(() => session.canProjectWrite(ws.orgId, ws.projectId));
+// A service is created IN a project: with none selected (an organization without projects) there is
+// nothing to write to, even for an organization admin or editor, whose role `canProjectWrite` grants
+// for any project id, the empty one included.
+const canWrite = computed(() => !!ws.projectId && session.canProjectWrite(ws.orgId, ws.projectId));
+
+// iter-0223: everything on this page belongs to ONE project. Every request captures the organization,
+// the project and a generation when it is sent; a switch moves the generation on and clears the page,
+// and an answer, an error or a `finally` of an older request changes nothing — not this page, not the
+// route, and not the per-project service count the sidebar reads (the view may already be unmounted
+// when it answers, so the captured project is checked against the store, not only the generation).
+type RequestScope = { org: string; project: string; gen: number };
+let generation = 0;
+function beginRequest(): RequestScope {
+  return { org: ws.orgId, project: ws.projectId, gen: generation };
+}
+function isCurrent(r: RequestScope): boolean {
+  return r.gen === generation && r.org === ws.orgId && r.project === ws.projectId;
+}
 
 async function load() {
+  const gen = generation;
   loading.value = true;
   error.value = "";
   try {
     await ws.init();
-    if (!ws.projectId) {
+    if (gen !== generation) return;
+    const req = beginRequest();
+    if (!req.project) {
       rows.value = [];
       return;
     }
     const res = await api.GET("/api/v1/projects/{projectID}/services", {
-      params: { path: { projectID: ws.projectId } },
+      params: { path: { projectID: req.project } },
     });
+    if (!isCurrent(req)) return;
     rows.value = res.data ?? [];
-    ws.noteServiceCount(ws.projectId, rows.value.length);
+    // Recorded under the project the read was SENT for, and only from an answer that has a list.
+    if (res.data) ws.noteServiceCount(req.project, rows.value.length);
   } catch {
-    error.value = "Could not load services.";
+    if (gen === generation) error.value = "Could not load services.";
   } finally {
-    loading.value = false;
+    if (gen === generation) loading.value = false;
   }
 }
 
@@ -63,23 +85,50 @@ const nameBound = computed(() => checkBound("name", NAME_MAX, newName.value.trim
 
 async function create() {
   if (saving.value || nameBound.value.state === "blocked") return;
+  const req = beginRequest();
+  // No project, no request: `POST /projects//services` is not a create anyone asked for.
+  if (!req.project) return;
   saving.value = true;
   createError.value = "";
-  const res = await api.POST("/api/v1/projects/{projectID}/services", {
-    params: { path: { projectID: ws.projectId } },
-    body: { slug: newSlug.value.trim(), name: newName.value.trim() || undefined },
-  });
-  saving.value = false;
-  if (res.error || !res.data) {
-    createError.value = (res.error as { error?: string })?.error || "Could not create the service.";
-    return;
+  try {
+    const res = await api.POST("/api/v1/projects/{projectID}/services", {
+      params: { path: { projectID: req.project } },
+      body: { slug: newSlug.value.trim(), name: newName.value.trim() || undefined },
+    });
+    if (!isCurrent(req)) return;
+    if (res.error || !res.data) {
+      createError.value = (res.error as { error?: string })?.error || "Could not create the service.";
+      return;
+    }
+    creating.value = false;
+    saving.value = false;
+    await router.push({ name: "service", params: { id: res.data.id! } });
+  } catch {
+    if (isCurrent(req)) createError.value = "Could not create the service.";
+  } finally {
+    if (isCurrent(req)) saving.value = false;
   }
+}
+
+// A switch drops everything held for the previous project at once — the list, its error, the open
+// create dialog and its draft — and reads the new project's list.
+function resetTenantState() {
+  generation += 1;
+  rows.value = [];
+  error.value = "";
   creating.value = false;
-  await router.push({ name: "service", params: { id: res.data.id! } });
+  newSlug.value = "";
+  newName.value = "";
+  createError.value = "";
+  saving.value = false;
+}
+function tenantChanged() {
+  resetTenantState();
+  void load();
 }
 
 onMounted(load);
-watch(() => ws.projectId, load);
+watch(() => [ws.orgId, ws.projectId], tenantChanged);
 </script>
 
 <template>
@@ -203,7 +252,7 @@ watch(() => ws.projectId, load);
     </div>
 
     <!-- create dialog -->
-    <div v-if="creating" class="fixed inset-0 z-40 grid place-items-center bg-black/40 p-4" @click.self="creating = false">
+    <div v-if="creating && canWrite" class="fixed inset-0 z-40 grid place-items-center bg-black/40 p-4" @click.self="creating = false">
       <div class="w-full max-w-[420px] rounded border border-border-strong bg-surface p-5 shadow-lg">
         <h2 class="text-[15px] font-semibold">New service</h2>
         <p class="mt-1 text-[12.5px] text-ink-3">

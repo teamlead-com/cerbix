@@ -24,7 +24,9 @@ interface Row {
 
 const ws = useWorkspace();
 const session = useSession();
-const canWrite = computed(() => session.canProjectWrite(ws.orgId, ws.projectId));
+// iter-0223 review 1: an organization admin or editor passes canProjectWrite with an empty project id,
+// so a write control also needs a selected project (no request to /projects//…).
+const canWrite = computed(() => !!ws.projectId && session.canProjectWrite(ws.orgId, ws.projectId));
 const loading = ref(true);
 const error = ref("");
 const projectWindows = ref<WindowSLA[]>([]);
@@ -101,8 +103,18 @@ function flashProjectSaved() {
   clearTimeout(projSavedTimer);
   projSavedTimer = setTimeout(() => (projSaved.value = false), 2500);
 }
+// The ✓ on a monitor row after its save, on its own timer.
+let rowSavedTimer: ReturnType<typeof setTimeout> | undefined;
+/** A project switch and the unmount end both "saved" flashes: no timer outlives the project it flashed for. */
+function clearSavedFlashes() {
+  clearTimeout(projSavedTimer);
+  projSavedTimer = undefined;
+  clearTimeout(rowSavedTimer);
+  rowSavedTimer = undefined;
+}
 
 async function saveProjectObjective() {
+  if (!ws.projectId) return;
   // The same ONE rule as every other scope, mirrored client-side (D-0165) so the operator reads why
   // instead of a 400: the open interval (0,100), four decimals, half-up.
   const objective = projCanonical.value;
@@ -137,6 +149,7 @@ async function saveProjectObjective() {
 }
 
 async function clearProjectObjective() {
+  if (!ws.projectId) return;
   const gen = loadGen;
   projErr.value = "";
   projSaving.value = true;
@@ -386,7 +399,8 @@ async function saveSlo(m: Monitor) {
     if (idx >= 0) rows.value[idx] = updated;
     editingId.value = null; // close the editor
     savedId.value = m.id!; // brief ✓ flash on the row
-    setTimeout(() => {
+    clearTimeout(rowSavedTimer);
+    rowSavedTimer = setTimeout(() => {
       if (savedId.value === m.id) savedId.value = null;
     }, 1600);
   } catch {
@@ -480,6 +494,7 @@ let loadGen = 0;
 
 function resetMaintenanceState() {
   loadGen++;
+  clearSavedFlashes();
   preview.value = null;
   annulTarget.value = null;
   maintError.value = "";
@@ -516,6 +531,7 @@ function resetMaintenanceState() {
 onUnmounted(() => {
   // A response landing after the view is gone must write nothing.
   loadGen++;
+  clearSavedFlashes();
 });
 
 async function addMaintenance(previewID?: string) {
@@ -566,6 +582,7 @@ async function addMaintenance(previewID?: string) {
 }
 
 async function loadPreview() {
+  if (!ws.projectId) return;
   const gen = loadGen;
   const res = await api.POST("/api/v1/projects/{projectID}/maintenance/preview", {
     params: { path: { projectID: ws.projectId } },
@@ -591,7 +608,7 @@ async function loadPreview() {
 // annulling REWRITES history, so it goes preview → shown change → tokened confirm, exactly
 // like a retroactive create.
 async function startAnnul(w: MaintenanceWindow) {
-  if (!w.id || !w.starts_at || !w.ends_at) return;
+  if (!ws.projectId || !w.id || !w.starts_at || !w.ends_at) return;
   const gen = loadGen;
   maintError.value = "";
   const res = await api.POST("/api/v1/projects/{projectID}/maintenance/preview", {

@@ -51,6 +51,26 @@ const httpMethods = ["GET", "POST", "HEAD", "PUT", "DELETE"];
 const ws = useWorkspace();
 const router = useRouter();
 const route = useRoute();
+
+// ── The workspace a request belongs to (iter-0223) ─────────────────────────────────────────────
+// The form is the selected project's: its lists are that project's, and a create goes into it.
+// Every request captures the organization, the project and a generation when it is sent; a
+// workspace change, or the start of a switch, moves the generation on, and an answer, an error or a
+// `finally` of an older request changes nothing on the screen (the model is MembersPanel.vue). A
+// create or an edit already sent is finished where it was sent, with the choices it was sent with,
+// but it does not navigate to the previous workspace's monitor on the new workspace's screen.
+let tenantGen = 0;
+interface TenantScope {
+  org: string;
+  project: string;
+  gen: number;
+}
+function tenantScope(): TenantScope {
+  return { org: ws.orgId, project: ws.projectId, gen: tenantGen };
+}
+function isCurrentTenant(s: TenantScope): boolean {
+  return s.gen === tenantGen && s.org === ws.orgId && s.project === ws.projectId && !ws.transitionPending;
+}
 const editId = (route.params.id as string) || "";
 const isEdit = computed(() => !!editId);
 const onboardingCreate = computed(() => !isEdit.value && route.query.onboarding === "1");
@@ -446,14 +466,19 @@ function toggleMrRegion(name: string) {
   mrQuorum.value = Math.ceil((s.size + 1) / 2); // default: majority
 }
 const mrEligible = computed(() => !isEdit.value && showTarget.value);
-async function createMultiRegionSet(): Promise<void> {
-  const regionsPicked = [...mrRegions.value];
-  const created: string[] = [];
-  const rollback = async () => {
-    for (const id of created) await api.DELETE("/api/v1/monitors/{monitorID}", { params: { path: { monitorID: id } } });
-  };
+// Everything a multi-region set is created with, read in one go when Save is pressed: the members
+// and the quorum composite are sent over several round trips, and an edit of the form, or the reset
+// a workspace switch makes, meanwhile must not change what the later requests carry (review 1 of
+// iter-0223). Arrays are copied so a later push into the live form's tags does not reach them.
+interface MultiRegionPlan {
+  members: CreateMonitor[];
+  composite: CreateMonitor;
+  quorum: number;
+}
+function multiRegionPlan(): MultiRegionPlan {
+  const name = form.name.trim();
   const base: CreateMonitor = {
-    name: form.name.trim(),
+    name,
     description: form.description.trim(),
     type: form.type,
     target: form.target.trim(),
@@ -466,52 +491,60 @@ async function createMultiRegionSet(): Promise<void> {
     grace_seconds: 0,
     enabled: form.enabled,
     auto_incident: false, // children stay quiet; the composite owns incidents/alerts
-    tags: form.tags,
+    tags: [...form.tags],
   };
   // FR-043: the regional children carry the form's recovery threshold; the composite parent below
   // carries none — above 1 it is refused (D8) and would roll back the children already created.
   if (showRecoveryThreshold.value) base.recovery_threshold = form.recovery_threshold;
   if (form.type === "http") base.method = form.method as CreateMonitor["method"];
-  if (showConditions.value) base.conditions = assembled.value;
+  if (showConditions.value) base.conditions = [...assembled.value];
   { const cfg = typeConfig(); if (cfg) base.config = cfg; }
-  for (const r of regionsPicked) {
+  const members = [...mrRegions.value].map((r): CreateMonitor => ({ ...base, tags: [...form.tags], name: `${name} @ ${r}`, region: r }));
+  const composite: CreateMonitor = {
+    name,
+    description: form.description.trim(),
+    type: "composite",
+    interval_seconds: form.interval_seconds,
+    timeout_seconds: form.timeout_seconds,
+    retries: 0,
+    failure_threshold: 1,
+    confirm_interval_seconds: 0,
+    renotify_seconds: form.renotify_seconds,
+    grace_seconds: 0,
+    enabled: form.enabled,
+    auto_incident: form.auto_incident,
+    tags: [...form.tags],
+    region: "core",
+    escalation_policy_id: form.escalation_policy_id,
+  };
+  return { members, composite, quorum: mrQuorum.value };
+}
+async function createMultiRegionSet(scope: TenantScope, links: ChannelLinks, plan: MultiRegionPlan): Promise<void> {
+  const created: string[] = [];
+  const rollback = async () => {
+    for (const id of created) await api.DELETE("/api/v1/monitors/{monitorID}", { params: { path: { monitorID: id } } });
+  };
+  for (const member of plan.members) {
     const res = await api.POST("/api/v1/projects/{projectID}/monitors", {
-      params: { path: { projectID: ws.projectId } },
-      body: { ...base, name: `${form.name.trim()} @ ${r}`, region: r },
+      params: { path: { projectID: scope.project } },
+      body: member,
     });
     if (res.error || !res.data?.id) {
       await rollback();
-      throw new Error((res.error as { error?: string })?.error || `Could not create the ${r} member.`);
+      throw new Error((res.error as { error?: string })?.error || `Could not create the ${member.region} member.`);
     }
     created.push(res.data.id);
   }
   const comp = await api.POST("/api/v1/projects/{projectID}/monitors", {
-    params: { path: { projectID: ws.projectId } },
-    body: {
-      name: form.name.trim(),
-      description: form.description.trim(),
-      type: "composite",
-      interval_seconds: form.interval_seconds,
-      timeout_seconds: form.timeout_seconds,
-      retries: 0,
-      failure_threshold: 1,
-      confirm_interval_seconds: 0,
-      renotify_seconds: form.renotify_seconds,
-      grace_seconds: 0,
-      enabled: form.enabled,
-      auto_incident: form.auto_incident,
-      tags: form.tags,
-      region: "core",
-      escalation_policy_id: form.escalation_policy_id,
-      config: { children: created.join(","), mode: "quorum", quorum: String(mrQuorum.value) },
-    },
+    params: { path: { projectID: scope.project } },
+    body: { ...plan.composite, config: { children: created.join(","), mode: "quorum", quorum: String(plan.quorum) } },
   });
   if (comp.error || !comp.data?.id) {
     await rollback();
     throw new Error((comp.error as { error?: string })?.error || "Could not create the quorum composite.");
   }
-  await syncChannels(comp.data.id); // alerts live on the composite
-  finishCreate(comp.data.id, "composite");
+  await syncChannels(comp.data.id, links); // alerts live on the composite
+  if (isCurrentTenant(scope)) finishCreate(comp.data.id, "composite");
 }
 const mode = ref<"all" | "any" | "quorum">("all");
 const quorum = ref(2); // down-vote threshold for mode "quorum"
@@ -537,10 +570,17 @@ function toggleChannel(id: string) {
   selectedChannels.value = s;
 }
 
-// Link newly-checked channels and unlink unchecked ones (create starts empty).
-async function syncChannels(monitorID: string) {
-  const before = initialChannels.value;
-  const target = selectedChannels.value;
+// Link newly-checked channels and unlink unchecked ones (create starts empty). The choices are the
+// ones read when Save was pressed: a workspace switch clears the live ones meanwhile.
+interface ChannelLinks {
+  before: Set<string>;
+  target: Set<string>;
+}
+function channelLinks(): ChannelLinks {
+  return { before: new Set(initialChannels.value), target: new Set(selectedChannels.value) };
+}
+async function syncChannels(monitorID: string, links: ChannelLinks) {
+  const { before, target } = links;
   const add = [...target].filter((id) => !before.has(id));
   const remove = [...before].filter((id) => !target.has(id));
   await Promise.all([
@@ -653,7 +693,9 @@ const submitting = ref(false);
 const error = ref("");
 
 const session = useSession();
-const writeAllowed = computed(() => session.canProjectWrite(ws.orgId, ws.projectId));
+// A monitor is written into the selected project: without one there is nothing to write into, even
+// for an organization role that may write in every project (canProjectWrite allows the empty id).
+const writeAllowed = computed(() => !!ws.projectId && session.canProjectWrite(ws.orgId, ws.projectId));
 const descriptionCount = computed(() => descriptionLength(form.description.trim()));
 const descriptionOver = computed(() => descriptionCount.value > MAX_MONITOR_DESCRIPTION);
 // FR-044 (func-alert-text-bounds.md D1, D3, §8): the name is counted in code points of what is sent
@@ -743,6 +785,8 @@ async function submit() {
     error.value = scenarioError.value;
     return;
   }
+  const scope = tenantScope();
+  const links = channelLinks();
   submitting.value = true;
   error.value = "";
   try {
@@ -774,11 +818,11 @@ async function submit() {
         body: patch,
       });
       if (res.error || !res.data) {
-        error.value = (res.error as { error?: string })?.error || "Could not update the monitor.";
+        if (isCurrentTenant(scope)) error.value = (res.error as { error?: string })?.error || "Could not update the monitor.";
         return;
       }
-      await syncChannels(editId);
-      router.push({ name: "monitor", params: { id: editId } });
+      await syncChannels(editId, links);
+      if (isCurrentTenant(scope)) router.push({ name: "monitor", params: { id: editId } });
       return;
     }
     if (multiRegion.value && mrEligible.value) {
@@ -790,10 +834,11 @@ async function submit() {
         error.value = "Quorum must be between 1 and the number of regions.";
         return;
       }
+      const plan = multiRegionPlan(); // read now, before the first request is awaited
       try {
-        await createMultiRegionSet();
+        await createMultiRegionSet(scope, links, plan);
       } catch (e) {
-        error.value = e instanceof Error ? e.message : "Could not create the multi-region set.";
+        if (isCurrentTenant(scope)) error.value = e instanceof Error ? e.message : "Could not create the multi-region set.";
       }
       return;
     }
@@ -821,24 +866,26 @@ async function submit() {
     if (showConditions.value) body.conditions = assembled.value;
     { const cfg = typeConfig(); if (cfg) body.config = cfg; }
     const res = await api.POST("/api/v1/projects/{projectID}/monitors", {
-      params: { path: { projectID: ws.projectId } },
+      params: { path: { projectID: scope.project } },
       body,
     });
     if (res.error || !res.data) {
-      error.value = (res.error as { error?: string })?.error || "Could not create the monitor.";
+      if (isCurrentTenant(scope)) error.value = (res.error as { error?: string })?.error || "Could not create the monitor.";
       return;
     }
-    if (res.data.id) await syncChannels(res.data.id);
-    finishCreate(res.data.id!, form.type);
+    if (res.data.id) await syncChannels(res.data.id, links);
+    if (isCurrentTenant(scope)) finishCreate(res.data.id!, body.type as MonitorType);
   } catch {
-    error.value = isEdit.value ? "Could not update the monitor." : "Could not create the monitor.";
+    if (isCurrentTenant(scope)) error.value = isEdit.value ? "Could not update the monitor." : "Could not create the monitor.";
   } finally {
-    submitting.value = false;
+    if (isCurrentTenant(scope)) submitting.value = false;
   }
 }
 
 async function loadForEdit() {
+  const scope = tenantScope();
   const res = await api.GET("/api/v1/monitors/{monitorID}", { params: { path: { monitorID: editId } } });
+  if (!isCurrentTenant(scope)) return; // the workspace watcher reads it again
   const m = res.data;
   if (!m) {
     error.value = "Monitor not found.";
@@ -942,33 +989,43 @@ async function loadForEdit() {
   }
   // Preselect the channels already linked to this monitor.
   const linked = await api.GET("/api/v1/monitors/{monitorID}/notifications", { params: { path: { monitorID: editId } } });
-  const ids = new Set((linked.data ?? []).map((c) => c.id!).filter(Boolean));
-  selectedChannels.value = new Set(ids);
-  initialChannels.value = new Set(ids);
+  if (isCurrentTenant(scope)) {
+    const ids = new Set((linked.data ?? []).map((c) => c.id!).filter(Boolean));
+    selectedChannels.value = new Set(ids);
+    initialChannels.value = new Set(ids);
+  }
   setTimeout(() => (prefilling.value = false), 0);
 }
 
 async function loadChannels() {
-  if (!ws.projectId) return;
-  const res = await api.GET("/api/v1/projects/{projectID}/notification-channels", { params: { path: { projectID: ws.projectId } } });
+  const scope = tenantScope();
+  if (!scope.project) return;
+  const res = await api.GET("/api/v1/projects/{projectID}/notification-channels", { params: { path: { projectID: scope.project } } });
+  if (!isCurrentTenant(scope)) return;
   channels.value = res.data ?? [];
 }
 
 async function loadEscalationPolicies() {
-  if (!ws.projectId) return;
-  const res = await api.GET("/api/v1/projects/{projectID}/escalation-policies", { params: { path: { projectID: ws.projectId } } });
+  const scope = tenantScope();
+  if (!scope.project) return;
+  const res = await api.GET("/api/v1/projects/{projectID}/escalation-policies", { params: { path: { projectID: scope.project } } });
+  if (!isCurrentTenant(scope)) return;
   escalationPolicies.value = (res.data ?? []).map((p) => ({ id: p.id ?? "", name: p.name ?? "" }));
 }
 
 async function loadProjectMonitors() {
-  if (!ws.projectId) return;
-  const res = await api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: ws.projectId } } });
+  const scope = tenantScope();
+  if (!scope.project) return;
+  const res = await api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: scope.project } } });
+  if (!isCurrentTenant(scope)) return;
   projectMonitors.value = res.data ?? [];
 }
 
 async function loadProjectSecrets() {
-  if (!ws.projectId) return;
-  const res = await api.GET("/api/v1/projects/{projectID}/secrets", { params: { path: { projectID: ws.projectId } } });
+  const scope = tenantScope();
+  if (!scope.project) return;
+  const res = await api.GET("/api/v1/projects/{projectID}/secrets", { params: { path: { projectID: scope.project } } });
+  if (!isCurrentTenant(scope)) return;
   const code = (res.error as { error?: string } | undefined)?.error;
   secretFeatureDisabled.value = code === "feature_disabled";
   projectSecrets.value = res.data ?? [];
@@ -1010,7 +1067,8 @@ const testing = ref(false);
 const testResult = ref<{ up: boolean; latency_ms: number; code: number; msg: string } | null>(null);
 const testError = ref("");
 async function testConnection() {
-  if (!ws.projectId || !isTestable.value) return;
+  const scope = tenantScope();
+  if (!scope.project || !isTestable.value) return;
   testing.value = true;
   testError.value = "";
   testResult.value = null;
@@ -1029,9 +1087,10 @@ async function testConnection() {
     const cfg = typeConfig();
     if (cfg) body.config = cfg;
     const res = await api.POST("/api/v1/projects/{projectID}/monitors/test", {
-      params: { path: { projectID: ws.projectId } },
+      params: { path: { projectID: scope.project } },
       body,
     });
+    if (!isCurrentTenant(scope)) return;
     if (res.error) {
       testError.value = (res.error as { error?: string })?.error || "Test failed.";
       return;
@@ -1039,9 +1098,9 @@ async function testConnection() {
     const d = res.data;
     testResult.value = { up: !!d?.up, latency_ms: d?.latency_ms ?? 0, code: d?.code ?? 0, msg: d?.msg ?? "" };
   } catch {
-    testError.value = "Test failed.";
+    if (isCurrentTenant(scope)) testError.value = "Test failed.";
   } finally {
-    testing.value = false;
+    if (isCurrentTenant(scope)) testing.value = false;
   }
 }
 
@@ -1087,9 +1146,63 @@ async function applyInstanceDefaults() {
   if (d.auto_incident !== undefined) prefill("auto_incident", d.auto_incident);
 }
 
+// The workspace the project lists, and the choices made from them, were read for.
+let listsTenant: { org: string; project: string } | null = null;
+function loadProjectLists() {
+  listsTenant = { org: ws.orgId, project: ws.projectId };
+  return Promise.all([loadChannels(), loadEscalationPolicies(), loadProjectMonitors(), loadProjectSecrets()]);
+}
+
+// A workspace change drops every request in flight at once, with its busy flag, its error and a
+// test result. When the switch settles on ANOTHER workspace, every list of the previous project and
+// every choice that names one of its objects (channels, escalation policy, dependencies, group
+// members, secret reference) is dropped too, and the new project's lists are read — the form a fresh
+// mount would show, the typed fields aside. When it settles back on the same workspace (a switch that
+// failed), the draft and its choices are kept and only the reads it interrupted are made again.
+// In the app the shell leaves this page after a switch; this is what the page does while it is still
+// mounted, and what it does not do after it is gone.
+watch(
+  () => [ws.orgId, ws.projectId, ws.transitionPending],
+  () => {
+    tenantGen += 1;
+    submitting.value = false;
+    error.value = "";
+    testing.value = false;
+    testResult.value = null;
+    testError.value = "";
+    if (!listsTenant || ws.transitionPending) return; // before the first read, or while switching
+    const changed = ws.orgId !== listsTenant.org || ws.projectId !== listsTenant.project;
+    if (changed) {
+      channels.value = [];
+      selectedChannels.value = new Set();
+      initialChannels.value = new Set();
+      escalationPolicies.value = [];
+      form.escalation_policy_id = "";
+      projectMonitors.value = [];
+      depIds.value = new Set();
+      childIds.value = new Set();
+      projectSecrets.value = [];
+      projectSecretsLoaded.value = false;
+      secretFeatureDisabled.value = false;
+      secretRef.value = "";
+      // A binding names its project secret: the next project may hold one of the same name, and a
+      // kept choice would silently point at it. The bindings' names and where they are used are
+      // typed fields and stay; each is left without a secret, which the form refuses at the field
+      // until one of this project's is chosen. A half-filled binding is closed.
+      for (const b of scenarioBindings.value) b.secret = "";
+      newBinding.value = null;
+      for (const b of canary.bindings) b.secret = "";
+    }
+    void (async () => {
+      await loadProjectLists();
+      if (changed && isEdit.value) await loadForEdit();
+    })();
+  },
+);
+
 onMounted(async () => {
   await ws.init();
-  await Promise.all([loadChannels(), loadEscalationPolicies(), loadProjectMonitors(), loadProjectSecrets(), loadRegions()]);
+  await Promise.all([loadProjectLists(), loadRegions()]);
   if (isEdit.value) await loadForEdit();
   else {
     const requestedType = typeof route.query.type === "string" ? route.query.type : "";
@@ -2138,7 +2251,7 @@ const selectCls =
             </div>
           </section>
 
-          <div v-if="!writeAllowed" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] text-ink-3">You don't have permission to write in this project.</div>
+          <div v-if="ws.projectId && !writeAllowed" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] text-ink-3">You don't have permission to write in this project.</div>
           <div v-if="nameBound.error" class="rounded-sm border border-down/40 bg-down-weak px-3 py-2 text-[13px] text-down" data-testid="monitor-name-bound-error">{{ nameBound.error }}</div>
           <div v-if="error" class="rounded-sm border border-down/40 bg-down-weak px-3 py-2 text-[13px] text-down">{{ error }}</div>
 

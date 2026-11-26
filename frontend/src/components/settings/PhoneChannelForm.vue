@@ -254,6 +254,12 @@ onBeforeUnmount(() => {
   code.value = "";
 });
 
+/** Re-reads /me after a refusal that says phone alerts are off — only while this form is mounted: an
+ * answer that arrives after it was unmounted (a switch, or the dialog closed) re-reads nothing. */
+function refetchMe() {
+  if (alive) void session.fetchMe();
+}
+
 /** A refusal that says phone alerts are off: every surface re-reads /me (Task 1's rule). */
 async function refused(err: unknown, fallback: string): Promise<string> {
   const reason = phoneErrorReason(err);
@@ -272,7 +278,7 @@ async function refused(err: unknown, fallback: string): Promise<string> {
   // The project's effective settings changed under the form (3r): the view re-reads them with its list.
   if (reason === "telephony_disabled" || reason === "voice_unsupported_by_provider") emit("stale");
   if (reason === "telephony_disabled") {
-    void session.fetchMe();
+    refetchMe();
     return phoneErrorMessage(err, isEdit.value ? fallback : OFF_CREATE);
   }
   if (reason === "voice_unsupported_by_provider" && !isEdit.value) return phoneErrorMessage(err, VOICE_CREATE);
@@ -362,7 +368,7 @@ async function sendCode(via: CodeVia) {
       const reason = phoneErrorReason(res.error);
       // telephony off, or a call refused while /me said one could be made: re-read /me.
       if (reason === "telephony_disabled" || reason === "voice_unsupported_by_provider") {
-        void session.fetchMe();
+        refetchMe();
         // "Call with the code" follows the project's effective `can_call`: the view re-reads it.
         emit("stale");
       }
@@ -406,7 +412,7 @@ async function verify() {
         codeIncorrect.value = answer.incorrect;
         codeDead.value = answer.dead;
       } else {
-        if (reason === "telephony_disabled") void session.fetchMe();
+        if (reason === "telephony_disabled") refetchMe();
         codeError.value = phoneErrorMessage(res.error, VERIFY_FAILED);
       }
       return;
@@ -431,7 +437,7 @@ async function enable() {
   try {
     const res = await api.PATCH("/api/v1/notification-channels/{channelID}", { params: { path: { channelID: id } }, body: { enabled: true } });
     if (res.error || !res.data) {
-      if (phoneErrorReason(res.error) === "telephony_disabled") void session.fetchMe();
+      if (phoneErrorReason(res.error) === "telephony_disabled") refetchMe();
       enableError.value = phoneErrorMessage(res.error, ENABLE_FAILED);
       return;
     }

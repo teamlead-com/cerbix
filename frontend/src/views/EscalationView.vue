@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import { api } from "@/api/client";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
@@ -23,28 +23,67 @@ const channels = ref<Channel[]>([]);
 const policies = ref<Policy[]>([]);
 const schedules = ref<Schedule[]>([]);
 
-const canWrite = computed(() => session.canProjectWrite(ws.orgId, ws.projectId));
+// Policies, schedules and covers live IN a project: with none selected (an organization without
+// projects) no composer, edit or cover control is offered, whatever the role — `canProjectWrite` grants
+// an organization admin or editor any project id, the empty one included.
+const canWrite = computed(() => !!ws.projectId && session.canProjectWrite(ws.orgId, ws.projectId));
 const channelName = (id: string) => channels.value.find((c) => c.id === id)?.name ?? id;
 const scheduleName = (id: string) => schedules.value.find((s) => s.id === id)?.name ?? id;
 const targetLabel = (t: Target) =>
   t.type === "schedule" ? `on-call: ${scheduleName(t.id)}` : channelName(t.id);
 
+// ── The project a request belongs to (iter-0223) ────────────────────────────────────────────────
+// Policies, schedules, their overrides, the channels they target and the monitors that use them all
+// belong to ONE project. A request captures the project and this epoch when it is sent; a switch of
+// project (or of organization, which always changes the project) moves the epoch on, so an answer, an
+// error or a `finally` of the previous project changes nothing on the current one. On a switch the
+// previous project's state is dropped at once (the model is SettingsView.vue's projectScope).
+let projectEpoch = 0;
+interface ProjectScope {
+  pid: string;
+  epoch: number;
+}
+const projectScope = (): ProjectScope => ({ pid: ws.projectId, epoch: projectEpoch });
+const isCurrentProject = (s: ProjectScope) => s.epoch === projectEpoch && s.pid === ws.projectId;
+// Only the newest read writes the lists and owns the loading flag: a mutation's re-read and a
+// switch's read may overlap, and an older one's answer or `finally` must not land after a newer one's.
+let loadSeq = 0;
+
 async function loadAll() {
+  const seq = ++loadSeq;
+  const scope = projectScope();
+  const current = () => seq === loadSeq && isCurrentProject(scope);
   loading.value = true;
-  if (ws.projectId) {
+  error.value = "";
+  try {
+    if (!scope.pid) {
+      // No project: nothing to read, and the empty lists say so.
+      channels.value = [];
+      policies.value = [];
+      schedules.value = [];
+      projectMonitors.value = [];
+      overrides.value = {};
+      onCallNow.value = {};
+      return;
+    }
     const [ch, pol, sch, mons] = await Promise.all([
-      api.GET("/api/v1/projects/{projectID}/notification-channels", { params: { path: { projectID: ws.projectId } } }),
-      api.GET("/api/v1/projects/{projectID}/escalation-policies", { params: { path: { projectID: ws.projectId } } }),
-      api.GET("/api/v1/projects/{projectID}/oncall-schedules", { params: { path: { projectID: ws.projectId } } }),
-      api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: ws.projectId } } }),
+      api.GET("/api/v1/projects/{projectID}/notification-channels", { params: { path: { projectID: scope.pid } } }),
+      api.GET("/api/v1/projects/{projectID}/escalation-policies", { params: { path: { projectID: scope.pid } } }),
+      api.GET("/api/v1/projects/{projectID}/oncall-schedules", { params: { path: { projectID: scope.pid } } }),
+      api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: scope.pid } } }),
     ]);
+    if (!current()) return;
     channels.value = ch.data ?? [];
     policies.value = pol.data ?? [];
     schedules.value = sch.data ?? [];
     projectMonitors.value = mons.data ?? [];
-    await loadScheduleExtras();
+    await loadScheduleExtras(current);
+  } catch {
+    if (current()) error.value = "Could not load escalation policies and on-call schedules.";
+  } finally {
+    // An older read never ends the current one's loading.
+    if (seq === loadSeq) loading.value = false;
   }
-  loading.value = false;
 }
 
 // Overrides + current on-call per schedule (vacation cover).
@@ -56,7 +95,7 @@ function ovDraft(id: string) {
   if (!ovForm[id]) ovForm[id] = { channel_id: "", starts_at: "", ends_at: "" };
   return ovForm[id];
 }
-async function loadScheduleExtras() {
+async function loadScheduleExtras(current: () => boolean) {
   const ov: Record<string, Override[]> = {};
   const cur: Record<string, string> = {};
   await Promise.all(
@@ -71,21 +110,27 @@ async function loadScheduleExtras() {
       cur[id] = c.data?.channel_id ?? "";
     }),
   );
+  if (!current()) return;
   overrides.value = ov;
   onCallNow.value = cur;
 }
 async function addOverride(id: string) {
   const f = ovDraft(id);
   if (!f.channel_id || !f.starts_at || !f.ends_at) return;
+  const scope = projectScope();
+  if (!scope.pid) return;
   await api.POST("/api/v1/oncall-schedules/{scheduleID}/overrides", {
     params: { path: { scheduleID: id } },
     body: { channel_id: f.channel_id, starts_at: isoInstant(new Date(f.starts_at)), ends_at: isoInstant(new Date(f.ends_at)) },
   });
+  if (!isCurrentProject(scope)) return;
   ovForm[id] = { channel_id: "", starts_at: "", ends_at: "" };
   await loadAll();
 }
 async function deleteOverride(oid: string) {
+  const scope = projectScope();
   await api.DELETE("/api/v1/oncall-overrides/{overrideID}", { params: { path: { overrideID: oid } } });
+  if (!isCurrentProject(scope)) return;
   await loadAll();
 }
 // NFR-025b: an override window is two INSTANTS an operator chose, and both used to render with no
@@ -174,11 +219,21 @@ async function createPolicy() {
     policyError.value = "Every step needs at least one target.";
     return;
   }
+  const scope = projectScope();
+  // No project, no request: `POST /projects//escalation-policies` is not a save anyone asked for.
+  if (!scope.pid) return;
   savingPolicy.value = true;
   const body = { name: policyForm.name.trim(), repeat_last: policyForm.repeat_last, steps: policyForm.steps };
-  const res = editingPolicyId.value
-    ? await api.PUT("/api/v1/escalation-policies/{policyID}", { params: { path: { policyID: editingPolicyId.value } }, body })
-    : await api.POST("/api/v1/projects/{projectID}/escalation-policies", { params: { path: { projectID: ws.projectId } }, body });
+  let res;
+  try {
+    res = editingPolicyId.value
+      ? await api.PUT("/api/v1/escalation-policies/{policyID}", { params: { path: { policyID: editingPolicyId.value } }, body })
+      : await api.POST("/api/v1/projects/{projectID}/escalation-policies", { params: { path: { projectID: scope.pid } }, body });
+  } catch {
+    res = { error: { error: "Could not save the policy." } };
+  }
+  // Saved for the previous project: its result, error and Saving… are not this project's.
+  if (!isCurrentProject(scope)) return;
   savingPolicy.value = false;
   if (res.error) {
     policyError.value = (res.error as { error?: string })?.error || "Could not save the policy.";
@@ -190,7 +245,9 @@ async function createPolicy() {
 
 const confirmDeletePolicyId = ref("");
 async function deletePolicy(id: string) {
+  const scope = projectScope();
   await api.DELETE("/api/v1/escalation-policies/{policyID}", { params: { path: { policyID: id } } });
+  if (!isCurrentProject(scope)) return;
   confirmDeletePolicyId.value = "";
   if (editingPolicyId.value === id) resetPolicyForm();
   await loadAll();
@@ -251,6 +308,8 @@ async function createSchedule() {
   }
   if (scheduleNameBound.value.state === "blocked") return;
   const anchor = scheduleForm.anchor_at ? isoInstant(new Date(scheduleForm.anchor_at)) : isoInstant(new Date());
+  const scope = projectScope();
+  if (!scope.pid) return;
   savingSchedule.value = true;
   const body = {
     name: scheduleForm.name.trim(),
@@ -258,9 +317,15 @@ async function createSchedule() {
     anchor_at: anchor,
     participants: scheduleForm.participants,
   };
-  const res = editingScheduleId.value
-    ? await api.PUT("/api/v1/oncall-schedules/{scheduleID}", { params: { path: { scheduleID: editingScheduleId.value } }, body })
-    : await api.POST("/api/v1/projects/{projectID}/oncall-schedules", { params: { path: { projectID: ws.projectId } }, body });
+  let res;
+  try {
+    res = editingScheduleId.value
+      ? await api.PUT("/api/v1/oncall-schedules/{scheduleID}", { params: { path: { scheduleID: editingScheduleId.value } }, body })
+      : await api.POST("/api/v1/projects/{projectID}/oncall-schedules", { params: { path: { projectID: scope.pid } }, body });
+  } catch {
+    res = { error: { error: "Could not save the schedule." } };
+  }
+  if (!isCurrentProject(scope)) return;
   savingSchedule.value = false;
   if (res.error) {
     scheduleError.value = (res.error as { error?: string })?.error || "Could not save the schedule.";
@@ -271,7 +336,9 @@ async function createSchedule() {
 }
 const confirmDeleteScheduleId = ref("");
 async function deleteSchedule(id: string) {
+  const scope = projectScope();
   await api.DELETE("/api/v1/oncall-schedules/{scheduleID}", { params: { path: { scheduleID: id } } });
+  if (!isCurrentProject(scope)) return;
   confirmDeleteScheduleId.value = "";
   if (editingScheduleId.value === id) resetScheduleForm();
   await loadAll();
@@ -280,10 +347,48 @@ async function deleteSchedule(id: string) {
 const shiftLabel = (s: number) => shiftPresets.find((p) => p.seconds === s)?.label ?? `${Math.round(s / 86400)}d`;
 const fmtOffset = (s: number) => (s === 0 ? "immediately" : s % 3600 === 0 ? `${s / 3600}h` : `${Math.round(s / 60)}m`);
 
+/** Everything the view holds of one project goes at once, before the new project answers. */
+function projectChanged() {
+  projectEpoch += 1;
+  error.value = "";
+  channels.value = [];
+  policies.value = [];
+  schedules.value = [];
+  projectMonitors.value = [];
+  overrides.value = {};
+  onCallNow.value = {};
+  for (const k of Object.keys(ovForm)) delete ovForm[k];
+  resetPolicyForm();
+  savingPolicy.value = false;
+  confirmDeletePolicyId.value = "";
+  resetScheduleForm();
+  scheduleForm.shift_seconds = 604800;
+  savingSchedule.value = false;
+  confirmDeleteScheduleId.value = "";
+  void loadAll();
+}
+
 onMounted(async () => {
-  await ws.init();
+  const epoch = projectEpoch;
+  const seq = loadSeq;
+  // The workspace read belongs to this mount only while no switch and no newer read came after it:
+  // a switch started its own read, which owns the loading flag and the error from then on.
+  const mine = () => epoch === projectEpoch && seq === loadSeq;
+  let ready = false;
+  try {
+    await ws.init();
+    ready = true;
+  } catch {
+    if (mine()) error.value = "Could not load escalation policies and on-call schedules.";
+  } finally {
+    // A rejected read ends "Loading…" with its error; a stale one leaves the current flag alone.
+    if (!ready && mine()) loading.value = false;
+  }
+  if (!ready || !mine()) return;
   await loadAll();
 });
+// An organization switch always changes the project too; both are watched so neither is missed.
+watch(() => [ws.orgId, ws.projectId] as const, projectChanged);
 
 const inputCls =
   "h-[36px] w-full rounded-sm border border-border bg-surface-2 px-[11px] text-[13.5px] text-ink outline-none focus:border-accent focus:bg-surface";

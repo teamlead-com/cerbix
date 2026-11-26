@@ -15,24 +15,43 @@ const session = useSession();
 const loading = ref(true);
 const monitors = ref<Monitor[]>([]);
 const error = ref("");
+// A monitor is created IN a project: with none selected there is no create to offer, whatever the role
+// (`canProjectWrite` grants an organization admin or editor any project id, the empty one included).
+const canCreate = computed(() => !!ws.projectId && session.canProjectWrite(ws.orgId, ws.projectId));
+
+// iter-0223: the list and the filters built from it belong to ONE project. Every read captures the
+// organization, the project and a generation when it is sent; a switch moves the generation on and
+// clears the page, and an answer, an error or a `finally` of an older read changes nothing.
+type RequestScope = { org: string; project: string; gen: number };
+let generation = 0;
+function beginRequest(): RequestScope {
+  return { org: ws.orgId, project: ws.projectId, gen: generation };
+}
+function isCurrent(r: RequestScope): boolean {
+  return r.gen === generation && r.org === ws.orgId && r.project === ws.projectId;
+}
 
 async function load() {
+  const gen = generation;
   loading.value = true;
   error.value = "";
   try {
     await ws.init();
-    if (!ws.projectId) {
+    if (gen !== generation) return;
+    const req = beginRequest();
+    if (!req.project) {
       monitors.value = [];
       return;
     }
     const res = await api.GET("/api/v1/projects/{projectID}/monitors", {
-      params: { path: { projectID: ws.projectId } },
+      params: { path: { projectID: req.project } },
     });
+    if (!isCurrent(req)) return;
     monitors.value = res.data ?? [];
   } catch {
-    error.value = "Could not load monitors.";
+    if (gen === generation) error.value = "Could not load monitors.";
   } finally {
-    loading.value = false;
+    if (gen === generation) loading.value = false;
   }
 }
 
@@ -108,15 +127,26 @@ const shown = computed(() => {
   });
 });
 
+// A switch drops the previous project's list at once, and the tag and source filters with it: their
+// values are that project's tags and file providers, so kept they would hide the new project's rows.
+function tenantChanged() {
+  generation += 1;
+  monitors.value = [];
+  error.value = "";
+  activeTags.value = new Set();
+  sourceFilter.value = "all";
+  void load();
+}
+
 onMounted(load);
-watch(() => ws.projectId, load);
+watch(() => [ws.orgId, ws.projectId], tenantChanged);
 </script>
 
 <template>
   <AppShell active="monitors" :crumbs="[{ label: ws.orgName || 'cerbix' }, { label: ws.projectName || '…', to: { name: 'dashboard' } }, { label: 'Monitors' }]">
     <template #actions>
       <RouterLink
-        v-if="session.canProjectWrite(ws.orgId, ws.projectId)"
+        v-if="canCreate"
         :to="{ name: 'monitor-new' }"
         class="flex h-[34px] items-center gap-[7px] rounded-sm bg-accent px-[13px] text-[13px] font-medium text-accent-ink hover:bg-accent-2"
       >
@@ -210,7 +240,7 @@ watch(() => ws.projectId, load);
             <tr v-if="!monitors.length && !loading">
               <td colspan="5" class="px-4 py-10 text-center text-[13px] text-ink-3">
                 No monitors yet.
-                <RouterLink v-if="session.canProjectWrite(ws.orgId, ws.projectId)" :to="{ name: 'monitor-new' }" class="text-accent hover:underline">Add the first one.</RouterLink>
+                <RouterLink v-if="canCreate" :to="{ name: 'monitor-new' }" class="text-accent hover:underline">Add the first one.</RouterLink>
               </td>
             </tr>
           </tbody>

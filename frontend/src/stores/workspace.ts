@@ -413,11 +413,27 @@ export const useWorkspace = defineStore("workspace", {
     // or a human-readable error. Requires a global admin (enforced by the API).
     async createOrg(name: string, slug: string): Promise<string> {
       if (this.transitionPending) return WORKSPACE_TRANSITION_ERROR;
+      const orgAtStart = this.orgId;
+      const projectAtStart = this.projectId;
+      const generationAtStart = this.transition.generation;
       const res = await api.POST("/api/v1/organizations", { body: { slug, name } });
       if (res.error || !res.data) {
         return (res.error as { error?: string })?.error || "Could not create the organization.";
       }
-      this.orgs.push(res.data);
+      // A forced re-read (`init(true)`) answered meanwhile may already list it.
+      const created = res.data;
+      if (!this.orgs.some((o) => o.id === created.id)) this.orgs.push(created);
+      // iter-0223: a switch made while the organization was being created wins — the new
+      // organization is listed, but the operator is not moved out of where they went: neither to
+      // another organization nor to another project of this one (review 1).
+      if (
+        this.orgId !== orgAtStart ||
+        this.projectId !== projectAtStart ||
+        this.transition.generation !== generationAtStart ||
+        this.transitionPending
+      ) {
+        return WORKSPACE_TRANSITION_ERROR;
+      }
       const switched = await this.selectOrg(res.data.id!); // sets orgId + loads its (empty) projects
       return switched ? "" : this.transitionError || SELECTED_ORG_PROJECT_ERROR;
     },
@@ -427,6 +443,7 @@ export const useWorkspace = defineStore("workspace", {
       if (!this.orgId) return "Select an organization first.";
       if (this.transitionPending) return WORKSPACE_TRANSITION_ERROR;
       const orgAtStart = this.orgId;
+      const projectAtStart = this.projectId;
       const generationAtStart = this.transition.generation;
       const res = await api.POST("/api/v1/organizations/{orgID}/projects", {
         params: { path: { orgID: orgAtStart } },
@@ -439,6 +456,12 @@ export const useWorkspace = defineStore("workspace", {
         return (res.error as { error?: string })?.error || "Could not create the project.";
       }
       const project = res.data;
+      // iter-0223: the operator picked another project of this organization meanwhile — the new
+      // project is listed, but that choice stands.
+      if (this.projectId !== projectAtStart) {
+        this.projects = [...this.projects, project];
+        return WORKSPACE_TRANSITION_ERROR;
+      }
       this.$patch({
         projects: [...this.projects, project],
         projectId: project.id!,
@@ -452,6 +475,7 @@ export const useWorkspace = defineStore("workspace", {
     // (enforced by the API); refused for file-provider-managed projects.
     async deleteProject(id: string): Promise<string> {
       if (this.transitionPending) return WORKSPACE_TRANSITION_ERROR;
+      const orgAtStart = this.orgId;
       const res = await api.DELETE("/api/v1/projects/{projectID}", {
         params: { path: { projectID: id } },
       });
@@ -462,6 +486,34 @@ export const useWorkspace = defineStore("workspace", {
         }
         return code || "Could not delete the project.";
       }
+      // iter-0223: the workspace left this organization (or is leaving it) meanwhile. The project
+      // list it holds now belongs to another read; patching it would publish an empty or stale
+      // selection over the switch in flight. Review 1: a switch still in flight is waited for first,
+      // as deleteOrg does, so the caller learns the outcome only once the workspace has settled (and
+      // DangerZonePanel sees the user's own move instead of navigating over it). If the switch failed,
+      // it restored this organization's list from before the deletion, which still names the deleted
+      // project: that project is dropped from it, by the same rule as below. A switch that succeeded,
+      // to another organization, is left untouched.
+      if (this.transitionPending) {
+        while (this.transitionPending) {
+          const signal = transitionSignal(this, this.transition.generation);
+          if (!signal) break;
+          await signal.promise;
+        }
+        if (this.orgId !== orgAtStart || !this.projects.some((p) => p.id === id)) return "";
+        const projects = this.projects.filter((p) => p.id !== id);
+        const nextProjectId = this.projectId === id ? projects[0]?.id ?? "" : this.projectId;
+        this.$patch({
+          projects,
+          projectId: nextProjectId,
+          // A failed switch leaves its error state; it is about that switch, not this list.
+          projectState: this.projectState === "error" ? "error" : projects.length ? "ready" : "empty",
+        });
+        if (nextProjectId) localStorage.setItem(LAST_PROJECT, nextProjectId);
+        else localStorage.removeItem(LAST_PROJECT);
+        return "";
+      }
+      if (this.orgId !== orgAtStart) return "";
       const projects = this.projects.filter((p) => p.id !== id);
       const nextProjectId = this.projectId === id ? projects[0]?.id ?? "" : this.projectId;
       this.$patch({
@@ -487,6 +539,19 @@ export const useWorkspace = defineStore("workspace", {
           return "This organization has file-provider-managed projects — remove their config files to delete it.";
         }
         return code || "Could not delete the organization.";
+      }
+      // iter-0223: a switch to another organization is in flight — let it finish instead of
+      // replacing it; only if it fails (and so restored the deleted organization) is a replacement
+      // chosen here. Review 1: the deleted organization leaves the list only once the switch has
+      // settled, so a page that watches the switch publish still sees it listed and knows the move
+      // was the user's own, not this deletion's (OrgDangerZonePanel's `movedAway`).
+      if (this.transitionPending && this.transition.pendingOrgId !== id) {
+        const signal = transitionSignal(this, this.transition.generation);
+        const switched = signal ? await signal.promise : false;
+        if (switched && this.orgId !== id) {
+          this.orgs = this.orgs.filter((o) => o.id !== id);
+          return "";
+        }
       }
       const wasCurrent = this.orgId === id;
       this.orgs = this.orgs.filter((o) => o.id !== id);

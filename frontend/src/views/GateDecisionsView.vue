@@ -117,6 +117,8 @@ function setError(msg: string, status: number | "client" | null) {
 
 /** Validate the draft; on success make it the applied filters and load the first page. */
 function apply() {
+  // No project, no question: the ledger is a project's, and a request would name `/projects//…`.
+  if (!ws.projectId) return;
   const refusal = rangeRefusal(draft.value.from, draft.value.to);
   if (refusal) {
     // Refused here, before the request — and whatever was in flight is for filters the operator
@@ -166,6 +168,7 @@ function failed(res: { error?: unknown; response?: Response }) {
 }
 
 async function loadFirst() {
+  if (!ws.projectId) return;
   const { controller, mine } = begin();
   loading.value = true;
   loadingMore.value = false;
@@ -194,7 +197,7 @@ async function loadFirst() {
 
 async function loadMore() {
   const cursor = nextCursor.value;
-  if (!cursor || loading.value || loadingMore.value) return;
+  if (!cursor || loading.value || loadingMore.value || !ws.projectId) return;
   // The same generation guard as the first page: a filter change, a project switch or an unmount
   // between click and answer bumps the generation, and this page is dropped when it lands.
   const { controller, mine } = begin();
@@ -224,9 +227,10 @@ async function loadMore() {
 // the route pre-selected, so the filter the operator arrived with still shows as selected.
 async function loadServices() {
   servicesInflight?.abort();
+  const projectID = ws.projectId;
+  if (!projectID) return;
   const controller = new AbortController();
   servicesInflight = controller;
-  const projectID = ws.projectId;
   try {
     const res = await api.GET("/api/v1/projects/{projectID}/services", {
       params: { path: { projectID } },
@@ -274,13 +278,21 @@ onMounted(async () => {
   await ws.init();
   if (ws.projectId && !booted) start(true);
 });
+// iter-0223: the rows, the cursor, the error line and the picker's options are ONE project's. A
+// switch of project — and of organization, which the workspace publishes as `projectId: ""` first
+// and then the new org with its project in one patch, so this watcher sees every org switch too —
+// drops them at once, before the new project's answer; what is still in flight for the previous one
+// is aborted by `cancelAll()` and dropped by the generation and project checks when it lands.
+// The range and the filters are reset by `start()`; with no project nothing is asked.
 watch(
   () => ws.projectId,
   (id) => {
-    if (!id) {
-      cancelAll();
-      return;
-    }
+    cancelAll();
+    rows.value = [];
+    nextCursor.value = null;
+    services.value = [];
+    setError("", null);
+    if (!id) return;
     start(!booted);
   },
 );
@@ -357,7 +369,7 @@ const stateLabel = (s: GateState) => statePill(s).label;
           <button
             type="button"
             class="inline-flex h-[30px] items-center rounded-sm border border-border bg-surface px-3 text-[13px] text-ink hover:border-border-strong disabled:opacity-50"
-            :disabled="loading"
+            :disabled="loading || !ws.projectId"
             data-testid="gate-decisions-apply"
             @click="apply"
           >

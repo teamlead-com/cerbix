@@ -556,9 +556,47 @@ onBeforeUnmount(() => {
   loadGeneration++;
   if (pollTimer) clearTimeout(pollTimer);
 });
+// The onboarding state of one workspace (iter-0223): the first-monitor journey, its candidate monitor
+// (taken once from the `?onboarding=1&monitor=` link of THAT workspace), the region answer read for
+// it, the poll and an open guide. The Dashboard stays mounted across a switch, so they are dropped
+// at once when the organization or project changes; the guide then opens again only when the new
+// workspace's own onboarding asks for it (recomputeOnboarding). The first read of a cold workspace
+// (nothing was selected before) is not a switch: the journey of the link survives it.
+function resetWorkspaceOnboarding() {
+  guideOpen.value = false;
+  onboardingJourneyActive.value = false;
+  onboardingCandidateId.value = "";
+  onboardingRegionLive.value = undefined;
+  pollAttempt = 0;
+  if (pollTimer) clearTimeout(pollTimer);
+  pollTimer = undefined;
+}
+// The onboarding state belongs to the last SETTLED workspace. A forced re-read (`ws.init(true)`, which
+// the guide's entry button runs) clears the project while it is pending and then publishes the same
+// organization and project again: comparing with that pending in-between value would close the guide
+// the user has just opened. So only a workspace that has settled — no transition pending — and differs
+// from the previous settled one is a switch.
+// Review 1: no organization at all (the last one deleted) is a settled workspace too, so leaving A
+// for it drops A's state. A Dashboard mounted while a switch is in flight from a loaded workspace
+// knows the organization it is leaving (the store keeps it committed until the switch publishes),
+// but not its project (cleared while pending): `null` compares the organization only, so a failed
+// switch that restores A keeps A's journey and a switch to B drops it.
+let settledOrg = ws.transitionPending ? (ws.loaded ? ws.orgId : "") : ws.orgId;
+let settledProject: string | null = ws.transitionPending ? null : ws.projectId;
 watch(
-  () => [ws.orgId, ws.projectId, ws.transitionPending],
-  () => load(),
+  () => [ws.orgId, ws.projectId, ws.transitionPending] as const,
+  ([org, project, pending]) => {
+    if (!pending) {
+      if (
+        settledOrg &&
+        (org !== settledOrg || (settledProject !== null && project !== settledProject))
+      )
+        resetWorkspaceOnboarding();
+      settledOrg = org;
+      settledProject = project;
+    }
+    load();
+  },
 );
 watch(
   () => [
@@ -609,7 +647,7 @@ watch(
         Get started
       </button>
       <RouterLink
-        v-if="session.canProjectWrite(ws.orgId, ws.projectId)"
+        v-if="!!ws.projectId && session.canProjectWrite(ws.orgId, ws.projectId)"
         :to="{ name: 'monitor-new' }"
         class="flex h-[34px] items-center gap-[7px] rounded-sm bg-accent px-[13px] text-[13px] font-medium text-accent-ink hover:bg-accent-2"
       >

@@ -58,6 +58,24 @@ const onboardingReturn = computed(() => route.query?.onboarding === "1");
 // current one's screen, which is the race a remount alone does not close.
 let loadTicket = 0;
 
+// ── The workspace a request belongs to (iter-0223) ─────────────────────────────────────────────
+// The monitor is the route's, but the successor picker, the convert dialog and the monitor list a
+// deletion returns to are the selected workspace's. Every action captures the organization, the
+// project and a generation when it is sent; a workspace change moves the generation on, and an
+// answer, an error or a `finally` of an older one changes nothing (the model is MembersPanel.vue).
+let tenantGen = 0;
+interface TenantScope {
+  org: string;
+  project: string;
+  gen: number;
+}
+function tenantScope(): TenantScope {
+  return { org: ws.orgId, project: ws.projectId, gen: tenantGen };
+}
+function isCurrentTenant(s: TenantScope): boolean {
+  return s.gen === tenantGen && s.org === ws.orgId && s.project === ws.projectId && !ws.transitionPending;
+}
+
 const loading = ref(true);
 const monitor = ref<Monitor | null>(null);
 const escalationPolicyName = ref("");
@@ -666,58 +684,102 @@ const dependsOn = computed(() =>
 );
 const requiredBy = computed(() => projectMonitors.value.filter((m) => (m.depends_on ?? []).includes(id.value)));
 
+// Review round 2: the PRIMARY read is the monitor, its SLA and its checks. When any of them fails (an
+// error answer or a transport error) the page says so in one block and shows no measured card, because
+// an empty card reads as data: "No checks recorded yet.", an SLA strip of nothing, "timeout s". The
+// monitor's own header stays when only its SLA or checks failed — its facts were read, and its actions
+// (pause, edit, delete) still apply. The error belongs to one load: a new load, another monitor id or
+// another workspace clears it.
+const loadError = ref("");
+const primaryShown = computed(() => !!monitor.value && !loadError.value);
+
+/** Everything the page holds about the monitor it shows; nothing of it may outlive a failed read. */
+function clearMonitorData() {
+  monitor.value = null;
+  windows.value = [];
+  heartbeats.value = [];
+  availability.value = [];
+  projectMonitors.value = [];
+  openIncident.value = null;
+  expectedRuns.value = null;
+  escalationPolicyName.value = "";
+}
+
+/** A read failed when it was rejected (transport) or answered with an error. */
+function readFailed<T extends { error?: unknown }>(r: PromiseSettledResult<T>): boolean {
+  return r.status === "rejected" || !!r.value.error;
+}
+
 async function load() {
   const ticket = ++loadTicket;
   const monitorID = id.value;
   loading.value = true;
+  loadError.value = "";
   if (ws.transitionPending) {
-    monitor.value = null;
-    windows.value = [];
-    heartbeats.value = [];
-    availability.value = [];
-    projectMonitors.value = [];
-    openIncident.value = null;
+    clearMonitorData();
     loading.value = false;
     return;
   }
-  const [mon, sla, hb] = await Promise.all([
-    api.GET("/api/v1/monitors/{monitorID}", { params: { path: { monitorID } } }),
-    api.GET("/api/v1/monitors/{monitorID}/sla", { params: { path: { monitorID } } }),
-    api.GET("/api/v1/monitors/{monitorID}/heartbeats", { params: { path: { monitorID }, query: { limit: 60 } } }),
-  ]);
-  if (ticket !== loadTicket || ws.transitionPending) return;
-  monitor.value = mon.data ?? null;
-  windows.value = sla.data?.windows ?? [];
-  heartbeats.value = hb.data ?? [];
-
-  const pid = monitor.value?.project_id;
-  if (pid) {
-    await ws.init();
-    if (ticket !== loadTicket || ws.transitionPending) return;
-    // FR-032 §13a. The window the panel actually drew, so the ledger answer and the points
-    // describe the same span: asking for a fixed range would fetch windows for time the panel is
-    // not showing, and — worse — could miss the ones it is.
-    const drawn = panelPoints.value;
-    const [av, inc, mons, runs] = await Promise.all([
-      api.GET("/api/v1/monitors/{monitorID}/availability", { params: { path: { monitorID }, query: { days: 90 } } }),
-      api.GET("/api/v1/projects/{projectID}/incidents", { params: { path: { projectID: pid } } }),
-      api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: pid } } }),
-      fetchExpectedRuns(pid, monitorID, drawn),
+  // A transport error (a rejected read, a rejected workspace read) must not leave the page loading,
+  // and only the current load owns the flag: an older one that fails or finishes changes nothing.
+  try {
+    const [mon, sla, hb] = await Promise.allSettled([
+      api.GET("/api/v1/monitors/{monitorID}", { params: { path: { monitorID } } }),
+      api.GET("/api/v1/monitors/{monitorID}/sla", { params: { path: { monitorID } } }),
+      api.GET("/api/v1/monitors/{monitorID}/heartbeats", { params: { path: { monitorID }, query: { limit: 60 } } }),
     ]);
-    if (ticket !== loadTicket) return;
-    // A failed or absent answer leaves the panel exactly as FR-031 left it: points, no stroke.
-    // That is the honest default — the alternative is a line drawn because nothing said not to.
-    expectedRuns.value = runs;
-    availability.value = av.data ?? [];
-    projectMonitors.value = mons.data ?? [];
-    openIncident.value = (inc.data ?? []).find((i) => i.monitor_id === monitorID && i.status !== "resolved") ?? null;
-    // Resolve the attached escalation policy's name for the Configuration card.
-    if (monitor.value?.escalation_policy_id) {
-      const pol = await api.GET("/api/v1/projects/{projectID}/escalation-policies", { params: { path: { projectID: pid } } });
-      escalationPolicyName.value = (pol.data ?? []).find((p) => p.id === monitor.value?.escalation_policy_id)?.name ?? "";
+    if (ticket !== loadTicket || ws.transitionPending) return;
+    if (readFailed(mon) || mon.status !== "fulfilled" || !mon.value.data) {
+      clearMonitorData();
+      const status = mon.status === "fulfilled" ? mon.value.response?.status : undefined;
+      loadError.value =
+        status === 404 || status === 403
+          ? "This monitor does not exist, or you cannot see it."
+          : "Could not load the monitor.";
+      return;
     }
+    monitor.value = mon.value.data;
+    // A failed SLA or checks read leaves its data empty, and the error block, not an empty card, says so.
+    windows.value = sla.status === "fulfilled" && !sla.value.error ? (sla.value.data?.windows ?? []) : [];
+    heartbeats.value = hb.status === "fulfilled" && !hb.value.error ? (hb.value.data ?? []) : [];
+    const failed = [readFailed(sla) && "SLA", readFailed(hb) && "recent checks"].filter(Boolean);
+    if (failed.length) loadError.value = `Could not load this monitor's ${failed.join(" and ")}.`;
+
+    const pid = monitor.value?.project_id;
+    if (pid) {
+      await ws.init();
+      if (ticket !== loadTicket || ws.transitionPending) return;
+      // FR-032 §13a. The window the panel actually drew, so the ledger answer and the points
+      // describe the same span: asking for a fixed range would fetch windows for time the panel is
+      // not showing, and — worse — could miss the ones it is.
+      const drawn = panelPoints.value;
+      const [av, inc, mons, runs] = await Promise.all([
+        api.GET("/api/v1/monitors/{monitorID}/availability", { params: { path: { monitorID }, query: { days: 90 } } }),
+        api.GET("/api/v1/projects/{projectID}/incidents", { params: { path: { projectID: pid } } }),
+        api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: pid } } }),
+        fetchExpectedRuns(pid, monitorID, drawn),
+      ]);
+      if (ticket !== loadTicket) return;
+      // A failed or absent answer leaves the panel exactly as FR-031 left it: points, no stroke.
+      // That is the honest default — the alternative is a line drawn because nothing said not to.
+      expectedRuns.value = runs;
+      availability.value = av.data ?? [];
+      projectMonitors.value = mons.data ?? [];
+      openIncident.value = (inc.data ?? []).find((i) => i.monitor_id === monitorID && i.status !== "resolved") ?? null;
+      // Resolve the attached escalation policy's name for the Configuration card.
+      if (monitor.value?.escalation_policy_id) {
+        const pol = await api.GET("/api/v1/projects/{projectID}/escalation-policies", { params: { path: { projectID: pid } } });
+        // A load the workspace or the route has moved past writes nothing, its loading reset included.
+        if (ticket !== loadTicket) return;
+        escalationPolicyName.value = (pol.data ?? []).find((p) => p.id === monitor.value?.escalation_policy_id)?.name ?? "";
+      }
+    }
+  } catch {
+    // What answered stays shown; what did not stays as the empty state says.
+  } finally {
+    if (ticket === loadTicket) loading.value = false;
   }
-  loading.value = false;
+  if (ticket !== loadTicket || ws.transitionPending) return;
   // Services back the §15.5 successor picker. Loaded only when this monitor can have one, so a
   // plain HTTP monitor's page does not pay for a list it will never show.
   if (monitor.value && (monitor.value.type === "composite" || monitor.value.superseded_by_service_id)) {
@@ -727,15 +789,17 @@ async function load() {
 
 async function togglePause() {
   if (!monitor.value) return;
+  const scope = tenantScope();
   pausing.value = true;
   try {
     const res = await api.PATCH("/api/v1/monitors/{monitorID}", {
       params: { path: { monitorID: id.value } },
       body: { enabled: !monitor.value.enabled },
     });
+    if (!isCurrentTenant(scope)) return;
     if (res.data) monitor.value = res.data;
   } finally {
-    pausing.value = false;
+    if (isCurrentTenant(scope)) pausing.value = false;
   }
 }
 // ── FR-021 §15.5: the composite lifecycle ─────────────────────────────────────────────────
@@ -755,11 +819,16 @@ const successorName = computed(
   () => services.value.find((sv) => sv.id === monitor.value?.superseded_by_service_id)?.name ?? "",
 );
 
+// A newer read of the list supersedes an older one even within one workspace.
+let servicesTicket = 0;
 async function loadServices() {
-  if (!ws.projectId) return;
+  const scope = tenantScope();
+  const ticket = ++servicesTicket;
+  if (!scope.project) return;
   const res = await api.GET("/api/v1/projects/{projectID}/services", {
-    params: { path: { projectID: ws.projectId } },
+    params: { path: { projectID: scope.project } },
   });
+  if (ticket !== servicesTicket || !isCurrentTenant(scope)) return;
   // The endpoint answers with SUMMARIES — the service is nested under `service`, alongside the
   // revision and coverage fields this picker has no use for. There is no cast here on purpose: the
   // generated `paths` type already describes the response, and the cast this line used to carry is
@@ -769,46 +838,52 @@ async function loadServices() {
   services.value = (res.data ?? []).map((row) => row.service);
 }
 
-async function lifecycle(run: () => Promise<{ data?: unknown; error?: unknown }>) {
+// "stale": the workspace moved while the request was out, so its answer, error and busy reset are
+// dropped — the switch has already closed what the action was opened from.
+async function lifecycle(
+  run: (scope: TenantScope) => Promise<{ data?: unknown; error?: unknown }>,
+): Promise<"ok" | "failed" | "stale"> {
+  const scope = tenantScope();
   lifecycleBusy.value = true;
   lifecycleError.value = "";
   try {
-    const res = await run();
+    const res = await run(scope);
+    if (!isCurrentTenant(scope)) return "stale";
     if (res.error || !res.data) {
       lifecycleError.value = (res.error as { error?: string })?.error || "The action did not complete.";
-      return false;
+      return "failed";
     }
-    return true;
+    return "ok";
   } finally {
-    lifecycleBusy.value = false;
+    if (isCurrentTenant(scope)) lifecycleBusy.value = false;
   }
 }
 
 async function saveSuccessor() {
-  const ok = await lifecycle(async () => {
+  const outcome = await lifecycle(async (scope) => {
     const res = await api.PUT("/api/v1/monitors/{monitorID}/successor", {
       params: { path: { monitorID: id.value } },
       body: { service_id: successorChoice.value } as never,
     });
-    if (res.data) monitor.value = res.data;
+    if (res.data && isCurrentTenant(scope)) monitor.value = res.data;
     return res;
   });
-  if (ok) successorChoice.value = "";
+  if (outcome === "ok") successorChoice.value = "";
 }
 
 async function retire() {
-  await lifecycle(async () => {
+  const outcome = await lifecycle(async (scope) => {
     const res = await api.POST("/api/v1/monitors/{monitorID}/retire", { params: { path: { monitorID: id.value } } });
-    if (res.data) monitor.value = res.data;
+    if (res.data && isCurrentTenant(scope)) monitor.value = res.data;
     return res;
   });
-  confirmingRetire.value = false;
+  if (outcome !== "stale") confirmingRetire.value = false;
 }
 
 async function reactivate() {
-  await lifecycle(async () => {
+  await lifecycle(async (scope) => {
     const res = await api.POST("/api/v1/monitors/{monitorID}/reactivate", { params: { path: { monitorID: id.value } } });
-    if (res.data) monitor.value = res.data;
+    if (res.data && isCurrentTenant(scope)) monitor.value = res.data;
     return res;
   });
 }
@@ -824,10 +899,12 @@ const chosenSLI = computed(() => childChoices.value.filter((c) => c.chosen).map(
 async function openConvert() {
   lifecycleError.value = "";
   const children = (monitor.value?.config?.children ?? "").split(",").map((c) => c.trim()).filter(Boolean);
-  if (!ws.projectId) return;
+  const scope = tenantScope();
+  if (!scope.project) return;
   const res = await api.GET("/api/v1/projects/{projectID}/monitors", {
-    params: { path: { projectID: ws.projectId } },
+    params: { path: { projectID: scope.project } },
   });
+  if (!isCurrentTenant(scope)) return;
   const byID = new Map((res.data ?? []).map((m) => [m.id, m.name]));
   childChoices.value = children.map((cid) => ({ id: cid, name: byID.get(cid) ?? cid, chosen: true }));
   convertOpen.value = true;
@@ -838,12 +915,12 @@ async function convertToService() {
     lifecycleError.value = "Choose at least one child as a reliability input.";
     return;
   }
-  const ok = await lifecycle(async () => {
+  const outcome = await lifecycle(async (scope) => {
     const res = await api.POST("/api/v1/monitors/{monitorID}/convert-to-service", {
       params: { path: { monitorID: id.value } },
       body: { sli: chosenSLI.value },
     });
-    if (res.data) {
+    if (res.data && isCurrentTenant(scope)) {
       // `monitor` is optional in the schema, so it is checked rather than asserted. The cast this
       // line used to carry claimed it was always there; the reload below keeps the screen honest if
       // a future response ever omits it.
@@ -854,24 +931,52 @@ async function convertToService() {
     }
     return res;
   });
-  if (ok) convertOpen.value = false;
+  if (outcome === "ok") convertOpen.value = false;
 }
 
 async function remove() {
+  const scope = tenantScope();
   deleting.value = true;
   try {
     const res = await api.DELETE("/api/v1/monitors/{monitorID}", { params: { path: { monitorID: id.value } } });
+    // After a switch the monitor list would be the NEW workspace's: the deletion is done, and the
+    // screen it was asked from is gone.
+    if (!isCurrentTenant(scope)) return;
     if (!res.error) router.push({ name: "monitors" });
   } finally {
-    deleting.value = false;
-    confirmingDelete.value = false;
+    if (isCurrentTenant(scope)) {
+      deleting.value = false;
+      confirmingDelete.value = false;
+    }
   }
+}
+
+function resetTenantState() {
+  tenantGen += 1;
+  services.value = [];
+  successorChoice.value = "";
+  convertOpen.value = false;
+  childChoices.value = [];
+  confirmingRetire.value = false;
+  confirmingDelete.value = false;
+  lifecycleError.value = "";
+  lifecycleBusy.value = false;
+  pausing.value = false;
+  deleting.value = false;
+  // The previous workspace's read failure is not this one's; the reload below says what it finds.
+  loadError.value = "";
 }
 
 onMounted(() => {
   load();
   live.connect();
 });
+
+// Dropped at once on an organization or project change, or when a switch begins: everything the
+// page holds that names the workspace (the successor picker's services, the convert dialog's
+// children) and every open confirmation, dialog, note and busy flag. The monitor itself is reloaded
+// by the watcher below.
+watch(() => [ws.orgId, ws.projectId, ws.transitionPending], resetTenantState);
 
 // Reload when the ROUTE identity changes, or when the workspace does — the pattern ServiceDetail
 // already used. Either one alone leaves an entrance open: a search hit changes both, a workspace
@@ -1070,6 +1175,12 @@ watch(
         <div class="mt-1">Reason <code class="font-mono">{{ monitor.last_probe_error_reason }}</code><span v-if="monitor.last_probe_error_at"> · {{ relTime(monitor.last_probe_error_at) }} ago</span>. Monitor liveness was not changed by this error.</div>
       </div>
 
+      <!-- Review round 2: a failed primary read (the monitor, its SLA, its checks) says so here, and no
+           measured card is drawn in its place — their empty states would read as data. -->
+      <div v-if="loadError" class="mb-4 rounded border border-down/40 bg-down-weak p-4 text-[13px] text-down" data-testid="monitor-load-error">{{ loadError }}</div>
+      <p v-else-if="loading && !monitor" class="text-[13px] text-ink-3" data-testid="monitor-loading">Loading…</p>
+
+      <template v-if="primaryShown">
       <!-- SLA windows -->
       <div class="mb-4 grid grid-cols-4 gap-3 max-[900px]:grid-cols-2">
         <div
@@ -1202,7 +1313,7 @@ watch(
               @pointermove="pointAt" @pointerleave="hoverPoint = null"
             />
           </svg>
-          <p v-else class="py-6 text-[13px] text-ink-3">No checks recorded yet.</p>
+          <p v-else-if="!loading" class="py-6 text-[13px] text-ink-3">No checks recorded yet.</p>
 
           <!-- The observation ruler (§6.2): one neutral tick per RECORDED check and nothing
                between them, so unobserved time is drawn rather than left as whitespace. Its empty
@@ -1388,9 +1499,11 @@ watch(
         </div>
       </section>
 
+      </template>
+
       <div class="grid grid-cols-[1.55fr_1fr] gap-4 max-[960px]:grid-cols-1">
         <!-- recent checks -->
-        <section class="self-start rounded border border-border bg-surface shadow-card">
+        <section v-if="primaryShown" class="self-start rounded border border-border bg-surface shadow-card">
           <div class="flex items-center gap-[10px] border-b border-border px-4 py-[13px]">
             <h3 class="text-[13px] font-semibold">Recent checks</h3>
             <span class="ml-auto text-[11px] uppercase tracking-[0.07em] text-ink-3">last {{ Math.min(heartbeats.length, 12) }}</span>
@@ -1429,8 +1542,8 @@ watch(
           </div>
         </section>
 
-        <!-- right rail -->
-        <div class="flex flex-col gap-4">
+        <!-- right rail: it keeps its column when the checks card beside it is not drawn -->
+        <div class="flex flex-col gap-4" :class="primaryShown ? '' : 'col-start-2 max-[960px]:col-start-1'">
           <section v-if="monitor?.config?.password_ref" class="rounded border border-border bg-surface shadow-card">
             <div class="border-b border-border px-4 py-[13px]"><h3 class="text-[13px] font-semibold">Credential source</h3></div>
             <div class="px-4 py-3"><span class="rounded bg-inset px-2 py-1 font-mono text-[12px]">password_ref: {{ monitor.config.password_ref }}</span></div>

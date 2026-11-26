@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 
 import { api } from "@/api/client";
@@ -33,20 +33,45 @@ const policies = ref<Policies>({});
 const expectedRevision = ref(0);
 const backfillFrom = ref("");
 
+// iter-0223: one generation and one AbortController for the reads, as on the service page: a read
+// that answers after a newer one started (another service, another project, an unmount) is dropped
+// — its data, its error and its `loading` reset — and it is aborted when superseded.
+let generation = 0;
+let inflight: AbortController | undefined;
+function begin(): { controller: AbortController; mine: number } {
+  inflight?.abort();
+  const controller = new AbortController();
+  inflight = controller;
+  return { controller, mine: ++generation };
+}
+const stale = (mine: number) => mine !== generation;
+const isAbort = (e: unknown) => (e as { name?: string } | null)?.name === "AbortError";
+onBeforeUnmount(() => {
+  generation++;
+  inflight?.abort();
+});
+
 async function load() {
+  const { controller, mine } = begin();
   loading.value = true;
   error.value = "";
   try {
     await ws.init();
+    if (stale(mine)) return;
     if (!ws.projectId || !serviceId.value) return;
+    const projectID = ws.projectId;
+    const serviceID = serviceId.value;
     const [svc, mons] = await Promise.all([
       api.GET("/api/v1/projects/{projectID}/services/{serviceID}", {
-        params: { path: { projectID: ws.projectId, serviceID: serviceId.value } },
+        params: { path: { projectID, serviceID } },
+        signal: controller.signal,
       }),
       api.GET("/api/v1/projects/{projectID}/monitors", {
-        params: { path: { projectID: ws.projectId } },
+        params: { path: { projectID } },
+        signal: controller.signal,
       }),
     ]);
+    if (stale(mine)) return;
     if (svc.error || !svc.data) {
       error.value = "This service does not exist, or you cannot see it.";
       return;
@@ -59,10 +84,11 @@ async function load() {
     sli.value = new Set(d?.sli ?? []);
     policies.value = d?.policies ?? {};
     expectedRevision.value = d?.revision ?? 0;
-  } catch {
+  } catch (e) {
+    if (stale(mine) || isAbort(e)) return;
     error.value = "Could not load the service.";
   } finally {
-    loading.value = false;
+    if (!stale(mine)) loading.value = false;
   }
 }
 
@@ -109,8 +135,35 @@ const policyError = computed(() => {
 const saving = ref(false);
 const saveError = ref("");
 
+// iter-0223: the editor holds ONE project's service. A save captures the organization, the project
+// and this epoch when it is sent; a switch moves the epoch on, so its answer, its refusal, its
+// `finally` and its navigation change nothing on the next tenant's screen — the view usually
+// unmounts after a switch (the shell goes to the dashboard), but this continuation still runs.
+let tenantEpoch = 0;
+interface TenantScope {
+  org: string;
+  pid: string;
+  epoch: number;
+}
+const tenantScope = (): TenantScope => ({ org: ws.orgId, pid: ws.projectId, epoch: tenantEpoch });
+const isCurrentTenant = (s: TenantScope) => s.epoch === tenantEpoch && s.org === ws.orgId && s.pid === ws.projectId;
+/** The previous project's service, monitors and half-edited form go at once, before the next answer. */
+function tenantChanged() {
+  tenantEpoch += 1;
+  detail.value = null;
+  monitors.value = [];
+  context.value = new Set();
+  sli.value = new Set();
+  policies.value = {};
+  expectedRevision.value = 0;
+  backfillFrom.value = "";
+  saving.value = false;
+  saveError.value = "";
+}
+
 async function save() {
-  if (saving.value || policyError.value) return;
+  if (saving.value || policyError.value || !ws.projectId) return;
+  const scope = tenantScope();
   saving.value = true;
   saveError.value = "";
   const body: Record<string, unknown> = {
@@ -122,24 +175,32 @@ async function save() {
   if (isFirstRevision.value && backfillFrom.value) {
     body.backfill_from = isoInstant(new Date(backfillFrom.value));
   }
-  const res = await api.PUT("/api/v1/projects/{projectID}/services/{serviceID}/declaration", {
-    params: { path: { projectID: ws.projectId, serviceID: serviceId.value } },
-    body: body as never,
-  });
-  saving.value = false;
-  if (res.error) {
-    const code = (res.error as { error?: string })?.error || "";
-    saveError.value =
-      code === "revision_conflict"
-        ? "Someone else changed this declaration while you were editing. Reload to see their revision — the two statements about what availability means are not merged."
-        : code === "sli_not_in_monitors"
-          ? "A reliability input is outside the operational context."
-          : code === "managed_by_file"
-            ? "This service is owned by a file provider; edit its declaration in the source file."
-            : code || "Could not save the declaration.";
-    return;
+  try {
+    const res = await api.PUT("/api/v1/projects/{projectID}/services/{serviceID}/declaration", {
+      params: { path: { projectID: scope.pid, serviceID: serviceId.value } },
+      body: body as never,
+    });
+    if (!isCurrentTenant(scope)) return;
+    saving.value = false;
+    if (res.error) {
+      const code = (res.error as { error?: string })?.error || "";
+      saveError.value =
+        code === "revision_conflict"
+          ? "Someone else changed this declaration while you were editing. Reload to see their revision — the two statements about what availability means are not merged."
+          : code === "sli_not_in_monitors"
+            ? "A reliability input is outside the operational context."
+            : code === "managed_by_file"
+              ? "This service is owned by a file provider; edit its declaration in the source file."
+              : code || "Could not save the declaration.";
+      return;
+    }
+    await router.push({ name: "service", params: { id: serviceId.value } });
+  } catch {
+    // A transport failure: the button is released and the form kept — unless the tenant changed.
+    if (!isCurrentTenant(scope)) return;
+    saving.value = false;
+    saveError.value = "Could not save the declaration.";
   }
-  await router.push({ name: "service", params: { id: serviceId.value } });
 }
 
 function slugOf(m: Monitor): string {
@@ -147,7 +208,16 @@ function slugOf(m: Monitor): string {
 }
 
 onMounted(load);
-watch(() => [route.params.id, ws.projectId], load);
+// A switch of project — and of organization, which the workspace publishes as `projectId: ""`
+// first and then the new org with its project in one patch, so this sees every org switch too —
+// clears the editor before it reads again; another service of the same project reads in place.
+watch(
+  () => [route.params.id, ws.projectId],
+  (now, before) => {
+    if (now[1] !== before[1]) tenantChanged();
+    void load();
+  },
+);
 </script>
 
 <template>
@@ -155,6 +225,7 @@ watch(() => [route.params.id, ws.projectId], load);
     <div class="mx-auto max-w-[1180px] px-[22px] pb-16 pt-[26px]">
       <div v-if="error" class="rounded border border-down/40 bg-down-weak p-4 text-[13px] text-down">{{ error }}</div>
       <p v-else-if="loading" class="text-[13px] text-ink-3">Loading…</p>
+      <p v-else-if="!ws.projectId" class="text-[13px] text-ink-3" data-testid="service-no-project">No project is selected.</p>
 
       <template v-else-if="detail">
         <div class="mb-[22px] flex flex-wrap items-start gap-4">

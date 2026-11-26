@@ -3,7 +3,14 @@
 Statuses: `TODO`, `IN_PROGRESS`, `DONE`. `DEFERRED` is not permitted. Every `DONE` links to code,
 tests, and metrics.
 
-## Latest closed iteration (iter-0221 — FR-044 / NFR-037: a name has a length, and an alert always fits its channel, built to the approved spec revision 5 with no mock (no new screen, the owner's decision); OPENED 2026-11-26, CLOSED 2026-11-26 by the owner after the external code review (CHANGES REQUIRED 0/0/1/2 at `c836584`, answered; APPROVED 0/0/0/0 at `8e3753f`); D-0287; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0221](iterations/iter-0221.md))
+## Latest closed iteration (iter-0223 — the organization and project switch on the main pages: the defect iter-0220 fixed in Settings, on every other page and shared component, frontend only, no spec; OPENED 2026-11-26, CLOSED 2026-11-26 by the owner after the external code review (CHANGES REQUIRED 0/4/3/3 at `193a189` and 0/0/3/2 at `2f11c41`, all answered; APPROVED 0/0/0/0 at `f1f80da`); D-0288; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0223](iterations/iter-0223.md). iter-0222, closed the same day, changed test fixtures and the docs guard only and has no row here)
+
+| ID | Acceptance criterion | Status | Evidence |
+| --- | --- | --- | --- |
+| BUG-0223-1 | Every page and shared component keyed by an organization or a project drops an answer, an error, a loading reset, a store write or a navigation of a request made for another tenant, and clears the previous tenant's data, forms, dialogs and messages at the switch; a change started before the switch completes where it was started and shows nothing on the new screen; without a selected project no page offers or sends a project write; a failed load says so instead of loading for ever; the Services badge in the sidebar is written only for the project the answer belongs to. Accepted residue: a change refused after the switch is not announced on the new screen. | DONE | The spec files named in [traceability](traceability.md) (BUG-0223-1): 179 vitest files / 2297 tests, each new test red without its fix; D-0288. |
+| DoD-0223 | The fix is DONE when the SPA unit suite and build, `make spa-snapshot`, `make docs-check`, `go build` and `make dev-test` are green and the reviews are answered. | DONE | Gates recorded in [`iter-0223.md`](iterations/iter-0223.md): vitest 179 / 2297, the build byte-identical to `internal/web/dist`, `make dev-test` 112 passed + 1 skipped on the closing tip; no Go code changed. |
+
+## Previous closed iteration (iter-0221 — FR-044 / NFR-037: a name has a length, and an alert always fits its channel, built to the approved spec revision 5 with no mock (no new screen, the owner's decision); OPENED 2026-11-26, CLOSED 2026-11-26 by the owner after the external code review (CHANGES REQUIRED 0/0/1/2 at `c836584`, answered; APPROVED 0/0/0/0 at `8e3753f`); D-0287; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0221](iterations/iter-0221.md))
 
 | ID | Acceptance criterion | Status | Evidence |
 | --- | --- | --- | --- |

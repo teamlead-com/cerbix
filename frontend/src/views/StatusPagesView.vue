@@ -23,6 +23,9 @@ const session = useSession();
 const canManage = computed(() => session.isOrgAdmin(ws.orgId));
 const loading = ref(true);
 const error = ref("");
+// The selected project's monitors and services could not be read. Its own message, so a project
+// switch drops it without dropping a failure of the organization's pages.
+const sourcesError = ref("");
 const pages = ref<StatusPage[]>([]);
 const monitors = ref<Monitor[]>([]);
 // The list endpoint answers ServiceSummary — the service WRAPPED with its rollup counts — so the
@@ -34,49 +37,113 @@ const services = ref<ServiceSummary[]>([]);
 const selected = ref<StatusPage | null>(null);
 const componentsList = ref<Component[]>([]);
 
+// ── The tenant a request belongs to (iter-0223) ─────────────────────────────────────────────────
+// Status pages, their components and subscribers belong to ONE organization; the monitors and
+// services offered as component sources belong to ONE project of it. Every request captures the
+// organization or project and an epoch when it is sent; a switch moves the epoch on, and an answer,
+// an error or a `finally` of an older one changes nothing. On a switch the previous tenant's state is
+// dropped at once, before the new answer arrives (the model is SettingsView.vue's orgScope).
+let orgEpoch = 0;
+let projectEpoch = 0;
+interface OrgScope {
+  org: string;
+  epoch: number;
+}
+interface ProjectScope {
+  pid: string;
+  epoch: number;
+}
+const orgScope = (): OrgScope => ({ org: ws.orgId, epoch: orgEpoch });
+const isCurrentOrg = (s: OrgScope) => s.epoch === orgEpoch && s.org === ws.orgId;
+// An organization switch moves the project epoch on too, so a project scope is never current across one.
+const projectScope = (): ProjectScope => ({ pid: ws.projectId, epoch: projectEpoch });
+const isCurrentProject = (s: ProjectScope) => s.epoch === projectEpoch && s.pid === ws.projectId;
+
+// Services are the third component source (FR-021 §15.0). Loaded from the SELECTED project:
+// a service component binds a project, and offering another project's services here would
+// build a component the page-scope rule then refuses at write time. With no project, nothing is sent.
+function readSources(pid: string) {
+  return Promise.all([
+    pid
+      ? api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: pid } } })
+      : Promise.resolve({ data: [] as Monitor[] }),
+    pid
+      ? api.GET("/api/v1/projects/{projectID}/services", { params: { path: { projectID: pid } } })
+      : Promise.resolve({ data: [] as ServiceSummary[] }),
+  ]);
+}
+
 async function loadPages() {
+  const epoch = orgEpoch;
   loading.value = true;
   error.value = "";
   try {
     await ws.init();
-    if (!ws.orgId) {
+    // The workspace moved to another organization meanwhile: that switch started its own load.
+    if (epoch !== orgEpoch) return;
+    const org = orgScope();
+    const proj = projectScope();
+    if (!org.org) {
       pages.value = [];
       return;
     }
-    const [pg, mon, svc] = await Promise.all([
-      api.GET("/api/v1/organizations/{orgID}/status-pages", { params: { path: { orgID: ws.orgId } } }),
-      ws.projectId
-        ? api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: ws.projectId } } })
-        : Promise.resolve({ data: [] as Monitor[] }),
-      // Services are the third component source (FR-021 §15.0). Loaded from the SELECTED project:
-      // a service component binds a project, and offering another project's services here would
-      // build a component the page-scope rule then refuses at write time.
-      ws.projectId
-        ? api.GET("/api/v1/projects/{projectID}/services", { params: { path: { projectID: ws.projectId } } })
-        : Promise.resolve({ data: [] as ServiceSummary[] }),
+    const [pg, [mon, svc]] = await Promise.all([
+      api.GET("/api/v1/organizations/{orgID}/status-pages", { params: { path: { orgID: org.org } } }),
+      readSources(proj.pid),
     ]);
+    if (!isCurrentOrg(org)) return;
     pages.value = pg.data ?? [];
-    monitors.value = mon.data ?? [];
-    services.value = svc.data ?? [];
+    // A project switch inside the organization reads its own sources; this answer is the old project's.
+    if (isCurrentProject(proj)) {
+      monitors.value = mon.data ?? [];
+      services.value = svc.data ?? [];
+    }
     if (selected.value) select(pages.value.find((p) => p.id === selected.value?.id) ?? null);
   } catch {
-    error.value = "Could not load status pages.";
+    if (epoch === orgEpoch) error.value = "Could not load status pages.";
   } finally {
-    loading.value = false;
+    // A previous organization's load never ends the current one's loading.
+    if (epoch === orgEpoch) loading.value = false;
   }
 }
 
+/** A project switch inside the organization: only the component sources are the project's. */
+async function loadSources() {
+  const proj = projectScope();
+  try {
+    const [mon, svc] = await readSources(proj.pid);
+    if (!isCurrentProject(proj)) return;
+    monitors.value = mon.data ?? [];
+    services.value = svc.data ?? [];
+  } catch {
+    if (isCurrentProject(proj)) sourcesError.value = "Could not load this project's monitors and services.";
+  }
+}
+
+// The page whose components and subscribers are being read: selecting another page, or switching
+// the organization, makes an older read's answer land nowhere.
+let selectSeq = 0;
 async function select(page: StatusPage | null) {
+  const seq = ++selectSeq;
+  const org = orgScope();
+  const current = () => seq === selectSeq && isCurrentOrg(org);
+  const samePage = !!page && selected.value?.id === page.id;
   selected.value = page;
   componentsList.value = [];
   subscribers.value = [];
   editing.value = false;
   confirmDelete.value = false;
+  // An add sent for the previous page no longer owns the form's busy flag or its error. Reselecting
+  // the page already selected (a click on it, the reselect after a reload of the pages) keeps its add
+  // (review round 2): cutting it off lost its refusal and let a second Add go out while it ran.
+  if (!samePage) endCompForm();
   if (!page) return;
   const res = await api.GET("/api/v1/status-pages/{pageID}/components", { params: { path: { pageID: page.id! } } });
+  if (!current()) return;
   componentsList.value = res.data ?? [];
   if (canManage.value) {
     const subs = await api.GET("/api/v1/status-pages/{pageID}/subscribers", { params: { path: { pageID: page.id! } } });
+    if (!current()) return;
     subscribers.value = subs.data ?? [];
   }
 }
@@ -87,9 +154,11 @@ const confirmRemoveSub = ref("");
 const confirmedCount = computed(() => subscribers.value.filter((s) => s.confirmed_at).length);
 async function removeSubscriber(id: string) {
   if (!selected.value) return;
+  const org = orgScope();
   const res = await api.DELETE("/api/v1/status-pages/{pageID}/subscribers/{subscriberID}", {
     params: { path: { pageID: selected.value.id!, subscriberID: id } },
   });
+  if (!isCurrentOrg(org)) return;
   if (!res.error) subscribers.value = subscribers.value.filter((s) => s.id !== id);
   confirmRemoveSub.value = "";
 }
@@ -108,13 +177,16 @@ const canCreatePage = computed(
 
 async function createPage() {
   if (!canCreatePage.value || !ws.orgId) return;
+  const org = orgScope();
   creating.value = true;
   createError.value = "";
   try {
     const res = await api.POST("/api/v1/organizations/{orgID}/status-pages", {
-      params: { path: { orgID: ws.orgId } },
+      params: { path: { orgID: org.org } },
       body: { slug: pageForm.slug.trim(), title: pageForm.title.trim(), visibility: pageForm.visibility },
     });
+    // A page created for another organization is neither listed nor selected here.
+    if (!isCurrentOrg(org)) return;
     if (res.error || !res.data) {
       createError.value = (res.error as { error?: string })?.error || "Could not create the page.";
       return;
@@ -126,7 +198,7 @@ async function createPage() {
     pageForm.visibility = "internal";
     await select(res.data);
   } finally {
-    creating.value = false;
+    if (isCurrentOrg(org)) creating.value = false;
   }
 }
 
@@ -147,9 +219,27 @@ const addingComp = ref(false);
 const compError = ref("");
 // FR-044 D1: a component's name, as sent (trimmed), in code points.
 const compNameBound = computed(() => checkBound("name", NAME_MAX, compForm.name.trim()));
+// A monitor or service is one of the selected project's: with no project there is none to bind, and
+// the form sends no such source (a manual one needs no project; nor does the page itself).
+const compNeedsProject = computed(() => (compForm.source === "monitor" || compForm.source === "service") && !ws.projectId);
+const canAddComp = computed(
+  () => !addingComp.value && !!compForm.name.trim() && compNameBound.value.state !== "blocked" && !compNeedsProject.value,
+);
+
+// The component form's generation (review 1, finding 3). An add owns the form, its error and its
+// busy flag only while the form still shows what it was sent from: a project switch (whose sources
+// the form offered) or another page selected moves it on. The created component still lands in the
+// list of the page it was added to while that page's components are on screen.
+let compSeq = 0;
+function endCompForm() {
+  compSeq += 1;
+  addingComp.value = false;
+  compError.value = "";
+}
 
 async function addComponent() {
-  if (!selected.value || !compForm.name.trim() || compNameBound.value.state === "blocked") return;
+  if (!selected.value || !canAddComp.value) return;
+  const seq = ++compSeq;
   addingComp.value = true;
   compError.value = "";
   const body: components["schemas"]["CreateComponent"] = { name: compForm.name.trim() };
@@ -164,11 +254,22 @@ async function addComponent() {
   if (compForm.group.trim()) body.group = compForm.group.trim();
   if (compForm.description.trim()) body.description = compForm.description.trim();
   if (compForm.position) body.position = compForm.position;
+  const org = orgScope();
+  const pageId = selected.value.id;
   try {
     const res = await api.POST("/api/v1/status-pages/{pageID}/components", {
-      params: { path: { pageID: selected.value.id! } },
+      params: { path: { pageID: pageId! } },
       body,
     });
+    // Added to a page no longer on screen (another organization, or another page selected meanwhile).
+    if (!isCurrentOrg(org) || selected.value?.id !== pageId) return;
+    if (seq !== compSeq) {
+      // The form has moved on (a project switch, or a later add): the component exists on this page,
+      // so its row shows; the form, its error and its busy flag are the current one's.
+      const created = res.data;
+      if (created && !componentsList.value.some((c) => c.id === created.id)) componentsList.value.push(created);
+      return;
+    }
     if (res.error || !res.data) {
       compError.value = (res.error as { error?: string })?.error || "Could not add the component.";
       return;
@@ -182,12 +283,14 @@ async function addComponent() {
     compForm.description = "";
     compForm.position = 0;
   } finally {
-    addingComp.value = false;
+    if (seq === compSeq && isCurrentOrg(org)) addingComp.value = false;
   }
 }
 
 async function deleteComponent(id: string) {
+  const org = orgScope();
   const res = await api.DELETE("/api/v1/components/{componentID}", { params: { path: { componentID: id } } });
+  if (!isCurrentOrg(org)) return;
   if (!res.error) componentsList.value = componentsList.value.filter((c) => c.id !== id);
 }
 
@@ -212,23 +315,29 @@ function startEdit() {
 
 async function saveEdit() {
   if (!selected.value || !editForm.title.trim() || editTitleBound.value.state === "blocked") return;
+  const org = orgScope();
+  const pageId = selected.value.id;
   savingEdit.value = true;
   editError.value = "";
   try {
     const res = await api.PATCH("/api/v1/status-pages/{pageID}", {
-      params: { path: { pageID: selected.value.id! } },
+      params: { path: { pageID: pageId! } },
       body: { title: editForm.title.trim(), visibility: editForm.visibility },
     });
+    if (!isCurrentOrg(org)) return;
+    // Another page was selected meanwhile: the list takes the saved page, the screen stays where it is.
+    const stillSelected = selected.value?.id === pageId;
     if (res.error || !res.data) {
-      editError.value = (res.error as { error?: string })?.error || "Could not save the page.";
+      if (stillSelected) editError.value = (res.error as { error?: string })?.error || "Could not save the page.";
       return;
     }
     const idx = pages.value.findIndex((p) => p.id === res.data!.id);
     if (idx >= 0) pages.value[idx] = res.data;
+    if (!stillSelected) return;
     selected.value = res.data;
     editing.value = false;
   } finally {
-    savingEdit.value = false;
+    if (isCurrentOrg(org)) savingEdit.value = false;
   }
 }
 
@@ -238,19 +347,28 @@ const deleting = ref(false);
 
 async function removePage() {
   if (!selected.value) return;
+  const org = orgScope();
   deleting.value = true;
   try {
     const id = selected.value.id!;
     const res = await api.DELETE("/api/v1/status-pages/{pageID}", { params: { path: { pageID: id } } });
+    if (!isCurrentOrg(org)) return;
     if (!res.error) {
       pages.value = pages.value.filter((p) => p.id !== id);
-      selected.value = null;
-      componentsList.value = [];
-      editing.value = false;
+      if (selected.value?.id === id) {
+        selectSeq += 1;
+        selected.value = null;
+        componentsList.value = [];
+        subscribers.value = [];
+        editing.value = false;
+      }
     }
   } finally {
-    deleting.value = false;
-    confirmDelete.value = false;
+    // The previous organization's delete neither ends nor closes the current one's confirmation.
+    if (isCurrentOrg(org)) {
+      deleting.value = false;
+      confirmDelete.value = false;
+    }
   }
 }
 
@@ -317,8 +435,13 @@ const convertTarget = reactive({ source: "service" as ComponentSource, service_i
 const convertPreview = ref<ConversionPreview | null>(null);
 const convertBusy = ref(false);
 const convertError = ref("");
+// The dialog a preview or confirmation was sent from: opening another one, cancelling, or a switch of
+// organization or project (whose monitors and services the dialog offered) makes its answer land nowhere.
+let convertSeq = 0;
 
 function startConvert(c: Component) {
+  convertSeq += 1;
+  convertBusy.value = false;
   convertFor.value = c;
   convertPreview.value = null;
   convertError.value = "";
@@ -330,10 +453,25 @@ function startConvert(c: Component) {
 }
 
 function cancelConvert() {
+  convertSeq += 1;
+  convertBusy.value = false;
   convertFor.value = null;
   convertPreview.value = null;
   convertError.value = "";
 }
+
+// The conversion dialog offers the selected project's monitors and services. With no project, a
+// monitor or service target is offered only as the binding the component already holds (a revert,
+// whose omitted id the server reads as that binding); there is nothing else to choose from. So the
+// "— keep … —" option (value "") is a real choice whenever the component holds a binding of that
+// kind, and only "— choose —" on a component without one needs a project (review round 2, finding 3).
+const convertNeedsProject = computed(() => {
+  if (ws.projectId) return false;
+  const held = convertFor.value;
+  if (convertTarget.source === "service") return !convertTarget.service_id && !held?.service_id;
+  if (convertTarget.source === "monitor") return !convertTarget.monitor_id && !held?.monitor_id;
+  return false;
+});
 
 function convertBody() {
   const body: Record<string, unknown> = { source: convertTarget.source };
@@ -346,7 +484,8 @@ function convertBody() {
 }
 
 async function runPreview() {
-  if (!convertFor.value) return;
+  if (!convertFor.value || convertNeedsProject.value) return;
+  const seq = convertSeq;
   convertBusy.value = true;
   convertError.value = "";
   convertPreview.value = null;
@@ -355,13 +494,14 @@ async function runPreview() {
       params: { path: { componentID: convertFor.value.id! } },
       body: convertBody() as never,
     });
+    if (seq !== convertSeq) return;
     if (res.error || !res.data) {
       convertError.value = (res.error as { error?: string })?.error || "Could not preview the change.";
       return;
     }
     convertPreview.value = res.data;
   } finally {
-    convertBusy.value = false;
+    if (seq === convertSeq) convertBusy.value = false;
   }
 }
 
@@ -371,6 +511,8 @@ async function confirmConvert() {
   // No preview, no confirmation: the button is disabled too, but the guard is here as well
   // because a confirmation without the issued tokens is an unpreviewed conversion.
   if (!preview || !target) return;
+  const seq = convertSeq;
+  const org = orgScope();
   convertBusy.value = true;
   convertError.value = "";
   try {
@@ -378,6 +520,16 @@ async function confirmConvert() {
       params: { path: { componentID: target.id! } },
       body: { ...convertBody(), revision: preview.revision, page_generation: preview.page_generation } as never,
     });
+    if (!isCurrentOrg(org)) return;
+    if (seq !== convertSeq) {
+      // The dialog is gone (cancelled, or the project's sources were dropped), but the component is
+      // still this organization's: its row shows what the server now holds.
+      if (res.data) {
+        const j = componentsList.value.findIndex((c) => c.id === res.data!.id);
+        if (j >= 0) componentsList.value[j] = res.data;
+      }
+      return;
+    }
     if (res.error || !res.data) {
       const msg = (res.error as { error?: string })?.error ?? "";
       convertError.value = msg.includes("page_configuration_stale")
@@ -392,12 +544,78 @@ async function confirmConvert() {
     if (i >= 0) componentsList.value[i] = res.data;
     cancelConvert();
   } finally {
-    convertBusy.value = false;
+    if (seq === convertSeq) convertBusy.value = false;
   }
 }
 
+function resetCompForm() {
+  compForm.source = "monitor";
+  compForm.name = "";
+  compForm.monitor_id = "";
+  compForm.service_id = "";
+  compForm.manual_status = "";
+  compForm.group = "";
+  compForm.description = "";
+  compForm.position = 0;
+}
+
+/** Everything the view holds of one organization goes at once, before the new organization answers. */
+function orgChanged() {
+  orgEpoch += 1;
+  projectEpoch += 1;
+  selectSeq += 1;
+  error.value = "";
+  sourcesError.value = "";
+  pages.value = [];
+  monitors.value = [];
+  services.value = [];
+  selected.value = null;
+  componentsList.value = [];
+  subscribers.value = [];
+  confirmRemoveSub.value = "";
+  showCreate.value = false;
+  pageForm.slug = "";
+  pageForm.title = "";
+  pageForm.visibility = "internal";
+  creating.value = false;
+  createError.value = "";
+  resetCompForm();
+  endCompForm();
+  editing.value = false;
+  editForm.title = "";
+  editForm.visibility = "internal";
+  editLoadedTitle.value = "";
+  savingEdit.value = false;
+  editError.value = "";
+  confirmDelete.value = false;
+  deleting.value = false;
+  cancelConvert();
+  void loadPages();
+}
+
+/** A project switch inside the organization: the pages stay (they are the organization's); the
+ * previous project's monitors and services go at once, with the bindings and the conversion dialog
+ * that offered them. */
+function projectChanged() {
+  projectEpoch += 1;
+  monitors.value = [];
+  services.value = [];
+  sourcesError.value = "";
+  compForm.monitor_id = "";
+  compForm.service_id = "";
+  endCompForm();
+  cancelConvert();
+  void loadSources();
+}
+
 onMounted(loadPages);
-watch(() => ws.orgId, loadPages);
+watch(
+  () => [ws.orgId, ws.projectId] as const,
+  ([org, pid], [prevOrg, prevPid]) => {
+    if (org !== prevOrg) orgChanged();
+    else if (pid !== prevPid) projectChanged();
+  },
+);
 </script>
 
 <template>
@@ -416,6 +634,7 @@ watch(() => ws.orgId, loadPages);
       </div>
 
       <div v-if="error" class="rounded border border-down/40 bg-down-weak p-4 text-[13px] text-down">{{ error }}</div>
+      <div v-if="sourcesError" class="rounded border border-down/40 bg-down-weak p-4 text-[13px] text-down" data-testid="sources-error">{{ sourcesError }}</div>
 
       <!-- create -->
       <div v-if="showCreate && canManage" class="mb-5 flex flex-col gap-3 rounded border border-border bg-surface p-4 shadow-card">
@@ -456,6 +675,8 @@ watch(() => ws.orgId, loadPages);
             type="button"
             class="flex w-full flex-col gap-[2px] border-b border-border px-4 py-[11px] text-left last:border-b-0 hover:bg-surface-2"
             :class="selected?.id === p.id ? 'bg-accent-weak' : ''"
+            data-testid="page-row"
+            :data-slug="p.slug"
             @click="select(p)"
           >
             <span class="text-[13px] font-medium">{{ p.title }}</span>
@@ -581,10 +802,11 @@ watch(() => ws.orgId, loadPages);
                     <option value="maintenance">{{ componentMeta("maintenance").label }}</option>
                   </select>
                 </label>
-                <button type="button" :disabled="convertBusy" class="h-[38px] rounded-sm border border-border px-4 text-[13px] hover:border-accent hover:text-accent disabled:opacity-50" data-testid="conversion-preview" @click="runPreview">Preview</button>
+                <button type="button" :disabled="convertBusy || convertNeedsProject" class="h-[38px] rounded-sm border border-border px-4 text-[13px] hover:border-accent hover:text-accent disabled:opacity-50" data-testid="conversion-preview" @click="runPreview">Preview</button>
                 <button type="button" class="h-[38px] px-2 text-[13px] text-ink-3 hover:text-ink" @click="cancelConvert">Cancel</button>
               </div>
 
+              <p v-if="convertNeedsProject" class="mt-3 text-[12.5px] text-ink-3" data-testid="conversion-no-project">No project is selected.</p>
               <p v-if="convertError" class="mt-3 text-[12.5px] text-down" data-testid="conversion-error">{{ convertError }}</p>
 
               <div v-if="convertPreview" class="mt-4 rounded border border-border bg-surface p-4" data-testid="conversion-result">
@@ -677,8 +899,9 @@ watch(() => ws.orgId, loadPages);
                 <span class="text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">Position</span>
                 <input v-model.number="compForm.position" type="number" min="0" class="w-[80px] rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent" />
               </label>
-              <button type="button" :disabled="addingComp || !compForm.name.trim() || compNameBound.state === 'blocked'" class="h-[38px] rounded-sm border border-border px-4 text-[13px] hover:border-accent hover:text-accent disabled:opacity-50" @click="addComponent">Add</button>
+              <button type="button" :disabled="!canAddComp" class="h-[38px] rounded-sm border border-border px-4 text-[13px] hover:border-accent hover:text-accent disabled:opacity-50" @click="addComponent">Add</button>
             </div>
+            <div v-if="compNeedsProject" class="px-4 pb-3 text-[12.5px] text-ink-3" data-testid="component-no-project">No project is selected.</div>
             <div v-if="compNameBound.error" class="px-4 pb-3 text-[12.5px] text-down" data-testid="component-name-bound-error">{{ compNameBound.error }}</div>
             <div v-if="compError" class="px-4 pb-3 text-[12.5px] text-down">{{ compError }}</div>
           </div>

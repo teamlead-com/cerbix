@@ -10460,3 +10460,49 @@ other case on all seven entities, as built.
 **Not done.**
 - The per-channel delivery record (D6) and the other unbounded fields of the spec's §9 — both tasks of
   their own, before the release (owner).
+
+## D-0288 — every page and shared component keyed by an organization or a project drops answers for another tenant, as the settings panels do since D-0286 (iter-0223, 2026-11-26)
+
+**Context.** iter-0220 fixed the organization switch in Settings (D-0286 item 8); its review named the
+same race on `ServicesView`, `StatusPagesView`, `MonitorsView`, `IncidentsView` and `EscalationView`.
+A request for organization or project A answered after a switch to B landed on B's screen, and the
+continuations that outlive the page (the shell navigates to the dashboard after every switch) wrote to
+the workspace store or the router: `ServicesView` recorded A's service count under B, which kept the
+sidebar's Services badge wrong for the session.
+
+**Decision.** D-0286 item 8's rule applies to every view and shared component that reads the
+workspace's organization or project and sends a request, declared inline in each, with no shared
+helper:
+1. Every request records its tenant and a generation; a switch moves the generation on and clears at
+   once everything held for the previous tenant, open forms, dialogs, drafts and messages included.
+2. An answer, an error, a loading or busy reset, a store write, an `emit` and a navigation of another
+   tenant's request change nothing; the current request owns the flag. A flag is ended in a `finally`
+   gated on the generation, so a stale request cannot end the current one's flag and a failed current
+   one does not leave it on; a page catches a rejected request where it shows an error for it. One
+   mutation does not catch: `IncidentsView.setStatus` (see Accepted).
+3. A mutation already sent finishes on the server where it was sent; the screen it answers on shows
+   nothing of it. A multi-region set is finished in the project it was started in, with every field
+   read when Save was pressed. **The owner's decision (review round 1):** a mutation refused after the
+   switch should be reported, without the previous tenant's details, naming the original project or
+   organization and what was not saved. **Not built:** the SPA has no shared notice surface outside the
+   page that made the request (iter-0223 § Review round 1, finding 8); until one exists, such a refusal
+   is silent. A successful mutation shows nothing.
+4. Without a project, a project page sends nothing and shows an empty state, and no create control is
+   offered: `session.canProjectWrite` answers true for an organization admin or editor with an empty
+   project id, so every create control also requires a selected project.
+5. The workspace store does not select an organization or project whose create answered after the user
+   moved elsewhere (an organization or project pick included), and lists a created organization once. A
+   deletion answered during a switch waits for it to settle and does not replace it; a project or an
+   organization deleted meanwhile is dropped from a list that a failed switch restored.
+6. A pure view filter that names no tenant object is kept; a filter whose values are the previous
+   tenant's (monitor tags, file sources) is cleared.
+
+**Consequences.** Ordinary use without a switch is unchanged: no test that existed before this iteration
+was edited (one test written in this iteration was brought to review round 1's contract). No server,
+API or migration change. Evidence and the per-file verdicts are in
+[`iter-0223.md`](iterations/iter-0223.md).
+
+**Accepted.** `IncidentsView.setStatus` still lets a rejected request (transport failure) go unhandled, as
+before; its flag is reset. `CreateDialog` does not close itself on a tenant change; it resets its busy flag
+and error instead. A mutation refused after a switch is silent until a shared notice surface exists
+(item 3).

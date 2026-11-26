@@ -159,7 +159,18 @@ function setHorizon(h: ChangeHorizon) {
 }
 
 onMounted(load);
-watch(() => [route.params.id, route.query.source, route.query.external_id, route.query.horizon, ws.projectId], load);
+// iter-0223: the service in the heading is ONE project's. A re-read within the project (horizon,
+// another link) keeps it until its answer, so the heading does not flicker; a switch of project —
+// and of organization, which the workspace publishes as `projectId: ""` first, so this watcher sees
+// every org switch too — drops it at once, before the new project's answer (`load` drops the
+// comparison and retires what is in flight).
+watch(
+  () => [route.params.id, route.query.source, route.query.external_id, route.query.horizon, ws.projectId],
+  (now, before) => {
+    if (now[4] !== before[4]) service.value = null;
+    void load();
+  },
+);
 
 // ── Derived ───────────────────────────────────────────────────────────────────────────────────
 const name = computed(() => service.value?.service.name || "");

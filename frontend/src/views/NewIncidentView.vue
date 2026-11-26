@@ -35,17 +35,57 @@ const titleBound = computed(() => checkBound("title", TITLE_MAX, form.title.trim
 const bodyBound = computed(() => checkBound("body", BODY_MAX, form.body));
 const boundsBlocked = computed(() => titleBound.value.state === "blocked" || bodyBound.value.state === "blocked");
 const canSubmit = computed(() => writeAllowed.value && !!form.title.trim() && !boundsBlocked.value && !submitting.value);
-// The affected monitor list follows the chosen project.
+
+// ── The workspace a request belongs to (iter-0223) ──────────────────────────────────────────────
+// The form is opened in one organization and project. A request captures the workspace it was sent
+// in and a generation; a switch moves the generation on, and an answer, an error or a `finally` of an
+// older request changes nothing. The comparison reads the LIVE workspace too, because the person is
+// usually taken to the new dashboard first: the page is gone, its watcher with it, and a create that
+// answers then must not open the previous organization's incident on the new one's screen.
+let generation = 0;
+interface WorkspaceScope {
+  org: string;
+  project: string;
+  wsGen: number;
+  gen: number;
+}
+const workspaceGeneration = () => ws.transition?.generation ?? 0;
+const workspaceScope = (): WorkspaceScope => ({ org: ws.orgId, project: ws.projectId, wsGen: workspaceGeneration(), gen: generation });
+const isCurrent = (s: WorkspaceScope) =>
+  s.gen === generation && s.org === ws.orgId && s.project === ws.projectId && s.wsGen === workspaceGeneration() && !ws.transitionPending;
+
+/** Everything the form holds of one workspace, dropped at once on a switch; it follows the new project. */
+function workspaceChanged(next: string[], prev: string[]) {
+  // The first read of the workspace (nothing was selected yet) is not a switch: onMounted fills the form.
+  if (!prev[0]) return;
+  if (next[0] === prev[0] && next[1] === prev[1]) return;
+  generation += 1;
+  form.title = "";
+  form.body = "";
+  form.impact = "minor";
+  form.status = "investigating";
+  form.monitorId = "";
+  monitors.value = [];
+  error.value = "";
+  submitting.value = false;
+  form.projectId = ws.projectId;
+}
+
+// The affected monitor list follows the chosen project. Only the newest choice's answer lands.
+let monitorsSeq = 0;
 async function loadMonitors() {
+  const seq = ++monitorsSeq;
   form.monitorId = "";
   monitors.value = [];
   if (!form.projectId) return;
   const res = await api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: form.projectId } } });
+  if (seq !== monitorsSeq) return;
   monitors.value = res.data ?? [];
 }
 
 async function submit() {
   if (!canSubmit.value) return;
+  const scope = workspaceScope();
   submitting.value = true;
   error.value = "";
   try {
@@ -55,15 +95,16 @@ async function submit() {
       params: { path: { projectID: form.projectId } },
       body,
     });
+    if (!isCurrent(scope)) return;
     if (res.error || !res.data) {
       error.value = (res.error as { error?: string })?.error || "Could not open the incident.";
       return;
     }
     router.push({ name: "incident", params: { id: res.data.id } });
   } catch {
-    error.value = "Could not open the incident.";
+    if (isCurrent(scope)) error.value = "Could not open the incident.";
   } finally {
-    submitting.value = false;
+    if (isCurrent(scope)) submitting.value = false;
   }
 }
 
@@ -73,6 +114,7 @@ onMounted(async () => {
   await loadMonitors();
 });
 watch(() => form.projectId, loadMonitors);
+watch(() => [ws.orgId, ws.projectId], workspaceChanged);
 </script>
 
 <template>

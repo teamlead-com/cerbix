@@ -33,12 +33,18 @@ const openIncident = ref<{ id?: string; title?: string } | null>(null);
 
 const serviceId = computed(() => String(route.params.id || ""));
 const managed = computed(() => detail.value?.service.managed_by ?? "");
-const canWrite = computed(() => session.canProjectWrite(ws.orgId, ws.projectId) && !managed.value);
+// iter-0223 review round 2: the session predicates answer TRUE for an organization admin or editor
+// with an EMPTY project id (an org membership carries no project_id), so a selected project is asked
+// for explicitly — and a loaded service, as MonitorDetailView and IncidentDetailView key theirs on the
+// loaded object: while loading, after a failed read or after a switch there is nothing to edit or delete.
+const canWrite = computed(
+  () => !!ws.projectId && !!detail.value && session.canProjectWrite(ws.orgId, ws.projectId) && !managed.value,
+);
 // FR-024 D13 / D-0207 item 3: the release gate is UI/API-owned even for a file-managed service,
 // so it does NOT take `canWrite` (which excludes managed services). Two flags, from the two
 // central session predicates: `gate:policy:write` is editor+, `gate:override` is project_admin+.
-const canPolicyWrite = computed(() => session.canProjectWrite(ws.orgId, ws.projectId));
-const canOverride = computed(() => session.canProjectAdmin(ws.orgId, ws.projectId));
+const canPolicyWrite = computed(() => !!ws.projectId && session.canProjectWrite(ws.orgId, ws.projectId));
+const canOverride = computed(() => !!ws.projectId && session.canProjectAdmin(ws.orgId, ws.projectId));
 
 // FR-025 D14 / D-0210 item 1: the change marks on the facts strip. The `Changes` card below
 // reads the timeline and EMITS one mark per terminal phase; the view hands them UP to the
@@ -142,23 +148,66 @@ const policies = computed(() => detail.value?.declaration?.policies);
 
 const deleting = ref(false);
 const deleteError = ref("");
+
+// iter-0223: what this page holds is ONE project's. A delete captures the organization, the project
+// and this epoch when it is sent; a switch moves the epoch on, so its answer, its error, its `finally`
+// and its navigation change nothing on the next tenant's screen — the view usually unmounts after a
+// switch (the shell goes to the dashboard), but this continuation still runs.
+let tenantEpoch = 0;
+interface TenantScope {
+  org: string;
+  pid: string;
+  epoch: number;
+}
+const tenantScope = (): TenantScope => ({ org: ws.orgId, pid: ws.projectId, epoch: tenantEpoch });
+const isCurrentTenant = (s: TenantScope) => s.epoch === tenantEpoch && s.org === ws.orgId && s.pid === ws.projectId;
+/** Everything held for the previous project goes at once, before the next project's answer. */
+function tenantChanged() {
+  tenantEpoch += 1;
+  detail.value = null;
+  monitors.value = [];
+  openIncident.value = null;
+  changeMarks.value = [];
+  deleting.value = false;
+  deleteError.value = "";
+}
+
 async function remove() {
+  if (!ws.projectId) return;
   if (!confirm("Delete this service and everything derived from it? Facts, ranges and the declaration history go with it.")) return;
+  const scope = tenantScope();
   deleting.value = true;
   deleteError.value = "";
-  const res = await api.DELETE("/api/v1/projects/{projectID}/services/{serviceID}", {
-    params: { path: { projectID: ws.projectId, serviceID: serviceId.value } },
-  });
-  deleting.value = false;
-  if (res.error) {
-    deleteError.value = (res.error as { error?: string })?.error || "Could not delete the service.";
-    return;
+  try {
+    const res = await api.DELETE("/api/v1/projects/{projectID}/services/{serviceID}", {
+      params: { path: { projectID: scope.pid, serviceID: serviceId.value } },
+    });
+    if (!isCurrentTenant(scope)) return;
+    deleting.value = false;
+    if (res.error) {
+      deleteError.value = (res.error as { error?: string })?.error || "Could not delete the service.";
+      return;
+    }
+    await router.push({ name: "services" });
+  } catch {
+    if (!isCurrentTenant(scope)) return;
+    deleteError.value = "Could not delete the service.";
+  } finally {
+    if (isCurrentTenant(scope)) deleting.value = false;
   }
-  await router.push({ name: "services" });
 }
 
 onMounted(load);
-watch(() => [route.params.id, ws.projectId], load);
+// A switch of project — and of organization, which the workspace publishes as `projectId: ""`
+// first and then the new org with its project in one patch, so this sees every org switch too —
+// clears the page before it reads again; another service of the same project reads in place.
+watch(
+  () => [route.params.id, ws.projectId],
+  (now, before) => {
+    if (now[1] !== before[1]) tenantChanged();
+    void load();
+  },
+);
 </script>
 
 <template>
@@ -186,6 +235,7 @@ watch(() => [route.params.id, ws.projectId], load);
     <div class="mx-auto max-w-[1180px] px-[22px] pb-16 pt-[26px]">
       <div v-if="error" class="rounded border border-down/40 bg-down-weak p-4 text-[13px] text-down">{{ error }}</div>
       <p v-else-if="loading" class="text-[13px] text-ink-3">Loading…</p>
+      <p v-else-if="!ws.projectId" class="text-[13px] text-ink-3" data-testid="service-no-project">No project is selected.</p>
 
       <template v-else-if="detail">
         <div class="mb-[22px]">

@@ -138,6 +138,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   - **No project.** The release gate policy and phone settings tabs no longer send requests or offer Configure when the organization has no project selected; they say so instead.
   - **Deletion dialogs** keep showing the organization or project they were opened for, and keep their error visible.
   - **One case to know.** If you create a token or webhook and switch away before the answer arrives, it is still created in the organization you left, and its one-time secret is not shown. A notice names that organization: revoke the token or webhook there and create it again.
+- **Switching organizations or projects no longer shows the previous one's data on any page.** Settings had this fix already; now Services, Status pages, Monitors, Incidents, Escalation, the monitor, service, incident and change pages, the new-monitor and new-incident forms and the dashboard have it too.
+  - **Late answers.** A slow answer for the organization or project you had just left is ignored. Before, it could replace the new one's list, show its error there, or end its "loading" state too early.
+  - **The Services badge in the sidebar.** A late answer could record the previous project's number of services under the new project, and the "new" badge then stayed wrong until the page was reloaded.
+  - **Open forms and dialogs** of the previous organization or project are closed at the switch, and its messages are cleared. The monitor list's tag and source filters are cleared too.
+  - **Changes in flight.** A create, edit or delete started before the switch still completes where it was started, but no longer opens its result, shows its error or reloads a list on the new screen. A multi-region monitor set is finished in the project it was started in, instead of its remaining monitors being created in the new one.
+  - **Creating an organization or project, then switching** before the answer: the new one is listed but no longer moves you away from where you went.
+  - **No project.** In an organization with no project selected, no page offers to create a service, monitor, incident, escalation policy or schedule any more; before, an organization admin or editor was offered them and the request failed. The service and declaration pages say "No project is selected."; the escalation page shows its lists empty. A status page and a manual component can still be created; a monitor or service component cannot.
+  - **Loading.** A failed load of the escalation page or of a monitor's page no longer leaves "Loading…" for ever, and both say the load failed. A monitor's page whose monitor, SLA or recent checks could not be read shows that error instead of empty charts and "No checks recorded yet.".
+  - **Dialogs.** The create dialog for an organization or project, closed while it was saving and opened again, no longer shows the earlier attempt's answer.
 
 ### Upgrade notes
 

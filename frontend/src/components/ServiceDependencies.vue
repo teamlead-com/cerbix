@@ -255,8 +255,14 @@ function diagLabel(e: Edge): string {
 }
 
 onMounted(load);
+// A change of project or service reloads, and every load takes a new generation: what was sent for
+// the previous context (the read, the candidate list, a save) lands nowhere.
 watch(() => [props.projectId, props.serviceId], load);
-onBeforeUnmount(resetEditor);
+onBeforeUnmount(() => {
+  // So does the unmount: an answer after the panel is gone changes nothing.
+  generation++;
+  resetEditor();
+});
 </script>
 
 <template>

@@ -177,6 +177,9 @@ function toggleKind(k: ChangeKind) {
 
 /** Validate the draft; on success make it the applied filters and load the first page. */
 function apply() {
+  // No project, no question: the timeline is a project's service's, and a request would name
+  // `/projects//services/…` (also from Enter in the source filter, which bypasses the button).
+  if (!ws.projectId) return;
   const source = draft.value.source.trim();
   const refusal = changeRangeRefusal(draft.value.from, draft.value.to) || (source && !SOURCE_SLUG.test(source) ? CHANGE_ERROR_TEXT.source_invalid : "");
   if (refusal) {
@@ -225,6 +228,7 @@ function pathFor() {
 }
 
 async function loadFirst() {
+  if (!ws.projectId) return;
   const { controller, mine } = begin();
   cancelCompares();
   loading.value = true;
@@ -254,7 +258,7 @@ async function loadFirst() {
 
 async function loadMore() {
   const cursor = nextCursor.value;
-  if (!cursor || loading.value || loadingMore.value) return;
+  if (!cursor || loading.value || loadingMore.value || !ws.projectId) return;
   // The same generation guard as the first page: a filter change, a project switch or an unmount
   // between click and answer bumps the generation, and this page is dropped when it lands. The
   // comparisons of the rows already shown are NOT aborted — they belong to this traversal.
@@ -362,11 +366,12 @@ function setHorizon(h: ChangeHorizon) {
 // ── The service (for the header; its absence is the page's one line) ────────────────────────
 async function loadService() {
   serviceInflight?.abort();
-  const controller = new AbortController();
-  serviceInflight = controller;
   const projectID = ws.projectId;
   const sid = serviceId.value;
   service.value = null;
+  if (!projectID) return;
+  const controller = new AbortController();
+  serviceInflight = controller;
   try {
     const res = await api.GET("/api/v1/projects/{projectID}/services/{serviceID}", {
       params: { path: { projectID, serviceID: sid } },
@@ -414,13 +419,20 @@ onMounted(async () => {
   await ws.init();
   if (ws.projectId && !booted) start(true);
 });
+// iter-0223: the rows, their comparisons, the cursor, the header's service and the error line are
+// ONE project's. A switch of project — and of organization, which the workspace publishes as
+// `projectId: ""` first and then the new org with its project in one patch, so this watcher sees
+// every org switch too — drops them at once, before the new project's answer; what is still in
+// flight for the previous project is aborted here and dropped by its guards when it lands. With no
+// project nothing is asked.
 watch(
   () => ws.projectId,
   (id) => {
-    if (!id) {
-      cancelAll();
-      return;
-    }
+    cancelAll();
+    clearRows();
+    service.value = null;
+    setError("", null);
+    if (!id) return;
     start(!booted);
   },
 );
@@ -567,7 +579,7 @@ function errCompare(g: ChangeGroup): string | null {
           <button
             type="button"
             class="inline-flex h-[30px] items-center rounded-sm border border-border bg-surface px-3 text-[13px] text-ink hover:border-border-strong disabled:opacity-50"
-            :disabled="loading"
+            :disabled="loading || !ws.projectId"
             data-testid="changes-apply"
             @click="apply"
           >

@@ -241,6 +241,7 @@ async function acknowledge() {
   const generation = workspaceGeneration();
   const projectID = incident.value.project_id ?? "";
   if (!isCurrentContext(ticket, generation, projectID)) return;
+  const epoch = draftEpoch;
   posting.value = true;
   try {
     const res = await api.POST("/api/v1/incidents/{incidentID}/acknowledge", {
@@ -265,7 +266,7 @@ async function acknowledge() {
       } as Incident;
     }
   } finally {
-    posting.value = false;
+    if (epoch === draftEpoch) posting.value = false;
   }
 }
 
@@ -362,6 +363,7 @@ async function addUpdate(forceResolve = false) {
   const generation = workspaceGeneration();
   const projectID = incident.value.project_id ?? "";
   if (!isCurrentContext(ticket, generation, projectID)) return;
+  const epoch = draftEpoch;
   posting.value = true;
   updateError.value = "";
   // A plain comment sends NO status. Echoing the status this screen last loaded is how a comment
@@ -384,7 +386,7 @@ async function addUpdate(forceResolve = false) {
     composer.status = "";
     await load();
   } finally {
-    posting.value = false;
+    if (epoch === draftEpoch) posting.value = false;
   }
 }
 
@@ -413,6 +415,7 @@ async function publishPostmortem() {
   const generation = workspaceGeneration();
   const projectID = incident.value.project_id ?? "";
   if (!isCurrentContext(ticket, generation, projectID)) return;
+  const epoch = draftEpoch;
   pmPosting.value = true;
   pmError.value = "";
   try {
@@ -428,8 +431,28 @@ async function publishPostmortem() {
     postmortem.value = res.data;
     editingPm.value = false;
   } finally {
-    pmPosting.value = false;
+    if (epoch === draftEpoch) pmPosting.value = false;
   }
+}
+
+// ── What the person typed or started, for one incident in one workspace (iter-0223) ──────────────
+// The update and postmortem drafts, their errors, the "Switched to …" notice and the posting flags
+// are dropped at once when another incident is opened on this page (a search hit in another
+// organization keeps the route mounted) or the workspace moves to another project or organization:
+// a draft written for A is never offered for posting on B. `draftEpoch` names the owner of a posting
+// flag, so a post sent before the change never ends one sent after it (its own reload, by contrast,
+// keeps the epoch and the flag).
+let draftEpoch = 0;
+function resetDrafts() {
+  draftEpoch += 1;
+  composer.body = "";
+  composer.status = "";
+  updateError.value = "";
+  posting.value = false;
+  Object.assign(pm, emptySections());
+  pmError.value = "";
+  pmPosting.value = false;
+  switchNotice.value = "";
 }
 
 onMounted(() => {
@@ -438,8 +461,11 @@ onMounted(() => {
 
 // The route identity and the workspace, including transition generation and pending/error state.
 watch(
-  () => [id.value, ws.projectId, ws.transitionPending, ws.transitionError, workspaceGeneration()],
-  () => void load(),
+  () => [id.value, ws.projectId, ws.transitionPending, ws.transitionError, workspaceGeneration()] as const,
+  (next, prev) => {
+    if (next[0] !== prev[0] || next[1] !== prev[1] || next[4] !== prev[4]) resetDrafts();
+    void load();
+  },
 );
 </script>
 

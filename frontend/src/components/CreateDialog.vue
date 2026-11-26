@@ -19,16 +19,39 @@ const error = ref("");
 const slugify = (v: string) =>
   v.toLowerCase().trim().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 
+// iter-0223 review 1: the dialog has sessions. Opening it (again — it can be closed by Escape or a
+// click outside while a create is in flight) or changing its kind starts a new dialog session; a
+// settled change of organization or project starts a new tenant session. Either clears the busy flag
+// and the error at once, and the answer of an ended session changes nothing (see submit).
+let dialogSession = 0;
+let tenantSession = 0;
+
 // Reset the form each time the dialog opens.
 watch(
   () => ui.createKind,
   (k) => {
     if (k) {
+      dialogSession++;
       form.name = "";
       form.slug = "";
       slugTouched.value = false;
+      busy.value = false;
       error.value = "";
     }
+  },
+);
+// The organization and project as they stand once settled: a switch in flight (or a forced
+// re-read) clears the project until it publishes, and a switch that fails restores the old pair —
+// neither is a change. Only a settled pair that differs from the last one is.
+let settledTenant = `${ws.orgId}/${ws.projectId}`;
+watch(
+  () => (ws.transitionPending ? null : `${ws.orgId}/${ws.projectId}`),
+  (tenant) => {
+    if (tenant === null || tenant === settledTenant) return;
+    settledTenant = tenant;
+    tenantSession++;
+    busy.value = false;
+    error.value = "";
   },
 );
 // Auto-derive the slug from the name until the user edits it directly.
@@ -48,15 +71,35 @@ function onSlug(e: Event) {
 const nameBound = computed(() => checkBound("name", NAME_MAX, form.name.trim()));
 const canCreate = computed(() => !!form.name.trim() && !!form.slug.trim() && nameBound.value.state !== "blocked" && !busy.value);
 
+// iter-0223: the dialog can be closed while its create is in flight, and the operator can then move to
+// another organization or project. The store does not select what such a create made; here its answer
+// — an error, closing the dialog (which may since have been opened again), the navigation — is not
+// shown on the screen the operator moved to. A create that went through moves the workspace itself
+// and answers "", so only an answer with an error is checked against where the workspace stands.
+// Review 1: the answer of an ended dialog session changes nothing at all; the busy flag is the
+// current sessions' own (a new tenant session cleared it and may have set it for a new create).
 async function submit() {
   if (!canCreate.value) return;
+  const kind = isOrg.value ? "org" : "project";
+  const orgAtStart = ws.orgId;
+  const projectAtStart = ws.projectId;
+  const dialogAtStart = dialogSession;
+  const tenantAtStart = tenantSession;
   busy.value = true;
   error.value = "";
-  const err = isOrg.value
-    ? await ws.createOrg(form.name.trim(), form.slug.trim())
-    : await ws.createProject(form.name.trim(), form.slug.trim());
-  busy.value = false;
+  let err: string;
+  try {
+    err = kind === "org"
+      ? await ws.createOrg(form.name.trim(), form.slug.trim())
+      : await ws.createProject(form.name.trim(), form.slug.trim());
+  } catch {
+    err = kind === "org" ? "Could not create the organization." : "Could not create the project.";
+  } finally {
+    if (dialogSession === dialogAtStart && tenantSession === tenantAtStart) busy.value = false;
+  }
+  if (dialogSession !== dialogAtStart) return;
   if (err) {
+    if (tenantSession !== tenantAtStart || ws.orgId !== orgAtStart || ws.projectId !== projectAtStart) return;
     error.value = err;
     return;
   }

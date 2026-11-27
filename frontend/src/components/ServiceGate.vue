@@ -1250,7 +1250,6 @@ const SEG_ITEM = "border-r border-border px-[10px] py-[3px] text-[11.5px] last:b
               id="gate-override-reason"
               v-model="ovReason"
               rows="2"
-              maxlength="500"
               class="rounded-sm border bg-surface px-[10px] py-[7px] text-[13px] text-ink outline-none focus:border-accent disabled:opacity-60"
               :class="ovTouched && ovErrors.reason ? 'border-down' : 'border-border'"
               placeholder="Required. Recorded on every decision it changes and in the audit log."

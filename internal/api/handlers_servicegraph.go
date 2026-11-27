@@ -87,7 +87,7 @@ func (h *Handler) getServiceDependencies(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	v, err := h.store.GetServiceDependencies(r.Context(), proj.ID, serviceID)
-	if h.writeServiceError(w, err) {
+	if h.writeServiceError(w, "get_service_dependencies", err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, h.buildServiceGraphView(r, proj.ID, v))
@@ -133,7 +133,7 @@ func (h *Handler) putServiceDependencies(w http.ResponseWriter, r *http.Request)
 	}
 	v, err := h.store.ReplaceServiceDependencies(r.Context(),
 		proj.ID, serviceID, *req.DependsOn, *req.GraphGeneration, h.graphActor(r))
-	if h.writeServiceGraphError(w, err) {
+	if h.writeServiceGraphError(w, "replace_service_dependencies", err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, h.buildServiceGraphView(r, proj.ID, v))
@@ -170,7 +170,7 @@ func (h *Handler) graphActor(r *http.Request) store.GraphActor {
 // writeServiceGraphError maps the graph-specific store errors; anything else
 // falls through to writeServiceError. Kept separate so the generic service
 // mapping does not grow cases only two handlers can produce.
-func (h *Handler) writeServiceGraphError(w http.ResponseWriter, err error) bool {
+func (h *Handler) writeServiceGraphError(w http.ResponseWriter, op string, err error) bool {
 	switch {
 	case err == nil:
 		return false
@@ -185,7 +185,7 @@ func (h *Handler) writeServiceGraphError(w http.ResponseWriter, err error) bool 
 	case errors.Is(err, store.ErrServiceGraphLimit):
 		writeError(w, http.StatusBadRequest, "too_many_dependencies: at most 20 direct dependencies")
 	default:
-		return h.writeServiceError(w, err)
+		return h.writeServiceError(w, op, err)
 	}
 	return true
 }

@@ -136,10 +136,10 @@ type DesiredService struct {
 	Hash string
 }
 
-const (
-	maxServiceDescriptionLen = 500
-	maxServiceMembers        = 200
-)
+// maxServiceMembers bounds each member list. The description's limit is not checked here (FR-046
+// §4.1): it is judged at apply against the stored description (internal/store/fileapply_services.go),
+// which a parse cannot see.
+const maxServiceMembers = 200
 
 // decodeServices normalizes and validates the `services` map.
 //
@@ -175,9 +175,6 @@ func decodeService(slug string, rs rawService) (DesiredService, error) {
 	// one limit of a service's name, alerttext.NameMax (it was 120 bytes).
 	if err := domain.CheckNewText(domain.TextFieldName, name, alerttext.NameMax); err != nil {
 		return DesiredService{}, rejectf(ReasonDomainInvalid, slug, "%s", err.Error())
-	}
-	if len(rs.Description) > maxServiceDescriptionLen {
-		return DesiredService{}, rejectf(ReasonDomainInvalid, slug, "service `description` exceeds %d characters", maxServiceDescriptionLen)
 	}
 
 	monitors, err := normalizeMemberList(slug, "monitors", rs.Monitors)
@@ -221,6 +218,15 @@ func decodeService(slug string, rs rawService) (DesiredService, error) {
 	}
 	svc.Hash = canonicalServiceHash(svc)
 	return svc, nil
+}
+
+// WithDescription is the service with description d in place of the declared one and its canonical
+// hash computed again: FR-046 D3's rule 2 keeps a stored description over the limit, and the hash
+// the apply records must be that of what the row keeps.
+func (svc DesiredService) WithDescription(d string) DesiredService {
+	svc.Description = d
+	svc.Hash = canonicalServiceHash(svc)
+	return svc
 }
 
 // normalizeMemberList sorts and deduplicates a member list.

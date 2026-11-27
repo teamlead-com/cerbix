@@ -40,6 +40,9 @@ const (
 	refusedDelegatedSid         = "delegated_sid"
 	refusedDelegatedCidSub      = "delegated_cid_sub"
 	refusedSubjectIsHuman       = "subject_is_human"
+	// FR-046 D5: a first sign-in whose subject is over domain.OIDCSubjectMaxBytes. Its log line
+	// carries no subject.
+	refusedSubjectTooLong = "subject_too_long"
 )
 
 // jwtClaims is what the bearer path reads from a verified token. Every field is a string: a claim
@@ -130,6 +133,10 @@ func (a *Authenticator) principalFromJWT(ctx context.Context, raw string) (authz
 	user, err := a.store.UpsertMachineUserByOIDCIdentity(ctx, idt.Issuer, idt.Subject, email, display)
 	if errors.Is(err, store.ErrSubjectIsHuman) {
 		return refuse(refusedSubjectIsHuman)
+	}
+	if errors.Is(err, store.ErrOIDCSubjectTooLong) {
+		a.refuseBearer(slog.LevelWarn, refusedSubjectTooLong, claimName, client, idt.Issuer, "")
+		return authz.Principal{}, false, nil
 	}
 	if err != nil {
 		return authz.Principal{}, false, err

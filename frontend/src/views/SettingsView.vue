@@ -44,7 +44,18 @@ import {
 } from "@/lib/phone";
 import { fallbackChannel, fallbackInUseChannels, fallbackInUseSentence, fallbackLine, fallbackWarning } from "@/lib/phoneFallbackPicker";
 import { isoInstant, localDatetimeInputValue } from "@/lib/datekeys";
-import { NAME_MAX, checkBound } from "@/lib/textBounds";
+import {
+  BRANDING_TEXT_MAX,
+  BUTTON_LABEL_MAX,
+  NAME_MAX,
+  OIDC_ISSUER_MAX_BYTES,
+  PRODUCT_NAME_MAX,
+  TOKEN_NAME_MAX,
+  URL_MAX,
+  type BoundCheck,
+  checkBound,
+  logoUrlMax,
+} from "@/lib/textBounds";
 
 type Channel = components["schemas"]["NotificationChannel"];
 type ChannelType = NonNullable<Channel["type"]>;
@@ -200,6 +211,32 @@ function isOwnClient(c: string) {
 }
 const ownClientListed = computed(() => oidc.form.machine_clients.some(isOwnClient));
 
+// FR-046 D3: the instance settings are a PUT of the whole object. A bounded field whose value is byte
+// for byte what the settings' GET returned (or, after a save, what the save returned) is not measured;
+// any other value is — exactly, with nothing trimmed. The issuer is counted in bytes (D1). Each refusal
+// and hint names the field by the label the form shows for it (§10 item 6), not by its JSON key.
+// The fields the server stores trimmed (the support URL, the mail public base URL, the button label and
+// the issuer) are measured trimmed (`trim: true`), as the server measures them; and after a save the
+// form takes those fields from the server's answer, so an old value the server stored trimmed is what
+// the form then holds and sends — never an error on a field nobody touched. Because a save overwrites
+// the bounded fields (SSO, branding, the mail public base URL) with its answer, those inputs are
+// disabled while it is in flight, so nothing typed meanwhile is lost (review P3-N3).
+const EXACT = { compare: "exact" } as const;
+const blockedAny = (checks: BoundCheck[]) => checks.some((c) => c.state === "blocked");
+const oidcLoaded = reactive({ issuer: "", button_label: "" });
+const oidcLabelBound = computed(() => checkBound("button_label", BUTTON_LABEL_MAX, oidc.form.button_label, oidcLoaded.button_label, { ...EXACT, trim: true, label: "Button label" }));
+const oidcIssuerBound = computed(() =>
+  checkBound("issuer", OIDC_ISSUER_MAX_BYTES, oidc.form.issuer, oidcLoaded.issuer, { ...EXACT, unit: "bytes", trim: true, label: "Issuer URL" }),
+);
+const oidcBlocked = computed(() => blockedAny([oidcLabelBound.value, oidcIssuerBound.value]));
+/** The bounded fields, form and loaded value alike, from what the GET or a save returned. */
+function takeOIDCBounded(d: { issuer?: string; button_label?: string }) {
+  oidc.form.issuer = d.issuer || "";
+  oidc.form.button_label = d.button_label || "";
+  oidcLoaded.issuer = d.issuer ?? "";
+  oidcLoaded.button_label = d.button_label ?? "";
+}
+
 async function loadOIDC() {
   oidc.error = "";
   const res = await api.GET("/api/v1/settings/oidc");
@@ -214,15 +251,14 @@ async function loadOIDC() {
   oidc.clientSecretSet = !!d.client_secret_set;
   oidc.reloadError = d.reload_error || "";
   oidc.form.enabled = !!d.enabled;
-  oidc.form.issuer = d.issuer || "";
   oidc.form.client_id = d.client_id || "";
   oidc.form.client_secret = "";
   oidc.form.redirect_url = d.redirect_url || oidcRedirectDefault;
   oidc.form.scopes = d.scopes?.length ? [...d.scopes] : ["openid", "email", "profile"];
   oidc.form.post_logout_url = d.post_logout_url || "";
-  oidc.form.button_label = d.button_label || "";
   oidc.form.bootstrap_admins = d.bootstrap_admins ? [...d.bootstrap_admins] : [];
   oidc.form.machine_clients = d.machine_clients ? [...d.machine_clients] : [];
+  takeOIDCBounded(d);
   oidc.loaded = true;
 }
 
@@ -235,6 +271,7 @@ function removeChip(list: string[], i: number) {
 }
 
 async function saveOIDC() {
+  if (oidcBlocked.value) return;
   oidc.saving = true;
   oidc.error = "";
   try {
@@ -262,6 +299,7 @@ async function saveOIDC() {
     oidc.clientSecretSet = !!d.client_secret_set;
     oidc.reloadError = d.reload_error || "";
     oidc.form.client_secret = "";
+    takeOIDCBounded(d);
   } finally {
     oidc.saving = false;
   }
@@ -284,6 +322,31 @@ const monDefaults = reactive({
   form: { interval_seconds: 60, timeout_seconds: 10, retries: 0, failure_threshold: 1, renotify_seconds: 0, auto_incident: true },
 });
 
+// FR-046 D1/D3: branding's bounded fields, compared exactly with what the GET (then each save)
+// returned. The logo may be a `data:` URI, which has its own, larger limit. The GET and each save put
+// these fields in the form and in `brandLoaded` together (the support URL is stored trimmed).
+const brandLoaded = reactive({ product_name: "", logo_url: "", footer_text: "", support_url: "", announcement_text: "" });
+function takeBrandBounded(d: { product_name?: string; logo_url?: string; footer_text?: string; support_url?: string; announcement?: { text?: string } }) {
+  brand.form.product_name = d.product_name || "";
+  brand.form.logo_url = d.logo_url || "";
+  brand.form.footer_text = d.footer_text || "";
+  brand.form.support_url = d.support_url || "";
+  brand.form.announcement.text = d.announcement?.text || "";
+  brandLoaded.product_name = d.product_name ?? "";
+  brandLoaded.logo_url = d.logo_url ?? "";
+  brandLoaded.footer_text = d.footer_text ?? "";
+  brandLoaded.support_url = d.support_url ?? "";
+  brandLoaded.announcement_text = d.announcement?.text ?? "";
+}
+const brandBounds = computed(() => ({
+  product_name: checkBound("product_name", PRODUCT_NAME_MAX, brand.form.product_name, brandLoaded.product_name, { ...EXACT, label: "Product name" }),
+  logo_url: checkBound("logo_url", logoUrlMax(brand.form.logo_url), brand.form.logo_url, brandLoaded.logo_url, { ...EXACT, label: "Logo URL" }),
+  support_url: checkBound("support_url", URL_MAX, brand.form.support_url, brandLoaded.support_url, { ...EXACT, trim: true, label: "Support URL" }),
+  footer_text: checkBound("footer_text", BRANDING_TEXT_MAX, brand.form.footer_text, brandLoaded.footer_text, { ...EXACT, label: "Footer text" }),
+  announcement_text: checkBound("announcement.text", BRANDING_TEXT_MAX, brand.form.announcement.text, brandLoaded.announcement_text, { ...EXACT, label: "Announcement text" }),
+}));
+const brandBlocked = computed(() => blockedAny(Object.values(brandBounds.value)));
+
 function flash(o: { saved: boolean }) {
   o.saved = true;
   setTimeout(() => (o.saved = false), 1600);
@@ -293,20 +356,19 @@ async function loadBranding() {
   const res = await api.GET("/api/v1/settings/branding");
   const d = res.data;
   if (d) {
-    brand.form.product_name = d.product_name || "";
     brand.form.accent_color = d.accent_color || "";
-    brand.form.logo_url = d.logo_url || "";
-    brand.form.footer_text = d.footer_text || "";
-    brand.form.support_url = d.support_url || "";
     brand.form.announcement = { enabled: d.announcement?.enabled ?? false, text: d.announcement?.text || "", level: d.announcement?.level || "info" };
+    takeBrandBounded(d);
   }
   brand.loaded = true;
 }
 async function saveBranding() {
+  if (brandBlocked.value) return;
   brand.saving = true; brand.error = "";
   try {
     const res = await api.PUT("/api/v1/settings/branding", { body: brand.form as never });
     if (res.error) { brand.error = (res.error as { error?: string })?.error || "Could not save."; return; }
+    if (res.data) takeBrandBounded(res.data);
     await useBranding().load(); // re-apply live theming
     flash(brand);
   } finally { brand.saving = false; }
@@ -395,6 +457,9 @@ const mailS = reactive({
   loaded: false, saving: false, error: "", saved: false, passwordSet: false, deliverable: false,
   form: { enabled: false, smtp_host: "", smtp_port: 587, smtp_username: "", smtp_password: "", from: "", public_base_url: "" },
 });
+// FR-046 D1/D3: the public base URL, compared exactly with what the GET (then each save) returned.
+const mailLoadedBaseURL = ref("");
+const mailBaseURLBound = computed(() => checkBound("public_base_url", URL_MAX, mailS.form.public_base_url, mailLoadedBaseURL.value, { ...EXACT, trim: true, label: "Public base URL" }));
 async function loadMail() {
   const res = await api.GET("/api/v1/settings/mail");
   const d = res.data;
@@ -405,10 +470,12 @@ async function loadMail() {
       enabled: d.enabled ?? false, smtp_host: d.smtp_host || "", smtp_port: d.smtp_port || 587,
       smtp_username: d.smtp_username || "", smtp_password: "", from: d.from || "", public_base_url: d.public_base_url || "",
     };
+    mailLoadedBaseURL.value = d.public_base_url ?? "";
   }
   mailS.loaded = true;
 }
 async function saveMail() {
+  if (mailBaseURLBound.value.state === "blocked") return;
   mailS.saving = true; mailS.error = "";
   try {
     const f = mailS.form;
@@ -422,6 +489,12 @@ async function saveMail() {
     const d = res.data;
     mailS.passwordSet = d?.smtp_password_set ?? mailS.passwordSet;
     mailS.deliverable = d?.deliverable ?? false;
+    if (d) {
+      // The server stores the public base URL trimmed: the form holds what it stored (the password is
+      // never echoed and stays blank, as after a load).
+      mailS.form.public_base_url = d.public_base_url || "";
+      mailLoadedBaseURL.value = d.public_base_url ?? "";
+    }
     mailS.form.smtp_password = "";
     flash(mailS);
   } finally { mailS.saving = false; }
@@ -851,6 +924,8 @@ const showTokenAdd = ref(false);
 const tokenForm = reactive<{ name: string; role: Role; project_id: string; actions: TokenAction[] }>({ name: "", role: "viewer", project_id: "", actions: [] });
 const tokenBusy = ref(false);
 const tokenFormError = ref("");
+// FR-046 D1: the token's name as sent (trimmed), in code points. A token is never renamed.
+const tokenNameBound = computed(() => checkBound("name", TOKEN_NAME_MAX, tokenForm.name.trim()));
 const tokenActionsFor = computed(() => actionsFor(tokenForm.role));
 const tokenOmitsRead = computed(() => omitsRead(tokenForm.actions));
 function toggleTokenAction(a: TokenAction) {
@@ -893,7 +968,7 @@ async function loadTokens() {
 }
 
 async function addToken() {
-  if (!ws.orgId || !tokenForm.name.trim() || tokenBusy.value) return;
+  if (!ws.orgId || !tokenForm.name.trim() || tokenNameBound.value.state === "blocked" || tokenBusy.value) return;
   const scope = orgScope();
   tokenBusy.value = true;
   tokenFormError.value = "";
@@ -941,6 +1016,8 @@ const showWebhookAdd = ref(false);
 const webhookForm = reactive<{ url: string; project_id: string }>({ url: "", project_id: "" });
 const webhookBusy = ref(false);
 const webhookFormError = ref("");
+// FR-046 D1: the webhook's URL as sent (trimmed), in code points; the server checks its format after.
+const webhookURLBound = computed(() => checkBound("url", URL_MAX, webhookForm.url.trim()));
 
 async function loadWebhooks() {
   const scope = orgScope();
@@ -959,7 +1036,7 @@ async function loadWebhooks() {
 }
 
 async function addWebhook() {
-  if (!ws.orgId || !webhookForm.url.trim() || webhookBusy.value) return;
+  if (!ws.orgId || !webhookForm.url.trim() || webhookURLBound.value.state === "blocked" || webhookBusy.value) return;
   const scope = orgScope();
   webhookBusy.value = true;
   webhookFormError.value = "";
@@ -1639,12 +1716,20 @@ watch(tab, loadActive);
 
           <label class="grid grid-cols-[210px_1fr] items-start gap-4 border-b border-border py-[12px] max-[640px]:grid-cols-1 max-[640px]:gap-2">
             <span class="pt-[8px] text-[12.5px] font-semibold text-ink">Button label</span>
-            <input v-model="oidc.form.button_label" type="text" placeholder="Continue with Keycloak" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent" />
+            <span class="flex flex-col gap-[6px]">
+              <input v-model="oidc.form.button_label" type="text" placeholder="Continue with Keycloak" :disabled="oidc.saving" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent disabled:opacity-60" />
+              <span v-if="oidcLabelBound.error" class="text-[12px] text-down" data-testid="oidc-button-label-bound-error">{{ oidcLabelBound.error }}</span>
+              <span v-if="oidcLabelBound.hint" class="text-[11.5px] text-ink-3" data-testid="oidc-button-label-bound-hint">{{ oidcLabelBound.hint }}</span>
+            </span>
           </label>
 
           <label class="grid grid-cols-[210px_1fr] items-start gap-4 border-b border-border py-[12px] max-[640px]:grid-cols-1 max-[640px]:gap-2">
             <span class="pt-[8px] text-[12.5px] font-semibold text-ink">Issuer URL<span class="mt-[3px] block text-[11.5px] font-normal text-ink-3">Base provider URL (before /.well-known).</span></span>
-            <input v-model="oidc.form.issuer" type="text" placeholder="https://keycloak.example/realms/team" class="rounded-sm border border-border bg-surface-2 px-3 py-2 font-mono text-[12.5px] outline-none focus:border-accent" />
+            <span class="flex flex-col gap-[6px]">
+              <input v-model="oidc.form.issuer" type="text" placeholder="https://keycloak.example/realms/team" :disabled="oidc.saving" class="rounded-sm border border-border bg-surface-2 px-3 py-2 font-mono text-[12.5px] outline-none focus:border-accent disabled:opacity-60" />
+              <span v-if="oidcIssuerBound.error" class="text-[12px] text-down" data-testid="oidc-issuer-bound-error">{{ oidcIssuerBound.error }}</span>
+              <span v-if="oidcIssuerBound.hint" class="text-[11.5px] text-ink-3" data-testid="oidc-issuer-bound-hint">{{ oidcIssuerBound.hint }}</span>
+            </span>
           </label>
 
           <label class="grid grid-cols-[210px_1fr] items-start gap-4 border-b border-border py-[12px] max-[640px]:grid-cols-1 max-[640px]:gap-2">
@@ -1702,7 +1787,7 @@ watch(tab, loadActive);
           </label>
 
           <div class="flex items-center gap-3 border-t border-border pt-[16px]">
-            <button type="button" :disabled="oidc.saving" class="h-[36px] rounded-sm bg-accent px-[16px] text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="saveOIDC">{{ oidc.saving ? "Saving…" : "Save & apply" }}</button>
+            <button type="button" :disabled="oidc.saving || oidcBlocked" class="h-[36px] rounded-sm bg-accent px-[16px] text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="saveOIDC">{{ oidc.saving ? "Saving…" : "Save & apply" }}</button>
             <span class="text-[12.5px] text-ink-3">Saving rebuilds the provider immediately.</span>
           </div>
         </section>
@@ -1744,7 +1829,9 @@ watch(tab, loadActive);
           <h2 class="text-[14px] font-semibold">Branding</h2>
           <div class="grid grid-cols-2 gap-4 max-[560px]:grid-cols-1">
             <label class="flex flex-col gap-[6px]"><span class="text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">Product name</span>
-              <input v-model="brand.form.product_name" type="text" placeholder="cerbix" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent" /></label>
+              <input v-model="brand.form.product_name" type="text" placeholder="cerbix" :disabled="brand.saving" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent disabled:opacity-60" />
+              <span v-if="brandBounds.product_name.error" class="text-[12px] text-down" data-testid="brand-product-name-bound-error">{{ brandBounds.product_name.error }}</span>
+              <span v-if="brandBounds.product_name.hint" class="text-[11.5px] font-normal normal-case tracking-normal text-ink-3" data-testid="brand-product-name-bound-hint">{{ brandBounds.product_name.hint }}</span></label>
             <label class="flex flex-col gap-[6px]"><span class="text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">Accent color</span>
               <div class="flex items-center gap-2">
                 <input v-model="brand.form.accent_color" type="text" placeholder="#3b5bdb" class="w-[120px] rounded-sm border border-border bg-surface-2 px-3 py-2 font-mono text-[12.5px] outline-none focus:border-accent" />
@@ -1752,24 +1839,35 @@ watch(tab, loadActive);
               </div></label>
           </div>
           <label class="flex flex-col gap-[6px]"><span class="text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">Logo URL</span>
-            <input v-model="brand.form.logo_url" type="text" placeholder="https://cdn.example.com/mark.svg" class="rounded-sm border border-border bg-surface-2 px-3 py-2 font-mono text-[12.5px] outline-none focus:border-accent" />
+            <input v-model="brand.form.logo_url" type="text" placeholder="https://cdn.example.com/mark.svg" :disabled="brand.saving" class="rounded-sm border border-border bg-surface-2 px-3 py-2 font-mono text-[12.5px] outline-none focus:border-accent disabled:opacity-60" />
+            <span v-if="brandBounds.logo_url.error" class="text-[12px] text-down" data-testid="brand-logo-url-bound-error">{{ brandBounds.logo_url.error }}</span>
+            <span v-if="brandBounds.logo_url.hint" class="text-[11.5px] font-normal normal-case tracking-normal text-ink-3" data-testid="brand-logo-url-bound-hint">{{ brandBounds.logo_url.hint }}</span>
             <span class="text-[11.5px] font-normal normal-case tracking-normal text-ink-3">Square image (SVG/PNG) — shown in the sidebar, on the sign-in page and on public status pages. Empty keeps the default mark.</span></label>
           <label class="flex flex-col gap-[6px]"><span class="text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">Support URL</span>
-            <input v-model="brand.form.support_url" type="text" placeholder="https://…" class="rounded-sm border border-border bg-surface-2 px-3 py-2 font-mono text-[12.5px] outline-none focus:border-accent" /></label>
+            <input v-model="brand.form.support_url" type="text" placeholder="https://…" :disabled="brand.saving" class="rounded-sm border border-border bg-surface-2 px-3 py-2 font-mono text-[12.5px] outline-none focus:border-accent disabled:opacity-60" />
+            <span v-if="brandBounds.support_url.error" class="text-[12px] text-down" data-testid="brand-support-url-bound-error">{{ brandBounds.support_url.error }}</span>
+            <span v-if="brandBounds.support_url.hint" class="text-[11.5px] font-normal normal-case tracking-normal text-ink-3" data-testid="brand-support-url-bound-hint">{{ brandBounds.support_url.hint }}</span></label>
           <label class="flex flex-col gap-[6px]"><span class="text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">Footer text</span>
-            <input v-model="brand.form.footer_text" type="text" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent" /></label>
+            <input v-model="brand.form.footer_text" type="text" :disabled="brand.saving" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent disabled:opacity-60" data-testid="brand-footer-text" />
+            <span v-if="brandBounds.footer_text.error" class="text-[12px] text-down" data-testid="brand-footer-text-bound-error">{{ brandBounds.footer_text.error }}</span>
+            <span v-if="brandBounds.footer_text.hint" class="text-[11.5px] font-normal normal-case tracking-normal text-ink-3" data-testid="brand-footer-text-bound-hint">{{ brandBounds.footer_text.hint }}</span></label>
 
           <div class="rounded border border-border bg-surface-2 p-3">
             <label class="mb-2 inline-flex cursor-pointer items-center gap-[8px] text-[13px]"><input v-model="brand.form.announcement.enabled" type="checkbox" class="h-[15px] w-[15px] accent-accent" />Show a global announcement banner</label>
             <div v-if="brand.form.announcement.enabled" class="flex flex-col gap-2">
-              <input v-model="brand.form.announcement.text" type="text" placeholder="Scheduled maintenance tonight 22:00–23:00 UTC" class="rounded-sm border border-border bg-surface px-3 py-2 text-[13px] outline-none focus:border-accent" />
+              <input v-model="brand.form.announcement.text" type="text" placeholder="Scheduled maintenance tonight 22:00–23:00 UTC" :disabled="brand.saving" class="rounded-sm border border-border bg-surface px-3 py-2 text-[13px] outline-none focus:border-accent disabled:opacity-60" />
               <select v-model="brand.form.announcement.level" class="w-[160px] rounded-sm border border-border bg-surface px-3 py-2 text-[13px] outline-none focus:border-accent">
                 <option value="info">Info</option><option value="warning">Warning</option><option value="critical">Critical</option>
               </select>
             </div>
+            <!-- Outside the v-if: an announcement switched off is still sent, and its text still judged. -->
+            <div v-if="brandBounds.announcement_text.error || brandBounds.announcement_text.hint" class="mt-2 flex flex-col gap-[6px]">
+              <span v-if="brandBounds.announcement_text.error" class="text-[12px] text-down" data-testid="brand-announcement-text-bound-error">{{ brandBounds.announcement_text.error }}</span>
+              <span v-if="brandBounds.announcement_text.hint" class="text-[11.5px] font-normal normal-case tracking-normal text-ink-3" data-testid="brand-announcement-text-bound-hint">{{ brandBounds.announcement_text.hint }}</span>
+            </div>
           </div>
           <div class="flex items-center gap-3 border-t border-border pt-[14px]">
-            <button type="button" :disabled="brand.saving" class="h-[36px] rounded-sm bg-accent px-[16px] text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="saveBranding">{{ brand.saving ? "Saving…" : "Save branding" }}</button>
+            <button type="button" :disabled="brand.saving || brandBlocked" class="h-[36px] rounded-sm bg-accent px-[16px] text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="saveBranding">{{ brand.saving ? "Saving…" : "Save branding" }}</button>
             <span v-if="brand.saved" class="text-[12.5px] text-up">✓ Applied</span>
             <span v-if="brand.error" class="text-[12.5px] text-down">{{ brand.error }}</span>
           </div>
@@ -1861,11 +1959,13 @@ watch(tab, loadActive);
             <label class="flex flex-col gap-[6px]"><span class="text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">From address</span>
               <input v-model="mailS.form.from" type="text" placeholder="status@example.com" class="rounded-sm border border-border bg-surface-2 px-3 py-2 font-mono text-[12.5px] outline-none focus:border-accent" /></label>
             <label class="flex flex-col gap-[6px]"><span class="text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">Public base URL<span class="ml-1 font-normal normal-case text-ink-3">(for links)</span></span>
-              <input v-model="mailS.form.public_base_url" type="text" placeholder="https://cerbix.example" class="rounded-sm border border-border bg-surface-2 px-3 py-2 font-mono text-[12.5px] outline-none focus:border-accent" /></label>
+              <input v-model="mailS.form.public_base_url" type="text" placeholder="https://cerbix.example" :disabled="mailS.saving" class="rounded-sm border border-border bg-surface-2 px-3 py-2 font-mono text-[12.5px] outline-none focus:border-accent disabled:opacity-60" />
+              <span v-if="mailBaseURLBound.error" class="text-[12px] text-down" data-testid="mail-public-base-url-bound-error">{{ mailBaseURLBound.error }}</span>
+              <span v-if="mailBaseURLBound.hint" class="text-[11.5px] font-normal normal-case tracking-normal text-ink-3" data-testid="mail-public-base-url-bound-hint">{{ mailBaseURLBound.hint }}</span></label>
           </div>
 
           <div class="flex items-center gap-3 border-t border-border pt-[14px]">
-            <button type="button" :disabled="mailS.saving" class="h-[36px] rounded-sm bg-accent px-[16px] text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="saveMail">{{ mailS.saving ? "Saving…" : "Save email settings" }}</button>
+            <button type="button" :disabled="mailS.saving || mailBaseURLBound.state === 'blocked'" class="h-[36px] rounded-sm bg-accent px-[16px] text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="saveMail">{{ mailS.saving ? "Saving…" : "Save email settings" }}</button>
             <span v-if="mailS.saved" class="text-[12.5px] text-up">✓ Saved</span>
             <span v-if="mailS.error" class="text-[12.5px] text-down">{{ mailS.error }}</span>
           </div>
@@ -1968,9 +2068,10 @@ watch(tab, loadActive);
             <span aria-hidden="true">⚠</span>
             <div><b class="font-semibold">{{ TOKEN_ACTIONS_WARNING_LEAD }}</b> {{ TOKEN_ACTIONS_WARNING_REST }}</div>
           </div>
+          <div v-if="tokenNameBound.error" class="text-[12.5px] text-down" data-testid="token-name-bound-error">{{ tokenNameBound.error }}</div>
           <div v-if="tokenFormError" class="text-[12.5px] text-down" data-testid="token-error">{{ tokenFormError }}</div>
           <div class="flex items-center gap-2">
-            <button type="button" :disabled="!tokenForm.name.trim() || tokenBusy" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" data-testid="token-create" @click="addToken">{{ tokenBusy ? "Issuing…" : "Issue" }}</button>
+            <button type="button" :disabled="!tokenForm.name.trim() || tokenNameBound.state === 'blocked' || tokenBusy" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" data-testid="token-create" @click="addToken">{{ tokenBusy ? "Issuing…" : "Issue" }}</button>
             <button type="button" class="h-[34px] rounded-sm border border-border px-4 text-[13px] text-ink-2 hover:border-border-strong" @click="showTokenAdd = false">Cancel</button>
           </div>
         </div>
@@ -2031,9 +2132,10 @@ watch(tab, loadActive);
             </label>
           </div>
           <p class="text-[12px] text-ink-3">A signing secret is generated and shown once; deliveries carry an <code class="font-mono">X-Cerbix-Signature</code> HMAC header.</p>
+          <div v-if="webhookURLBound.error" class="text-[12.5px] text-down" data-testid="webhook-url-bound-error">{{ webhookURLBound.error }}</div>
           <div v-if="webhookFormError" class="text-[12.5px] text-down">{{ webhookFormError }}</div>
           <div class="flex items-center gap-2">
-            <button type="button" :disabled="!webhookForm.url.trim() || webhookBusy" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="addWebhook">{{ webhookBusy ? "Creating…" : "Create" }}</button>
+            <button type="button" :disabled="!webhookForm.url.trim() || webhookURLBound.state === 'blocked' || webhookBusy" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="addWebhook">{{ webhookBusy ? "Creating…" : "Create" }}</button>
             <button type="button" class="h-[34px] rounded-sm border border-border px-4 text-[13px] text-ink-2 hover:border-border-strong" @click="showWebhookAdd = false">Cancel</button>
           </div>
         </div>

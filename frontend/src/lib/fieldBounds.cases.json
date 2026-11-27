@@ -1,0 +1,32 @@
+{
+  "_comment": "FR-046 I10 (docs/specs/func-field-bounds.md): cases read by BOTH the SPA's vitest (frontend/src/lib/textBounds.ts) and the server's Go test (internal/domain), so the two sides judge a data: logo and a new agent token's region the same way.",
+  "logo": [
+    { "value": "data:image/png;base64,iVBORw0KGgo=", "data": true },
+    { "value": "DATA:image/svg+xml,%3Csvg%3E", "data": true },
+    { "value": "Data:x", "data": true },
+    { "value": "data:", "data": true },
+    { "value": " data:image/png;base64,AA", "data": false },
+    { "value": "\tdata:image/png;base64,AA", "data": false },
+    { "value": "data:image/png;base64,AA ", "data": true },
+    { "value": "https://example.com/logo.png", "data": false },
+    { "value": "datas:x", "data": false },
+    { "value": "data", "data": false },
+    { "value": "", "data": false }
+  ],
+  "region": [
+    { "value": "eu-west-1", "ok": true },
+    { "value": "a", "ok": true },
+    { "value": "-", "ok": true },
+    { "value": "abcdefghijklmnopqrstuvwxyz0123456789-abc", "ok": true },
+    { "value": "abcdefghijklmnopqrstuvwxyz0123456789-abcd", "ok": false },
+    { "value": "", "ok": false },
+    { "value": "EU", "ok": false },
+    { "value": "eu_west", "ok": false },
+    { "value": "eu west", "ok": false },
+    { "value": "é", "ok": false },
+    { "value": "eu-west-1\n", "ok": false },
+    { "value": " eu", "ok": false },
+    { "value": " eu-west-1", "ok": false },
+    { "value": "eu-west-1 ", "ok": false }
+  ]
+}

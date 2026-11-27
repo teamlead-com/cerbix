@@ -970,6 +970,27 @@ describe("ServiceGate — the override panel", () => {
     expect(value(w, "gate-override-input-reason"), "the form resets after success").toBe("");
   });
 
+  it("FR-046: the reason is counted in code points, not by an HTML maxlength — 500 emoji pass, 501 are refused", async () => {
+    serve({ policy: ok(POLICY), override: notFound("none_active") });
+    apiMock.POST.mockResolvedValue(ok({ id: "ov1" }, 201));
+    const w = mountGate();
+    await settle();
+    expect(t(w, "gate-override-input-reason").attributes("maxlength"), "maxlength counts UTF-16 units").toBeUndefined();
+    await t(w, "gate-override-input-reason").setValue("🙂".repeat(501));
+    expect(t(w, "gate-override-field-error-reason").text()).toBe("At most 500 characters.");
+    expect(disabled(w, "gate-override-create")).toBe(true);
+    await t(w, "gate-override-form").trigger("submit");
+    await settle();
+    expect(apiMock.POST).not.toHaveBeenCalled();
+    await t(w, "gate-override-input-reason").setValue("🙂".repeat(500));
+    expect(has(w, "gate-override-field-error-reason")).toBe(false);
+    expect(disabled(w, "gate-override-create")).toBe(false);
+    await t(w, "gate-override-form").trigger("submit");
+    await settle();
+    expect(apiMock.POST).toHaveBeenCalledTimes(1);
+    expect(apiMock.POST.mock.calls[0][1].body.reason).toBe("🙂".repeat(500));
+  });
+
   it("409 override_active on create: the sentence, Reload, Create blocked, the typed reason preserved", async () => {
     serve({ policy: ok(POLICY), override: notFound("none_active") });
     apiMock.POST.mockResolvedValue(refused(409, "override_active"));

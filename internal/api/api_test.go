@@ -1609,9 +1609,10 @@ func (f *fakeStore) DeleteOnCallOverride(_ context.Context, id string) error {
 	return nil
 }
 
-func (f *fakeStore) FindOpenIncidentByExternalKey(_ context.Context, projectID, key string) (domain.Incident, error) {
+func (f *fakeStore) FindOpenIncidentByExternalKey(_ context.Context, projectID, key, legacyKey string) (domain.Incident, error) {
 	for _, inc := range f.incidents {
-		if inc.ProjectID == projectID && inc.ExternalKey == key && inc.Status != domain.IncidentResolved {
+		if inc.ProjectID == projectID && (inc.ExternalKey == key || (legacyKey != "" && inc.ExternalKey == legacyKey)) &&
+			inc.Status != domain.IncidentResolved {
 			return inc, nil
 		}
 	}

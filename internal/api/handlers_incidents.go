@@ -344,7 +344,24 @@ func (h *Handler) putPostmortem(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	pm, err := h.store.UpsertPostmortemByPrincipal(r.Context(), inc.ID, body.Body, p.UserID, auditActor(p))
+	// FR-046 D1/D3: a new postmortem's body is a new value; a replaced one is judged against the
+	// stored body by the three rules, and rule 2 keeps the stored bytes.
+	text := body.Body
+	switch stored, err := h.store.GetPostmortem(r.Context(), inc.ID); {
+	case errors.Is(err, store.ErrNotFound):
+		if !textWithin(w, domain.TextFieldBody, text, domain.PostmortemBodyMax) {
+			return
+		}
+	case err != nil:
+		h.serverError(w, "get_postmortem", err)
+		return
+	default:
+		var ok bool
+		if text, ok = textChange(w, domain.TextFieldBody, text, stored.Body, domain.PostmortemBodyMax); !ok {
+			return
+		}
+	}
+	pm, err := h.store.UpsertPostmortemByPrincipal(r.Context(), inc.ID, text, p.UserID, auditActor(p))
 	if err != nil {
 		h.serverError(w, "upsert_postmortem", err)
 		return

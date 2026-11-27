@@ -294,14 +294,14 @@ func TestFindOpenIncidentByExternalKey(t *testing.T) {
 	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
 	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
 
-	if _, err := st.FindOpenIncidentByExternalKey(ctx, proj.ID, "fp-1"); err != ErrNotFound {
+	if _, err := st.FindOpenIncidentByExternalKey(ctx, proj.ID, "fp-1", ""); err != ErrNotFound {
 		t.Fatalf("no incident yet → ErrNotFound, got %v", err)
 	}
 	inc := openManualFixture(t, st, ctx, domain.Incident{
 		ProjectID: proj.ID, Title: "latency", Status: domain.IncidentInvestigating,
 		Impact: domain.ImpactMajor, Source: domain.SourceAPI, ExternalKey: "fp-1",
 	})
-	got, err := st.FindOpenIncidentByExternalKey(ctx, proj.ID, "fp-1")
+	got, err := st.FindOpenIncidentByExternalKey(ctx, proj.ID, "fp-1", "")
 	if err != nil || got.ID != inc.ID || got.ExternalKey != "fp-1" {
 		t.Fatalf("find open: %v %+v", err, got)
 	}
@@ -311,7 +311,7 @@ func TestFindOpenIncidentByExternalKey(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
-	if _, err := st.FindOpenIncidentByExternalKey(ctx, proj.ID, "fp-1"); err != ErrNotFound {
+	if _, err := st.FindOpenIncidentByExternalKey(ctx, proj.ID, "fp-1", ""); err != ErrNotFound {
 		t.Fatalf("resolved incident should not be open, got %v", err)
 	}
 }

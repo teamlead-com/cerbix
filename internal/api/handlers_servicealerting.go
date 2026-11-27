@@ -191,7 +191,7 @@ func (h *Handler) readServiceAlertPolicy(
 	w http.ResponseWriter, r *http.Request, projectID, serviceID string,
 ) (domain.ServiceAlertPolicy, bool) {
 	p, err := h.store.ServiceAlertPolicy(r.Context(), projectID, serviceID)
-	if h.writeServiceError(w, err) {
+	if h.writeServiceError(w, "get_service_alert_policy", err) {
 		return domain.ServiceAlertPolicy{}, false
 	}
 	return p, true
@@ -230,7 +230,7 @@ func (h *Handler) getServiceAlertingState(w http.ResponseWriter, r *http.Request
 		return
 	}
 	st, err := h.store.ServiceAlertingState(r.Context(), proj.ID, serviceID)
-	if h.writeServiceError(w, err) {
+	if h.writeServiceError(w, "get_service_alerting_state", err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, newServiceAlertingStateView(st))
@@ -296,7 +296,7 @@ func (h *Handler) patchServiceAlerting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stored, err := h.store.UpdateServiceAlertPolicy(r.Context(), proj.ID, serviceID, patch, h.alertActor(r))
-	if h.writeServiceError(w, err) {
+	if h.writeServiceError(w, "update_service_alert_policy", err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, newServiceAlertingView(stored))
@@ -399,7 +399,7 @@ func (h *Handler) setServiceBurnAlerting(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err := h.store.SetServiceBurnAlerting(r.Context(), proj.ID, serviceID, body.Window,
-		body.BurnAlertEnabled, rules, h.alertActor(r)); h.writeServiceError(w, err) {
+		body.BurnAlertEnabled, rules, h.alertActor(r)); h.writeServiceError(w, "set_service_burn_alerting", err) {
 		return
 	}
 	// The echo is the CANONICAL stored form: the store persists the array in canonical key order
@@ -442,7 +442,7 @@ func (h *Handler) setServiceEscalationPolicy(w http.ResponseWriter, r *http.Requ
 	}
 	stored, err := h.store.SetServiceEscalationPolicy(r.Context(), proj.ID, serviceID,
 		body.EscalationPolicyID, h.alertActor(r))
-	if h.writeServiceError(w, err) {
+	if h.writeServiceError(w, "set_service_escalation_policy", err) {
 		return
 	}
 	// The echo is what the DATABASE holds, not what the request said — the two differ for a no-op

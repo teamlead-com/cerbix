@@ -4734,7 +4734,7 @@ export interface paths {
         put?: never;
         /**
          * Alertmanager webhook receiver — firing opens incidents, resolved closes them (editor+)
-         * @description Point a Prometheus Alertmanager webhook_config here with a service-account bearer token in its http_config. The body may be up to 16 MiB (every other authenticated API route is capped at 1 MiB). Alerts are correlated by fingerprint: a firing alert opens an incident (idempotent per fingerprint), a resolved alert closes the incident it opened. An incident's title longer than 200 characters and an opening body longer than 10000 (Unicode code points) are cut, never refused: the white space at their ends is removed and, when still too long, the first 199 (or 9999) characters are kept followed by "…".
+         * @description Point a Prometheus Alertmanager webhook_config here with a service-account bearer token in its http_config. The body may be up to 16 MiB (every other authenticated API route is capped at 1 MiB). Alerts are correlated by fingerprint: a firing alert opens an incident (idempotent per fingerprint), a resolved alert closes the incident it opened. An alert's key is its `fingerprint`, else its `alertname` label. A key longer than 200 characters, or one that begins with `sha256:`, is stored as `sha256:` followed by the hexadecimal SHA-256 of the whole key, and that is the `external_key` the incident shows from then on; two alerts whose keys differ anywhere stay two incidents, and no short key is mistaken for the hash of a long one. An incident opened before this rule under a long key as it was is still found and resolved by the same alert. An incident's title longer than 200 characters and an opening body longer than 10000 (Unicode code points) are cut, never refused: the white space at their ends is removed and, when still too long, the first 199 (or 9999) characters are kept followed by "…".
          */
         post: {
             parameters: {
@@ -6712,6 +6712,7 @@ export interface paths {
         parameters: {
             query?: {
                 status?: "up" | "down";
+                /** @description The check message stored on the heartbeat. A message over 2,000 characters (code points) is stored cut to 2,000 — it is never refused for its length (FR-046 D2). */
                 msg?: string;
             };
             header?: never;
@@ -6727,6 +6728,7 @@ export interface paths {
             parameters: {
                 query?: {
                     status?: "up" | "down";
+                    /** @description The check message stored on the heartbeat. A message over 2,000 characters (code points) is stored cut to 2,000 — it is never refused for its length (FR-046 D2). */
                     msg?: string;
                 };
                 header?: never;
@@ -6908,7 +6910,10 @@ export interface paths {
             };
         };
         put?: never;
-        /** Issue a per-region pull-agent token (global admin). The secret is returned once. */
+        /**
+         * Issue a per-region pull-agent token (global admin). The secret is returned once.
+         * @description An agent authorised by the token names itself on every heartbeat (`POST /api/v1/agent/heartbeat?region=…&agent_id=…`, an agent route outside this document) by an `agent_id` of at most 300 characters (Unicode code points), by default `<host name>/<region>`; a longer one is refused with 400 `agent_id must be at most 300 characters`.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -6919,7 +6924,9 @@ export interface paths {
             requestBody: {
                 content: {
                     "application/json": {
+                        /** @description At most 120 characters (Unicode code points), as sent; a longer name is refused with 400 `name must be at most 120 characters`. */
                         name: string;
+                        /** @description 1 to 40 lower-case letters, digits or hyphens — the rule every region of the instance follows. Anything else is refused with 400 `region must be 1 to 40 lower-case letters, digits or hyphens`; a token issued before this rule keeps its region. */
                         region: string;
                     };
                 };
@@ -7836,7 +7843,7 @@ export interface paths {
         };
         /**
          * Save the OIDC configuration and rebuild the provider (global admin only)
-         * @description Persists the instance-wide OIDC override — which then takes precedence over the YAML oidc: block — and rebuilds the live provider. A blank/omitted client_secret preserves the stored one. If the provider can't be built (e.g. the IdP is unreachable) the settings are still saved and active is false; the background reloader keeps retrying. `post_logout_url` must be a local path (`/…`, not `//…`, no backslash or control character) or an http(s) URL with a host — anything else is 400 (sec-hardening-2 H-9b): the SPA navigates to it after sign-out.
+         * @description Persists the instance-wide OIDC override — which then takes precedence over the YAML oidc: block — and rebuilds the live provider. A blank/omitted client_secret preserves the stored one. If the provider can't be built (e.g. the IdP is unreachable) the settings are still saved and active is false; the background reloader keeps retrying. `post_logout_url` must be a local path (`/…`, not `//…`, no backslash or control character) or an http(s) URL with a host — anything else is 400 (sec-hardening-2 H-9b): the SPA navigates to it after sign-out. `issuer` is at most 1024 bytes and `button_label` at most 60 characters (Unicode code points), each after the white space at its ends is removed. A value sent byte for byte as GET /api/v1/settings/oidc returns it now is not measured; any other longer value is refused with 400 `issuer must be at most 1024 bytes` or `button_label must be at most 60 characters`. Settings that exist only in the configuration file are returned empty until first saved, so their first save is measured.
          */
         put: {
             parameters: {
@@ -7903,7 +7910,7 @@ export interface paths {
         };
         /**
          * Save branding (global admin only)
-         * @description 400 for an invalid accent color, product name or announcement, and for a `support_url` that is neither an http(s) URL with a host nor a `mailto:` with an address (sec-hardening-2 H-10).
+         * @description 400 for an invalid accent color or announcement, and for a `support_url` that is neither an http(s) URL with a host nor a `mailto:` with an address (sec-hardening-2 H-10). The limits of `product_name`, `logo_url`, `footer_text`, `support_url` and `announcement.text` are in the schema; a field over its limit is refused before any form is checked. A bounded field sent byte for byte as this group's GET returns it at that moment (read from the database for the request) is not measured, so an older longer value can be saved again; any other value over its limit is refused with 400 `<field> must be at most <N> characters`.
          */
         put: {
             parameters: {
@@ -8197,7 +8204,7 @@ export interface paths {
         };
         /**
          * Save mail/SMTP settings and re-point the live mailer (global admin only)
-         * @description A blank/omitted smtp_password preserves the stored one. The mailer resolves this per send, so changes apply immediately.
+         * @description A blank/omitted smtp_password preserves the stored one. The mailer resolves this per send, so changes apply immediately. `public_base_url` is at most 2000 characters (Unicode code points) after the white space at its ends is removed. A bounded field sent byte for byte as this group's GET returns it at that moment (read from the database for the request) is not measured, so an older longer value can be saved again; any other value over its limit is refused with 400 `<field> must be at most <N> characters` — a value of the configuration file, returned by the GET while the group was never saved, included.
          */
         put: {
             parameters: {
@@ -8273,7 +8280,7 @@ export interface paths {
         };
         /**
          * Save telephony settings (global admin only)
-         * @description A whole-group write. A blank or omitted `twilio.auth_token`, and an empty or omitted `generic_http.headers`, keep what is stored; `generic_http.headers_clear: true` removes the stored headers and is refused together with new ones (400, reason `headers_conflict`). The body template is checked for its content type (400, reason `template_invalid`). Refused while `security.encryption_key` is unset (409, reason `encryption_key_missing`, D29). A write that leaves at least one paging service (`owns_paging`) without a route changes nothing and answers 409 with reason `services_without_route`, the services (at most 50, ordered by project name then slug) and their total; the same request with `confirm_unroutable: true` is saved. The list is computed in the transaction that would write the settings. A successful save writes the instance-level audit row `settings.telephony.update` (target `telephony`). The four quota limits (FR-041c §4.1) are each a whole number from 1 to 1,000,000,000, `null` for no limit; a key the request leaves out keeps the stored limit, and 0 or a larger number is a 400. A limit that changes judges this month's counters of its scope and kind anew (§6.1).
+         * @description A whole-group write. A blank or omitted `twilio.auth_token`, and an empty or omitted `generic_http.headers`, keep what is stored; `generic_http.headers_clear: true` removes the stored headers and is refused together with new ones (400, reason `headers_conflict`). The body template is checked for its content type (400, reason `template_invalid`). Refused while `security.encryption_key` is unset (409, reason `encryption_key_missing`, D29). `public_base_url` is at most 2000 characters (Unicode code points) after the white space at its ends is removed, checked before its form. A bounded field sent byte for byte as this group's GET returns it at that moment (read from the database for the request) is not measured, so an older longer value can be saved again; any other value over its limit is refused with 400 `<field> must be at most <N> characters`. A write that leaves at least one paging service (`owns_paging`) without a route changes nothing and answers 409 with reason `services_without_route`, the services (at most 50, ordered by project name then slug) and their total; the same request with `confirm_unroutable: true` is saved. The list is computed in the transaction that would write the settings. A successful save writes the instance-level audit row `settings.telephony.update` (target `telephony`). The four quota limits (FR-041c §4.1) are each a whole number from 1 to 1,000,000,000, `null` for no limit; a key the request leaves out keeps the stored limit, and 0 or a larger number is a 400. A limit that changes judges this month's counters of its scope and kind anew (§6.1).
          */
         put: {
             parameters: {
@@ -9440,6 +9447,7 @@ export interface components {
             slug: string;
             /** @description Defaults to the slug when omitted. At most 120 characters (Unicode code points); a longer name is refused with 400 `name must be at most 120 characters`. */
             name?: string;
+            /** @description At most 500 characters (Unicode code points), as sent; a longer description is refused with 400 `description must be at most 500 characters`. The same limit holds for a service declared in a Monitoring-as-Code bundle, judged when the bundle is applied. */
             description?: string;
             /** Format: uuid */
             escalation_policy_id?: string;
@@ -10251,6 +10259,7 @@ export interface components {
             updated_at?: string;
         };
         CreateOrganization: {
+            /** @description At most 63 characters (Unicode code points), as sent; a longer slug is refused with 400 `slug must be at most 63 characters`. */
             slug: string;
             /** @description At most 120 characters (Unicode code points), as sent. */
             name: string;
@@ -10274,6 +10283,7 @@ export interface components {
             default_incident_impact?: components["schemas"]["IncidentImpact"];
         };
         CreateProject: {
+            /** @description At most 63 characters (Unicode code points), as sent; a longer slug is refused with 400 `slug must be at most 63 characters`. */
             slug: string;
             /** @description At most 120 characters (Unicode code points), as sent. */
             name: string;
@@ -10652,6 +10662,7 @@ export interface components {
             /** Format: int64 */
             latency_ms?: number;
             code?: number;
+            /** @description The check message. Every writer stores it cut to 2,000 characters (code points), so a heartbeat recorded since FR-046 never carries more (D2); an older row is served as stored. */
             msg?: string;
         };
         WindowSLA: {
@@ -11419,6 +11430,7 @@ export interface components {
             starts_at: string;
             /** Format: date-time */
             ends_at: string;
+            /** @description At most 500 characters (Unicode code points), as sent; a longer reason is refused with 400 `reason must be at most 500 characters`. */
             reason?: string;
             /**
              * Format: uuid
@@ -11558,13 +11570,17 @@ export interface components {
         };
         Branding: {
             readonly configured?: boolean;
+            /** @description At most 60 characters (Unicode code points); a longer name is refused with 400 `product_name must be at most 60 characters`. */
             product_name?: string;
             /** @description 6-digit hex like #3b5bdb */
             accent_color?: string;
+            /** @description At most 2000 characters (Unicode code points); a value that begins with `data:` (in any case, not trimmed) at most 100000. A longer one is refused with 400 `logo_url must be at most <N> characters`. */
             logo_url?: string;
+            /** @description At most 500 characters (Unicode code points); a longer one is refused with 400 `footer_text must be at most 500 characters`. */
             footer_text?: string;
-            /** @description An http(s) URL with a host, a mailto: with an address, or empty. Anything else is refused (400). */
+            /** @description An http(s) URL with a host, a mailto: with an address, or empty. Anything else is refused (400). At most 2000 characters (Unicode code points) after the white space at its ends is removed; a longer one is refused with 400 `support_url must be at most 2000 characters` before its form is checked. */
             support_url?: string;
+            /** @description `announcement.text` is at most 500 characters (Unicode code points); a longer one is refused with 400 `announcement.text must be at most 500 characters`. */
             announcement?: components["schemas"]["Announcement"];
         };
         PublicBranding: {
@@ -11621,6 +11637,7 @@ export interface components {
             /** @description Omit or send empty to keep the stored password. */
             smtp_password?: string | null;
             from?: string;
+            /** @description At most 2000 characters (Unicode code points) once trimmed (see the route). */
             public_base_url?: string;
         };
         /** @description An error the SPA tells apart by its machine `reason` (FR-041a R7). `error` is a sentence for a person; `reason` is the stable code. A route that documents this schema sends `reason` on the refusals its description names, and `error` alone on any other answer with that status (an unreadable body, a missing field), so `reason` is optional. */
@@ -11871,7 +11888,7 @@ export interface components {
             provider?: "" | "twilio" | "generic_http";
             twilio?: components["schemas"]["SetTelephonyTwilio"];
             generic_http?: components["schemas"]["SetTelephonyGenericHTTP"];
-            /** @description https unless the host is loopback. Empty falls back to the mail public_base_url. */
+            /** @description https unless the host is loopback. Empty falls back to the mail public_base_url. At most 2000 characters (Unicode code points) once trimmed, checked before its form (see the route). */
             public_base_url?: string;
             /** @description A language tag; default en-US. */
             voice_language?: string;
@@ -12000,7 +12017,7 @@ export interface components {
         };
         SetOIDCSettings: {
             enabled: boolean;
-            /** @description Required when enabled. */
+            /** @description Required when enabled. At most 1024 bytes once trimmed (see the route). */
             issuer?: string;
             /** @description Required when enabled. */
             client_id?: string;
@@ -12011,6 +12028,7 @@ export interface components {
             scopes?: string[];
             /** @description A local path (/…, not //…, no backslash or control character) or an http(s) URL with a host; anything else is 400. Empty means none. */
             post_logout_url?: string;
+            /** @description At most 60 characters (Unicode code points) once trimmed (see the route). */
             button_label?: string;
             bootstrap_admins?: string[];
             /** @description Client ids whose client-credentials tokens may call the API as a bearer JWT. Omit it (or send null) to keep the stored list; send [] to clear it. Empty (default) turns the JWT bearer path off. Entries are trimmed, empties and duplicates dropped; the interactive client_id is refused (400). Each listed client must be service-account-only at the IdP. */
@@ -12021,7 +12039,7 @@ export interface components {
             alerts?: {
                 /** @enum {string} */
                 status?: "firing" | "resolved";
-                /** @description Stable per-alert identity used to correlate firing/resolved. */
+                /** @description Stable per-alert identity used to correlate firing/resolved. Stored hashed when longer than 200 characters or when it begins with `sha256:` (see the route). */
                 fingerprint?: string;
                 labels?: {
                     [key: string]: string;
@@ -12116,7 +12134,7 @@ export interface components {
             email: string;
         };
         PutPostmortem: {
-            /** @description Markdown analysis. */
+            /** @description Markdown analysis. At most 100000 characters (Unicode code points), as sent; a longer body is refused with 400 `body must be at most 100000 characters` — unless a postmortem is already stored whose body is itself longer (an older value) and this one equals it once the white space at the ends is removed: then the stored body is kept as it is. */
             body: string;
         };
         /** @enum {string} */
@@ -12156,6 +12174,7 @@ export interface components {
             updated_at?: string;
         };
         CreateStatusPage: {
+            /** @description At most 63 characters (Unicode code points), as sent; a longer slug is refused with 400 `slug must be at most 63 characters`. */
             slug: string;
             /** @description At most 120 characters (Unicode code points), as sent; a longer title is refused with 400 `title must be at most 120 characters`. */
             title: string;
@@ -12217,7 +12236,9 @@ export interface components {
         CreateComponent: {
             /** @description At most 120 characters (Unicode code points), as sent. */
             name: string;
+            /** @description At most 500 characters (Unicode code points), as sent; a longer description is refused with 400 `description must be at most 500 characters`. */
             description?: string;
+            /** @description At most 120 characters (Unicode code points), as sent; a longer group is refused with 400 `group must be at most 120 characters`. */
             group?: string;
             position?: number;
             /** Format: uuid */
@@ -12230,7 +12251,9 @@ export interface components {
         UpdateComponent: {
             /** @description At most 120 characters (Unicode code points), as sent; a longer name is refused with 400 `name must be at most 120 characters` — unless the stored name is itself longer (an older value) and this one equals it once the white space at the ends is removed: then the stored name is kept as it is. */
             name: string;
+            /** @description At most 500 characters (Unicode code points), as sent; omitted keeps the stored one. A longer description is refused with 400 `description must be at most 500 characters` — unless the stored description is itself longer (an older value) and this one equals it once the white space at the ends is removed: then the stored description is kept as it is. */
             description?: string;
+            /** @description At most 120 characters (Unicode code points), as sent; omitted keeps the stored one. A longer group is refused with 400 `group must be at most 120 characters` — unless the stored group is itself longer and this one equals it once the white space at the ends is removed: then the stored group is kept as it is. */
             group?: string;
             position?: number;
             manual_status?: components["schemas"]["ComponentStatus"];
@@ -12392,6 +12415,7 @@ export interface components {
             created_at: string;
         };
         CreateApiToken: {
+            /** @description At most 120 characters (Unicode code points), as sent; a longer name is refused with 400 `name must be at most 120 characters`. */
             name: string;
             role: components["schemas"]["Role"];
             /**
@@ -12429,7 +12453,7 @@ export interface components {
             created_at?: string;
         };
         CreateWebhook: {
-            /** @description http(s) endpoint to POST events to. */
+            /** @description http(s) endpoint to POST events to. At most 2000 characters (Unicode code points), as sent; a longer URL is refused with 400 `url must be at most 2000 characters` before its form is checked. */
             url: string;
             /** @description HMAC signing secret; generated if omitted. */
             secret?: string;

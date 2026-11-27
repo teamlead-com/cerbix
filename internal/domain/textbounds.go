@@ -18,7 +18,8 @@ import (
 // STORES IT — after trimming where the door trims today, as sent where it stores the value as sent
 // (D1) — so every value a door accepts is within the limit as stored.
 
-// The field word of a refusal: exactly one of these, and nothing before it (D2).
+// The field word of a refusal, and nothing before it (D2): FR-044's three below, and FR-046's (the
+// Field* words of fieldbounds.go) — any JSON key of a bounded field.
 const (
 	TextFieldName  = "name"
 	TextFieldTitle = "title"
@@ -26,20 +27,47 @@ const (
 )
 
 // TextTooLongError is a value over its limit at a door a person or a file supplied it by (D2). The
-// API answers it with 400 and its sentence, `<field> must be at most <N> characters`.
+// API answers it with 400 and its sentence, `<field> must be at most <N> characters` — or `… bytes`
+// for a limit counted in bytes (FR-046 §4.2). Unit is UnitCharacters or UnitBytes; empty reads as
+// characters.
 type TextTooLongError struct {
 	Field string
 	Max   int
+	Unit  string
 }
 
 func (e TextTooLongError) Error() string {
-	return fmt.Sprintf("%s must be at most %d characters", e.Field, e.Max)
+	unit := e.Unit
+	if unit == "" {
+		unit = UnitCharacters
+	}
+	return fmt.Sprintf("%s must be at most %d %s", e.Field, e.Max, unit)
 }
+
+// textCounter is how a limit is counted: code points, or bytes.
+type textCounter struct {
+	unit  string
+	count func(string) int
+}
+
+var (
+	countCharacters = textCounter{UnitCharacters, utf8.RuneCountInString}
+	countBytes      = textCounter{UnitBytes, func(s string) int { return len(s) }}
+)
 
 // CheckNewText checks a value set on a new entity: within max code points, or refused.
 func CheckNewText(field, value string, max int) error {
-	if utf8.RuneCountInString(value) > max {
-		return TextTooLongError{Field: field, Max: max}
+	return checkNew(countCharacters, field, value, max)
+}
+
+// CheckNewTextBytes is CheckNewText counted in bytes (FR-046 §4.2: the OIDC issuer).
+func CheckNewTextBytes(field, value string, max int) error {
+	return checkNew(countBytes, field, value, max)
+}
+
+func checkNew(c textCounter, field, value string, max int) error {
+	if c.count(value) > max {
+		return TextTooLongError{Field: field, Max: max, Unit: c.unit}
 	}
 	return nil
 }
@@ -56,13 +84,22 @@ func CheckNewText(field, value string, max int) error {
 // So an old long name survives every edit of the entity's other fields, and no write makes a stored
 // value longer than the limit: a short name sent back padded with spaces is refused by rule 3.
 func CheckTextChange(field, sent, stored string, max int) (string, error) {
-	if utf8.RuneCountInString(sent) <= max {
+	return checkChange(countCharacters, field, sent, stored, max)
+}
+
+// CheckTextChangeBytes is CheckTextChange counted in bytes (FR-046 §4.2).
+func CheckTextChangeBytes(field, sent, stored string, max int) (string, error) {
+	return checkChange(countBytes, field, sent, stored, max)
+}
+
+func checkChange(c textCounter, field, sent, stored string, max int) (string, error) {
+	if c.count(sent) <= max {
 		return sent, nil
 	}
-	if utf8.RuneCountInString(stored) > max && strings.TrimSpace(sent) == strings.TrimSpace(stored) {
+	if c.count(stored) > max && strings.TrimSpace(sent) == strings.TrimSpace(stored) {
 		return stored, nil
 	}
-	return "", TextTooLongError{Field: field, Max: max}
+	return "", TextTooLongError{Field: field, Max: max, Unit: c.unit}
 }
 
 // SignInDisplayName is a display name from an identity provider's token (§4.1, D2): each candidate,

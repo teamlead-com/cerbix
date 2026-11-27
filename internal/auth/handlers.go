@@ -189,6 +189,13 @@ func (a *Authenticator) CallbackHandler(w http.ResponseWriter, r *http.Request) 
 	}
 
 	user, flip, err := a.store.UpsertHumanUserByOIDCIdentity(ctx, idToken.Issuer, idToken.Subject, claims.Email, displayName)
+	if errors.Is(err, store.ErrOIDCSubjectTooLong) {
+		// FR-046 D5: a first sign-in whose subject cannot be stored is answered as a token this
+		// instance does not accept. The subject is not logged.
+		a.logger.Warn("user_provision_refused", "reason", "subject_too_long")
+		http.Error(w, "invalid id token", http.StatusUnauthorized)
+		return
+	}
 	if err != nil {
 		a.logger.Error("user_provision_failed", "error", err.Error())
 		http.Error(w, "internal error", http.StatusInternalServerError)

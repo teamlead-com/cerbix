@@ -1441,6 +1441,85 @@ characters (§ Phone alerts); a reply naming a person cuts that name to 60.
 channel that fails for another reason still makes the outbox retry the event; since FR-045 (iter-0224)
 the retry goes only to the channels that have not accepted it (§ Outbox: one delivery per target).
 
+### Field bounds (FR-046 / NFR-039)
+
+Since iter-0225 the typed fields FR-044 left have a maximum too, and no value of any length written
+through these doors answers 500. The contract is [`func-field-bounds.md`](specs/func-field-bounds.md)
+(D-0290).
+
+**The limits.** In characters (Unicode code points) of the value as the door stores it, unless the row
+says bytes:
+
+| Field | Maximum |
+| --- | --- |
+| Organization, project and status page slug | 63 |
+| Postmortem body (the text the incident page sends) | 100000 |
+| Maintenance window reason | 500 |
+| Component description / group | 500 / 120 |
+| Service description (API and Monitoring-as-Code bundle) | 500 |
+| API token name, agent token name | 120 |
+| Branding: product name / footer text, announcement text | 60 / 500 |
+| SSO button label | 60 |
+| Branding support URL, Settings → Mail public base URL, Settings → Telephony public base URL, an organization webhook's URL | 2000 |
+| Branding logo URL | 2000; a `data:` URI (any case) 100000 |
+| A new agent token's region | 1 to 40 lower-case letters, digits or hyphens |
+| An agent's id (`agent_id` of the heartbeat) | 300 |
+| OIDC subject of a user signing in for the first time | 255 bytes |
+| OIDC issuer (Settings → SSO) | 1024 bytes |
+| Check message stored with a heartbeat | 2000 |
+
+A longer value is refused with 400 `<field> must be at most <N> characters` (`… bytes` for the issuer),
+the field being the request's JSON key (`slug`, `body`, `reason`, `logo_url`, `announcement.text`, …). A
+URL over its length gets this sentence; one within it gets the format answer it got before. A new agent
+token's region gets `region must be 1 to 40 lower-case letters, digits or hyphens` — a refusal that did not
+exist before; the region of an existing token is not checked. A bundle whose service description is too
+long is refused at apply with `domain_invalid [<slug>]: description must be at most 500 characters` and
+keeps its last applied state. The product name and a bundle's service description are counted in
+characters now, not bytes, so more is accepted than before.
+
+**Old longer values.** No row is rewritten. A postmortem, a component's description or group longer than
+the limit is kept when it is sent back as it is (or with other white space at its ends); only a change must
+bring it within the limit. A settings form (branding, SSO, mail, telephony) may send back, byte for byte,
+any value its `GET` returns, however long; that value then goes through the save path as before. SSO
+settings that exist only in the YAML are returned empty by the `GET` until first saved, so their first save
+is measured like new values. A bundle that repeats a stored long service description applies and changes
+nothing. The public status page and the public branding read serve what is stored, whole.
+
+**A check message** longer than 2,000 characters — a push's `msg`, an agent's or a worker's result — is
+stored as its first 1,999 characters and `…`, and an automatic incident opened from it carries the cut
+text. The result itself is recorded as before.
+
+**The Alertmanager key.** An alert's key is its `fingerprint`, else its `alertname`. A key longer than 200
+characters, or one that begins with `sha256:`, is stored, answered by the incident API, shown on the
+incident page and sent in incident webhooks as `sha256:` followed by 64 lower-case hexadecimal digits — the
+SHA-256 of the whole key, for example `sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08`.
+To find the incident of a long key, compute it: `printf '%s' "$KEY" | sha256sum`. An incident opened before
+the upgrade under a long raw key is still found and resolved by the same alert; a new one is opened under
+the hash only after it is resolved.
+
+**A first sign-in with a long subject.** A user already stored signs in as before, whatever the length of
+the subject. An identity provider whose `sub` claim is longer than 255 bytes for a user not yet stored is
+refused: the browser sign-in answers `401 invalid id token` and logs `user_provision_refused
+reason=subject_too_long`; a client-credentials bearer token answers 401, logs `oidc_bearer_refused` with
+`reason=subject_too_long` and an empty `sub`, and counts in
+`cerbix_oidc_bearer_refused_total{reason="subject_too_long"}`. Neither writes the subject. The remedy is on
+the provider's side (a shorter subject claim for that client or user).
+
+**The safety net: `api_value_too_long`.** Any other API write whose value overflows a database index entry
+answers `400 {"error":"a value is too long"}` instead of 500, and logs at error level
+`api_value_too_long op=<operation> constraint=<index>` (`constraint` is absent for an entry over 8,191
+bytes, which PostgreSQL does not attribute). The value and the database's message are not logged. The line
+means a field without a limit of its own took a value too long for its index: find the request by `op`,
+tell the client to shorten it, and report the field — it needs a limit at its door. Every other `54000`
+(a row or an array too large) stays a 500 `api_error`.
+
+The net recognises the case by SQLSTATE `54000` and the routine that raised it, never by the message,
+which follows the server's language. The routine names are PostgreSQL 16's: `_bt_check_third_page` (an
+entry up to 8,191 bytes) and `index_form_tuple_context` (above). `TestFR046IndexEntryTooLargeIsA400`
+asserts both on the suite's PostgreSQL; if a later version renames them, that test fails and the net
+must be taught the new names before that version is supported — until then such a write answers 500 as
+before.
+
 ## Outbox: one delivery per target (FR-045 / NFR-038)
 
 Since iter-0224 the outbox records each text target that accepted an event, and a retry or a replay of

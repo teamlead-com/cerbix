@@ -42,6 +42,7 @@ import {
   quotaMinutesHint,
 } from "@/lib/phoneQuota";
 import { useSession } from "@/stores/session";
+import { URL_MAX, checkBound } from "@/lib/textBounds";
 
 type SetBody = components["schemas"]["SetTelephonySettings"];
 type ServiceWithoutRoute = components["schemas"]["ServiceWithoutRoute"];
@@ -208,6 +209,14 @@ const publicUrlTyped = computed(() => {
   const typed = form.public_base_url.trim();
   return typed !== "" && typed !== (view.value?.public_base_url ?? "").trim();
 });
+
+// FR-046 D1/D3: the public base URL, 2,000 code points. The settings are a PUT of the whole object, so
+// a value byte for byte the loaded one — what the GET returned, then what each save returned (`view`,
+// which `applyView` replaces) — is sent without being measured; nothing is trimmed for the comparison.
+// The server stores and measures it trimmed, so it is measured trimmed here (`trim: true`).
+const publicURLBound = computed(() =>
+  checkBound("public_base_url", URL_MAX, form.public_base_url, view.value?.public_base_url ?? "", { compare: "exact", trim: true, label: "Public base URL" }),
+);
 
 /** Regenerate's answer (1k-2) replaces `inbound` alone: the form and its baseline are untouched. */
 function setInbound(inbound: components["schemas"]["TelephonyInbound"]) {
@@ -379,6 +388,11 @@ async function save() {
   if (keyMissing.value || saving.value) return;
   clearNotes();
   unroutable.value = null;
+  // A URL over its limit is refused here, under its field and under Save; nothing is sent.
+  if (publicURLBound.value.state === "blocked") {
+    saveNote.value = publicURLBound.value.error;
+    return;
+  }
   let headers: Record<string, string> = {};
   if (form.provider === "generic_http" && !form.generic.headers_clear) {
     const parsed = parseHeaderLines(form.generic.headers);
@@ -737,6 +751,8 @@ const BTN_SEC =
       <div class="grid grid-cols-[2fr_1fr] gap-4 max-[560px]:grid-cols-1">
         <label class="flex flex-col gap-[6px]"><span :class="LABEL">Public base URL<span class="ml-1 font-normal normal-case text-ink-3">(for the incident link and for replies)</span></span>
           <input v-model="form.public_base_url" type="text" autocomplete="off" :placeholder="mailHint || 'https://cerbix.example.com'" :class="INPUT" data-testid="telephony-public-base-url" />
+          <span v-if="publicURLBound.error" class="text-[12px] text-down" data-testid="telephony-public-base-url-bound-error">{{ publicURLBound.error }}</span>
+          <span v-if="publicURLBound.hint" :class="HINT" data-testid="telephony-public-base-url-bound-hint">{{ publicURLBound.hint }}</span>
           <span :class="HINT" data-testid="telephony-public-url-hint"><template v-if="form.public_base_url.trim()">Your provider must be able to reach this address. <span class="font-mono">https</span> unless the host is loopback.</template><template v-else-if="mailHint">Empty: links use <span class="font-mono">{{ mailHint }}</span> from Email settings.</template><template v-else><span class="font-mono">https</span> unless the host is loopback.</template></span></label>
         <label class="flex flex-col gap-[6px]"><span :class="LABEL">Voice language</span>
           <input v-model="form.voice_language" type="text" autocomplete="off" placeholder="en-US" :class="INPUT" data-testid="telephony-voice-language" />

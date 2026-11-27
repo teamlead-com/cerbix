@@ -10,6 +10,7 @@ import { useWorkspace } from "@/stores/workspace";
 import { instantLabelShort, localInputZoneHint } from "@/lib/wallclock";
 import { isoInstant } from "@/lib/datekeys";
 import { budgetRemaining, sloStatus, type SloStatus } from "@/lib/slaBudget";
+import { REASON_MAX, checkBound } from "@/lib/textBounds";
 
 type Monitor = components["schemas"]["Monitor"];
 type WindowSLA = components["schemas"]["WindowSLA"];
@@ -435,6 +436,10 @@ const showMaint = ref(false);
 const maintForm = reactive({ monitor_id: "", starts_at: "", ends_at: "", reason: "" });
 const maintSaving = ref(false);
 const maintError = ref("");
+// FR-046 D1: the reason as sent (the form sends it as typed), in code points. A window has no door
+// that edits its reason, so there is no stored value to keep.
+const maintReasonBound = computed(() => checkBound("reason", REASON_MAX, maintForm.reason));
+const maintReasonBlocked = computed(() => maintReasonBound.value.state === "blocked");
 
 // A window that reaches back over SEALED reliability facts rewrites numbers somebody may
 // already have quoted, so the API refuses it without a token issued for exactly that change.
@@ -535,7 +540,7 @@ onUnmounted(() => {
 });
 
 async function addMaintenance(previewID?: string) {
-  if (!ws.projectId || !maintForm.starts_at || !maintForm.ends_at) return;
+  if (!ws.projectId || !maintForm.starts_at || !maintForm.ends_at || maintReasonBlocked.value) return;
   maintSaving.value = true;
   maintError.value = "";
   const body: components["schemas"]["CreateMaintenance"] = {
@@ -1047,6 +1052,7 @@ watch(() => ws.projectId, () => {
             <span class="text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">Reason</span>
             <input v-model="maintForm.reason" type="text" placeholder="Database upgrade" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent" />
           </label>
+          <div v-if="maintReasonBound.error" class="text-[12.5px] text-down" data-testid="maint-reason-bound-error">{{ maintReasonBound.error }}</div>
           <div v-if="maintError" class="text-[12.5px] text-down">{{ maintError }}</div>
 
           <!-- A window reaching back over sealed facts restates numbers people may already
@@ -1094,7 +1100,7 @@ watch(() => ws.projectId, () => {
             <button
               v-if="!preview"
               type="button"
-              :disabled="maintSaving || !maintForm.starts_at || !maintForm.ends_at"
+              :disabled="maintSaving || !maintForm.starts_at || !maintForm.ends_at || maintReasonBlocked"
               class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50"
               @click="addMaintenance()"
             >
@@ -1103,7 +1109,7 @@ watch(() => ws.projectId, () => {
             <template v-else>
               <button
                 type="button"
-                :disabled="maintSaving || preview.coverage !== 'complete'"
+                :disabled="maintSaving || preview.coverage !== 'complete' || (!annulTarget && maintReasonBlocked)"
                 class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50"
                 data-testid="maint-confirm"
                 @click="annulTarget ? confirmAnnul() : addMaintenance(preview.preview_id)"

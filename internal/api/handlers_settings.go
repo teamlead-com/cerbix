@@ -33,9 +33,22 @@ func (h *Handler) putBranding(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &b) {
 		return
 	}
+	sentSupportURL := b.SupportURL
 	// Trimmed before it is checked, as setOIDCSettings trims post_logout_url (review of iter-0212,
 	// P2-3): a pasted stray space is saved clean rather than refused.
 	b.SupportURL = strings.TrimSpace(b.SupportURL)
+	// FR-046 D1/D3: the five bounded fields, length before format; a value equal to the one in force
+	// is not measured.
+	if !h.settingsBounded(w, r, []settingsBound{
+		{domain.FieldProductName, b.ProductName, b.ProductName, domain.ProductNameMax, func(s domain.InstanceSettings) string { return s.Branding.ProductName }},
+		{domain.FieldLogoURL, b.LogoURL, b.LogoURL, domain.LogoURLMax(b.LogoURL), func(s domain.InstanceSettings) string { return s.Branding.LogoURL }},
+		{domain.FieldFooterText, b.FooterText, b.FooterText, domain.BrandingTextMax, func(s domain.InstanceSettings) string { return s.Branding.FooterText }},
+		{domain.FieldSupportURL, sentSupportURL, b.SupportURL, domain.URLMax, func(s domain.InstanceSettings) string { return s.Branding.SupportURL }},
+		{domain.FieldAnnouncementText, b.Announcement.Text, b.Announcement.Text, domain.BrandingTextMax,
+			func(s domain.InstanceSettings) string { return s.Branding.Announcement.Text }},
+	}) {
+		return
+	}
 	if err := b.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -218,6 +231,13 @@ func (h *Handler) putMail(w http.ResponseWriter, r *http.Request) {
 		SMTPUsername: body.SMTPUsername, SMTPPassword: password, From: strings.TrimSpace(body.From),
 		PublicBaseURL: strings.TrimSpace(body.PublicBaseURL),
 	}
+	// FR-046 D1/D3: measured as stored (trimmed), unless sent exactly as the GET returns it now —
+	// which includes a value of the configuration file while the group was never saved.
+	if !h.settingsBounded(w, r, []settingsBound{
+		{domain.FieldPublicBaseURL, body.PublicBaseURL, m.PublicBaseURL, domain.URLMax, func(s domain.InstanceSettings) string { return s.Mail.PublicBaseURL }},
+	}) {
+		return
+	}
 	if err := m.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -228,4 +248,45 @@ func (h *Handler) putMail(w http.ResponseWriter, r *http.Request) {
 	}
 	h.logEvent(r, "settings_saved", "group", "mail")
 	writeJSON(w, http.StatusOK, mailView(h.settings.Mail()))
+}
+
+// settingsBound is one D1 field of a whole-group settings write (FR-046 D3): the value as sent, the
+// value as the door stores it (trimmed where the door trims), its limit in characters, and where the
+// group's GET finds it in the settings in force.
+type settingsBound struct {
+	field   string
+	sent    string
+	stored  string
+	max     int
+	inForce func(domain.InstanceSettings) string
+}
+
+// settingsBounded applies D3 to the bounded fields of a settings write: a value within its limit as
+// stored goes through today's path; one over it goes through today's path only when it is byte for
+// byte what the group's GET would return now — read from the database for the request, never from
+// the settings cache — and is refused with D2's sentence
+// otherwise. The row is read only when a value is over its limit, so a write within the limits does
+// exactly what it did before. It answers the refusal (or a read failure) and reports false.
+func (h *Handler) settingsBounded(w http.ResponseWriter, r *http.Request, fields []settingsBound) bool {
+	var cur *domain.InstanceSettings
+	for _, f := range fields {
+		err := domain.CheckNewText(f.field, f.stored, f.max)
+		if err == nil {
+			continue
+		}
+		if cur == nil {
+			s, lerr := h.settings.InForce(r.Context())
+			if lerr != nil {
+				h.serverError(w, "settings_in_force", lerr)
+				return false
+			}
+			cur = &s
+		}
+		if f.sent == f.inForce(*cur) {
+			continue
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	return true
 }

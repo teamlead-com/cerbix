@@ -7,7 +7,7 @@ import { useSession } from "@/stores/session";
 import { useWorkspace } from "@/stores/workspace";
 import { componentMeta, reasonText, sourceLabel, summaryHeadline } from "@/lib/statuspage";
 import { utcDayLabel } from "@/lib/wallclock";
-import { NAME_MAX, checkBound } from "@/lib/textBounds";
+import { COMPONENT_DESCRIPTION_MAX, COMPONENT_GROUP_MAX, NAME_MAX, SLUG_MAX, checkBound } from "@/lib/textBounds";
 
 type StatusPage = components["schemas"]["StatusPage"];
 type Component = components["schemas"]["Component"];
@@ -171,8 +171,15 @@ const creating = ref(false);
 const createError = ref("");
 // FR-044 D1: a page's title, as sent (trimmed), in code points.
 const createTitleBound = computed(() => checkBound("title", NAME_MAX, pageForm.title.trim()));
+// FR-046 D1: the page's slug, as sent (trimmed), in code points. It has no door that edits it.
+const createSlugBound = computed(() => checkBound("slug", SLUG_MAX, pageForm.slug.trim()));
 const canCreatePage = computed(
-  () => !!pageForm.slug.trim() && !!pageForm.title.trim() && createTitleBound.value.state !== "blocked" && !creating.value,
+  () =>
+    !!pageForm.slug.trim() &&
+    !!pageForm.title.trim() &&
+    createTitleBound.value.state !== "blocked" &&
+    createSlugBound.value.state !== "blocked" &&
+    !creating.value,
 );
 
 async function createPage() {
@@ -219,11 +226,21 @@ const addingComp = ref(false);
 const compError = ref("");
 // FR-044 D1: a component's name, as sent (trimmed), in code points.
 const compNameBound = computed(() => checkBound("name", NAME_MAX, compForm.name.trim()));
+// FR-046 D1: its description and group, as sent (trimmed), in code points. The SPA has no form that
+// edits a component, so there is no stored value to keep.
+const compDescriptionBound = computed(() => checkBound("description", COMPONENT_DESCRIPTION_MAX, compForm.description.trim()));
+const compGroupBound = computed(() => checkBound("group", COMPONENT_GROUP_MAX, compForm.group.trim()));
 // A monitor or service is one of the selected project's: with no project there is none to bind, and
 // the form sends no such source (a manual one needs no project; nor does the page itself).
 const compNeedsProject = computed(() => (compForm.source === "monitor" || compForm.source === "service") && !ws.projectId);
 const canAddComp = computed(
-  () => !addingComp.value && !!compForm.name.trim() && compNameBound.value.state !== "blocked" && !compNeedsProject.value,
+  () =>
+    !addingComp.value &&
+    !!compForm.name.trim() &&
+    compNameBound.value.state !== "blocked" &&
+    compDescriptionBound.value.state !== "blocked" &&
+    compGroupBound.value.state !== "blocked" &&
+    !compNeedsProject.value,
 );
 
 // The component form's generation (review 1, finding 3). An add owns the form, its error and its
@@ -656,6 +673,7 @@ watch(
             </select>
           </label>
         </div>
+        <div v-if="createSlugBound.error" class="text-[12.5px] text-down" data-testid="page-create-slug-bound-error">{{ createSlugBound.error }}</div>
         <div v-if="createTitleBound.error" class="text-[12.5px] text-down" data-testid="page-create-title-bound-error">{{ createTitleBound.error }}</div>
         <div v-if="createError" class="text-[12.5px] text-down">{{ createError }}</div>
         <div>
@@ -903,6 +921,8 @@ watch(
             </div>
             <div v-if="compNeedsProject" class="px-4 pb-3 text-[12.5px] text-ink-3" data-testid="component-no-project">No project is selected.</div>
             <div v-if="compNameBound.error" class="px-4 pb-3 text-[12.5px] text-down" data-testid="component-name-bound-error">{{ compNameBound.error }}</div>
+            <div v-if="compGroupBound.error" class="px-4 pb-3 text-[12.5px] text-down" data-testid="component-group-bound-error">{{ compGroupBound.error }}</div>
+            <div v-if="compDescriptionBound.error" class="px-4 pb-3 text-[12.5px] text-down" data-testid="component-description-bound-error">{{ compDescriptionBound.error }}</div>
             <div v-if="compError" class="px-4 pb-3 text-[12.5px] text-down">{{ compError }}</div>
           </div>
 

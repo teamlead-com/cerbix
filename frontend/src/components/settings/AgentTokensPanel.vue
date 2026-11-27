@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
 import { api } from "@/api/client";
 import type { components } from "@/api/schema";
+import { TOKEN_NAME_MAX, checkBound, checkRegion } from "@/lib/textBounds";
 import { utcDayLabel } from "@/lib/wallclock";
 
 type AgentToken = components["schemas"]["AgentToken"];
@@ -16,6 +17,14 @@ const copied = ref(false);
 
 const form = reactive({ name: "", region: "" });
 const creating = ref(false);
+// FR-046 D1/D2: the name as sent (trimmed), in code points; the region as sent (trimmed) by the
+// server's own pattern, with its one sentence. An empty region keeps Issue disabled, as before, and
+// says nothing.
+const nameBound = computed(() => checkBound("name", TOKEN_NAME_MAX, form.name.trim()));
+const regionError = computed(() => (form.region.trim() ? checkRegion(form.region.trim()) : ""));
+const canIssue = computed(
+  () => !creating.value && !!form.name.trim() && !!form.region.trim() && nameBound.value.state !== "blocked" && !regionError.value,
+);
 
 async function load() {
   loading.value = true;
@@ -36,7 +45,7 @@ async function load() {
 }
 
 async function issue() {
-  if (!form.name.trim() || !form.region.trim() || creating.value) return;
+  if (!canIssue.value) return;
   creating.value = true;
   actionError.value = "";
   try {
@@ -137,8 +146,10 @@ onMounted(load);
           <span class="text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">Region</span>
           <input v-model="form.region" type="text" placeholder="geo2" class="w-[130px] rounded-sm border border-border bg-surface-2 px-3 py-2 font-mono text-[13px] outline-none focus:border-accent" />
         </label>
-        <button type="button" :disabled="creating || !form.name.trim() || !form.region.trim()" class="h-[38px] rounded-sm bg-accent px-[15px] text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="issue">{{ creating ? "Issuing…" : "Issue token" }}</button>
+        <button type="button" :disabled="!canIssue" class="h-[38px] rounded-sm bg-accent px-[15px] text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="issue">{{ creating ? "Issuing…" : "Issue token" }}</button>
       </div>
+      <div v-if="nameBound.error" class="px-4 pb-3 text-[12.5px] text-down" data-testid="agent-token-name-bound-error">{{ nameBound.error }}</div>
+      <div v-if="regionError" class="px-4 pb-3 text-[12.5px] text-down" data-testid="agent-token-region-error">{{ regionError }}</div>
     </section>
   </div>
 </template>

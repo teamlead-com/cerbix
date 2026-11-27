@@ -36,9 +36,9 @@ func (b Branding) Validate() error {
 	if b.AccentColor != "" && !hexColor.MatchString(b.AccentColor) {
 		return fmt.Errorf("branding: accent_color must be a 6-digit hex color like #3b5bdb")
 	}
-	if len(b.ProductName) > 60 {
-		return fmt.Errorf("branding: product_name too long (max 60)")
-	}
+	// The product name's length is not checked here (FR-046 §4.1): the store's save path calls
+	// Validate too and has no value in force to compare with, so a limit here would refuse a save
+	// that repeats an old long name. The door counts it (ProductNameMax, in characters).
 	if !SupportURLAllowed(b.SupportURL) {
 		return fmt.Errorf("branding: support_url must be an http(s) URL with a host or a mailto: address")
 	}

@@ -83,9 +83,12 @@ func (rc *Reconciler) openAutoIncident(ctx context.Context, mon domain.Monitor, 
 	// incident — after letting the open one cover this outage (its monitor_seq raised, this outage's
 	// phone rows attached). A lookup here would return before the opener ran, and the rows of a monitor
 	// that fell again while its incident stayed open would never find it.
+	// FR-046 D2: the message is the caller's copy, not the stored one, so it is cut here exactly as
+	// the store cut it — the opening quotes what the heartbeat holds. The blank test is made on the
+	// CUT value: a message of only spaces over the limit is cut to "" and reads the standard body.
 	body := "Automatically opened: the monitor is failing its checks."
-	if hb.Msg != "" {
-		body = "Automatically opened: " + hb.Msg
+	if msg := domain.CutCheckMessage(hb.Msg); msg != "" {
+		body = "Automatically opened: " + msg
 	}
 	inc := domain.Incident{
 		ProjectID: mon.ProjectID,

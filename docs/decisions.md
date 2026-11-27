@@ -10625,3 +10625,87 @@ receive it again"); `func-phone-alerts.md` §14 says so in one line.
 event (owner, §10: a task of its own may follow), retrying a failed subscriber mail on its own account
 and bringing it under the delivery budget, treating two spellings of one mailbox as one subscriber, and
 making the cumulative service-alert counters once-per-event — all outside the spec (§7).
+
+## D-0290 — the typed fields FR-044 left have a length, a machine's value is cut, hashed or refused instead of failing, an old value stays editable, and an index entry that does not fit answers 400 wherever the API's error helpers are reached (FR-046 / NFR-039, iter-0225, 2026-11-26)
+
+**Context.** [`func-field-bounds.md`](specs/func-field-bounds.md), revision 3, approved by the external
+review on 2026-11-26 (third pass, 0/0/0/2, both notes taken); the owner approved revision 1 and confirmed
+the three changed limits on 2026-11-26 (§10). FR-044 (D-0287) bounded the names that reach alert texts and
+left the remaining typed fields to this task (`func-alert-text-bounds.md` §9). Two of them answered 500 when
+a long incompressible value overflowed a btree entry (SQLSTATE 54000): a slug, an Alertmanager key, a first
+sign-in's subject, an agent's id; the others — a postmortem, a reason, a component's description and group,
+the branding texts, a token's name — were served publicly or copied onward at any length. The spec's §3 is
+the contract and is not repeated; this record keeps what was built inside it. Details and evidence are in
+[`iter-0225.md`](iterations/iter-0225.md).
+
+**Decision.**
+1. **D1 — the limits** live in `internal/domain/fieldbounds.go` (the doors' limits, `IsDataLogoURL`) and
+   `internal/domain/fieldbounds_machine.go` (`CheckMessageMax`, `OIDCSubjectMaxBytes`,
+   `AlertmanagerKeyRawMax`, `CutCheckMessage`, `AlertmanagerKeys`, `OIDCSubjectStorable`). The SPA's copies in
+   `frontend/src/lib/textBounds.ts` are read by `TestFR046SPALimitsEqualTheServers`, and the cases of a
+   `data:` logo and of a region are one file, `frontend/src/lib/fieldBounds.cases.json`, read by a Go test
+   and a vitest.
+2. **§4.2 — the shared checks are extended, not doubled.** `CheckNewTextBytes` and `CheckTextChangeBytes`
+   beside FR-044's two; `TextTooLongError` carries its unit, and its zero unit is characters, so FR-044's
+   sentences and goldens are byte for byte unchanged. The field word is any key of D2.
+3. **D2 — the doors of §4.1** refuse with D2's sentence; the URLs are measured before their format check;
+   a new agent token's region has the one answer of `domain.ValidRegion`; an agent's heartbeat answers
+   `agent_id must be at most 300 characters`. The product name's byte check left `Branding.Validate()`.
+4. **D3 — old values.** The postmortem and a component's description and group go through
+   `CheckTextChange`. A settings field over its limit is compared byte for byte with what the same
+   settings' `GET` returns, read by `settings.Service.InForce` from the database for that request, never
+   from the cache; a field within its limit does no extra read. A bundle's service description is judged at
+   apply (`applyBundleServicesTx`, in slug order) against the stored one, and when rule 2 keeps the stored
+   bytes, `DesiredService.WithDescription` recomputes the hash with them, so repeating the stored
+   description is a no-op.
+5. **D4 — the Alertmanager key.** A key over 200 code points or beginning with `sha256:` is stored as
+   `sha256:` and the lower-case hex SHA-256 of the whole key. `FindOpenIncidentByExternalKey(ctx,
+   projectID, key, legacyKey)` takes the raw key as a second candidate only for a key over 200 characters;
+   both forms are looked up before any insert. A new long key's concurrent first sight is serialised by the
+   existing partial unique index on the (always short) stored key: no new writer, no new lock.
+6. **D5 — a first sign-in.** Both upserts of `users_oidc.go` return `ErrOIDCSubjectTooLong` for a subject
+   over 255 bytes with no stored user; the machine upsert reads first and never attempts the insert for
+   such a subject. The callback answers `401 invalid id token` and logs `user_provision_refused
+   reason=subject_too_long`; the bearer path refuses with `subject_too_long` and an empty subject.
+7. **The check message** is cut by `alerttext.Cut` to 2,000 characters in every insert of
+   `heartbeats.msg` that writes a caller's message (`RecordScheduledResult`, `RecordPushResult`,
+   `RecordHistoricalResults` and `InsertHeartbeat`, which has no production caller) and in
+   `openAutoIncident`; the dead-man's insert writes a fixed text and is not cut.
+8. **D6 — the safety net** is `store.IndexEntryTooLarge`: code `54000` and a routine of
+   `_bt_check_third_page` (an entry up to 8,191 bytes, the constraint named) or `index_form_tuple_context`
+   (above, none), as observed on PostgreSQL 16.6 by `TestFR046IndexEntryTooLargeIsA400`; never the message.
+   `serverError` answers `400 a value is too long` and logs `api_value_too_long` with `op` and `constraint`;
+   `writeServiceError(w, op, err)` — and `writeServiceGraphError`, which delegates to it — hand what they do
+   not recognise to `serverError`, so an unrecognised service error is now logged as `api_error` where it
+   answered 500 silently before.
+9. **No UI mock**, by the owner's decision (spec §10 answer 4): the SPA changes are length checks on
+   existing forms and one corrected counter; no screen is added and no layout changes.
+10. **The SPA names a field by its label**, by the owner's decision after the build (spec §10 answer 6,
+    2026-11-27): a form's refusal is the server's sentence with the field's JSON word replaced by the label
+    the form shows — `Product name must be at most 60 characters`, `Announcement text must be at most 500
+    characters` — and the old-value hint uses the same label; the number, the unit and the rest of the
+    sentence are the server's, and the API's answer is unchanged (D2). The postmortem's refusal names the
+    card, `Postmortem must be at most 100000 characters`: its limit is that of the four sections together
+    and no field on the screen is called a body (the owner, 2026-11-27). No form shows a word with an
+    underscore or a dot.
+11. **The settings forms measure a trimmed field trimmed.** The five settings fields the server stores
+    trimmed (branding `support_url`, the mail and telephony `public_base_url`, the SSO `button_label` and
+    `issuer`) are measured by the SPA without the white space at their ends, as the door measures them,
+    while the exact comparison with the loaded value stays on the untrimmed value; after a successful save
+    the SSO, branding and mail forms take the server's answer as both their loaded values and their form
+    values, so an untouched field never turns into an error.
+
+**Accepted.**
+- The four intended differences of I8 and nothing else: `TestFR046I8AnswersUnchanged` compares 50 answers
+  with goldens captured on the unchanged tree.
+- A legacy incident opened under a long raw key and resolved between a firing's lookup and its insert
+  makes that firing open a hashed incident — the race a raw key has today, with a correct result.
+- `POST /api/v1/projects/{projectID}/services` refuses 100,000 characters by its 64 KiB body cap with
+  `400 invalid request body` before the description is read.
+- The `lc_messages` case of I7 is skipped in both images of the suite: neither returns translated messages.
+
+**Not done.** A notification channel's configuration (`config.url`, the mail channel's recipients, port and
+SMTP fields, unknown keys) is named neither in D1 nor in §7. `notification_channels.config` is a `jsonb`
+column with no index on it, so the D6 net never fires there; only the API's 1 MiB body cap bounds it. The
+owner moved it to a separate task (spec §10 answer 7); it is not part of iter-0225. The bearer path's other
+refusals still log the whole subject. Both are reported in the iteration report, outside the spec.

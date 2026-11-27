@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -904,4 +905,50 @@ func TestTheReconcilerLeavesTheImpactToTheProjectDefault(t *testing.T) {
 			t.Errorf("recorded create = %+v, want empty impact, source auto, monitor m1", inc)
 		}
 	}
+}
+
+// TestFR046AutoIncidentBlankAfterTheCutReadsTheStandardBody (FR-046 D2, I6): the opening quotes the
+// message as the store cut it, and the blank test is made on that cut value. A message of only spaces
+// longer than 2,000 characters is cut to "" (its ends are trimmed), so the opening is the standard
+// body, never "Automatically opened: " with nothing after it. A short message is quoted as before.
+func TestFR046AutoIncidentBlankAfterTheCutReadsTheStandardBody(t *testing.T) {
+	const standard = "Automatically opened: the monitor is failing its checks."
+	cases := []struct {
+		name, msg, want string
+	}{
+		{"no message", "", standard},
+		{"spaces over the limit", strings.Repeat(" ", domain.CheckMessageMax+500), standard},
+		{"short message", "timeout", "Automatically opened: timeout"},
+		{"padded message that fits once trimmed", "  " + strings.Repeat("x", domain.CheckMessageMax) + "  ",
+			"Automatically opened: " + strings.Repeat("x", domain.CheckMessageMax)},
+		{"long message", strings.Repeat("x", domain.CheckMessageMax+1),
+			"Automatically opened: " + strings.Repeat("x", domain.CheckMessageMax-1) + "…"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fs := newFakeStore()
+			fs.monitors["m1"] = domain.Monitor{ID: "m1", ProjectID: "p1", Name: "api", AutoIncident: true}
+			rc := NewReconciler(fs, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			rc.Reconcile(context.Background(), domain.Heartbeat{MonitorID: "m1", Msg: c.msg}, domain.StatusUp, domain.StatusDown, false, nil)
+			if len(fs.incidents) != 1 {
+				t.Fatalf("incidents = %d, want 1", len(fs.incidents))
+			}
+			for id := range fs.incidents {
+				ups := fs.updates[id]
+				if len(ups) != 1 {
+					t.Fatalf("updates = %+v, want the opening only", ups)
+				}
+				if ups[0].Body != c.want {
+					t.Fatalf("opening body = %q (%d bytes), want %q", trimForLog(ups[0].Body), len(ups[0].Body), trimForLog(c.want))
+				}
+			}
+		})
+	}
+}
+
+func trimForLog(s string) string {
+	if len(s) > 60 {
+		return s[:60] + "..."
+	}
+	return s
 }

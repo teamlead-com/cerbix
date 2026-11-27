@@ -85,6 +85,9 @@ func (h *Handler) setOIDCSettings(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	if !h.oidcBounded(w, r, body.Issuer, body.ButtonLabel) {
+		return
+	}
 	body.Issuer = strings.TrimSpace(body.Issuer)
 	body.ClientID = strings.TrimSpace(body.ClientID)
 	body.RedirectURL = strings.TrimSpace(body.RedirectURL)
@@ -163,6 +166,47 @@ func (h *Handler) setOIDCSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	view.Active = h.oidc.OIDCActive()
 	writeJSON(w, http.StatusOK, view)
+}
+
+// oidcBounded applies FR-046 D1/D3 to the issuer (bytes) and the button label (characters), each
+// measured trimmed, as the door stores it. A value over its limit passes only when it is byte for
+// byte what GET /api/v1/settings/oidc returns now — the stored row, or "" when nothing was saved, so
+// SSO settings that exist only in the configuration file are measured on their first save. The row
+// is read only when a value is over its limit.
+func (h *Handler) oidcBounded(w http.ResponseWriter, r *http.Request, issuer, label string) bool {
+	var cur *domain.OIDCSettings
+	inForce := func() (domain.OIDCSettings, bool) {
+		if cur == nil {
+			s, err := h.store.GetOIDCSettings(r.Context())
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				h.serverError(w, "get_oidc_settings", err)
+				return domain.OIDCSettings{}, false
+			}
+			cur = &s
+		}
+		return *cur, true
+	}
+	if err := domain.CheckNewTextBytes(domain.FieldIssuer, strings.TrimSpace(issuer), domain.OIDCIssuerMaxBytes); err != nil {
+		s, ok := inForce()
+		if !ok {
+			return false
+		}
+		if issuer != s.Issuer {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return false
+		}
+	}
+	if err := domain.CheckNewText(domain.FieldButtonLabel, strings.TrimSpace(label), domain.ButtonLabelMax); err != nil {
+		s, ok := inForce()
+		if !ok {
+			return false
+		}
+		if label != s.ButtonLabel {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return false
+		}
+	}
+	return true
 }
 
 // nonNilStrings guarantees a JSON array (not null) for optional string slices.

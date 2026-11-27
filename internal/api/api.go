@@ -178,7 +178,7 @@ type Store interface {
 	ListOnCallOverrides(ctx context.Context, scheduleID string) ([]domain.OnCallOverride, error)
 	GetOnCallOverride(ctx context.Context, id string) (domain.OnCallOverride, error)
 	DeleteOnCallOverride(ctx context.Context, id string) error
-	FindOpenIncidentByExternalKey(ctx context.Context, projectID, key string) (domain.Incident, error)
+	FindOpenIncidentByExternalKey(ctx context.Context, projectID, key, legacyKey string) (domain.Incident, error)
 	ListIncidentsByProject(ctx context.Context, projectID string) ([]domain.Incident, error)
 	// FR-041a D21, §4.5: the short reference of an incident, the resolver behind /i/:ref, and the two
 	// operator reads of phone deliveries.

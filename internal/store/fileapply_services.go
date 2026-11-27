@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/fileprovider"
 )
 
@@ -55,6 +56,14 @@ func (s *Store) applyBundleServicesTx(
 		return counts, err
 	}
 
+	// FR-046 §4.1, D3: every declared service's description, in slug order, before any service row
+	// is written — a slug this provider does not manage yet as a new value, a managed one against its
+	// stored description. keepDescription holds the stored descriptions rule 2 keeps.
+	keepDescription, err := checkBundleServiceDescriptions(ctx, tx, desired, owned)
+	if err != nil {
+		return counts, err
+	}
+
 	slugToID, err := monitorIDsBySlug(ctx, tx, projID)
 	if err != nil {
 		return counts, err
@@ -82,6 +91,9 @@ func (s *Store) applyBundleServicesTx(
 	seen := map[string]bool{}
 	for _, slug := range slugs {
 		svc := desired.Services[slug]
+		if stored, keep := keepDescription[slug]; keep {
+			svc = svc.WithDescription(stored)
+		}
 		seen[slug] = true
 
 		monitorIDs, err := resolveMemberSlugs(slug, svc.Monitors, slugToID)
@@ -206,6 +218,69 @@ func (s *Store) applyBundleServicesTx(
 		counts.Orphaned++
 	}
 	return counts, nil
+}
+
+// checkBundleServiceDescriptions is FR-046's check of a bundle's service descriptions (§4.1, D3),
+// the counterpart of checkBundleMonitorNames. In slug order, so the first refusal is the same on
+// every scan: a slug this provider does not manage is a new value (domain.CheckNewText); a managed
+// one — updated, restored or unchanged — is a change against its stored description
+// (domain.CheckTextChange). The refusal is the existing bundle error, `domain_invalid [<slug>]: …`,
+// bound to the bundle's tenant. A bundle that leaves the description out declares it empty, as
+// before. The answer maps each slug whose stored description rule 2 keeps — over the limit and
+// equal to the declared one once trimmed — to that stored description, which the row and the
+// service's hash keep. The stored descriptions are read without a lock: no other door writes a
+// managed service's description.
+func checkBundleServiceDescriptions(
+	ctx context.Context, tx pgx.Tx, desired *fileprovider.DesiredProject, owned map[string]managedServiceRow,
+) (map[string]string, error) {
+	slugs := make([]string, 0, len(desired.Services))
+	ids := make([]string, 0, len(owned))
+	for slug := range desired.Services {
+		slugs = append(slugs, slug)
+		if row, ok := owned[slug]; ok {
+			ids = append(ids, row.serviceID)
+		}
+	}
+	sort.Strings(slugs)
+	stored := map[string]string{}
+	if len(ids) > 0 {
+		rows, err := tx.Query(ctx, `SELECT id::text, description FROM services WHERE id = ANY($1::uuid[])`, ids)
+		if err != nil {
+			return nil, fmt.Errorf("store: read managed service descriptions: %w", err)
+		}
+		for rows.Next() {
+			var id, d string
+			if err := rows.Scan(&id, &d); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("store: scan managed service description: %w", err)
+			}
+			stored[id] = d
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("store: read managed service descriptions: %w", err)
+		}
+	}
+	keep := map[string]string{}
+	for _, slug := range slugs {
+		declared := desired.Services[slug].Description
+		var err error
+		if row, managed := owned[slug]; managed {
+			var d string
+			if d, err = domain.CheckTextChange(domain.FieldDescription, declared, stored[row.serviceID], domain.ServiceDescriptionMax); err == nil && d != declared {
+				keep[slug] = d
+			}
+		} else {
+			err = domain.CheckNewText(domain.FieldDescription, declared, domain.ServiceDescriptionMax)
+		}
+		if err != nil {
+			return nil, &fileprovider.BundleError{
+				Reason: fileprovider.ReasonDomainInvalid, UID: slug, Msg: err.Error(),
+				Org: desired.Organization, Project: desired.Project,
+			}
+		}
+	}
+	return keep, nil
 }
 
 type managedServiceRow struct {

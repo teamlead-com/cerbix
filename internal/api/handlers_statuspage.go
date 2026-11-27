@@ -135,6 +135,9 @@ func (h *Handler) createStatusPage(w http.ResponseWriter, r *http.Request) {
 	if sp.Visibility == domain.VisibilityUnlisted {
 		sp.UnlistedToken = randomToken()
 	}
+	if !textWithin(w, domain.FieldSlug, sp.Slug, domain.SlugMax) { // FR-046, stored as sent
+		return
+	}
 	if !textWithin(w, domain.TextFieldTitle, sp.Title, alerttext.NameMax) { // FR-044: a page's title is a name
 		return
 	}
@@ -259,6 +262,11 @@ func (h *Handler) createComponent(w http.ResponseWriter, r *http.Request) {
 		ManualStatus: domain.ComponentStatus(body.ManualStatus),
 	}
 	if !textWithin(w, domain.TextFieldName, c.Name, alerttext.NameMax) { // FR-044
+		return
+	}
+	// FR-046 D1: the description and the group, as sent.
+	if !textWithin(w, domain.FieldDescription, c.Description, domain.ComponentDescriptionMax) ||
+		!textWithin(w, domain.FieldGroup, c.GroupName, domain.ComponentGroupMax) {
 		return
 	}
 	if err := c.Validate(); err != nil {

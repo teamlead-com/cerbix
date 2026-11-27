@@ -87,6 +87,10 @@ func (h *Handler) createWebhook(w http.ResponseWriter, r *http.Request) {
 		OrgID: orgID, ProjectID: body.ProjectID, URL: body.URL,
 		Secret: secret, Enabled: enabled, CreatedBy: p.UserID,
 	}
+	// FR-046 D1/D2: length first (stored as sent), then today's format check.
+	if !textWithin(w, domain.FieldURL, hook.URL, domain.URLMax) {
+		return
+	}
 	if err := hook.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

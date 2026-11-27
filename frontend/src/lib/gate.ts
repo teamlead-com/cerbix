@@ -14,6 +14,7 @@
 //     verbatim — never swallowed.
 import type { components } from "@/api/schema";
 import { isoInstant, localDatetimeInputValue } from "@/lib/datekeys";
+import { textLength } from "@/lib/textBounds";
 import { utcDayLabel, utcMillisLabel } from "@/lib/wallclock";
 
 type Schemas = components["schemas"];
@@ -635,7 +636,8 @@ export function validateOverride(
   const out: { reason?: string; until?: string } = {};
   const r = reason.trim();
   if (!r) out.reason = "A reason is required. It is recorded on every decision the override changes and in the audit log.";
-  else if (r.length > OVERRIDE_REASON_MAX) out.reason = `At most ${OVERRIDE_REASON_MAX} characters.`;
+  // FR-046 §4.2: code points, as the server counts the reason — not UTF-16 units (`length`).
+  else if (textLength(r) > OVERRIDE_REASON_MAX) out.reason = `At most ${OVERRIDE_REASON_MAX} characters.`;
   const t = untilLocal ? new Date(untilLocal).getTime() : NaN;
   if (Number.isNaN(t)) out.until = "Enter when the override ends.";
   else if (t <= now.getTime()) out.until = "Pick a time in the future.";

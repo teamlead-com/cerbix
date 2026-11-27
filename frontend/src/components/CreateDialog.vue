@@ -4,7 +4,7 @@ import { useRouter } from "vue-router";
 import OverlaySurface from "@/components/OverlaySurface.vue";
 import { useUi } from "@/stores/ui";
 import { useWorkspace } from "@/stores/workspace";
-import { NAME_MAX, checkBound } from "@/lib/textBounds";
+import { NAME_MAX, SLUG_MAX, checkBound } from "@/lib/textBounds";
 
 const ui = useUi();
 const ws = useWorkspace();
@@ -69,7 +69,11 @@ function onSlug(e: Event) {
 // FR-044 D1: the name as it is sent (trimmed), in code points. Neither has a door that renames it,
 // so there is no stored value to keep (D3).
 const nameBound = computed(() => checkBound("name", NAME_MAX, form.name.trim()));
-const canCreate = computed(() => !!form.name.trim() && !!form.slug.trim() && nameBound.value.state !== "blocked" && !busy.value);
+// FR-046 D1: the slug as it is sent (trimmed), in code points — typed, or derived from the name.
+const slugBound = computed(() => checkBound("slug", SLUG_MAX, form.slug.trim()));
+const canCreate = computed(
+  () => !!form.name.trim() && !!form.slug.trim() && nameBound.value.state !== "blocked" && slugBound.value.state !== "blocked" && !busy.value,
+);
 
 // iter-0223: the dialog can be closed while its create is in flight, and the operator can then move to
 // another organization or project. The store does not select what such a create made; here its answer
@@ -160,6 +164,7 @@ async function submit() {
           />
         </label>
         <div v-if="nameBound.error" class="text-[12.5px] text-down" data-testid="create-dialog-name-bound-error">{{ nameBound.error }}</div>
+        <div v-if="slugBound.error" class="text-[12.5px] text-down" data-testid="create-dialog-slug-bound-error">{{ slugBound.error }}</div>
         <div v-if="error" class="text-[12.5px] text-down">{{ error }}</div>
       </div>
 

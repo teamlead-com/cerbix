@@ -30,7 +30,7 @@ func (s *Store) InsertHeartbeat(ctx context.Context, hb domain.Heartbeat) error 
 	_, err := s.pool.Exec(ctx,
 		`INSERT INTO heartbeats (monitor_id, ts, up, latency_ms, code, msg) VALUES ($1,$2,$3,$4,$5,$6)
 		 ON CONFLICT (monitor_id, ts) DO NOTHING`,
-		hb.MonitorID, hbTime(hb), hb.Up, hb.LatencyMS, hb.Code, hb.Msg)
+		hb.MonitorID, hbTime(hb), hb.Up, hb.LatencyMS, hb.Code, domain.CutCheckMessage(hb.Msg)) // FR-046 D2
 	if err != nil {
 		// A result landing after its monitor was deleted is an expected race
 		// (the scheduler snapshot keeps probing until the next refresh) — let
@@ -153,7 +153,7 @@ func (s *Store) recordHistoricalResultsOnce(ctx context.Context, hbs []domain.He
 		batch.Queue(
 			`INSERT INTO heartbeats (monitor_id, ts, up, latency_ms, code, msg, observed_at)
 			 VALUES ($1,$2,$3,$4,$5,$6,$2) ON CONFLICT (monitor_id, ts) DO NOTHING`,
-			hb.MonitorID, hb.Ts, hb.Up, hb.LatencyMS, hb.Code, hb.Msg)
+			hb.MonitorID, hb.Ts, hb.Up, hb.LatencyMS, hb.Code, domain.CutCheckMessage(hb.Msg)) // FR-046 D2
 	}
 
 	// The batch runs inside an EXPLICIT transaction so the service-ingest marks commit with

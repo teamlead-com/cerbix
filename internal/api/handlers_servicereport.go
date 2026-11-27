@@ -53,7 +53,7 @@ func (h *Handler) serviceReliability(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rep, err := h.store.ServiceReliabilityReport(r.Context(), proj.ID, serviceID, window)
-	if h.writeServiceError(w, err) {
+	if h.writeServiceError(w, "service_reliability_report", err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, rep)
@@ -72,7 +72,7 @@ func (h *Handler) serviceHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	health, err := h.store.ServiceHealthNow(r.Context(), proj.ID, serviceID)
-	if h.writeServiceError(w, err) {
+	if h.writeServiceError(w, "service_health_now", err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, health)
@@ -132,7 +132,7 @@ func (h *Handler) serviceReliabilitySeries(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	points, err := h.store.ServiceReliabilitySeries(r.Context(), proj.ID, serviceID, from, to, step)
-	if h.writeServiceError(w, err) {
+	if h.writeServiceError(w, "service_reliability_series", err) {
 		return
 	}
 	if points == nil {
@@ -181,7 +181,7 @@ func (h *Handler) setServiceSLATarget(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := h.store.UpsertServiceSLATarget(r.Context(), proj.ID, serviceID, body.Window, objective); h.writeServiceError(w, err) {
+	if err := h.store.UpsertServiceSLATarget(r.Context(), proj.ID, serviceID, body.Window, objective); h.writeServiceError(w, "upsert_service_sla_target", err) {
 		return
 	}
 	// The echo IS the canonical stored value: numeric(7,4) holds every 4-decimal value in

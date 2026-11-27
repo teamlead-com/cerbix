@@ -32,7 +32,7 @@ import { utcClockLabel } from "@/lib/wallclock";
 import { forwardStatuses, impactBadge, impactBasisForm, impactPhrase, relTime, statusBadge, systemNoteKind } from "@/lib/incident";
 import { PM_SECTIONS, emptySections, parsePostmortem, renderSections, serializePostmortem } from "@/lib/postmortem";
 import { sealedLabel } from "@/lib/services";
-import { BODY_MAX, checkBound } from "@/lib/textBounds";
+import { BODY_MAX, POSTMORTEM_MAX, checkBound } from "@/lib/textBounds";
 import { type IncidentSnooze, type PhoneAction, type PhoneDelivery, snoozeHeaderChip } from "@/lib/phone";
 
 type Incident = components["schemas"]["AuthedIncident"];
@@ -398,6 +398,18 @@ const pmError = ref("");
 const pmSections = computed(() => PM_SECTIONS);
 const publishedSections = computed(() => renderSections(postmortem.value?.body ?? ""));
 const pmHasContent = computed(() => PM_SECTIONS.some((s) => pm[s.key].trim()));
+// FR-046 D1/D3: the postmortem's length is that of the text the form sends — its sections joined
+// under their headings. A stored postmortem over the limit is saved only when that text equals the
+// stored body after trimming both (the server then keeps the stored bytes), with the hint; any other
+// over-long text is refused with the ordinary sentence. The refusal names the card, "Postmortem"
+// (§10 item 6): the limit is that of the four sections together, and no field here is called a body.
+const pmBound = computed(() =>
+  checkBound("body", POSTMORTEM_MAX, serializePostmortem(pm), postmortem.value?.body ?? null, {
+    noun: "postmortem",
+    label: "Postmortem",
+  }),
+);
+const pmBlocked = computed(() => pmBound.value.state === "blocked");
 
 function startEditPm() {
   Object.assign(pm, postmortem.value ? parsePostmortem(postmortem.value.body) : emptySections());
@@ -410,7 +422,7 @@ function cancelEditPm() {
 }
 
 async function publishPostmortem() {
-  if (!pmHasContent.value || !incident.value || ws.transitionPending) return;
+  if (!pmHasContent.value || pmBlocked.value || !incident.value || ws.transitionPending) return;
   const ticket = loadTicket;
   const generation = workspaceGeneration();
   const projectID = incident.value.project_id ?? "";
@@ -763,9 +775,11 @@ watch(
             <span class="text-[12px] font-semibold text-ink-2">{{ sec.heading }}</span>
             <textarea v-model="pm[sec.key]" rows="3" :placeholder="sec.placeholder" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13.5px] outline-none focus:border-accent"></textarea>
           </label>
+          <p v-if="pmBound.hint" class="text-[11.5px] text-ink-3" data-testid="postmortem-bound-hint">{{ pmBound.hint }}</p>
+          <div v-if="pmBound.error" class="text-[12.5px] text-down" data-testid="postmortem-bound-error">{{ pmBound.error }}</div>
           <div v-if="pmError" class="text-[12.5px] text-down">{{ pmError }}</div>
           <div class="flex items-center gap-2">
-            <button type="button" :disabled="pmPosting || !pmHasContent" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="publishPostmortem">
+            <button type="button" :disabled="pmPosting || !pmHasContent || pmBlocked" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="publishPostmortem">
               {{ pmPosting ? "Saving…" : postmortem ? "Save postmortem" : "Publish postmortem" }}
             </button>
             <button v-if="editingPm && postmortem" type="button" class="h-[34px] rounded-sm border border-border px-4 text-[13px] text-ink-2 hover:border-border-strong" @click="cancelEditPm">Cancel</button>

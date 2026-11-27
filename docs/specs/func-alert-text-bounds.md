@@ -409,6 +409,10 @@ incident title and body (`NewIncidentView.vue`), update body (`IncidentDetailVie
   address settings; token names; descriptions, group names, maintenance reasons, branding texts.
   Two of them can answer `500` when they overflow an index (a slug, an external key of several
   thousand bytes). They are a task of their own, before the release (§10).
+  → Carried by [`func-field-bounds.md`](func-field-bounds.md) (FR-046 / NFR-039, iter-0225, D-0290),
+  together with the check message stored on a heartbeat and two of the byte counts of the next line:
+  FR-046 counts a service's description in a bundle and the product name in characters; a tag and a
+  sender id are counted as they were.
 - Byte counts elsewhere that call themselves characters (a service's description in a bundle, a
   product name, a tag, a sender id).
 - The RSS and Atom feeds.

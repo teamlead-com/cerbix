@@ -53,9 +53,13 @@ func (h *Handler) alertmanagerWebhook(w http.ResponseWriter, r *http.Request) {
 			ignored++
 			continue
 		}
+		// FR-046 D4: a long key, or one that spells a hash, is stored as its hash; a long key's raw
+		// form is the second candidate of the lookup, for an incident opened before the change. The
+		// key is never logged.
+		key, legacy := domain.AlertmanagerKeys(key)
 		switch strings.ToLower(a.Status) {
 		case "resolved":
-			did, err := h.resolveExternalIncident(r, proj.ID, key, p.UserID, auditActor(p))
+			did, err := h.resolveExternalIncident(r, proj.ID, key, legacy, p.UserID, auditActor(p))
 			if err != nil {
 				h.serverError(w, "alertmanager_resolve", err)
 				return
@@ -66,7 +70,7 @@ func (h *Handler) alertmanagerWebhook(w http.ResponseWriter, r *http.Request) {
 				ignored++
 			}
 		case "firing", "":
-			did, err := h.openExternalIncident(r, proj.ID, key, a, p.UserID, auditActor(p))
+			did, err := h.openExternalIncident(r, proj.ID, key, legacy, a, p.UserID, auditActor(p))
 			if err != nil {
 				h.serverError(w, "alertmanager_open", err)
 				return
@@ -85,9 +89,14 @@ func (h *Handler) alertmanagerWebhook(w http.ResponseWriter, r *http.Request) {
 
 // openExternalIncident opens an incident for a firing alert unless one is already
 // open for the same fingerprint. Returns whether it opened a new incident.
-func (h *Handler) openExternalIncident(r *http.Request, projectID, key string, a alertmanagerAlert,
+//
+// key is the stored form of the alert's key and legacy its raw form when the key is over
+// domain.AlertmanagerKeyRawMax ("" otherwise; FR-046 D4). The lookup of both forms runs before the
+// insert, so an incident opened before the change under the raw key is found and no second one is
+// opened beside it; two such alerts at once both find it, since it is committed before either reads.
+func (h *Handler) openExternalIncident(r *http.Request, projectID, key, legacy string, a alertmanagerAlert,
 	author string, actor store.AuditActor) (bool, error) {
-	if _, err := h.store.FindOpenIncidentByExternalKey(r.Context(), projectID, key); err == nil {
+	if _, err := h.store.FindOpenIncidentByExternalKey(r.Context(), projectID, key, legacy); err == nil {
 		return false, nil // already open — idempotent
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return false, err
@@ -120,10 +129,11 @@ func (h *Handler) openExternalIncident(r *http.Request, projectID, key string, a
 	return true, nil
 }
 
-// resolveExternalIncident closes the open incident for a fingerprint, if any.
-func (h *Handler) resolveExternalIncident(r *http.Request, projectID, key, author string,
+// resolveExternalIncident closes the open incident for a fingerprint, if any. key and legacy are
+// as for openExternalIncident.
+func (h *Handler) resolveExternalIncident(r *http.Request, projectID, key, legacy, author string,
 	actor store.AuditActor) (bool, error) {
-	inc, err := h.store.FindOpenIncidentByExternalKey(r.Context(), projectID, key)
+	inc, err := h.store.FindOpenIncidentByExternalKey(r.Context(), projectID, key, legacy)
 	if errors.Is(err, store.ErrNotFound) {
 		return false, nil // nothing open for this fingerprint — ignore
 	}

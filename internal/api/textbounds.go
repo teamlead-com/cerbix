@@ -6,7 +6,9 @@ import (
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
 
-// FR-044 §4.1 (func-alert-text-bounds.md): the API doors' length checks. Each door passes the value
+// FR-044 §4.1 (func-alert-text-bounds.md): the API doors' length checks. FR-046 (func-field-bounds.md)
+// reuses them with its own field words and limits (internal/domain/fieldbounds.go); its byte limit and
+// its settings writes, which compare with the value in force, call the domain checks directly. Each door passes the value
 // as it stores it — trimmed where it trims, as sent where it stores as sent (D1) — and the limit from
 // internal/alerttext. A refusal is 400 with D2's sentence, `<field> must be at most <N> characters`.
 

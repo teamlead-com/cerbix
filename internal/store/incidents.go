@@ -582,11 +582,20 @@ func (s *Store) FindOpenAutoIncidentByMonitor(ctx context.Context, monitorID str
 // FindOpenIncidentByExternalKey returns the currently-open incident for a project
 // correlated by external key (not yet resolved), or ErrNotFound. Used by the
 // Alertmanager receiver to reuse/close the incident a prior "firing" alert opened.
-func (s *Store) FindOpenIncidentByExternalKey(ctx context.Context, projectID, key string) (domain.Incident, error) {
+//
+// legacyKey is a second form the incident may be stored under, or "" for none: the raw form of an
+// Alertmanager key over domain.AlertmanagerKeyRawMax characters, whose incident opened before
+// FR-046 kept the raw key (D4). The caller passes it for such a key only — a shorter key is looked
+// up in its one stored form, so a short key that spells a hash finds nothing of the long key's.
+func (s *Store) FindOpenIncidentByExternalKey(ctx context.Context, projectID, key, legacyKey string) (domain.Incident, error) {
+	keys := []string{key}
+	if legacyKey != "" && legacyKey != key {
+		keys = append(keys, legacyKey)
+	}
 	row := s.pool.QueryRow(ctx,
 		`SELECT `+incidentColumns+` FROM incidents
-		 WHERE project_id = $1 AND external_key = $2 AND status <> 'resolved'
-		 ORDER BY started_at DESC LIMIT 1`, projectID, key)
+		 WHERE project_id = $1 AND external_key = ANY($2::text[]) AND status <> 'resolved'
+		 ORDER BY started_at DESC LIMIT 1`, projectID, keys)
 	inc, err := scanIncident(row)
 	if noRows(err) {
 		return domain.Incident{}, ErrNotFound

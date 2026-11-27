@@ -43,6 +43,12 @@ func claimLegacyOIDCUser(ctx context.Context, tx pgx.Tx, issuer, sub string) err
 	return nil
 }
 
+// ErrOIDCSubjectTooLong is returned by both upserts when no user is stored under the identity and its
+// subject is over domain.OIDCSubjectMaxBytes (FR-046 D5): the user cannot be created, and the caller
+// refuses the sign-in as a sign-in. A user already stored under a longer subject is never refused.
+// The error names no value.
+var ErrOIDCSubjectTooLong = errors.New("store: oidc subject is too long to create a user")
+
 // UpsertMachineUserByOIDCIdentity provisions the identity of an OIDC client-credentials token on
 // the bearer path: it creates a `machine` user, or refreshes the email and display name of the
 // machine already there. When the identity is a HUMAN it returns ErrSubjectIsHuman and the
@@ -61,6 +67,11 @@ func (s *Store) UpsertMachineUserByOIDCIdentity(ctx context.Context, issuer, sub
 	if err := claimLegacyOIDCUser(ctx, tx, issuer, sub); err != nil {
 		return domain.User{}, err
 	}
+	if !domain.OIDCSubjectStorable(sub) {
+		// FR-046 D5: the INSERT below would overflow the identity's index before its conflict with a
+		// stored row is seen, so a subject over the limit reads the row first and never inserts.
+		return s.refreshStoredMachineTx(ctx, tx, issuer, sub, email, displayName)
+	}
 	// ON CONFLICT … WHERE: a human row is not updated and RETURNING yields nothing. A row locked by
 	// a concurrent sign-in is waited for, and the WHERE is re-checked against its new version.
 	u, err := scanUser(tx.QueryRow(ctx,
@@ -76,6 +87,38 @@ func (s *Store) UpsertMachineUserByOIDCIdentity(ctx context.Context, issuer, sub
 	}
 	if err != nil {
 		return domain.User{}, fmt.Errorf("store: upsert machine user: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.User{}, fmt.Errorf("store: commit upsert machine user: %w", err)
+	}
+	return u, nil
+}
+
+// refreshStoredMachineTx is the machine upsert of a subject over domain.OIDCSubjectMaxBytes (FR-046
+// D5): the row stored under the identity is locked and read; a machine has its email and display
+// name refreshed as the INSERT … ON CONFLICT DO UPDATE would have done, a human is
+// ErrSubjectIsHuman, and no row is ErrOIDCSubjectTooLong — nothing is inserted. It locks the same
+// row the conflict branch locks, and nothing else.
+func (s *Store) refreshStoredMachineTx(ctx context.Context, tx pgx.Tx, issuer, sub, email, displayName string) (domain.User, error) {
+	var id, kind string
+	err := tx.QueryRow(ctx,
+		`SELECT id, kind FROM users WHERE oidc_issuer = $1 AND oidc_sub = $2 FOR UPDATE`, issuer, sub).Scan(&id, &kind)
+	if noRows(err) {
+		return domain.User{}, ErrOIDCSubjectTooLong // the deferred rollback undoes nothing: the claim matched no row
+	}
+	if err != nil {
+		return domain.User{}, fmt.Errorf("store: lock oidc machine user: %w", err)
+	}
+	if kind != domain.UserKindMachine {
+		return domain.User{}, ErrSubjectIsHuman
+	}
+	u, err := scanUser(tx.QueryRow(ctx,
+		`UPDATE users SET email = $2, display_name = $3, updated_at = now()
+		  WHERE id = $1
+		 RETURNING `+userColumns,
+		id, email, displayName))
+	if err != nil {
+		return domain.User{}, fmt.Errorf("store: refresh machine user: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.User{}, fmt.Errorf("store: commit upsert machine user: %w", err)
@@ -135,6 +178,10 @@ func (s *Store) UpsertHumanUserByOIDCIdentity(ctx context.Context, issuer, sub, 
 			`SELECT id, kind, is_global_admin FROM users
 			  WHERE oidc_issuer = $1 AND oidc_sub = $2 FOR UPDATE`, issuer, sub).Scan(&id, &kind, &admin)
 		if noRows(err) {
+			if !domain.OIDCSubjectStorable(sub) {
+				// FR-046 D5: no user under this identity, and its subject cannot be stored.
+				return domain.User{}, HumanFlip{}, ErrOIDCSubjectTooLong
+			}
 			u, ierr := scanUser(tx.QueryRow(ctx,
 				`INSERT INTO users (oidc_issuer, oidc_sub, email, display_name, kind)
 				 VALUES ($1, $2, $3, $4, 'human')

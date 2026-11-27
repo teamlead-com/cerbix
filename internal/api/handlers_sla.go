@@ -275,6 +275,9 @@ func (h *Handler) createMaintenance(w http.ResponseWriter, r *http.Request) {
 		ProjectID: proj.ID, MonitorID: body.MonitorID,
 		StartsAt: body.StartsAt, EndsAt: body.EndsAt, Reason: body.Reason,
 	}
+	if !textWithin(w, domain.FieldReason, mw.Reason, domain.MaintenanceReasonMax) { // FR-046, stored as sent
+		return
+	}
 	if err := mw.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

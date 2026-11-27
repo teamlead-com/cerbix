@@ -173,6 +173,14 @@ func (s *Service) CurrentTelephony(ctx context.Context) (domain.TelephonySetting
 	return eff.Telephony, nil
 }
 
+// InForce reads every group as it is stored now — reloading this replica's snapshot on the way — and
+// answers what it read, never the snapshot afterwards (as CurrentTelephony does). FR-046 D3: a
+// settings write compares a long value with what the group's GET would return at that moment, and
+// the snapshot may be up to refreshEvery old or another replica's row may have changed behind it.
+func (s *Service) InForce(ctx context.Context) (domain.InstanceSettings, error) {
+	return s.load(ctx)
+}
+
 // EncryptionKeyConfigured reports whether the at-rest key is configured, without which telephony
 // cannot be saved (D29). The settings form reads it before anything is typed.
 func (s *Service) EncryptionKeyConfigured() bool { return s.store.EncryptionKeyConfigured() }

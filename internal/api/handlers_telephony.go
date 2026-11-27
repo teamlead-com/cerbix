@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
@@ -218,6 +219,14 @@ func (h *Handler) putTelephonySettings(w http.ResponseWriter, r *http.Request) {
 	ts, opts := body.settings()
 	if opts.HeadersClear && len(ts.GenericHTTP.Headers) > 0 {
 		writeErrorReason(w, http.StatusBadRequest, reasonHeadersConflict, domain.ErrTelephonyHeadersConflict.Error())
+		return
+	}
+	// FR-046 D1/D3: the public base URL as stored (Normalize trims it), length before today's format
+	// check, unless sent exactly as the GET returns it now.
+	if !h.settingsBounded(w, r, []settingsBound{
+		{domain.FieldPublicBaseURL, body.PublicBaseURL, strings.TrimSpace(body.PublicBaseURL), domain.URLMax,
+			func(s domain.InstanceSettings) string { return s.Telephony.PublicBaseURL }},
+	}) {
 		return
 	}
 	if err := h.settings.SaveTelephony(r.Context(), ts, opts); err != nil {

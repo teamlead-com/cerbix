@@ -112,6 +112,9 @@ func (h *Handler) createOrganization(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "slug and name are required")
 		return
 	}
+	if !textWithin(w, domain.FieldSlug, body.Slug, domain.SlugMax) { // FR-046, stored as sent
+		return
+	}
 	if !textWithin(w, domain.TextFieldName, body.Name, alerttext.NameMax) { // FR-044, stored as sent
 		return
 	}
@@ -234,6 +237,9 @@ func (h *Handler) createProject(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(body.Slug) == "" || strings.TrimSpace(body.Name) == "" {
 		writeError(w, http.StatusBadRequest, "slug and name are required")
+		return
+	}
+	if !textWithin(w, domain.FieldSlug, body.Slug, domain.SlugMax) { // FR-046, stored as sent
 		return
 	}
 	if !textWithin(w, domain.TextFieldName, body.Name, alerttext.NameMax) { // FR-044, stored as sent
@@ -687,6 +693,18 @@ func (h *Handler) serverError(w http.ResponseWriter, op string, err error) {
 	if errors.Is(err, context.Canceled) {
 		h.logger.Debug("request_canceled", "op", op)
 		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	// FR-046 D6, the safety net: an index entry too large to be stored is the request's value, not
+	// the server's fault — 400, and an error line naming the operation and, where PostgreSQL gives
+	// one, the constraint. Never the value, and never err's text, which may quote the statement.
+	if constraint, ok := store.IndexEntryTooLarge(err); ok {
+		attrs := []any{"op", op}
+		if constraint != "" {
+			attrs = append(attrs, "constraint", constraint)
+		}
+		h.logger.Error("api_value_too_long", attrs...)
+		writeError(w, http.StatusBadRequest, "a value is too long")
 		return
 	}
 	h.logger.Error("api_error", "op", op, "error", err.Error())

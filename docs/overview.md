@@ -307,6 +307,25 @@ XML within the provider's 4,000 characters (facts twice, else once, else without
 reply naming a person cuts that name to 60. So an over-long name no longer fails a delivery and no
 longer makes the outbox resend the alert to every other channel (D-0287).
 
+**Field bounds (FR-046 / NFR-039, iter-0225).** The typed fields FR-044 left have a maximum too, in
+code points unless stated: 63 for an organisation's, a project's and a status page's slug; 100000 for a
+postmortem; 500 for a maintenance reason, a component's description, a service's description (API and
+bundle), the branding footer and announcement; 120 for a component's group and a token's name; 60 for the
+product name and the SSO button label; 2000 for a typed URL (branding support and logo, the mail and
+telephony public base URLs, an organisation webhook), 100000 for a `data:` logo; 300 for an agent's id; a
+new agent token's region matches `domain.ValidRegion`; 1024 bytes for the OIDC issuer. A person is refused
+with D-0287's sentence (`… bytes` for the issuer), a URL's length before its format; an old longer value
+stays editable — through `CheckTextChange` for the postmortem and a component, and for the settings by a
+byte-for-byte comparison with what their `GET` returns at that moment, read from the database. A machine's
+value is not refused: a check message is cut to 2,000 characters where a heartbeat is stored and where an
+automatic incident is opened from it; an Alertmanager key over 200 characters, or beginning with
+`sha256:`, is stored as `sha256:` + its SHA-256 (a legacy raw key is still found); a first sign-in whose
+subject is over 255 bytes is refused with 401 and stores no user, while a stored user keeps signing in.
+Any other index entry too large — SQLSTATE 54000 raised by `_bt_check_third_page` or
+`index_form_tuple_context`, PostgreSQL 16's names — answers `400 a value is too long` wherever
+`serverError` or `writeServiceError` is reached (`store.IndexEntryTooLarge`, log `api_value_too_long`);
+every other 54000 stays a 500. No migration, no stored row rewritten (D-0290).
+
 **One delivery per target (FR-045 / NFR-038, iter-0224).** An outbox event still succeeds or fails as a
 whole — the same attempts, backoff, lease and dead-letter after ten — but each text target that accepted
 it is recorded in `outbox_deliveries` (migration 00123): a notification channel and an incident webhook by

@@ -1,0 +1,241 @@
+[
+  {
+    "name": "POST organization",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-4\u003e\",\"slug\":\"umbrella-𝄞\",\"name\":\"Umbrella\",\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "POST project",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-5\u003e\",\"org_id\":\"\u003corg\u003e\",\"slug\":\"edge-Ж\",\"name\":\"Edge\",\"default_incident_impact\":\"major\",\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "POST status page",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-6\u003e\",\"org_id\":\"\u003corg\u003e\",\"project_id\":\"\u003cproject\u003e\",\"slug\":\"public-page\",\"title\":\"Public\",\"visibility\":\"public\",\"has_unlisted_token\":false,\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "POST component",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-7\u003e\",\"status_page_id\":\"\u003cid-6\u003e\",\"org_id\":\"\u003corg\u003e\",\"name\":\"API\",\"description\":\"Public API 𝄞 — ünïcode\",\"group\":\"Core Ж\",\"position\":0,\"source\":\"manual\",\"revision\":0,\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "PATCH component description and group",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-7\u003e\",\"status_page_id\":\"\u003cid-6\u003e\",\"org_id\":\"\u003corg\u003e\",\"name\":\"API\",\"description\":\"  Edited description  \",\"group\":\"Edge 𝄞\",\"position\":0,\"source\":\"manual\",\"revision\":1,\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "PATCH component without description and group",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-7\u003e\",\"status_page_id\":\"\u003cid-6\u003e\",\"org_id\":\"\u003corg\u003e\",\"name\":\"API v2\",\"description\":\"  Edited description  \",\"group\":\"Edge 𝄞\",\"position\":0,\"source\":\"manual\",\"revision\":2,\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "stored component",
+    "body": "  Edited description  |Edge 𝄞"
+  },
+  {
+    "name": "POST incident",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-8\u003e\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Checkout down\",\"status\":\"investigating\",\"impact\":\"minor\",\"source\":\"manual\",\"started_at\":\"\u003cts\u003e\",\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "POST incident resolve",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-9\u003e\",\"incident_id\":\"\u003cid-8\u003e\",\"status\":\"resolved\",\"body\":\"Fixed\",\"author\":\"\u003cadmin\u003e\",\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "PUT postmortem create",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-10\u003e\",\"incident_id\":\"\u003cid-8\u003e\",\"body\":\"## Summary\\nRoot cause 𝄞: a full disk.\\n\\n## Impact\\nCheckout was down.\",\"author\":\"\u003cadmin\u003e\",\"published_at\":\"\u003cts\u003e\",\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "PUT postmortem update",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-10\u003e\",\"incident_id\":\"\u003cid-8\u003e\",\"body\":\"  ## Summary\\nRoot cause: a full disk, Ж.  \",\"author\":\"\u003cadmin\u003e\",\"published_at\":\"\u003cts\u003e\",\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "GET postmortem",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-10\u003e\",\"incident_id\":\"\u003cid-8\u003e\",\"body\":\"  ## Summary\\nRoot cause: a full disk, Ж.  \",\"author\":\"\u003cadmin\u003e\",\"published_at\":\"\u003cts\u003e\",\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "POST maintenance",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-11\u003e\",\"project_id\":\"\u003cproject\u003e\",\"starts_at\":\"\u003cts\u003e\",\"ends_at\":\"\u003cts\u003e\",\"reason\":\"Database upgrade 𝄞 — planned\",\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "POST service",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-12\u003e\",\"slug\":\"checkout\",\"name\":\"Checkout\",\"description\":\"ЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖ\",\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "POST API token",
+    "status": 201,
+    "body": "{\"api_token\":{\"id\":\"\u003cid-13\u003e\",\"org_id\":\"\u003corg\u003e\",\"name\":\"ci deploy 𝄞\",\"role\":\"viewer\",\"actions\":null,\"created_by\":\"\u003cadmin\u003e\",\"created_at\":\"\u003cts\u003e\"},\"token\":\"\u003csecret\u003e\"}\n"
+  },
+  {
+    "name": "POST agent token",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-14\u003e\",\"name\":\"edge agents 𝄞\",\"region\":\"eu-west-1\",\"token\":\"\u003csecret\u003e\"}\n"
+  },
+  {
+    "name": "POST agent heartbeat",
+    "status": 204,
+    "body": ""
+  },
+  {
+    "name": "stored agent heartbeat",
+    "body": "eu-west-1|probe-1.example.net/eu-west-1"
+  },
+  {
+    "name": "POST webhook",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-15\u003e\",\"org_id\":\"\u003corg\u003e\",\"url\":\"https://hooks.example.com/cerbix?team=Ж\",\"secret\":\"\u003csecret\u003e\",\"enabled\":true,\"created_by\":\"\u003cadmin\u003e\",\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "GET branding (default)",
+    "status": 200,
+    "body": "{\"configured\":false,\"product_name\":\"cerbix\",\"accent_color\":\"\",\"logo_url\":\"\",\"footer_text\":\"\",\"support_url\":\"\",\"announcement\":{\"enabled\":false,\"text\":\"\",\"level\":\"info\"}}\n"
+  },
+  {
+    "name": "PUT branding",
+    "status": 200,
+    "body": "{\"configured\":true,\"product_name\":\"Acme Status 𝄞\",\"accent_color\":\"#3b5bdb\",\"logo_url\":\"https://cdn.example.com/logo.svg\",\"footer_text\":\"© Acme Ж\",\"support_url\":\"https://support.example.com/help\",\"announcement\":{\"enabled\":true,\"text\":\"Planned maintenance 𝄞\",\"level\":\"warning\"}}\n"
+  },
+  {
+    "name": "GET branding",
+    "status": 200,
+    "body": "{\"configured\":true,\"product_name\":\"Acme Status 𝄞\",\"accent_color\":\"#3b5bdb\",\"logo_url\":\"https://cdn.example.com/logo.svg\",\"footer_text\":\"© Acme Ж\",\"support_url\":\"https://support.example.com/help\",\"announcement\":{\"enabled\":true,\"text\":\"Planned maintenance 𝄞\",\"level\":\"warning\"}}\n"
+  },
+  {
+    "name": "GET public branding",
+    "status": 200,
+    "body": "{\"accent_color\":\"#3b5bdb\",\"announcement\":{\"enabled\":true,\"text\":\"Planned maintenance 𝄞\",\"level\":\"warning\"},\"footer_text\":\"© Acme Ж\",\"logo_url\":\"https://cdn.example.com/logo.svg\",\"product_name\":\"Acme Status 𝄞\",\"support_url\":\"https://support.example.com/help\"}\n"
+  },
+  {
+    "name": "PUT branding with a data: logo",
+    "status": 200,
+    "body": "{\"configured\":true,\"product_name\":\"Acme\",\"accent_color\":\"\",\"logo_url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAAiVBORw0KGgoAAAANSUhEUgAA\",\"footer_text\":\"\",\"support_url\":\"\",\"announcement\":{\"enabled\":false,\"text\":\"\",\"level\":\"info\"}}\n"
+  },
+  {
+    "name": "GET oidc (unsaved)",
+    "status": 200,
+    "body": "{\"configured\":false,\"active\":false,\"enabled\":false,\"issuer\":\"\",\"client_id\":\"\",\"client_secret_set\":false,\"redirect_url\":\"\",\"scopes\":[],\"post_logout_url\":\"\",\"button_label\":\"\",\"bootstrap_admins\":[],\"machine_clients\":[]}\n"
+  },
+  {
+    "name": "PUT oidc",
+    "status": 200,
+    "body": "{\"configured\":true,\"active\":false,\"enabled\":true,\"issuer\":\"https://id.example.com/realms/acme\",\"client_id\":\"cerbix\",\"client_secret_set\":true,\"redirect_url\":\"https://cerbix.example.com/auth/callback\",\"scopes\":[],\"post_logout_url\":\"\",\"button_label\":\"Sign in with Acme 𝄞\",\"bootstrap_admins\":[],\"machine_clients\":[]}\n"
+  },
+  {
+    "name": "GET oidc",
+    "status": 200,
+    "body": "{\"configured\":true,\"active\":false,\"enabled\":true,\"issuer\":\"https://id.example.com/realms/acme\",\"client_id\":\"cerbix\",\"client_secret_set\":true,\"redirect_url\":\"https://cerbix.example.com/auth/callback\",\"scopes\":[],\"post_logout_url\":\"\",\"button_label\":\"Sign in with Acme 𝄞\",\"bootstrap_admins\":[],\"machine_clients\":[]}\n"
+  },
+  {
+    "name": "GET mail (default)",
+    "status": 200,
+    "body": "{\"configured\":false,\"enabled\":false,\"smtp_host\":\"\",\"smtp_port\":0,\"smtp_username\":\"\",\"smtp_password_set\":false,\"from\":\"\",\"public_base_url\":\"\",\"deliverable\":false}\n"
+  },
+  {
+    "name": "PUT mail",
+    "status": 200,
+    "body": "{\"configured\":true,\"enabled\":true,\"smtp_host\":\"smtp.example.com\",\"smtp_port\":587,\"smtp_username\":\"\",\"smtp_password_set\":false,\"from\":\"status@example.com\",\"public_base_url\":\"https://status.example.com/Ж\",\"deliverable\":true}\n"
+  },
+  {
+    "name": "GET mail",
+    "status": 200,
+    "body": "{\"configured\":true,\"enabled\":true,\"smtp_host\":\"smtp.example.com\",\"smtp_port\":587,\"smtp_username\":\"\",\"smtp_password_set\":false,\"from\":\"status@example.com\",\"public_base_url\":\"https://status.example.com/Ж\",\"deliverable\":true}\n"
+  },
+  {
+    "name": "GET telephony",
+    "status": 200,
+    "body": "{\"configured\":true,\"encryption_key_configured\":true,\"enabled\":true,\"provider\":\"generic_http\",\"twilio\":{\"account_sid\":\"\",\"auth_token_set\":false,\"auth_token_unreadable\":false,\"from\":\"\"},\"generic_http\":{\"method\":\"POST\",\"url\":\"https://sms.example/send\",\"headers_set\":false,\"headers_unreadable\":false,\"content_type\":\"application/x-www-form-urlencoded\",\"body_template\":\"To={{to}}\\u0026Body={{text}}\",\"from\":\"\",\"response_code_field\":\"\"},\"public_base_url\":\"\",\"voice_language\":\"en-US\",\"sms_encoding\":\"transliterate\",\"sms_max_segments\":2,\"storm\":{\"per_incident_per_hour\":5,\"per_number_per_hour\":20},\"quota_sms_segments\":null,\"quota_call_minutes\":null,\"project_quota_sms_segments\":null,\"project_quota_call_minutes\":null,\"inbound\":{\"state\":\"unsupported_by_provider\",\"sms_url\":null,\"gather_url\":null,\"status_url\":null}}\n"
+  },
+  {
+    "name": "PUT telephony",
+    "status": 200,
+    "body": "{\"configured\":true,\"encryption_key_configured\":true,\"enabled\":true,\"provider\":\"generic_http\",\"twilio\":{\"account_sid\":\"\",\"auth_token_set\":false,\"auth_token_unreadable\":false,\"from\":\"\"},\"generic_http\":{\"method\":\"POST\",\"url\":\"https://sms.example/send\",\"headers_set\":false,\"headers_unreadable\":false,\"content_type\":\"application/x-www-form-urlencoded\",\"body_template\":\"To={{to}}\\u0026Body={{text}}\",\"from\":\"\",\"response_code_field\":\"\"},\"public_base_url\":\"https://cerbix.example.com\",\"voice_language\":\"en-US\",\"sms_encoding\":\"transliterate\",\"sms_max_segments\":2,\"storm\":{\"per_incident_per_hour\":5,\"per_number_per_hour\":20},\"quota_sms_segments\":null,\"quota_call_minutes\":null,\"project_quota_sms_segments\":null,\"project_quota_call_minutes\":null,\"inbound\":{\"state\":\"unsupported_by_provider\",\"sms_url\":null,\"gather_url\":null,\"status_url\":null}}\n"
+  },
+  {
+    "name": "GET telephony after save",
+    "status": 200,
+    "body": "{\"configured\":true,\"encryption_key_configured\":true,\"enabled\":true,\"provider\":\"generic_http\",\"twilio\":{\"account_sid\":\"\",\"auth_token_set\":false,\"auth_token_unreadable\":false,\"from\":\"\"},\"generic_http\":{\"method\":\"POST\",\"url\":\"https://sms.example/send\",\"headers_set\":false,\"headers_unreadable\":false,\"content_type\":\"application/x-www-form-urlencoded\",\"body_template\":\"To={{to}}\\u0026Body={{text}}\",\"from\":\"\",\"response_code_field\":\"\"},\"public_base_url\":\"https://cerbix.example.com\",\"voice_language\":\"en-US\",\"sms_encoding\":\"transliterate\",\"sms_max_segments\":2,\"storm\":{\"per_incident_per_hour\":5,\"per_number_per_hour\":20},\"quota_sms_segments\":null,\"quota_call_minutes\":null,\"project_quota_sms_segments\":null,\"project_quota_call_minutes\":null,\"inbound\":{\"state\":\"unsupported_by_provider\",\"sms_url\":null,\"gather_url\":null,\"status_url\":null}}\n"
+  },
+  {
+    "name": "POST alertmanager firing",
+    "status": 200,
+    "body": "{\"ignored\":0,\"opened\":2,\"resolved\":0}\n"
+  },
+  {
+    "name": "POST alertmanager firing again",
+    "status": 200,
+    "body": "{\"ignored\":2,\"opened\":0,\"resolved\":0}\n"
+  },
+  {
+    "name": "stored alertmanager keys",
+    "body": "3f2a9c1d0b7e=investigating,HighLatency 𝄞=investigating"
+  },
+  {
+    "name": "POST alertmanager resolved",
+    "status": 200,
+    "body": "{\"ignored\":0,\"opened\":0,\"resolved\":2}\n"
+  },
+  {
+    "name": "stored alertmanager keys after resolve",
+    "body": "3f2a9c1d0b7e=resolved,HighLatency 𝄞=resolved"
+  },
+  {
+    "name": "POST push down",
+    "status": 200,
+    "body": "{\"monitor_id\":\"\u003cid-16\u003e\",\"ok\":true,\"up\":false}\n"
+  },
+  {
+    "name": "stored push message",
+    "body": "backup failed: disk full"
+  },
+  {
+    "name": "stored automatic incident opening body",
+    "body": "Automatically opened: backup failed: disk full"
+  },
+  {
+    "name": "POST agent results",
+    "status": 200,
+    "body": "{\"accepted\":1}\n"
+  },
+  {
+    "name": "agent result handed to the pipeline",
+    "body": "HTTP 503 — Ж"
+  },
+  {
+    "name": "POST agent backfill",
+    "status": 200,
+    "body": "{\"inserted\":1,\"received\":1,\"skipped\":0}\n"
+  },
+  {
+    "name": "stored backfill message",
+    "body": "HTTP 503 — 𝄞"
+  },
+  {
+    "name": "bundle apply services",
+    "body": "{Created:1 Updated:0 NoOp:0 Orphaned:0 Restored:0}"
+  },
+  {
+    "name": "GET bundle service",
+    "status": 200,
+    "body": "{\"service\":{\"id\":\"\u003cid-17\u003e\",\"slug\":\"storefront\",\"name\":\"Storefront\",\"description\":\"ЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖЖ\",\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\",\"managed_by\":\"platform\"},\"declaration\":{\"revision\":1,\"effective_at\":\"\u003cts\u003e\",\"created_at\":\"\u003cts\u003e\",\"created_by\":\"file:platform\",\"monitors\":[\"\u003cid-18\u003e\"],\"sli\":[\"\u003cid-18\u003e\"],\"policies\":{\"aggregation\":{\"mode\":\"all\"},\"region\":{\"mode\":\"per_region\",\"degraded_min_regions\":1,\"healthy_min_regions\":1},\"missing_data\":\"unknown\",\"maintenance\":\"exclude\",\"freshness\":{\"active_multiplier\":3,\"active_floor\":\"1m30s\"}}},\"epoch\":{\"id\":\"\u003cid-19\u003e\",\"seq\":1,\"effective_at\":\"\u003cts\u003e\",\"snapshot_hash\":\"\u003chash\u003e\",\"members\":1},\"materialization\":{\"materialization_start\":\"\u003cts\u003e\",\"repairing\":[]},\"reliability\":null,\"dependencies\":{\"graph_generation\":0,\"depends_on\":[],\"depended_on_by\":[]},\"alerting\":{\"owns_paging\":false,\"page_on\":[\"down\"],\"page_on_unknown\":false,\"confirm_evaluations\":2,\"renotify_seconds\":0,\"impact_by_state\":{\"degraded\":\"minor\",\"down\":\"major\",\"unknown\":\"none\"}},\"alerting_state\":{\"live\":{\"armed\":false,\"reason\":\"not_owned\"},\"burn\":{\"armed\":false,\"reason\":\"not_owned\"}},\"supersedes\":[],\"sla_targets\":[]}\n"
+  },
+  {
+    "name": "stored bundle service hash",
+    "body": "fff82979e103676c69a1b0f8fe12c555e8819c645c9f286f805eeff59f303749"
+  },
+  {
+    "name": "bundle apply again services",
+    "body": "{Created:0 Updated:0 NoOp:1 Orphaned:0 Restored:0}"
+  },
+  {
+    "name": "GET public status page",
+    "status": 200,
+    "body": "{\"slug\":\"public-page\",\"title\":\"Public\",\"visibility\":\"public\",\"summary\":\"no_data\",\"summary_state\":\"no_data\",\"unmeasured_count\":1,\"components\":[{\"id\":\"\u003cid-7\u003e\",\"name\":\"API v2\",\"group\":\"Edge 𝄞\",\"description\":\"  Edited description  \",\"status\":\"no_data\"}],\"active_incidents\":[{\"id\":\"\u003cid-20\u003e\",\"project_id\":\"\",\"title\":\"cron is down\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"auto\",\"started_at\":\"\u003cts\u003e\",\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\",\"affected_component_ids\":[],\"updates\":[{\"id\":\"\",\"incident_id\":\"\",\"status\":\"investigating\",\"body\":\"Automatically opened: backup failed: disk full\",\"author\":\"\",\"created_at\":\"\u003cts\u003e\"}]}],\"recent_incidents\":[{\"id\":\"\u003cid-21\u003e\",\"project_id\":\"\",\"title\":\"p99 over 2s\",\"status\":\"resolved\",\"impact\":\"minor\",\"source\":\"api\",\"started_at\":\"\u003cts\u003e\",\"resolved_at\":\"\u003cts\u003e\",\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\",\"affected_component_ids\":[],\"updates\":[{\"id\":\"\",\"incident_id\":\"\",\"status\":\"investigating\",\"body\":\"Alertmanager alert \\\"HighLatency 𝄞\\\" is firing.\",\"author\":\"\",\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\",\"incident_id\":\"\",\"status\":\"resolved\",\"body\":\"Resolved by Alertmanager.\",\"author\":\"\",\"created_at\":\"\u003cts\u003e\"}]},{\"id\":\"\u003cid-22\u003e\",\"project_id\":\"\",\"title\":\"DiskFull\",\"status\":\"resolved\",\"impact\":\"minor\",\"source\":\"api\",\"started_at\":\"\u003cts\u003e\",\"resolved_at\":\"\u003cts\u003e\",\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\",\"affected_component_ids\":[],\"updates\":[{\"id\":\"\",\"incident_id\":\"\",\"status\":\"investigating\",\"body\":\"disk 91%\",\"author\":\"\",\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\",\"incident_id\":\"\",\"status\":\"resolved\",\"body\":\"Resolved by Alertmanager.\",\"author\":\"\",\"created_at\":\"\u003cts\u003e\"}]},{\"id\":\"\u003cid-8\u003e\",\"project_id\":\"\",\"title\":\"Checkout down\",\"status\":\"resolved\",\"impact\":\"minor\",\"source\":\"manual\",\"started_at\":\"\u003cts\u003e\",\"resolved_at\":\"\u003cts\u003e\",\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\",\"affected_component_ids\":[],\"updates\":[{\"id\":\"\",\"incident_id\":\"\",\"status\":\"investigating\",\"body\":\"Investigating\",\"author\":\"\",\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\",\"incident_id\":\"\",\"status\":\"resolved\",\"body\":\"Fixed\",\"author\":\"\",\"created_at\":\"\u003cts\u003e\"}],\"postmortem\":{\"id\":\"\",\"incident_id\":\"\",\"body\":\"  ## Summary\\nRoot cause: a full disk, Ж.  \",\"author\":\"\",\"published_at\":\"\u003cts\u003e\",\"created_at\":\"\u003cts\u003e\",\"updated_at\":\"\u003cts\u003e\"}}],\"recent_incidents_more\":false,\"maintenance\":[{\"id\":\"\u003cid-11\u003e\",\"project_id\":\"\",\"starts_at\":\"\u003cts\u003e\",\"ends_at\":\"\u003cts\u003e\",\"reason\":\"Database upgrade 𝄞 — planned\",\"created_at\":\"\u003cts\u003e\"}],\"updated_at\":\"\u003cts\u003e\"}\n"
+  }
+]

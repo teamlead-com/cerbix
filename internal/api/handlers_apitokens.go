@@ -109,6 +109,9 @@ func (h *Handler) createApiToken(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	if !textWithin(w, domain.TextFieldName, body.Name, domain.TokenNameMax) { // FR-046, stored as sent
+		return
+	}
 	// A project-scoped token must target a project within this org.
 	if body.ProjectID != "" {
 		proj, err := h.store.GetProject(r.Context(), body.ProjectID)

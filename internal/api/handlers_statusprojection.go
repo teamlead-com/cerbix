@@ -69,9 +69,19 @@ func (h *Handler) updateComponent(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// FR-046 D3: the description and the group by the same three rules; an omitted one is the
+	// stored one, which rule 2 keeps whatever its length.
+	description, ok := textChange(w, domain.FieldDescription, body.Description, c.Description, domain.ComponentDescriptionMax)
+	if !ok {
+		return
+	}
+	group, ok := textChange(w, domain.FieldGroup, body.Group, c.GroupName, domain.ComponentGroupMax)
+	if !ok {
+		return
+	}
 	next := domain.Component{
-		ID: c.ID, StatusPageID: c.StatusPageID, Name: name, Description: body.Description,
-		GroupName: body.Group, Position: body.Position,
+		ID: c.ID, StatusPageID: c.StatusPageID, Name: name, Description: description,
+		GroupName: group, Position: body.Position,
 		ManualStatus: domain.ComponentStatus(body.ManualStatus),
 	}
 	if err := next.Validate(); err != nil {

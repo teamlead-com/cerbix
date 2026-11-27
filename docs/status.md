@@ -3,7 +3,15 @@
 Statuses: `TODO`, `IN_PROGRESS`, `DONE`. `DEFERRED` is not permitted. Every `DONE` links to code,
 tests, and metrics.
 
-## Latest closed iteration (iter-0224 — FR-045 / NFR-038: a retried outbox event goes only to the targets it has not reached, built to the approved spec revision 3 with no mock (no SPA change, the owner's decision); OPENED 2026-11-26, CLOSED 2026-11-26 by the owner after the external code review (CHANGES REQUIRED 0/0/2/3 at `82fb8701`, answered; APPROVED 0/0/0/0 at `0f6e8e20`); D-0289; migration 00123; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0224](iterations/iter-0224.md))
+## Latest closed iteration (iter-0225 — FR-046 / NFR-039: the remaining typed fields have a length, and no value ends in a 500, built to the approved spec revision 3 with no mock (no new screen, the owner's decision); OPENED 2026-11-26, CLOSED 2026-11-27 by the owner after the external code review (CHANGES REQUIRED 0/0/1/4 at `df2d57b5`, answered; APPROVED 0/0/0/3 at `e3720736`, answered; confirming pass APPROVED 0/0/0/0 at `8d6dd256`); D-0290; no migration; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0225](iterations/iter-0225.md))
+
+| ID | Acceptance criterion | Status | Evidence |
+| --- | --- | --- | --- |
+| FR-046 | Every typed field FR-044 left has a maximum, refused with 400 at every door a person or a file enters it by and cut or hashed at the machine doors: slugs, the postmortem, reasons, descriptions, token names, branding texts, public addresses, an agent's id and a new token's region, the OIDC subject of a first sign-in, the Alertmanager key, a check message; an old over-long value stays editable; the SPA refuses before sending and names the field by its label. | DONE | The tests named in [traceability](traceability.md) (FR-046), on PostgreSQL in both storage modes, and the vitest files of the forms; D-0290. |
+| NFR-039 | No value of any length ends in a 500: an index-entry overflow answers `400 a value is too long`, recognised by code and routine; answers for values within the limits are unchanged; no stored row and no schema changes. | DONE | `TestFR046IndexEntryTooLargeIsA400`, `TestFR046I8AnswersUnchanged`, `TestFR044NoMigrationAndSchemaUnchanged`; D-0290. |
+| DoD-0225 | The build is DONE when `make race-both` in both modes, `make docs-check`, the SPA build, vitest, `make spa-snapshot` and `make dev-test` are green and the reviews are answered. | DONE | Gates recorded in [`iter-0225.md`](iterations/iter-0225.md) § 5 and § 8: 38 packages ok in each mode, vitest 188 / 2,416, `make dev-test` 112 passed + 1 skipped. |
+
+## Previous closed iteration (iter-0224 — FR-045 / NFR-038: a retried outbox event goes only to the targets it has not reached, built to the approved spec revision 3 with no mock (no SPA change, the owner's decision); OPENED 2026-11-26, CLOSED 2026-11-26 by the owner after the external code review (CHANGES REQUIRED 0/0/2/3 at `82fb8701`, answered; APPROVED 0/0/0/0 at `0f6e8e20`); D-0289; migration 00123; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0224](iterations/iter-0224.md))
 
 | ID | Acceptance criterion | Status | Evidence |
 | --- | --- | --- | --- |

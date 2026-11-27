@@ -465,6 +465,12 @@ func (h *Handler) agentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "region and agent_id are required")
 		return
 	}
+	// FR-046 D2: the agent id is the second half of the heartbeat's primary key, so a long one
+	// cannot be stored; it is refused with its sentence, not answered with a 500. The region is
+	// not measured here (§7): an older token or the file may name a longer one.
+	if !textWithin(w, domain.FieldAgentID, agentID, domain.AgentIDMax) {
+		return
+	}
 	var body struct {
 		Capabilities struct {
 			CredentialEnvelope int `json:"credential_envelope"`
@@ -542,6 +548,15 @@ func (h *Handler) createAgentToken(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(body.Name) == "" || strings.TrimSpace(body.Region) == "" {
 		writeError(w, http.StatusBadRequest, "name and region are required")
+		return
+	}
+	if !textWithin(w, domain.TextFieldName, body.Name, domain.TokenNameMax) { // FR-046, stored as sent
+		return
+	}
+	// FR-046 D2: a new token's region has one rule and one answer — its length is part of its
+	// pattern. A token of an older release keeps its region; nothing reads it here again.
+	if !domain.ValidRegion(body.Region) {
+		writeError(w, http.StatusBadRequest, domain.RegionRuleSentence)
 		return
 	}
 	plaintext := generateTokenSecret()

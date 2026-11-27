@@ -747,7 +747,7 @@ func (s *Store) recordPushResultOnce(ctx context.Context, monitorID string, up b
 	pushInsert, err := tx.Exec(ctx,
 		`INSERT INTO heartbeats (monitor_id, ts, up, msg, observed_at)
 		 VALUES ($1,$2,$3,$4,$5) ON CONFLICT (monitor_id, ts) DO NOTHING`,
-		monitorID, receivedAt, up, msg, obs)
+		monitorID, receivedAt, up, domain.CutCheckMessage(msg), obs) // FR-046 D2
 	if err != nil {
 		return ResultOutcome{}, fmt.Errorf("store: push result insert: %w", err)
 	}
@@ -1713,7 +1713,7 @@ func (s *Store) recordScheduledResultOnce(ctx context.Context, hb domain.Heartbe
 	ct, err := tx.Exec(ctx,
 		`INSERT INTO heartbeats (monitor_id, ts, up, latency_ms, code, msg, observed_at)
 		 VALUES ($1,$2,$3,$4,$5,$6,$2) ON CONFLICT (monitor_id, ts) DO NOTHING`,
-		hb.MonitorID, ts, hb.Up, hb.LatencyMS, hb.Code, hb.Msg)
+		hb.MonitorID, ts, hb.Up, hb.LatencyMS, hb.Code, domain.CutCheckMessage(hb.Msg)) // FR-046 D2
 	if err != nil {
 		return ResultOutcome{}, fmt.Errorf("store: record result insert: %w", err)
 	}

@@ -448,7 +448,7 @@ func (r *Registry) RecordCanaryDispatchRefused(reason string) {
 // RecordOIDCBearerRefused counts a JWT refused on the OIDC client-credentials bearer path, by its
 // bounded reason (sec-hardening-2 H-1: `invalid_token`, `invalid_claims`, `machine_clients_empty`,
 // `client_claim_missing`, `client_claims_disagree`, `client_not_listed`, `delegated_nonce`,
-// `delegated_sid`, `delegated_cid_sub`, `subject_is_human`). After an upgrade it tells an operator
+// `delegated_sid`, `delegated_cid_sub`, `subject_is_human`; FR-046: `subject_too_long`). After an upgrade it tells an operator
 // which client-credentials callers now get 401 until their client is listed.
 func (r *Registry) RecordOIDCBearerRefused(reason string) {
 	r.mu.Lock()

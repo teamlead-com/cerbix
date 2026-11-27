@@ -132,7 +132,9 @@ type supersededMonitorView struct {
 	RetiredAt *time.Time `json:"retired_at,omitempty"`
 }
 
-func (h *Handler) writeServiceError(w http.ResponseWriter, err error) bool {
+// writeServiceError answers a service store error it recognises and hands anything else to
+// serverError under op (FR-046 D6: which logs it, and answers an index entry too large as 400).
+func (h *Handler) writeServiceError(w http.ResponseWriter, op string, err error) bool {
 	var pinned store.ErrServicePinnedByFile
 	switch {
 	case err == nil:
@@ -163,7 +165,7 @@ func (h *Handler) writeServiceError(w http.ResponseWriter, err error) bool {
 		writeError(w, http.StatusConflict,
 			"pinned_by_file: "+pinned.Provider+" declares this service in depends_on of "+pinned.Service)
 	default:
-		writeError(w, http.StatusInternalServerError, "internal error")
+		h.serverError(w, op, err)
 	}
 	return true
 }
@@ -193,7 +195,7 @@ func (h *Handler) listServices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	services, err := h.store.ListServiceSummaries(r.Context(), proj.ID)
-	if h.writeServiceError(w, err) {
+	if h.writeServiceError(w, "list_services", err) {
 		return
 	}
 	out := make([]serviceSummaryView, 0, len(services))
@@ -251,6 +253,9 @@ func (h *Handler) createService(w http.ResponseWriter, r *http.Request) {
 	if !textWithin(w, domain.TextFieldName, req.Name, alerttext.NameMax) { // FR-044
 		return
 	}
+	if !textWithin(w, domain.FieldDescription, req.Description, domain.ServiceDescriptionMax) { // FR-046, stored as sent
+		return
+	}
 	// Create-with-edges crosses the SAME transport fence as the replace-set PUT
 	// ([292]): the shared store mutator reaches a uuid-typed query, so a malformed
 	// id here would be a 500 instead of the promised 400.
@@ -268,7 +273,7 @@ func (h *Handler) createService(w http.ResponseWriter, r *http.Request) {
 	} else {
 		svc, err = h.store.CreateService(r.Context(), toCreate)
 	}
-	if h.writeServiceGraphError(w, err) {
+	if h.writeServiceGraphError(w, "create_service", err) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, serviceView{
@@ -286,14 +291,14 @@ func (h *Handler) getService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	detail, err := h.store.ServiceDetail(r.Context(), proj.ID, r.PathValue("serviceID"))
-	if h.writeServiceError(w, err) {
+	if h.writeServiceError(w, "get_service", err) {
 		return
 	}
 	// The SLO target inventory is part of the contract, not an annotation: a read that fails
 	// fails the detail, because "[]" over a declared target is a confident falsehood (the gate
 	// editor would refuse the very window the service has an objective for).
 	targets, err := h.store.ListServiceSLATargets(r.Context(), proj.ID, detail.Service.ID)
-	if h.writeServiceError(w, err) {
+	if h.writeServiceError(w, "list_service_sla_targets", err) {
 		return
 	}
 	if targets == nil {
@@ -425,7 +430,7 @@ func (h *Handler) putServiceDeclaration(w http.ResponseWriter, r *http.Request) 
 	rev, epoch, err := h.store.PutServiceDeclaration(r.Context(), proj.ID, r.PathValue("serviceID"),
 		domain.ServiceDeclaration{Monitors: req.Monitors, SLI: req.SLI, Policies: req.Policies},
 		req.ExpectedRevision, opts)
-	if h.writeServiceError(w, err) {
+	if h.writeServiceError(w, "put_service_declaration", err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, struct {
@@ -449,7 +454,7 @@ func (h *Handler) deleteService(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if h.writeServiceError(w, h.store.DeleteService(r.Context(), proj.ID, r.PathValue("serviceID"))) {
+	if h.writeServiceError(w, "delete_service", h.store.DeleteService(r.Context(), proj.ID, r.PathValue("serviceID"))) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

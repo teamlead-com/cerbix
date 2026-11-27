@@ -3,7 +3,15 @@
 Statuses: `TODO`, `IN_PROGRESS`, `DONE`. `DEFERRED` is not permitted. Every `DONE` links to code,
 tests, and metrics.
 
-## Latest closed iteration (iter-0225 — FR-046 / NFR-039: the remaining typed fields have a length, and no value ends in a 500, built to the approved spec revision 3 with no mock (no new screen, the owner's decision); OPENED 2026-11-26, CLOSED 2026-11-27 by the owner after the external code review (CHANGES REQUIRED 0/0/1/4 at `df2d57b5`, answered; APPROVED 0/0/0/3 at `e3720736`, answered; confirming pass APPROVED 0/0/0/0 at `8d6dd256`); D-0290; no migration; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0225](iterations/iter-0225.md))
+## Latest closed iteration (iter-0226 — FR-047 / NFR-040: a notification channel's settings have a length, and an identity that cannot be stored is a refused sign-in, built to the approved spec revision 3 with no mock (no new screen, the owner's decision); OPENED 2026-11-27, CLOSED 2026-11-27 by the owner after the external code review (APPROVED 0/0/0/4 at `8b974cc9`, answered; confirming pass APPROVED 0/0/0/0 at `d073cefa`); D-0291; no migration; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0226](iterations/iter-0226.md))
+
+| ID | Acceptance criterion | Status | Evidence |
+| --- | --- | --- | --- |
+| FR-047 | Every key of a text notification channel's `config` has a rule — a length in characters, 50 addresses for the mail recipients, a port that is a number from 1 to 65535 without a leading zero — refused with 400 at create and at patch; a key the type does not have is refused; an old value stays editable; the SPA refuses before sending and names the field by its label. | DONE | The tests named in [traceability](traceability.md) (FR-047), on PostgreSQL in both storage modes, and the vitest files of the channel form; D-0291. |
+| NFR-040 | A sign-in whose identity cannot be stored answers 401 and never 500, writing nothing; activation under an issuer over 1,024 bytes warns; requests that satisfy the rules answer exactly as before; no stored row and no schema changes. | DONE | `TestFR047OIDCUpsertsRefuseAnIdentityTooLongForTheIndex`, `TestFR047FirstSignInIdentityTooLongForTheIndex`, `TestFR047FirstBearerIdentityTooLongForTheIndex`, `TestFR047IssuerWarningFromTheFile`, `TestFR047I8AnswersUnchanged`, `TestFR044NoMigrationAndSchemaUnchanged`; D-0291. |
+| DoD-0226 | The build is DONE when `make race-both` in both modes, `make docs-check`, the SPA build, vitest, `make spa-snapshot` and `make dev-test` are green and the reviews are answered. | DONE | Gates recorded in [`iter-0226.md`](iterations/iter-0226.md) § 5 and § 8: 38 packages ok in each mode, vitest 190 / 2,456, `make dev-test` 112 passed + 1 skipped. |
+
+## Previous closed iteration (iter-0225 — FR-046 / NFR-039: the remaining typed fields have a length, and no value ends in a 500, built to the approved spec revision 3 with no mock (no new screen, the owner's decision); OPENED 2026-11-26, CLOSED 2026-11-27 by the owner after the external code review (CHANGES REQUIRED 0/0/1/4 at `df2d57b5`, answered; APPROVED 0/0/0/3 at `e3720736`, answered; confirming pass APPROVED 0/0/0/0 at `8d6dd256`); D-0290; no migration; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0225](iterations/iter-0225.md))
 
 | ID | Acceptance criterion | Status | Evidence |
 | --- | --- | --- | --- |

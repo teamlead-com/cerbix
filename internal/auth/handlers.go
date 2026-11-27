@@ -196,6 +196,13 @@ func (a *Authenticator) CallbackHandler(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "invalid id token", http.StatusUnauthorized)
 		return
 	}
+	if errors.Is(err, store.ErrOIDCIdentityTooLong) {
+		// FR-047 D5: a new identity whose entry does not fit the index of (issuer, subject) — a long
+		// issuer — is answered the same way, and counted nowhere. The subject is not logged.
+		a.logger.Warn("user_provision_refused", "reason", "identity_too_long")
+		http.Error(w, "invalid id token", http.StatusUnauthorized)
+		return
+	}
 	if err != nil {
 		a.logger.Error("user_provision_failed", "error", err.Error())
 		http.Error(w, "internal error", http.StatusInternalServerError)

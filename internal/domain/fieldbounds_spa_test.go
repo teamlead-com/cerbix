@@ -39,6 +39,18 @@ func TestFR046SPALimitsEqualTheServers(t *testing.T) {
 		"URL_MAX":                   URLMax,
 		"DATA_LOGO_URL_MAX":         DataLogoURLMax,
 		"OIDC_ISSUER_MAX_BYTES":     OIDCIssuerMaxBytes,
+		// FR-047 D1 (func-channel-config-bounds.md §4.2): a text notification channel's config keys.
+		"CHANNEL_URL_MAX":           ChannelURLMax,
+		"CHANNEL_BOT_TOKEN_MAX":     ChannelBotTokenMax,
+		"CHANNEL_CHAT_ID_MAX":       ChannelChatIDMax,
+		"CHANNEL_TO_MAX":            ChannelToMax,
+		"CHANNEL_TO_ADDRESSES_MAX":  ChannelToAddressesMax,
+		"CHANNEL_FROM_MAX":          ChannelFromMax,
+		"CHANNEL_SMTP_HOST_MAX":     ChannelSMTPHostMax,
+		"CHANNEL_SMTP_PORT_MIN":     ChannelSMTPPortMin,
+		"CHANNEL_SMTP_PORT_MAX":     ChannelSMTPPortMax,
+		"CHANNEL_SMTP_USERNAME_MAX": ChannelSMTPUsernameMax,
+		"CHANNEL_SMTP_PASSWORD_MAX": ChannelSMTPPasswordMax,
 	}
 	for name, want := range server {
 		re := regexp.MustCompile(`(?m)^export const ` + name + ` = ([0-9_]+)\s*;?\s*$`)
@@ -58,6 +70,7 @@ func TestFR046SPALimitsEqualTheServers(t *testing.T) {
 	}
 
 	checkSettingsUnits(t.Errorf, filepath.Join("..", ".."))
+	checkChannelFieldCall(t.Errorf, filepath.Join("..", ".."))
 
 	re := regexp.MustCompile(`(?m)^export const REGION_PATTERN = "([^"]*)"\s*;?\s*$`)
 	all := re.FindAllSubmatch(src, -1)
@@ -133,6 +146,26 @@ func checkSettingsUnits(errorf func(format string, args ...any), root string) {
 				errorf("%s: no checkBound(%q, …) call found; the field's unit cannot be compared with the server's", f.path, key)
 			}
 		}
+	}
+}
+
+// FR-047 §4.2: the channel form reaches the rules of a channel's config keys through one function of
+// textBounds.ts, whose limits are compared above. The checkBound reader is not loosened for it (its
+// first argument stays a string literal); instead the form must call checkChannelField( — in a
+// <script> block, outside comments and string literals: a call only in the template, in a comment or
+// in a string is no call.
+var checkChannelFieldOpen = regexp.MustCompile(`\bcheckChannelField\s*\(`)
+
+func checkChannelFieldCall(errorf func(format string, args ...any), root string) {
+	path := filepath.Join(root, "frontend", "src", "views", "SettingsView.vue")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		errorf("read %s: %v", path, err)
+		return
+	}
+	src := stripStrings(blankComments(scriptBlocks(string(raw))))
+	if !checkChannelFieldOpen.MatchString(src) {
+		errorf("%s: no checkChannelField( call found; the channel form does not judge a channel's config keys", path)
 	}
 }
 
@@ -342,6 +375,36 @@ func stripComments(src string) string {
 	return b.String()
 }
 
+// scriptBlocks is the text of every <script> block of a single-file component, joined by line breaks
+// (the template and the style left out), or the whole text when it has none.
+func scriptBlocks(src string) string {
+	if !strings.Contains(src, "<script") {
+		return src
+	}
+	var b strings.Builder
+	rest := src
+	for {
+		i := strings.Index(rest, "<script")
+		if i < 0 {
+			break
+		}
+		j := strings.IndexByte(rest[i:], '>')
+		if j < 0 {
+			break
+		}
+		rest = rest[i+j+1:]
+		k := strings.Index(rest, "</script>")
+		if k < 0 {
+			b.WriteString(rest)
+			break
+		}
+		b.WriteString(rest[:k])
+		b.WriteByte('\n')
+		rest = rest[k+len("</script>"):]
+	}
+	return b.String()
+}
+
 // blankComments replaces each comment of s with spaces (its line breaks kept), skipping string
 // literals, so "https://…" stays whole.
 func blankComments(s string) string {
@@ -522,6 +585,32 @@ func TestFR046SPAUnitCheckFailsOnAWrongOrMissingCall(t *testing.T) {
 	}
 	if got := collect(write(extra, panel)); len(got) != 0 {
 		t.Errorf("today's forms with commented-out wrong calls: %v", got)
+	}
+
+	// FR-047: the channel form's call to checkChannelField( is required — today's form passes, a form
+	// without it, with it only in a comment of its script or of its template, or with the name alone
+	// (an import, a reference) is reported.
+	collectChannel := func(root string) []string {
+		var got []string
+		checkChannelFieldCall(func(format string, args ...any) { got = append(got, fmt.Sprintf(format, args...)) }, root)
+		return got
+	}
+	if got := collectChannel(write(view, panel)); len(got) != 0 {
+		t.Errorf("today's channel form: %v", got)
+	}
+	for name, form := range map[string]string{
+		"no call":     "<script setup lang=\"ts\"></script>",
+		"line":        "<script setup lang=\"ts\">\n// const c = checkChannelField(\"email\", \"to\", s, l);\n</script>",
+		"block":       "<script setup lang=\"ts\">\n/* const c = checkChannelField(\"email\", \"to\", s, l); */\n</script>",
+		"template":    "<template><!-- checkChannelField(\"email\", \"to\", s, l) --></template>\n<script setup lang=\"ts\"></script>",
+		"name only":   "<script setup lang=\"ts\">\nimport { checkChannelField } from \"@/lib/textBounds\";\nconst f = checkChannelField;\n</script>",
+		"string":      "<script setup lang=\"ts\">\nconst doc = \"call checkChannelField(type, key, sent) to judge\";\nconst t = `checkChannelField(${k})`;\n</script>",
+		"in template": "<template><p :title=\"checkChannelField('email', 'to', s, l).error\">x</p></template>\n<script setup lang=\"ts\"></script>",
+	} {
+		got := collectChannel(write(form, panel))
+		if len(got) != 1 || !strings.Contains(got[0], "no checkChannelField( call found") {
+			t.Errorf("a channel form with %s: %v", name, got)
+		}
 	}
 
 	// A comment with a comma between two arguments does not move the arguments.

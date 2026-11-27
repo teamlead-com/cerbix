@@ -326,6 +326,17 @@ Any other index entry too large — SQLSTATE 54000 raised by `_bt_check_third_pa
 `serverError` or `writeServiceError` is reached (`store.IndexEntryTooLarge`, log `api_value_too_long`);
 every other 54000 stays a 500. No migration, no stored row rewritten (D-0290).
 
+**Notification channel settings (FR-047 / NFR-040, iter-0226).** Every key of a text channel's
+`config` has a rule, counted in code points of the value as sent: a webhook's and a Slack channel's `url`
+2000; a Telegram `bot_token` 200 and `chat_id` 100; an email channel's `to` 15000 and 50 addresses, `from`
+320, `smtp_host` 253, `smtp_username` 255, `smtp_password` 1024, and `smtp_port` empty or a whole number
+from 1 to 65535 without a leading zero. A key the type does not have is refused. One function,
+`domain.CheckChannelConfig`, judges the keys as sent — before the patch's merge — at both doors; an old
+value is judged only when a patch changes it. An OIDC identity whose (issuer, subject) pair does not fit
+its index — an issuer of a few thousand bytes from the YAML or an old settings row — is a refused sign-in
+(`store.ErrOIDCIdentityTooLong`, 401, reason `identity_too_long`) instead of a 500, and activation under an
+issuer over 1024 bytes logs `oidc_issuer_too_long`. No migration, no stored row rewritten (D-0291).
+
 **One delivery per target (FR-045 / NFR-038, iter-0224).** An outbox event still succeeds or fails as a
 whole — the same attempts, backoff, lease and dead-letter after ten — but each text target that accepted
 it is recorded in `outbox_deliveries` (migration 00123): a notification channel and an incident webhook by

@@ -54,6 +54,7 @@ import {
   URL_MAX,
   type BoundCheck,
   checkBound,
+  checkChannelField,
   logoUrlMax,
 } from "@/lib/textBounds";
 
@@ -614,6 +615,28 @@ const channelFormError = ref("");
 // one is refused — by the text form below, or by PhoneChannelForm, which holds a phone channel's submit.
 const channelLoadedName = ref<string | null>(null);
 const channelNameBound = computed(() => checkBound("name", NAME_MAX, channelForm.name.trim(), channelLoadedName.value));
+// FR-047 §4.2: the non-secret config values an edit opened on, as stored (null on create). A field
+// whose text is still exactly its loaded value is sent as loaded — not trimmed — and not judged, so an
+// old value with a space at its end is not sent changed; any other text is sent trimmed, as typed.
+const channelLoadedConfig = ref<Record<string, string> | null>(null);
+function channelSentValue(key: string): string {
+  const text = channelForm.config[key] ?? "";
+  const loaded = channelLoadedConfig.value?.[key];
+  return loaded != null && text === loaded ? loaded : text.trim();
+}
+// FR-047 D1/D2: each config field judged on the value the form sends; the refusals show beside the
+// name's, and Create/Save stays disabled while one is blocked. An untouched loaded value that breaks
+// its rule is sent, with the hint under it.
+const channelFieldBounds = computed<Record<string, BoundCheck>>(() => {
+  const t = channelForm.type;
+  if (isPhoneChannel(t)) return {};
+  const out: Record<string, BoundCheck> = {};
+  for (const f of channelFields[t]) {
+    out[f.key] = checkChannelField(t, f.key, channelSentValue(f.key), channelLoadedConfig.value?.[f.key]);
+  }
+  return out;
+});
+const channelFieldsBlocked = computed(() => Object.values(channelFieldBounds.value).some((b) => b.state === "blocked"));
 // The config fields of the picked type; none for a phone type, whose fields are typed.
 const channelTypeFields = computed(() => {
   const t = channelForm.type;
@@ -637,6 +660,7 @@ const phoneChannelType = computed(() => {
 function resetChannelForm() {
   channelEditId.value = null;
   channelLoadedName.value = null;
+  channelLoadedConfig.value = null;
   channelForm.name = "";
   channelForm.config = {};
   channelFormError.value = "";
@@ -672,10 +696,13 @@ function startEditChannel(c: Channel) {
     phoneEditChannel.value = c;
   } else {
     const cfg: Record<string, string> = {};
+    const loaded: Record<string, string> = {};
     for (const f of channelFields[t]) {
       cfg[f.key] = SECRET_CHANNEL_KEYS.has(f.key) ? "" : ((c.config?.[f.key] as string) ?? "");
+      if (!SECRET_CHANNEL_KEYS.has(f.key)) loaded[f.key] = cfg[f.key];
     }
     channelForm.config = cfg;
+    channelLoadedConfig.value = loaded;
   }
   showChannelAdd.value = true;
 }
@@ -795,12 +822,12 @@ async function loadChannels(opts: { keepRowErrors?: boolean } = {}) {
 
 async function addChannel() {
   const t = channelForm.type;
-  if (!ws.projectId || channelBusy.value || isPhoneChannel(t) || channelNameBound.value.state === "blocked") return;
+  if (!ws.projectId || channelBusy.value || isPhoneChannel(t) || channelNameBound.value.state === "blocked" || channelFieldsBlocked.value) return;
   channelBusy.value = true;
   channelFormError.value = "";
   const config: Record<string, string> = {};
   for (const f of channelFields[t]) {
-    const v = (channelForm.config[f.key] ?? "").trim();
+    const v = channelSentValue(f.key);
     if (v) config[f.key] = v;
   }
   const body: components["schemas"]["CreateNotificationChannel"] = {
@@ -830,16 +857,17 @@ async function addChannel() {
 
 /** Saves an edit. A secret left blank is OMITTED from the body — the server keeps the
  * stored value — while every non-secret field travels as typed, so an optional one can
- * be cleared. The type is not sent: it is not editable. */
+ * be cleared; one left exactly as loaded travels as loaded, untrimmed (FR-047 §4.2). The
+ * type is not sent: it is not editable. */
 async function editChannel() {
   const id = channelEditId.value;
   const t = channelForm.type;
-  if (!id || channelBusy.value || isPhoneChannel(t) || channelNameBound.value.state === "blocked") return;
+  if (!id || channelBusy.value || isPhoneChannel(t) || channelNameBound.value.state === "blocked" || channelFieldsBlocked.value) return;
   channelBusy.value = true;
   channelFormError.value = "";
   const config: Record<string, string> = {};
   for (const f of channelFields[t]) {
-    const v = (channelForm.config[f.key] ?? "").trim();
+    const v = channelSentValue(f.key);
     if (SECRET_CHANNEL_KEYS.has(f.key) && !v) continue;
     config[f.key] = v;
   }
@@ -1506,12 +1534,16 @@ watch(tab, loadActive);
             <label v-for="f in channelTypeFields" :key="f.key" class="flex flex-col gap-[6px]">
               <span class="text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">{{ f.label }}<span v-if="f.optional" class="ml-1 normal-case text-ink-3/70">(optional)</span></span>
               <input v-model="channelForm.config[f.key]" type="text" :data-testid="`channel-field-${f.key}`" :placeholder="isChannelEdit && SECRET_CHANNEL_KEYS.has(f.key) ? 'unchanged — type a new value to replace it' : f.placeholder" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent" />
+              <span v-if="channelFieldBounds[f.key]?.hint" class="text-[11.5px] text-ink-3" :data-testid="`channel-field-${f.key}-bound-hint`">{{ channelFieldBounds[f.key].hint }}</span>
             </label>
           </div>
           <div v-if="channelNameBound.error" class="text-[12.5px] text-down" data-testid="channel-name-bound-error">{{ channelNameBound.error }}</div>
+          <template v-for="f in channelTypeFields" :key="`bound-${f.key}`">
+            <div v-if="channelFieldBounds[f.key]?.error" class="text-[12.5px] text-down" :data-testid="`channel-field-${f.key}-bound-error`">{{ channelFieldBounds[f.key].error }}</div>
+          </template>
           <div v-if="channelFormError" class="text-[12.5px] text-down">{{ channelFormError }}</div>
           <div class="flex items-center gap-2">
-            <button type="button" :disabled="!channelForm.name.trim() || channelBusy || channelNameBound.state === 'blocked'" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="submitChannelForm">{{ channelBusy ? (isChannelEdit ? "Saving…" : "Creating…") : isChannelEdit ? "Save" : "Create" }}</button>
+            <button type="button" :disabled="!channelForm.name.trim() || channelBusy || channelNameBound.state === 'blocked' || channelFieldsBlocked" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="submitChannelForm">{{ channelBusy ? (isChannelEdit ? "Saving…" : "Creating…") : isChannelEdit ? "Save" : "Create" }}</button>
             <button type="button" class="h-[34px] rounded-sm border border-border px-4 text-[13px] text-ink-2 hover:border-border-strong" @click="cancelChannelForm">Cancel</button>
           </div>
           </template>

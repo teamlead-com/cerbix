@@ -58,6 +58,13 @@ type fbmAuth struct {
 
 func newFBMAuth(t *testing.T) *fbmAuth {
 	t.Helper()
+	return newFBMAuthOver(t, func() *mockOIDC { return newMockOIDC(t, "cerbix") })
+}
+
+// newFBMAuthOver is newFBMAuth over the IdP mock returns, made once the database gate has passed
+// (FR-047 gives it an issuer of a chosen length).
+func newFBMAuthOver(t *testing.T, mock func() *mockOIDC) *fbmAuth {
+	t.Helper()
 	gate := os.Getenv("CERBIX_TEST_DATABASE_DSN")
 	if gate == "" {
 		t.Skip("set CERBIX_TEST_DATABASE_DSN to run the FR-046 sign-in tests")
@@ -100,10 +107,10 @@ func newFBMAuth(t *testing.T) *fbmAuth {
 	}
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 
-	f := &fbmAuth{t: t, ctx: ctx, st: st, conn: conn, mock: newMockOIDC(t, "cerbix"), refs: &refusalLog{}, logs: &fbmLogs{}}
+	f := &fbmAuth{t: t, ctx: ctx, st: st, conn: conn, mock: mock(), refs: &refusalLog{}, logs: &fbmLogs{}}
 	cfg := &config.Config{
 		OIDC: config.OIDCConfig{
-			Issuer: f.mock.server.URL, ClientID: f.mock.clientID, ClientSecret: "secret",
+			Issuer: f.mock.issuer(), ClientID: f.mock.clientID, ClientSecret: "secret",
 			RedirectURL: "http://cerbix.test/auth/callback", Scopes: []string{"openid", "email", "profile"},
 			MachineClients: []string{"svc"},
 		},
@@ -179,7 +186,7 @@ func (f *fbmAuth) usersUnder(sub string) int {
 func (f *fbmAuth) storeUser(sub, kind string) {
 	f.t.Helper()
 	if _, err := f.conn.Exec(f.ctx, `INSERT INTO users (oidc_issuer, oidc_sub, email, display_name, kind)
-		VALUES ($1, $2, $3, 'Old', $4)`, f.mock.server.URL, sub, fmt.Sprintf("old-%d@example.com", f.usersTotal()), kind); err != nil {
+		VALUES ($1, $2, $3, 'Old', $4)`, f.mock.issuer(), sub, fmt.Sprintf("old-%d@example.com", f.usersTotal()), kind); err != nil {
 		f.t.Fatalf("store user: %v", err)
 	}
 }

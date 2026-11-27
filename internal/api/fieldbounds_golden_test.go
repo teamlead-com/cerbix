@@ -348,8 +348,15 @@ func TestFR046I8AnswersUnchanged(t *testing.T) {
 
 func compareGolden(t *testing.T, got []goldenEntry) {
 	t.Helper()
-	path := filepath.FromSlash(goldenFile)
-	if os.Getenv("CERBIX_FR046_WRITE_GOLDEN") == "1" {
+	compareGoldenFile(t, got, goldenFile, "CERBIX_FR046_WRITE_GOLDEN")
+}
+
+// compareGoldenFile compares got with the goldens in file, or writes them there when the environment
+// variable writeEnv is 1.
+func compareGoldenFile(t *testing.T, got []goldenEntry, file, writeEnv string) {
+	t.Helper()
+	path := filepath.FromSlash(file)
+	if os.Getenv(writeEnv) == "1" {
 		b, err := json.MarshalIndent(got, "", "  ")
 		if err != nil {
 			t.Fatal(err)

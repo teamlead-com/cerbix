@@ -12474,7 +12474,7 @@ export interface components {
             /** @enum {string} */
             type?: "webhook" | "slack" | "telegram" | "email" | "sms" | "voice";
             name?: string;
-            /** @description Type-specific: url, or bot_token + chat_id. Empty for sms and voice. */
+            /** @description Type-specific, the keys of `CreateNotificationChannel.config`: webhook and slack `url`; telegram `bot_token` and `chat_id`; email `to`, `from`, `smtp_host`, `smtp_port`, `smtp_username` and `smtp_password`. A secret value (`url`, `bot_token`, `smtp_password`) is returned empty. Empty for sms and voice. A channel stored before FR-047 may hold a value over its limit or a key its type does not have: it is returned as stored and stays editable (`UpdateNotificationChannel.config`). */
             config?: {
                 [key: string]: string;
             };
@@ -12538,7 +12538,7 @@ export interface components {
             type: "webhook" | "slack" | "telegram" | "email" | "sms" | "voice";
             /** @description At most 120 characters (Unicode code points), as the channel stores it: as sent for the text types, with the white space at the ends removed for sms and voice. A longer name is refused with 400 `name must be at most 120 characters`. */
             name: string;
-            /** @description Required by the four non-phone types; absent or empty for sms and voice. */
+            /** @description Required by the four non-phone types; absent or empty for sms and voice. The keys of each type and their limits (FR-047), every length in characters (Unicode code points) of the value as sent, not trimmed: webhook and slack — `url` (required, http(s), at most 2000); telegram — `bot_token` (required, at most 200) and `chat_id` (required, at most 100); email — `to` (required, comma-separated, at most 15000, and at most 50 addresses: the elements left non-empty once the white space at their ends is removed), `from` (required, at most 320), `smtp_host` (required, at most 253), `smtp_port` (empty, which means 587, or a whole number from 1 to 65535 written with one to five of the digits 0–9, the first not 0), `smtp_username` (at most 255) and `smtp_password` (at most 1024). A key the type does not have, with any value, an empty one too, is refused with 400 `config holds a key that <a webhook|a slack|a telegram|an email> channel does not have`, the key not echoed; then the keys in the order above, the first rule broken deciding: `config.<key> must be at most <N> characters`, for `to` its length before `config.to must name at most 50 addresses`, and `config.smtp_port must be a number from 1 to 65535`. A value within its length then gets the type's own checks (the required keys, http(s), a single bare address in `from` and in every element of `to`). No answer contains a value of `config`. */
             config?: {
                 [key: string]: string;
             };
@@ -12569,6 +12569,7 @@ export interface components {
         UpdateNotificationChannel: {
             /** @description At most 120 characters (Unicode code points), after the white space at the ends is removed (the channel stores it so); a longer name is refused with 400 `name must be at most 120 characters` — unless the stored name is itself longer (an older value) and this one equals it once trimmed: then the stored name is kept as it is. */
             name?: string;
+            /** @description The keys and limits of `CreateNotificationChannel.config`, with the same answers, judged on the keys this body names as they are sent — before they are merged with the stored config; absent or empty for sms and voice. A key the type does not have is refused even when the stored channel already holds it; one the body does not name is kept. A key whose value is byte for byte its stored value is not judged, so a value stored before FR-047 over its limit — or a port or a recipient list outside its rule — can be sent back unchanged; any other value is judged. A secret sent empty or blank is judged by its length (more spaces than its limit are refused) and then keeps the stored value. */
             config?: {
                 [key: string]: string;
             };

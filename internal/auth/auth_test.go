@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,7 +31,13 @@ type mockOIDC struct {
 	// extra claims merged into the next minted token (azp, client_id, cid, appid, sid, …);
 	// a key mapped to nil removes that claim.
 	extra map[string]any
+	// issuerPath follows the server's URL in the issuer ("" = the URL alone); discovery, keys and
+	// token are served under it. Set it before the first request (FR-047: an issuer of any length).
+	issuerPath string
 }
+
+// issuer is the provider's issuer: what discovery announces and every minted token carries.
+func (m *mockOIDC) issuer() string { return m.server.URL + m.issuerPath }
 
 func newMockOIDC(t *testing.T, clientID string) *mockOIDC {
 	t.Helper()
@@ -41,7 +48,7 @@ func newMockOIDC(t *testing.T, clientID string) *mockOIDC {
 	m := &mockOIDC{key: key, clientID: clientID, emailVerified: true}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
-		iss := m.server.URL
+		iss := m.issuer()
 		writeJSONRaw(w, map[string]any{
 			"issuer":                 iss,
 			"authorization_endpoint": iss + "/authorize",
@@ -62,7 +69,17 @@ func newMockOIDC(t *testing.T, clientID string) *mockOIDC {
 			"id_token":     m.mintIDToken(t),
 		})
 	})
-	m.server = httptest.NewServer(mux)
+	// The three endpoints answer under issuerPath; any other path is a 404, as from the mux alone.
+	m.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rest, ok := strings.CutPrefix(r.URL.Path, m.issuerPath)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		r2 := r.Clone(r.Context())
+		r2.URL.Path, r2.URL.RawPath = rest, ""
+		mux.ServeHTTP(w, r2)
+	}))
 	t.Cleanup(m.server.Close)
 	return m
 }
@@ -78,7 +95,7 @@ func (m *mockOIDC) mintIDToken(t *testing.T) string {
 	}
 	now := time.Now()
 	claims := jwt.Claims{
-		Issuer:   m.server.URL,
+		Issuer:   m.issuer(),
 		Subject:  m.sub,
 		Audience: jwt.Audience{m.clientID},
 		Expiry:   jwt.NewNumericDate(now.Add(time.Hour)),

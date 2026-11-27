@@ -378,6 +378,7 @@ Answered by the owner on 2026-11-26; each as recommended.
 7. **A notification channel's configuration** (`config.url`, the mail channel's recipients, port
    and SMTP fields, unknown keys) is not bounded by this spec; the code review of the build named
    it. It is a separate task, not part of iter-0225.
+   → Carried by [`func-channel-config-bounds.md`](func-channel-config-bounds.md) (FR-047 / NFR-040, iter-0226, D-0291).
 
 ## 11. Review history
 

@@ -25,6 +25,21 @@ export const DATA_LOGO_URL_MAX = 100000
 export const OIDC_ISSUER_MAX_BYTES = 1024
 export const REGION_PATTERN = "^[a-z0-9-]{1,40}$"
 
+// FR-047 / NFR-040 (func-channel-config-bounds.md §3 D1, §4.2, I10): a text notification channel's
+// config keys — the eight lengths, the address count of `to` and the two ends of `smtp_port`. Read by
+// the same Go test in the same way — one per line, in this form. In code points.
+export const CHANNEL_URL_MAX = 2000
+export const CHANNEL_BOT_TOKEN_MAX = 200
+export const CHANNEL_CHAT_ID_MAX = 100
+export const CHANNEL_TO_MAX = 15000
+export const CHANNEL_TO_ADDRESSES_MAX = 50
+export const CHANNEL_FROM_MAX = 320
+export const CHANNEL_SMTP_HOST_MAX = 253
+export const CHANNEL_SMTP_PORT_MIN = 1
+export const CHANNEL_SMTP_PORT_MAX = 65535
+export const CHANNEL_SMTP_USERNAME_MAX = 255
+export const CHANNEL_SMTP_PASSWORD_MAX = 1024
+
 /**
  * The word the server's refusal starts with: `<field> must be at most <N> characters|bytes` — the JSON
  * key of the request, with its parent where the key is nested (FR-044 D2, FR-046 D2). The SPA's own
@@ -211,3 +226,79 @@ const REGION_RE = new RegExp(REGION_PATTERN);
 
 /** "" when `region` (as the form sends it) matches the server's pattern, else the sentence. */
 export const checkRegion = (region: string): string => (REGION_RE.test(region) ? "" : REGION_SENTENCE);
+
+/** FR-047: the text channel types, whose fields are a `config` map judged by checkChannelField. */
+export type ChannelTextType = "webhook" | "slack" | "telegram" | "email";
+
+/**
+ * One key of a text channel's config: how §4.2's table names it in a sentence, the length D1 gives it,
+ * and the hint under an untouched loaded value that is over that length (none for a secret, which is
+ * never loaded).
+ */
+interface ChannelLength {
+  name: string;
+  max: number;
+  hint: string;
+}
+
+const shorten = (what: string, max: number) => `This ${what} is longer than ${max} characters. Shorten it to change it.`;
+
+const CHANNEL_LENGTHS: Record<ChannelTextType, Record<string, ChannelLength>> = {
+  webhook: { url: { name: "URL", max: CHANNEL_URL_MAX, hint: "" } },
+  slack: { url: { name: "Slack webhook URL", max: CHANNEL_URL_MAX, hint: "" } },
+  telegram: {
+    bot_token: { name: "Bot token", max: CHANNEL_BOT_TOKEN_MAX, hint: "" },
+    chat_id: { name: "Chat ID", max: CHANNEL_CHAT_ID_MAX, hint: shorten("chat ID", CHANNEL_CHAT_ID_MAX) },
+  },
+  email: {
+    to: { name: "To", max: CHANNEL_TO_MAX, hint: shorten("recipient list", CHANNEL_TO_MAX) },
+    from: { name: "From", max: CHANNEL_FROM_MAX, hint: shorten("sender address", CHANNEL_FROM_MAX) },
+    smtp_host: { name: "SMTP host", max: CHANNEL_SMTP_HOST_MAX, hint: shorten("SMTP host", CHANNEL_SMTP_HOST_MAX) },
+    smtp_username: { name: "SMTP username", max: CHANNEL_SMTP_USERNAME_MAX, hint: shorten("SMTP username", CHANNEL_SMTP_USERNAME_MAX) },
+    smtp_password: { name: "SMTP password", max: CHANNEL_SMTP_PASSWORD_MAX, hint: "" },
+  },
+};
+
+const PORT_SENTENCE = `SMTP port must be a number from ${CHANNEL_SMTP_PORT_MIN} to ${CHANNEL_SMTP_PORT_MAX}`;
+const PORT_HINT = `This SMTP port is not a number from ${CHANNEL_SMTP_PORT_MIN} to ${CHANNEL_SMTP_PORT_MAX}. Correct it to change it.`;
+const COUNT_SENTENCE = `To must name at most ${CHANNEL_TO_ADDRESSES_MAX} addresses`;
+const COUNT_HINT = `This recipient list names more than ${CHANNEL_TO_ADDRESSES_MAX} addresses. Shorten it to change it.`;
+
+/** D1's port: empty, or one to five ASCII digits, the first not `0`, from 1 to 65535. */
+const validSMTPPort = (s: string): boolean =>
+  s === "" || (/^[1-9][0-9]{0,4}$/.test(s) && Number(s) >= CHANNEL_SMTP_PORT_MIN && Number(s) <= CHANNEL_SMTP_PORT_MAX);
+
+/** The addresses of `to` as the server counts them: split at commas, trimmed by trimSpace, empties left out. */
+const countAddresses = (s: string): number => s.split(",").filter((a) => trimSpace(a) !== "").length;
+
+/**
+ * The first rule of D1 that `sent` breaks, in D2's order — for `to` the length before the count — as
+ * the SPA says it: the sentence, and the hint for an untouched loaded value. Null when none is broken
+ * or the key is not one of the type's (the form sends only those).
+ */
+function brokenChannelRule(type: ChannelTextType, key: string, sent: string): { error: string; hint: string } | null {
+  if (type === "email" && key === "smtp_port") return validSMTPPort(sent) ? null : { error: PORT_SENTENCE, hint: PORT_HINT };
+  const rule = CHANNEL_LENGTHS[type]?.[key];
+  if (!rule) return null;
+  if (textLength(sent) > rule.max) return { error: `${rule.name} must be at most ${rule.max} characters`, hint: rule.hint };
+  if (type === "email" && key === "to" && countAddresses(sent) > CHANNEL_TO_ADDRESSES_MAX) return { error: COUNT_SENTENCE, hint: COUNT_HINT };
+  return null;
+}
+
+/**
+ * FR-047 §4.2: the rule of one field of a text channel's form, judged on `sent` — the value the form
+ * puts in the request body (trimmed as typed, or the loaded value as loaded when untouched).
+ *
+ * `loaded` is the stored value the edit form opened on (undefined for a create, and for a secret, which
+ * is never loaded). When `sent` is byte for byte `loaded` the field is untouched and is not judged, as
+ * the server does not judge a repeated value (D3): it is `ok`, or — when it breaks its rule —
+ * `allowed-old-long` with §4.2's hint (the name is BoundCheck's; for a port it means an old value that
+ * is not a number). Otherwise a broken rule is `blocked` with the server's sentence, the field named by
+ * the table of §4.2 instead of `config.<key>`.
+ */
+export function checkChannelField(type: ChannelTextType, key: string, sent: string, loaded?: string | null): BoundCheck {
+  const broken = brokenChannelRule(type, key, sent);
+  if (!broken) return { state: "ok", error: "", hint: "" };
+  if (loaded != null && sent === loaded) return { state: "allowed-old-long", error: "", hint: broken.hint };
+  return { state: "blocked", error: broken.error, hint: "" };
+}

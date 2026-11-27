@@ -1520,6 +1520,57 @@ asserts both on the suite's PostgreSQL; if a later version renames them, that te
 must be taught the new names before that version is supported — until then such a write answers 500 as
 before.
 
+### Notification channel settings (FR-047 / NFR-040)
+
+Since iter-0226 every key of a text notification channel's `config` has a rule, and a key its type does
+not have is refused. The contract is [`func-channel-config-bounds.md`](specs/func-channel-config-bounds.md)
+(D-0291).
+
+**The limits.** In characters (Unicode code points) of the value as sent — the API does not trim it:
+
+| Type | Key | Rule |
+| --- | --- | --- |
+| webhook, Slack | `url` | at most 2000 |
+| Telegram | `bot_token` / `chat_id` | at most 200 / 100 |
+| email | `to` | at most 15000, and at most 50 addresses (non-empty elements between commas) |
+| email | `from` | at most 320 |
+| email | `smtp_host` | at most 253 |
+| email | `smtp_port` | empty (587), or a whole number from 1 to 65535 written without a leading zero |
+| email | `smtp_username` / `smtp_password` | at most 255 / 1024 |
+
+`POST /api/v1/projects/{projectID}/notification-channels` and `PATCH /api/v1/notification-channels/{id}`
+answer 400 with the first rule broken: `config holds a key that <a webhook|a slack|a telegram|an email>
+channel does not have` (the key is not named), then the keys in the table's order — `config.<key> must be
+at most <N> characters`, `config.to must name at most 50 addresses`, `config.smtp_port must be a number from
+1 to 65535`. A `url`, `from` or `to` within its length gets the format answer it got before. No answer and
+no log line carries a value of `config`. The `sms` and `voice` channels keep their own rule (no key at
+all). The port has no leading zero because the mailer uses implicit TLS only for the string `465`: `0465`
+would open port 465 without it.
+
+**Stored channels.** No row is rewritten. A `PATCH` judges only the keys it names whose value differs from
+the stored one: a key it does not name, or repeats byte for byte, keeps its stored value whatever it holds
+— an over-long URL, a non-numeric port, an unknown key. A secret (`url`, `bot_token`, `smtp_password`) sent
+blank still keeps the stored value, but it is measured: three spaces are fine, 2,001 are refused. A stored
+channel whose URL is too long to be delivered keeps failing at send as before — every attempt dies the same
+way; repair it by editing the channel in Settings → Notification channels and sending a working URL. The settings form
+sends an untouched loaded value as it was loaded and shows a hint under it (`This SMTP port is not a number
+from 1 to 65535. Correct it to change it.`, `This recipient list names more than 50 addresses. …`); once
+the field is edited, it is judged.
+
+**A sign-in whose identity does not fit its index.** The OIDC issuer typed in Settings is bounded at 1024
+bytes (FR-046), but one from the YAML or from a settings row saved before FR-046 is not. With an issuer of
+a few thousand bytes the pair (issuer, subject) of a user signing in for the first time — or of a legacy
+user being claimed — no longer fits its database index. Such a sign-in is refused and nothing is written:
+the browser answers `401 invalid id token` and logs `user_provision_refused reason=identity_too_long`; a
+client-credentials bearer token answers 401, logs `oidc_bearer_refused` with `reason=identity_too_long` and
+an empty `sub`, and counts in `cerbix_oidc_bearer_refused_total{reason="identity_too_long"}`. Neither writes
+the subject. A user already stored keeps signing in.
+
+Every time SSO is activated — at start and after each save of the SSO settings — with an effective issuer
+over 1024 bytes, the server logs one warning `oidc_issuer_too_long issuer_bytes=<n> max_bytes=1024`. Nothing
+refuses the start or the save. The remedy is a shorter issuer: fix it in Settings → Authentication (which overrides
+the YAML once saved) or at the identity provider.
+
 ## Outbox: one delivery per target (FR-045 / NFR-038)
 
 Since iter-0224 the outbox records each text target that accepted an event, and a retry or a replay of

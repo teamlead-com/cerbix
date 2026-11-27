@@ -273,6 +273,12 @@ func (a *Authenticator) SyncOIDC(ctx context.Context) error {
 	a.oidc.Store(rt)
 	if rt != nil {
 		a.logger.Info("oidc_active", "issuer", e.Issuer)
+		// FR-047 D5: an issuer over the limit — from the file, or a settings row saved before FR-046 —
+		// still activates, but a first sign-in under it may not fit the identity's index and is
+		// refused. Its length and the limit, nothing else: the issuer is in oidc_active.
+		if n := len(e.Issuer); n > domain.OIDCIssuerMaxBytes {
+			a.logger.Warn("oidc_issuer_too_long", "issuer_bytes", n, "max_bytes", domain.OIDCIssuerMaxBytes)
+		}
 	} else {
 		a.logger.Info("oidc_inactive")
 	}

@@ -43,6 +43,9 @@ const (
 	// FR-046 D5: a first sign-in whose subject is over domain.OIDCSubjectMaxBytes. Its log line
 	// carries no subject.
 	refusedSubjectTooLong = "subject_too_long"
+	// FR-047 D5: a new identity whose entry does not fit the index of (issuer, subject). Its log
+	// line carries no subject either.
+	refusedIdentityTooLong = "identity_too_long"
 )
 
 // jwtClaims is what the bearer path reads from a verified token. Every field is a string: a claim
@@ -136,6 +139,10 @@ func (a *Authenticator) principalFromJWT(ctx context.Context, raw string) (authz
 	}
 	if errors.Is(err, store.ErrOIDCSubjectTooLong) {
 		a.refuseBearer(slog.LevelWarn, refusedSubjectTooLong, claimName, client, idt.Issuer, "")
+		return authz.Principal{}, false, nil
+	}
+	if errors.Is(err, store.ErrOIDCIdentityTooLong) {
+		a.refuseBearer(slog.LevelWarn, refusedIdentityTooLong, claimName, client, idt.Issuer, "")
 		return authz.Principal{}, false, nil
 	}
 	if err != nil {

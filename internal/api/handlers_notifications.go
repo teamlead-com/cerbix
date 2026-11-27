@@ -132,6 +132,12 @@ func (h *Handler) createChannel(w http.ResponseWriter, r *http.Request) {
 	if !textWithin(w, domain.TextFieldName, ch.Name, alerttext.NameMax) { // FR-044: a text type stores it as sent
 		return
 	}
+	// FR-047 D1–D4: the config as sent, nothing stored to compare with. An unknown type is not judged
+	// there and gets Validate's answer, as before.
+	if err := domain.CheckChannelConfig(ch.Type, body.Config, nil); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err := ch.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -195,6 +201,12 @@ func (h *Handler) updateChannel(w http.ResponseWriter, r *http.Request) {
 			edited.Name = name
 		}
 		if body.Config != nil {
+			// FR-047 D3–D4: the keys the patch names, judged as sent and BEFORE the merge, which drops a
+			// blank secret; a key sent byte for byte as stored is not judged by D1.
+			if err := domain.CheckChannelConfig(ch.Type, body.Config, ch.Config); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 			edited.Config = domain.MergeChannelConfig(ch.Config, body.Config)
 		}
 		if err := edited.Validate(); err != nil {

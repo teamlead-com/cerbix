@@ -188,3 +188,136 @@ func (c NotificationChannel) Validate() error {
 	}
 	return nil
 }
+
+// channelConfigKeys are the keys of each text channel type, in the order of the table of FR-047 D1
+// (docs/specs/func-channel-config-bounds.md §3): the order in which CheckChannelConfig judges them.
+var channelConfigKeys = map[ChannelType][]string{
+	ChannelWebhook:  {"url"},
+	ChannelSlack:    {"url"},
+	ChannelTelegram: {"bot_token", "chat_id"},
+	ChannelEmail:    {"to", "from", "smtp_host", "smtp_port", "smtp_username", "smtp_password"},
+}
+
+// channelConfigKeyMax is the length limit of every key of D1 that has one, in code points.
+var channelConfigKeyMax = map[string]int{
+	"url":           ChannelURLMax,
+	"bot_token":     ChannelBotTokenMax,
+	"chat_id":       ChannelChatIDMax,
+	"to":            ChannelToMax,
+	"from":          ChannelFromMax,
+	"smtp_host":     ChannelSMTPHostMax,
+	"smtp_username": ChannelSMTPUsernameMax,
+	"smtp_password": ChannelSMTPPasswordMax,
+}
+
+// channelTypeArticle is the type as D4's sentence names it.
+var channelTypeArticle = map[ChannelType]string{
+	ChannelWebhook:  "a webhook",
+	ChannelSlack:    "a slack",
+	ChannelTelegram: "a telegram",
+	ChannelEmail:    "an email",
+}
+
+// CheckChannelConfig judges a text channel's config as a request sends it (FR-047 D1–D4, §4.1),
+// BEFORE domain.MergeChannelConfig — the merge drops a blank secret, so a judgement of the merged
+// result could see neither a foreign secret key sent blank nor tell an old unknown key repeated from
+// one not named. sent is the request's config; stored is the channel's stored config on a patch and
+// nil on a create.
+//
+// In order, the first rule broken decides (D2):
+//
+//  1. D4: a key the type does not have — whatever its value, an empty one too — is refused with
+//     `config holds a key that <a webhook|a slack|a telegram|an email> channel does not have`; the
+//     key is not echoed.
+//  2. D1, the keys in the order of its table, each counted in code points on the value as sent (not
+//     trimmed): `config.<key> must be at most <N> characters` (a TextTooLongError); for `to` the
+//     length, then `config.to must name at most 50 addresses` (the elements non-empty after
+//     strings.TrimSpace); `smtp_port` empty, or `config.smtp_port must be a number from 1 to 65535`.
+//
+// On a patch (D3) a key whose sent value is byte for byte its stored value is not judged by D1; D4
+// still applies to every key the patch names. A blank secret is judged by its length like any value.
+// Today's checks — the required keys, `http(s)`, the address rule — stay Validate's, on the merged
+// result. Types other than the four text types are not judged here (nil): the phone types have their
+// own door and an unknown type gets Validate's answer. No answer contains a value of config.
+func CheckChannelConfig(channelType ChannelType, sent, stored map[string]string) error {
+	keys, ok := channelConfigKeys[channelType]
+	if !ok {
+		return nil
+	}
+	for k := range sent {
+		if !channelTypeHasKey(keys, k) {
+			return fmt.Errorf("config holds a key that %s channel does not have", channelTypeArticle[channelType])
+		}
+	}
+	for _, k := range keys {
+		v, named := sent[k]
+		if !named {
+			continue
+		}
+		if stored != nil {
+			if old, had := stored[k]; had && old == v {
+				continue // D3: repeated, not judged
+			}
+		}
+		field := "config." + k
+		if max, bounded := channelConfigKeyMax[k]; bounded {
+			if err := CheckNewText(field, v, max); err != nil {
+				return err
+			}
+		}
+		switch k {
+		case "to":
+			if channelAddressCount(v) > ChannelToAddressesMax {
+				return fmt.Errorf("%s must name at most %d addresses", field, ChannelToAddressesMax)
+			}
+		case "smtp_port":
+			if !validChannelSMTPPort(v) {
+				return fmt.Errorf("%s must be a number from %d to %d", field, ChannelSMTPPortMin, ChannelSMTPPortMax)
+			}
+		}
+	}
+	return nil
+}
+
+// channelTypeHasKey reports whether key is one of a type's keys.
+func channelTypeHasKey(keys []string, key string) bool {
+	for _, k := range keys {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
+// channelAddressCount counts the elements of a `to` the sender mails: split at commas, each trimmed
+// with strings.TrimSpace, the empty ones left out.
+func channelAddressCount(to string) int {
+	n := 0
+	for _, element := range strings.Split(to, ",") {
+		if strings.TrimSpace(element) != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// validChannelSMTPPort is D1's port: empty, or one to five of the ASCII digits 0–9, the first not 0,
+// whose value is from ChannelSMTPPortMin to ChannelSMTPPortMax. Judged on bytes, so a digit that is
+// not ASCII, a sign, a space or a leading zero is refused before any number is read.
+func validChannelSMTPPort(port string) bool {
+	if port == "" {
+		return true
+	}
+	if len(port) > 5 || port[0] == '0' {
+		return false
+	}
+	n := 0
+	for i := 0; i < len(port); i++ {
+		c := port[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n >= ChannelSMTPPortMin && n <= ChannelSMTPPortMax
+}

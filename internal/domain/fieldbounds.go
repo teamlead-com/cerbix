@@ -43,6 +43,33 @@ const (
 	OIDCIssuerMaxBytes = 1024
 )
 
+// FR-047 / NFR-040 (docs/specs/func-channel-config-bounds.md §3 D1): the rules of a text
+// notification channel's config keys, counted in code points of the value as the door stores it —
+// as sent, not trimmed. The SPA counts against the same numbers (frontend/src/lib/textBounds.ts);
+// TestFR046SPALimitsEqualTheServers reads its lines and compares them with these.
+const (
+	// ChannelURLMax bounds a webhook's and a Slack channel's url: the limit of every typed URL.
+	ChannelURLMax = URLMax
+	// ChannelBotTokenMax and ChannelChatIDMax bound a Telegram channel's bot_token and chat_id.
+	ChannelBotTokenMax = 200
+	ChannelChatIDMax   = 100
+	// ChannelToMax bounds an email channel's to, and ChannelToAddressesMax the number of its
+	// non-empty trimmed elements — the addresses the sender mails.
+	ChannelToMax          = 15000
+	ChannelToAddressesMax = 50
+	// ChannelFromMax bounds an email channel's from: a 254-byte address and the spaces the sender trims.
+	ChannelFromMax = 320
+	// ChannelSMTPHostMax bounds an email channel's smtp_host: a DNS name.
+	ChannelSMTPHostMax = 253
+	// ChannelSMTPPortMin and ChannelSMTPPortMax are the ends of an email channel's smtp_port: empty, or
+	// one to five ASCII digits, the first not 0, from Min to Max.
+	ChannelSMTPPortMin = 1
+	ChannelSMTPPortMax = 65535
+	// ChannelSMTPUsernameMax and ChannelSMTPPasswordMax bound an email channel's SMTP credentials.
+	ChannelSMTPUsernameMax = 255
+	ChannelSMTPPasswordMax = 1024
+)
+
 // The unit a refusal names (D2): `<field> must be at most <N> characters` or `… bytes`.
 const (
 	UnitCharacters = "characters"

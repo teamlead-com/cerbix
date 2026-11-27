@@ -98,7 +98,7 @@ and it shipped no migration for the column it relied on.
 4. **`users.kind`, `human` | `machine`.** Migration in iteration 1: `machine` where
    `oidc_sub IS NOT NULL AND last_seen_at IS NULL AND password_hash IS NULL AND NOT is_global_admin
    AND email LIKE '%@clients'` — the synthetic address `principalFromJWT` gives a token without an
-   email (`internal/auth/machine.go:127-130` since iter-0209); everything else `human`. The narrower rule is
+   email (`internal/auth/machine.go:131-134` since iter-0209); everything else `human`. The narrower rule is
    deliberate: migration 00111's own comment says a human whose sessions were purged before it has a
    NULL stamp, and revision 2's wider rule would have filed dormant human admins as machines, with
    their rights, on the bearer path.

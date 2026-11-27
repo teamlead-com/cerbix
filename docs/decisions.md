@@ -10709,3 +10709,54 @@ SMTP fields, unknown keys) is named neither in D1 nor in §7. `notification_chan
 column with no index on it, so the D6 net never fires there; only the API's 1 MiB body cap bounds it. The
 owner moved it to a separate task (spec §10 answer 7); it is not part of iter-0225. The bearer path's other
 refusals still log the whole subject. Both are reported in the iteration report, outside the spec.
+
+## D-0291 — a text notification channel's config keys have a rule, a key the type does not have is refused, and an OIDC identity that does not fit its index is a refused sign-in (FR-047 / NFR-040, iter-0226, 2026-11-27)
+
+**Context.** [`func-channel-config-bounds.md`](specs/func-channel-config-bounds.md), revision 3, approved by
+external review pass 2 on 2026-11-27 (0/0/0/5, the notes taken in); the owner approved revision 1 the same
+day (§10). FR-046 (D-0290) left a notification channel's `config` to a separate task (its §10 answer 7):
+a webhook or Slack URL of 100,000 characters was stored with 201 and failed every send, the mail channel's
+port was any text, and any key of any length was kept. It also left the sign-in paths outside its safety
+net, so an issuer of a few thousand bytes from the YAML or an old settings row made a first sign-in a 500.
+The spec's §3 is the contract and is not repeated; this record keeps what was built inside it. Details and
+evidence are in [`iter-0226.md`](iterations/iter-0226.md).
+
+**Decision.**
+1. **D1 — the limits** are exported constants beside FR-046's in `internal/domain/fieldbounds.go`
+   (`ChannelURLMax` … `ChannelSMTPPasswordMax`, the address count and the port's two ends); the SPA's
+   `CHANNEL_*` copies in `frontend/src/lib/textBounds.ts` are compared with them by
+   `TestFR046SPALimitsEqualTheServers`.
+2. **One judging function**, `domain.CheckChannelConfig(channelType, sent, stored)` in
+   `internal/domain/notification.go` beside `Validate`, takes the `config` as sent and the stored one (nil
+   on a create) and judges the sent keys before any merge, so a foreign secret key sent blank and an old
+   unknown key repeated are both seen. D4 first (four sentences, the key never echoed), then D1 in the
+   table's order, the length of `to` before its count, lengths through FR-044's `CheckNewText` with the
+   field `config.<key>`. On a patch a value byte for byte the stored one is not judged by D1; D4 judges
+   every named key. It returns nil for any type but the four text types, so the phone channels and a
+   create with an unknown type answer as before.
+3. **Both doors** in `internal/api/handlers_notifications.go` call it after the name's length and before
+   `Validate` (on the patch, before `MergeChannelConfig`); a patch without `config` and the phone doors are
+   unchanged. A consequence of §4.1's order, accepted: a create with an empty name and a broken `config`
+   now gets the `config` sentence before `Validate`'s `name is required`.
+4. **The SPA** reaches the rules through one function, `checkChannelField(type, key, sent, loaded)`; the
+   edit form sends a non-secret field whose text is exactly the loaded value as loaded and unjudged, with
+   §4.2's hint when it breaks its rule; the addresses of `to` are counted with `trimSpace`. The parity test
+   requires the call, outside comments.
+5. **D5 — the sign-in.** `store.ErrOIDCIdentityTooLong` is returned by both upserts when the legacy claim
+   or either insert overflows an index entry, recognised by `IndexEntryTooLarge`'s boolean alone; the
+   transaction writes nothing. The callback answers `401 invalid id token` and logs
+   `user_provision_refused reason=identity_too_long`; the bearer path refuses with `identity_too_long` and
+   an empty subject, counted by `cerbix_oidc_bearer_refused_total`. `Authenticator.SyncOIDC` logs
+   `oidc_issuer_too_long` with `issuer_bytes` and `max_bytes` after each successful activation under an
+   issuer over 1,024 bytes.
+6. **No UI mock**, by the owner's decision (spec §10 answer 4): length checks and one number check on an
+   existing form.
+
+**Accepted.**
+- The two intended differences of I8 and nothing else: a key the type does not have and an `smtp_port`
+  that is not D1's number were stored and are refused; `TestFR047I8AnswersUnchanged` compares 69 answers
+  with goldens captured on the unchanged tree.
+- A stored channel whose URL is too long to deliver keeps failing at send until it is edited; the sender
+  does not cut it.
+- The warning fires on a successful activation only; a failed discovery under a long issuer logs
+  `oidc_build_failed` as before, without it.

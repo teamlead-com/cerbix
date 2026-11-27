@@ -1,0 +1,332 @@
+[
+  {
+    "name": "POST webhook",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-4\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"webhook\",\"name\":\"Ops hook\",\"config\":{\"url\":\"\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "POST webhook disabled, url with spaces around it",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-5\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"webhook\",\"name\":\"Paused hook\",\"config\":{\"url\":\"\"},\"enabled\":false,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "POST slack",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-6\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"slack\",\"name\":\"Slack #ops 𝄞\",\"config\":{\"url\":\"\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "POST telegram",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-7\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"telegram\",\"name\":\"Telegram duty\",\"config\":{\"bot_token\":\"\",\"chat_id\":\"-10042Ж\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "POST telegram, chat_id with spaces around it",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-8\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"telegram\",\"name\":\"Telegram padded\",\"config\":{\"bot_token\":\"\",\"chat_id\":\"  @ops_channel  \"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "POST email port 587 with login",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-9\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"email\",\"name\":\"Mail ops\",\"config\":{\"from\":\" alerts@example.com \",\"smtp_host\":\"smtp.example.com\",\"smtp_password\":\"\",\"smtp_port\":\"587\",\"smtp_username\":\"mailer-Ж\",\"to\":\"ops@example.com, ,dev@example.com,,  oncall@example.org \"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "POST email port 465 without login",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-10\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"email\",\"name\":\"Mail tls\",\"config\":{\"from\":\"alerts@example.com\",\"smtp_host\":\"mail.example.net\",\"smtp_port\":\"465\",\"to\":\"ops@example.com\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "POST email empty port and empty login",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-11\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"email\",\"name\":\"Mail default port\",\"config\":{\"from\":\"alerts@example.com\",\"smtp_host\":\"smtp.example.com\",\"smtp_password\":\"\",\"smtp_port\":\"\",\"smtp_username\":\"\",\"to\":\"a@example.com,b@example.com\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "POST webhook with an empty config object",
+    "status": 400,
+    "body": "{\"error\":\"notification channel: webhook requires config.url\"}\n"
+  },
+  {
+    "name": "POST sms number channel",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-12\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"sms\",\"name\":\"Duty phone\",\"config\":{},\"enabled\":false,\"created_at\":\"\u003cts\u003e\",\"recipient\":\"number\",\"number_masked\":\"+90•••••6869\",\"number_verified\":false,\"disabled_reason\":\"number_unverified\",\"deliverable\":{\"route\":false,\"reason\":\"number_unverified\"},\"only_route_for\":[],\"only_route_for_total\":0,\"fallback_channel_id\":null,\"fallback_live\":false}\n"
+  },
+  {
+    "name": "POST sms with empty config and a fallback",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-13\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"sms\",\"name\":\"Duty phone 2\",\"config\":{},\"enabled\":false,\"created_at\":\"\u003cts\u003e\",\"recipient\":\"number\",\"number_masked\":\"+90•••••6871\",\"number_verified\":false,\"disabled_reason\":\"number_unverified\",\"deliverable\":{\"route\":false,\"reason\":\"number_unverified\"},\"only_route_for\":[],\"only_route_for_total\":0,\"fallback_channel_id\":\"\u003cid-4\u003e\",\"fallback_live\":true}\n"
+  },
+  {
+    "name": "POST voice number channel",
+    "status": 201,
+    "body": "{\"id\":\"\u003cid-14\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"voice\",\"name\":\"Duty call\",\"config\":{},\"enabled\":false,\"created_at\":\"\u003cts\u003e\",\"recipient\":\"number\",\"number_masked\":\"+90•••••6870\",\"number_verified\":false,\"disabled_reason\":\"number_unverified\",\"deliverable\":{\"route\":false,\"reason\":\"number_unverified\"},\"only_route_for\":[],\"only_route_for_total\":0,\"fallback_channel_id\":null,\"fallback_live\":false}\n"
+  },
+  {
+    "name": "POST unknown type with a config",
+    "status": 400,
+    "body": "{\"error\":\"notification channel: unknown type \\\"pager\\\"\"}\n"
+  },
+  {
+    "name": "POST webhook url not http(s)",
+    "status": 400,
+    "body": "{\"error\":\"notification channel: url must be http(s)\"}\n"
+  },
+  {
+    "name": "POST webhook without config",
+    "status": 400,
+    "body": "{\"error\":\"notification channel: webhook requires config.url\"}\n"
+  },
+  {
+    "name": "POST webhook url of spaces",
+    "status": 400,
+    "body": "{\"error\":\"notification channel: webhook requires config.url\"}\n"
+  },
+  {
+    "name": "POST slack url not http(s)",
+    "status": 400,
+    "body": "{\"error\":\"notification channel: url must be http(s)\"}\n"
+  },
+  {
+    "name": "POST telegram without chat_id",
+    "status": 400,
+    "body": "{\"error\":\"notification channel: telegram requires config.bot_token and config.chat_id\"}\n"
+  },
+  {
+    "name": "POST telegram with empty chat_id",
+    "status": 400,
+    "body": "{\"error\":\"notification channel: telegram requires config.bot_token and config.chat_id\"}\n"
+  },
+  {
+    "name": "POST email without from",
+    "status": 400,
+    "body": "{\"error\":\"notification channel: email requires config.to, config.smtp_host and config.from\"}\n"
+  },
+  {
+    "name": "POST email invalid from",
+    "status": 400,
+    "body": "{\"error\":\"notification channel: email config.from must be a single bare address (e.g. alerts@example.com)\"}\n"
+  },
+  {
+    "name": "POST email invalid second to address",
+    "status": 400,
+    "body": "{\"error\":\"notification channel: email config.to address 2 must be a single bare address (e.g. ops@example.com)\"}\n"
+  },
+  {
+    "name": "POST email to of commas only",
+    "status": 400,
+    "body": "{\"error\":\"notification channel: email requires config.to, config.smtp_host and config.from\"}\n"
+  },
+  {
+    "name": "POST sms with a config key",
+    "status": 400,
+    "body": "{\"error\":\"an sms or voice channel carries no config\"}\n"
+  },
+  {
+    "name": "POST voice with a config key",
+    "status": 400,
+    "body": "{\"error\":\"an sms or voice channel carries no config\"}\n"
+  },
+  {
+    "name": "POST webhook with a phone field",
+    "status": 400,
+    "body": "{\"error\":\"recipient, recipient_user_id, number and fallback_channel_id belong to sms and voice channels only\"}\n"
+  },
+  {
+    "name": "GET channels after creation",
+    "status": 200,
+    "body": "[{\"id\":\"\u003cid-14\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"voice\",\"name\":\"Duty call\",\"config\":{},\"enabled\":false,\"created_at\":\"\u003cts\u003e\",\"recipient\":\"number\",\"number_masked\":\"+90•••••6870\",\"number_verified\":false,\"disabled_reason\":\"number_unverified\",\"deliverable\":{\"route\":false,\"reason\":\"number_unverified\"},\"only_route_for\":[],\"only_route_for_total\":0,\"fallback_channel_id\":null,\"fallback_live\":false},{\"id\":\"\u003cid-13\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"sms\",\"name\":\"Duty phone 2\",\"config\":{},\"enabled\":false,\"created_at\":\"\u003cts\u003e\",\"recipient\":\"number\",\"number_masked\":\"+90•••••6871\",\"number_verified\":false,\"disabled_reason\":\"number_unverified\",\"deliverable\":{\"route\":false,\"reason\":\"number_unverified\"},\"only_route_for\":[],\"only_route_for_total\":0,\"fallback_channel_id\":\"\u003cid-4\u003e\",\"fallback_live\":true},{\"id\":\"\u003cid-12\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"sms\",\"name\":\"Duty phone\",\"config\":{},\"enabled\":false,\"created_at\":\"\u003cts\u003e\",\"recipient\":\"number\",\"number_masked\":\"+90•••••6869\",\"number_verified\":false,\"disabled_reason\":\"number_unverified\",\"deliverable\":{\"route\":false,\"reason\":\"number_unverified\"},\"only_route_for\":[],\"only_route_for_total\":0,\"fallback_channel_id\":null,\"fallback_live\":false},{\"id\":\"\u003cid-11\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"email\",\"name\":\"Mail default port\",\"config\":{\"from\":\"alerts@example.com\",\"smtp_host\":\"smtp.example.com\",\"smtp_password\":\"\",\"smtp_port\":\"\",\"smtp_username\":\"\",\"to\":\"a@example.com,b@example.com\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\u003cid-10\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"email\",\"name\":\"Mail tls\",\"config\":{\"from\":\"alerts@example.com\",\"smtp_host\":\"mail.example.net\",\"smtp_port\":\"465\",\"to\":\"ops@example.com\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\u003cid-9\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"email\",\"name\":\"Mail ops\",\"config\":{\"from\":\" alerts@example.com \",\"smtp_host\":\"smtp.example.com\",\"smtp_password\":\"\",\"smtp_port\":\"587\",\"smtp_username\":\"mailer-Ж\",\"to\":\"ops@example.com, ,dev@example.com,,  oncall@example.org \"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\u003cid-8\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"telegram\",\"name\":\"Telegram padded\",\"config\":{\"bot_token\":\"\",\"chat_id\":\"  @ops_channel  \"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\u003cid-7\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"telegram\",\"name\":\"Telegram duty\",\"config\":{\"bot_token\":\"\",\"chat_id\":\"-10042Ж\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\u003cid-6\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"slack\",\"name\":\"Slack #ops 𝄞\",\"config\":{\"url\":\"\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\u003cid-5\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"webhook\",\"name\":\"Paused hook\",\"config\":{\"url\":\"\"},\"enabled\":false,\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\u003cid-4\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"webhook\",\"name\":\"Ops hook\",\"config\":{\"url\":\"\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}]\n"
+  },
+  {
+    "name": "stored webhook",
+    "body": "webhook {\"url\":\u003csecret-1\u003e}"
+  },
+  {
+    "name": "stored slack",
+    "body": "slack {\"url\":\u003csecret-2\u003e}"
+  },
+  {
+    "name": "stored telegram",
+    "body": "telegram {\"bot_token\":\u003csecret-3\u003e,\"chat_id\":\"-10042Ж\"}"
+  },
+  {
+    "name": "stored email 587",
+    "body": "email {\"from\":\" alerts@example.com \",\"smtp_host\":\"smtp.example.com\",\"smtp_password\":\u003csecret-4\u003e,\"smtp_port\":\"587\",\"smtp_username\":\"mailer-Ж\",\"to\":\"ops@example.com, ,dev@example.com,,  oncall@example.org \"}"
+  },
+  {
+    "name": "stored email 465",
+    "body": "email {\"from\":\"alerts@example.com\",\"smtp_host\":\"mail.example.net\",\"smtp_port\":\"465\",\"to\":\"ops@example.com\"}"
+  },
+  {
+    "name": "stored sms",
+    "body": "sms {}"
+  },
+  {
+    "name": "PATCH webhook enabled alone",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-4\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"webhook\",\"name\":\"Ops hook\",\"config\":{\"url\":\"\"},\"enabled\":false,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "PATCH webhook enabled back",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-4\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"webhook\",\"name\":\"Ops hook\",\"config\":{\"url\":\"\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "PATCH telegram chat_id",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-7\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"telegram\",\"name\":\"Telegram duty\",\"config\":{\"bot_token\":\"\",\"chat_id\":\"-100777\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "PATCH telegram bot_token of three spaces",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-7\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"telegram\",\"name\":\"Telegram duty\",\"config\":{\"bot_token\":\"\",\"chat_id\":\"-100778\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "stored telegram after patches",
+    "body": "telegram {\"bot_token\":\u003csecret-3\u003e,\"chat_id\":\"-100778\"}"
+  },
+  {
+    "name": "PATCH telegram new bot_token",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-7\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"telegram\",\"name\":\"Telegram duty\",\"config\":{\"bot_token\":\"\",\"chat_id\":\"-100778\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "stored telegram after a new bot_token",
+    "body": "telegram {\"bot_token\":\u003csecret-5\u003e,\"chat_id\":\"-100778\"}"
+  },
+  {
+    "name": "PATCH webhook url of three spaces",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-4\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"webhook\",\"name\":\"Ops hook\",\"config\":{\"url\":\"\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "PATCH webhook url empty",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-4\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"webhook\",\"name\":\"Ops hook\",\"config\":{\"url\":\"\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "stored webhook after blank urls",
+    "body": "webhook {\"url\":\u003csecret-1\u003e}"
+  },
+  {
+    "name": "PATCH webhook url changed",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-4\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"webhook\",\"name\":\"Ops hook\",\"config\":{\"url\":\"\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "PATCH webhook url ftp",
+    "status": 400,
+    "body": "{\"error\":\"notification channel: url must be http(s)\"}\n"
+  },
+  {
+    "name": "stored webhook after the refused patch",
+    "body": "webhook {\"url\":\u003csecret-6\u003e}"
+  },
+  {
+    "name": "PATCH slack name and url of three spaces",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-6\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"slack\",\"name\":\"Slack #sre\",\"config\":{\"url\":\"\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "PATCH email smtp_host",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-9\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"email\",\"name\":\"Mail ops\",\"config\":{\"from\":\" alerts@example.com \",\"smtp_host\":\"smtp2.example.com\",\"smtp_password\":\"\",\"smtp_port\":\"587\",\"smtp_username\":\"mailer-Ж\",\"to\":\"ops@example.com, ,dev@example.com,,  oncall@example.org \"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "PATCH email smtp_password of three spaces",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-9\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"email\",\"name\":\"Mail ops\",\"config\":{\"from\":\" alerts@example.com \",\"smtp_host\":\"smtp2.example.com\",\"smtp_password\":\"\",\"smtp_port\":\"2525\",\"smtp_username\":\"mailer-Ж\",\"to\":\"ops@example.com, ,dev@example.com,,  oncall@example.org \"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "stored email after host, port and blank password",
+    "body": "email {\"from\":\" alerts@example.com \",\"smtp_host\":\"smtp2.example.com\",\"smtp_password\":\u003csecret-4\u003e,\"smtp_port\":\"2525\",\"smtp_username\":\"mailer-Ж\",\"to\":\"ops@example.com, ,dev@example.com,,  oncall@example.org \"}"
+  },
+  {
+    "name": "PATCH email clears smtp_username",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-9\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"email\",\"name\":\"Mail ops\",\"config\":{\"from\":\" alerts@example.com \",\"smtp_host\":\"smtp2.example.com\",\"smtp_password\":\"\",\"smtp_port\":\"2525\",\"smtp_username\":\"\",\"to\":\"ops@example.com, ,dev@example.com,,  oncall@example.org \"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "PATCH email clears smtp_port",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-9\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"email\",\"name\":\"Mail ops\",\"config\":{\"from\":\" alerts@example.com \",\"smtp_host\":\"smtp2.example.com\",\"smtp_password\":\"\",\"smtp_port\":\"\",\"smtp_username\":\"\",\"to\":\"ops@example.com, ,dev@example.com,,  oncall@example.org \"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "stored email after clearing username and port",
+    "body": "email {\"from\":\" alerts@example.com \",\"smtp_host\":\"smtp2.example.com\",\"smtp_password\":\u003csecret-4\u003e,\"smtp_port\":\"\",\"smtp_username\":\"\",\"to\":\"ops@example.com, ,dev@example.com,,  oncall@example.org \"}"
+  },
+  {
+    "name": "PATCH email to and from with several addresses and disabled",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-10\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"email\",\"name\":\"Mail tls\",\"config\":{\"from\":\"noreply@example.net\",\"smtp_host\":\"mail.example.net\",\"smtp_port\":\"465\",\"to\":\",ops@example.com,,sre@example.com, \"},\"enabled\":false,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "PATCH email to of commas only",
+    "status": 400,
+    "body": "{\"error\":\"notification channel: email requires config.to, config.smtp_host and config.from\"}\n"
+  },
+  {
+    "name": "PATCH email invalid from",
+    "status": 400,
+    "body": "{\"error\":\"notification channel: email config.from must be a single bare address (e.g. alerts@example.com)\"}\n"
+  },
+  {
+    "name": "PATCH telegram clears chat_id",
+    "status": 400,
+    "body": "{\"error\":\"notification channel: telegram requires config.bot_token and config.chat_id\"}\n"
+  },
+  {
+    "name": "PATCH webhook empty config object",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-4\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"webhook\",\"name\":\"Ops hook\",\"config\":{\"url\":\"\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}\n"
+  },
+  {
+    "name": "PATCH webhook nothing",
+    "status": 400,
+    "body": "{\"error\":\"enabled, name or config is required\"}\n"
+  },
+  {
+    "name": "PATCH webhook with a phone field",
+    "status": 400,
+    "body": "{\"error\":\"recipient, recipient_user_id, number and fallback_channel_id belong to sms and voice channels only\"}\n"
+  },
+  {
+    "name": "PATCH sms enabled alone",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-12\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"sms\",\"name\":\"Duty phone\",\"config\":{},\"enabled\":false,\"created_at\":\"\u003cts\u003e\",\"recipient\":\"number\",\"number_masked\":\"+90•••••6869\",\"number_verified\":false,\"disabled_reason\":\"number_unverified\",\"deliverable\":{\"route\":false,\"reason\":\"number_unverified\"},\"only_route_for\":[],\"only_route_for_total\":0,\"fallback_channel_id\":null,\"fallback_live\":false}\n"
+  },
+  {
+    "name": "PATCH sms enable with an unverified number",
+    "status": 409,
+    "body": "{\"error\":\"verify the channel's number before enabling it\",\"reason\":\"number_unverified\"}\n"
+  },
+  {
+    "name": "PATCH sms with a config key",
+    "status": 400,
+    "body": "{\"error\":\"an sms or voice channel carries no config\"}\n"
+  },
+  {
+    "name": "PATCH voice name",
+    "status": 200,
+    "body": "{\"id\":\"\u003cid-14\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"voice\",\"name\":\"Duty call 2\",\"config\":{},\"enabled\":false,\"created_at\":\"\u003cts\u003e\",\"recipient\":\"number\",\"number_masked\":\"+90•••••6870\",\"number_verified\":false,\"disabled_reason\":\"number_unverified\",\"deliverable\":{\"route\":false,\"reason\":\"number_unverified\"},\"only_route_for\":[],\"only_route_for_total\":0,\"fallback_channel_id\":null,\"fallback_live\":false}\n"
+  },
+  {
+    "name": "PATCH unknown channel",
+    "status": 404,
+    "body": "{\"error\":\"not found\"}\n"
+  },
+  {
+    "name": "GET channels after patches",
+    "status": 200,
+    "body": "[{\"id\":\"\u003cid-14\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"voice\",\"name\":\"Duty call 2\",\"config\":{},\"enabled\":false,\"created_at\":\"\u003cts\u003e\",\"recipient\":\"number\",\"number_masked\":\"+90•••••6870\",\"number_verified\":false,\"disabled_reason\":\"number_unverified\",\"deliverable\":{\"route\":false,\"reason\":\"number_unverified\"},\"only_route_for\":[],\"only_route_for_total\":0,\"fallback_channel_id\":null,\"fallback_live\":false},{\"id\":\"\u003cid-13\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"sms\",\"name\":\"Duty phone 2\",\"config\":{},\"enabled\":false,\"created_at\":\"\u003cts\u003e\",\"recipient\":\"number\",\"number_masked\":\"+90•••••6871\",\"number_verified\":false,\"disabled_reason\":\"number_unverified\",\"deliverable\":{\"route\":false,\"reason\":\"number_unverified\"},\"only_route_for\":[],\"only_route_for_total\":0,\"fallback_channel_id\":\"\u003cid-4\u003e\",\"fallback_live\":true},{\"id\":\"\u003cid-12\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"sms\",\"name\":\"Duty phone\",\"config\":{},\"enabled\":false,\"created_at\":\"\u003cts\u003e\",\"recipient\":\"number\",\"number_masked\":\"+90•••••6869\",\"number_verified\":false,\"disabled_reason\":\"number_unverified\",\"deliverable\":{\"route\":false,\"reason\":\"number_unverified\"},\"only_route_for\":[],\"only_route_for_total\":0,\"fallback_channel_id\":null,\"fallback_live\":false},{\"id\":\"\u003cid-11\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"email\",\"name\":\"Mail default port\",\"config\":{\"from\":\"alerts@example.com\",\"smtp_host\":\"smtp.example.com\",\"smtp_password\":\"\",\"smtp_port\":\"\",\"smtp_username\":\"\",\"to\":\"a@example.com,b@example.com\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\u003cid-10\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"email\",\"name\":\"Mail tls\",\"config\":{\"from\":\"noreply@example.net\",\"smtp_host\":\"mail.example.net\",\"smtp_port\":\"465\",\"to\":\",ops@example.com,,sre@example.com, \"},\"enabled\":false,\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\u003cid-9\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"email\",\"name\":\"Mail ops\",\"config\":{\"from\":\" alerts@example.com \",\"smtp_host\":\"smtp2.example.com\",\"smtp_password\":\"\",\"smtp_port\":\"\",\"smtp_username\":\"\",\"to\":\"ops@example.com, ,dev@example.com,,  oncall@example.org \"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\u003cid-8\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"telegram\",\"name\":\"Telegram padded\",\"config\":{\"bot_token\":\"\",\"chat_id\":\"  @ops_channel  \"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\u003cid-7\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"telegram\",\"name\":\"Telegram duty\",\"config\":{\"bot_token\":\"\",\"chat_id\":\"-100778\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\u003cid-6\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"slack\",\"name\":\"Slack #sre\",\"config\":{\"url\":\"\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\u003cid-5\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"webhook\",\"name\":\"Paused hook\",\"config\":{\"url\":\"\"},\"enabled\":false,\"created_at\":\"\u003cts\u003e\"},{\"id\":\"\u003cid-4\u003e\",\"project_id\":\"\u003cproject\u003e\",\"type\":\"webhook\",\"name\":\"Ops hook\",\"config\":{\"url\":\"\"},\"enabled\":true,\"created_at\":\"\u003cts\u003e\"}]\n"
+  },
+  {
+    "name": "stored webhook at the end",
+    "body": "webhook {\"url\":\u003csecret-6\u003e}"
+  },
+  {
+    "name": "stored slack at the end",
+    "body": "slack {\"url\":\u003csecret-2\u003e}"
+  },
+  {
+    "name": "stored email 465 at the end",
+    "body": "email {\"from\":\"noreply@example.net\",\"smtp_host\":\"mail.example.net\",\"smtp_port\":\"465\",\"to\":\",ops@example.com,,sre@example.com, \"}"
+  }
+]

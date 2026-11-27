@@ -38,9 +38,21 @@ func claimLegacyOIDCUser(ctx context.Context, tx pgx.Tx, issuer, sub string) err
 		   WHERE oidc_issuer IS NULL AND oidc_sub = $2
 		     AND NOT EXISTS (SELECT 1 FROM users u2 WHERE u2.oidc_issuer = $1 AND u2.oidc_sub = $2)`,
 		issuer, sub); err != nil {
-		return fmt.Errorf("store: claim legacy oidc user: %w", err)
+		return identityWriteErr(err, "store: claim legacy oidc user: %w")
 	}
 	return nil
+}
+
+// identityWriteErr is the error of a statement that writes a new identity into the index of
+// (oidc_issuer, oidc_sub): ErrOIDCIdentityTooLong when the entry does not fit (FR-047 D5) — told by
+// IndexEntryTooLarge's yes or no alone, since above 8,191 bytes PostgreSQL names no constraint. It is
+// the only entry these statements can overflow: the other indexes of users hold the id, and the email
+// of a row with a password, which an OIDC row has not. Otherwise err is wrapped with format.
+func identityWriteErr(err error, format string) error {
+	if _, ok := IndexEntryTooLarge(err); ok {
+		return ErrOIDCIdentityTooLong
+	}
+	return fmt.Errorf(format, err)
 }
 
 // ErrOIDCSubjectTooLong is returned by both upserts when no user is stored under the identity and its
@@ -48,6 +60,12 @@ func claimLegacyOIDCUser(ctx context.Context, tx pgx.Tx, issuer, sub string) err
 // refuses the sign-in as a sign-in. A user already stored under a longer subject is never refused.
 // The error names no value.
 var ErrOIDCSubjectTooLong = errors.New("store: oidc subject is too long to create a user")
+
+// ErrOIDCIdentityTooLong is returned by both upserts when a NEW identity (issuer, subject) does not
+// fit the index of users_oidc_issuer_sub_key (FR-047 D5) — in the claim of a legacy user or in the
+// insert. The transaction has written nothing: no new row, and a legacy row still has no issuer. The
+// caller refuses the sign-in as a sign-in. The error names no value.
+var ErrOIDCIdentityTooLong = errors.New("store: oidc identity is too long to be stored")
 
 // UpsertMachineUserByOIDCIdentity provisions the identity of an OIDC client-credentials token on
 // the bearer path: it creates a `machine` user, or refreshes the email and display name of the
@@ -86,7 +104,7 @@ func (s *Store) UpsertMachineUserByOIDCIdentity(ctx context.Context, issuer, sub
 		return domain.User{}, ErrSubjectIsHuman // the deferred rollback undoes the legacy claim too
 	}
 	if err != nil {
-		return domain.User{}, fmt.Errorf("store: upsert machine user: %w", err)
+		return domain.User{}, identityWriteErr(err, "store: upsert machine user: %w")
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.User{}, fmt.Errorf("store: commit upsert machine user: %w", err)
@@ -192,7 +210,7 @@ func (s *Store) UpsertHumanUserByOIDCIdentity(ctx context.Context, issuer, sub, 
 				continue // a concurrent transaction created the row: take the FOR UPDATE branch
 			}
 			if ierr != nil {
-				return domain.User{}, HumanFlip{}, fmt.Errorf("store: insert human user: %w", ierr)
+				return domain.User{}, HumanFlip{}, identityWriteErr(ierr, "store: insert human user: %w")
 			}
 			if err := tx.Commit(ctx); err != nil {
 				return domain.User{}, HumanFlip{}, fmt.Errorf("store: commit upsert human user: %w", err)

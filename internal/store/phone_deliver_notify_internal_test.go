@@ -80,6 +80,7 @@ func TestDeliverPhoneOnPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer r.Close()
 	for r.Next() {
 		var ch, v string
 		if err := r.Scan(&ch, &v); err != nil {

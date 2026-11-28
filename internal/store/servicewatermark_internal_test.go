@@ -55,8 +55,28 @@ func TestForwardAdvanceKeepsUpWithALongEra(t *testing.T) {
 			t.Fatalf("slice %d failed: %v — the watermark recompute must not depend on the era's length", i, err)
 		}
 	}
-	if got := sealedThrough(t, st, ctx, f.serviceID); got == nil || !got.After(through) {
+	got := sealedThrough(t, st, ctx, f.serviceID)
+	if got == nil || !got.After(through) {
 		t.Fatalf("sealed_through = %v after five production slices, want past %s", got, through)
+	}
+
+	// A repair range pending beside the long era: the same production slice claims it first and
+	// works it to completion (repair before forward). A claim that answered "no work" on a pending
+	// queue left this test green (iter-0227 item 19); the queue must drain here (iter-0229 F).
+	repairAt := domain.FloorToBucket(time.Now().UTC().Add(-2 * time.Hour))
+	if err := st.EnqueueRepairRange(ctx, f.projectID, f.serviceID, repairAt, repairAt.Add(5*time.Minute), ReasonBackfill); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	for i := 0; i < 20 && openRepairRanges(t, st, ctx, f.serviceID) > 0; i++ {
+		if _, err := leader.serviceSlice(ctx, 250*time.Millisecond, claimOrLifecycleRefusals, nil); err != nil {
+			t.Fatalf("repair slice %d failed: %v", i, err)
+		}
+	}
+	if n := openRepairRanges(t, st, ctx, f.serviceID); n != 0 {
+		t.Fatalf("%d repair ranges still open after twenty production slices — the slice never claimed the pending queue", n)
+	}
+	if after := sealedThrough(t, st, ctx, f.serviceID); after == nil || after.Before(*got) {
+		t.Fatalf("sealed_through = %v after the repair, want at least %s", after, *got)
 	}
 }
 
@@ -205,6 +225,7 @@ func TestLateArrivalDuringWatermarkCatchUpIsRepaired(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer tx.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 		if err := advanceSealedThrough(ctx, tx, f.serviceID); err != nil {
 			_ = tx.Rollback(ctx)
 			t.Fatal(err)

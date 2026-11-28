@@ -153,7 +153,7 @@ describe("a detail view follows the id in the route", () => {
         return { data: { id: iid, project_id: "p1", title: `incident ${iid}`, status: "investigating", impact: "major", source: "manual", started_at: "2026-08-26T00:00:00Z" } };
       }
       if (path === "/api/v1/incidents/{incidentID}/updates") return { data: [] };
-      if (path === "/api/v1/incidents/{incidentID}/postmortem") return { error: {} };
+      if (path === "/api/v1/incidents/{incidentID}/postmortem") return { error: {}, response: { ok: false, status: 404 } };
       return { data: undefined };
     });
 
@@ -180,7 +180,7 @@ describe("a detail view follows the id in the route", () => {
         return { data: { id: iid, project_id: "p1", title: `incident ${iid}`, status: "investigating", impact: "major", source: "manual", started_at: "2026-08-26T00:00:00Z" } };
       }
       if (path === "/api/v1/incidents/{incidentID}/updates") return { data: [] };
-      if (path === "/api/v1/incidents/{incidentID}/postmortem") return { error: {} };
+      if (path === "/api/v1/incidents/{incidentID}/postmortem") return { error: {}, response: { ok: false, status: 404 } };
       return { data: undefined };
     });
 

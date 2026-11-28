@@ -83,6 +83,7 @@ func inTx(t *testing.T, st *Store, ctx context.Context, fn func(tx pgx.Tx) error
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	if err := fn(tx); err != nil {
 		_ = tx.Rollback(ctx)
 		t.Fatalf("statement: %v", err)

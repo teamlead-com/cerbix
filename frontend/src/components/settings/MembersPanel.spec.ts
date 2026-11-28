@@ -144,3 +144,64 @@ describe("MembersPanel audit trail · a project's own provider (FR-041c)", () =>
     expect(found[2].html()).toContain("bg-accent");
   });
 });
+
+// iter-0229 J: every action the server writes is worded (the vocabulary is @/lib/auditActions, shared
+// with the instance panel, and internal/web/auditlabels_test.go keeps it complete). Before, a status
+// page, a project deletion, a webhook switch or an SLA target read as its raw name. An action the SPA
+// does not know still reads as itself rather than being hidden.
+describe("MembersPanel audit trail · every server action is worded (iter-0229 J)", () => {
+  it("words the status page, project, webhook, SLA, incident, monitor and gate actions; an unknown action reads as itself", async () => {
+    const now = new Date().toISOString();
+    const row = (id: string, action: string, target: string) => ({ id, org_id: "o1", action, target, actor_name: "Ada", via_token: false, created_at: now });
+    const rows = [
+      row("j1", "statuspage.create", "page acme · id s1 · visibility public"),
+      row("j2", "statuspage.update", "page acme · id s1 · changed: title"),
+      row("j3", "statuspage.delete", "page acme · id s1"),
+      row("j4", "statuspage.component.create", "page acme · component c1 · API"),
+      row("j5", "statuspage.component.update", "page acme · component c1 · API · changed: name"),
+      row("j6", "statuspage.component.delete", "page acme · component c1 · API"),
+      row("j7", "statuspage.component.converted", "component=c1 page=s1 from=manual to=monitor actor=Ada"),
+      row("j8", "subscriber.remove", "page acme"),
+      row("j9", "project.delete", "p1"),
+      row("j10", "webhook.toggle", "https://hooks.example.com/x → enabled=false"),
+      row("j11", "project.sla_target_clear", "api 30d"),
+      row("j12", "incident.postmortem", "incident i1 · postmortem created"),
+      row("j13", "monitor.delete", "monitor m1"),
+      row("j14", "gate.override.create", "service=s1"),
+      row("j15", "frobnicate.widget", "w1"),
+    ];
+    apiMock.GET.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/organizations") return { data: [{ id: "o1", slug: "acme", name: "Acme" }] };
+      if (path === "/api/v1/organizations/{orgID}/projects") return { data: [{ id: "p1", slug: "api", name: "API" }] };
+      if (path === "/api/v1/organizations/{orgID}/audit") return { data: rows };
+      return { data: [] };
+    });
+    const w = mount(MembersPanel);
+    await flushPromises();
+
+    const found = w.findAll('[data-testid="audit-row"]');
+    const got = found.map((r) => r.text().replace(/\s+/g, " "));
+    expect(got).toHaveLength(rows.length);
+    expect(got[0]).toContain("Ada created a status page · page acme · id s1 · visibility public");
+    expect(got[1]).toContain("Ada changed a status page · page acme");
+    expect(got[2]).toContain("Ada deleted a status page · page acme");
+    expect(got[3]).toContain("Ada added a status page component · page acme");
+    expect(got[4]).toContain("Ada changed a status page component · page acme");
+    expect(got[5]).toContain("Ada removed a status page component · page acme");
+    expect(got[6]).toContain("Ada changed the source of a status page component · component=c1");
+    expect(got[7]).toContain("Ada removed a status page subscriber · page acme");
+    expect(got[8]).toContain("Ada deleted a project · p1");
+    expect(got[9]).toContain("Ada paused or resumed an incident webhook · https://hooks.example.com/x");
+    expect(got[10]).toContain("Ada cleared a project's SLA target · api 30d");
+    expect(got[11]).toContain("Ada saved an incident's postmortem · incident i1");
+    expect(got[12]).toContain("Ada deleted a monitor · monitor m1");
+    expect(got[13]).toContain("Ada overrode a release gate · service=s1");
+    // No known action reads as its raw name …
+    for (let i = 0; i < rows.length - 1; i++) expect(got[i]).not.toContain(rows[i].action);
+    // … and an unknown one is shown as it comes, not hidden.
+    expect(got[14]).toContain("Ada frobnicate.widget · w1");
+    // Deletions and removals carry the destructive dot; creations and changes do not.
+    for (const i of [2, 5, 7, 8, 12]) expect(found[i].html()).toContain("bg-down");
+    for (const i of [0, 1, 3, 4, 6, 9, 10, 11, 13, 14]) expect(found[i].html()).toContain("bg-accent");
+  });
+});

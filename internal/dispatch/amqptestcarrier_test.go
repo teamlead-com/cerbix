@@ -292,10 +292,14 @@ func consumeDeadLetters(t *testing.T, url string) *deadLetterTap {
 	if err != nil {
 		t.Fatalf("dial for dead letters: %v", err)
 	}
+	// Registered before the stops below (D-0294); the channel's Cleanup, registered after, runs
+	// first, so the unacked deliveries are requeued before the connection goes.
+	t.Cleanup(func() { _ = conn.Close() })
 	ch, err := conn.Channel()
 	if err != nil {
 		t.Fatalf("dead-letter channel: %v", err)
 	}
+	t.Cleanup(func() { _ = ch.Close() })
 	if _, err := ch.QueueDeclare("checks.dead", true, false, false, false, nil); err != nil {
 		t.Fatalf("declare checks.dead: %v", err)
 	}
@@ -303,7 +307,6 @@ func consumeDeadLetters(t *testing.T, url string) *deadLetterTap {
 	if err != nil {
 		t.Fatalf("consume checks.dead: %v", err)
 	}
-	t.Cleanup(func() { _ = ch.Close(); _ = conn.Close() })
 	return &deadLetterTap{msgs: msgs, seen: map[string]deadLetter{}}
 }
 

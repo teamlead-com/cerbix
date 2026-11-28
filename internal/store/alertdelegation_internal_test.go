@@ -231,9 +231,10 @@ func TestUnroutableServiceDisarmsBothSignals(t *testing.T) {
 
 // Freshness, generation and error, one clause at a time.
 func TestDelegationDisarmsOnStaleGenerationAndError(t *testing.T) {
-	st, ctx := serviceSchemaStore(t)
-
+	// Each clause opens its own store inside its subtest: one opened here would stay open while the
+	// later clauses truncate from theirs (D-0294).
 	t.Run("stale lease", func(t *testing.T) {
+		st, ctx := serviceSchemaStore(t)
 		f := armedService(t, st, ctx)
 		if _, err := st.pool.Exec(ctx,
 			`UPDATE service_alert_state SET lease_until = now() - interval '1 second'`); err != nil {

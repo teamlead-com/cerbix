@@ -63,6 +63,8 @@ func newPhoneDB(t *testing.T) *phoneDB {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
+	// Registered before the stops below (D-0294), and before the drop's Cleanup, which runs first.
+	t.Cleanup(func() { _ = admin.Close(context.Background()) })
 	name := fmt.Sprintf("cerbix_test_outbox_phone_%d_%d", os.Getpid(), time.Now().UnixNano())
 	if _, err := admin.Exec(ctx, `CREATE DATABASE `+name); err != nil {
 		t.Fatalf("create database %s (requires CREATEDB): %v", name, err)
@@ -73,7 +75,6 @@ func newPhoneDB(t *testing.T) *phoneDB {
 		if _, err := admin.Exec(dctx, `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`); err != nil {
 			t.Errorf("drop database %s: %v", name, err)
 		}
-		_ = admin.Close(dctx)
 	})
 	u.Path = "/" + name
 	dsn := u.String()

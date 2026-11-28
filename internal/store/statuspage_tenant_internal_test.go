@@ -104,15 +104,12 @@ func TestAStatusPageIsNotCreatedOnAnotherOrganizationsProject(t *testing.T) {
 }
 
 // plantForeignPage writes, bypassing every door, the row the defect could leave behind: a public
-// page of organization B bound to organization A's project.
+// page of organization B bound to organization A's project. Since migration 00124 the schema refuses
+// such a row, so it is written past that key as a database from before it holds one.
 func plantForeignPage(t *testing.T, st *Store, tt twoTenants, slug string) string {
 	t.Helper()
-	var id string
-	if err := st.pool.QueryRow(t.Context(), `INSERT INTO status_pages (org_id, project_id, slug, title, visibility)
-		 VALUES ($1, $2, $3, $3, 'public') RETURNING id`, tt.orgB, tt.projA, slug).Scan(&id); err != nil {
-		t.Fatalf("plant a foreign page: %v", err)
-	}
-	return id
+	return plantPastProjectOrgKey(t, st, t.Context(), `INSERT INTO status_pages (org_id, project_id, slug, title, visibility)
+		 VALUES ($1, $2, $3, $3, 'public') RETURNING id`, tt.orgB, tt.projA, slug)
 }
 
 // A page already stored on another organization's project reports nothing of that project: its

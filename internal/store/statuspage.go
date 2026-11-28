@@ -46,7 +46,10 @@ func (s *Store) CreateStatusPage(ctx context.Context, sp domain.StatusPage) (dom
 	//
 	// The project must be one of the PAGE'S organization (defect K, iter-0227). The foreign key
 	// `status_pages.project_id → projects (id)` proves only that the project exists, so this is
-	// checked in the INSERT itself: no row is written unless the project is the organization's. The
+	// checked in the INSERT itself: no row is written unless the project is the organization's.
+	// Since migration 00124 the composite key status_pages_project_org_fkey refuses such a row too
+	// (23503); the check here stays, because it is what makes a foreign and a missing project one
+	// answer, ErrStatusPageProjectNotFound, rather than the key's error. The
 	// subquery takes the project FOR KEY SHARE, the lock the foreign key check takes on it anyway, in
 	// the same place in the lock order (organization, then project). Under READ COMMITTED a locking
 	// read re-checks `org_id` on the newest committed version of the row, and while it is held the

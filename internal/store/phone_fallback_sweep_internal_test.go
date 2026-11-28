@@ -394,94 +394,98 @@ func TestPhoneFallbackSweepRacesDeletes(t *testing.T) {
 	for _, what := range []string{"project", "phone channel", "fallback channel"} {
 		t.Run(what, func(t *testing.T) {
 			for i := 0; i < 10; i++ {
-				w := newFallbackWorld(t)
-				var channels []string
-				for j := 0; j < 4; j++ {
-					ch := w.phone(t, fmt.Sprintf("P%d", j), w.slack)
-					channels = append(channels, ch)
-				}
-				dead := w.outboxEvent(t, domain.TopicEscalationStep, "dead", domain.EscalationStepAlert{Step: 1})
-				var ids []string
-				for _, ch := range channels {
-					ids = append(ids, w.delivery(t, dead, ch, domain.PhoneReasonStormLimited))
-					_, child := w.retryChild(t, "", ch, domain.PhoneReasonQuotaExceeded)
-					ids = append(ids, child)
-				}
-				// Earlier rows the fallback took: its deletion SET-NULLs them.
-				earlier := w.event(t)
-				for _, ch := range channels {
-					id := w.delivery(t, earlier, ch, domain.PhoneReasonQuietHoursDeferred)
-					w.exec(t, `UPDATE phone_deliveries SET fallback_status = 'delivered', fallback_channel_id = $2 WHERE id = $1`, id, w.slack)
-				}
-				for _, id := range ids {
-					w.aged(t, id, domain.PhoneFallbackSweepMargin+time.Minute)
-				}
-				if what == "fallback channel" {
-					// Not deletable while named: the phone channels name another one, and the rows the sweep
-					// holds name this one as the channel that took their message.
-					other := w.textChannel(t, "other")
-					w.exec(t, `UPDATE notification_channels SET fallback_channel_id = $2 WHERE fallback_channel_id = $1`, w.slack, other)
-				}
-				sweep := func() error {
-					due, err := w.st.DuePhoneFallbacks(w.ctx, 100)
-					if err != nil {
-						return err
+				// One subtest per iteration: its world (and the store that truncated for it) closes
+				// before the next one truncates, instead of staying open beside it (D-0294).
+				t.Run(fmt.Sprintf("iteration %d", i), func(t *testing.T) {
+					w := newFallbackWorld(t)
+					var channels []string
+					for j := 0; j < 4; j++ {
+						ch := w.phone(t, fmt.Sprintf("P%d", j), w.slack)
+						channels = append(channels, ch)
 					}
-					var dueIDs []string
-					for _, d := range due {
-						dueIDs = append(dueIDs, d.ID)
+					dead := w.outboxEvent(t, domain.TopicEscalationStep, "dead", domain.EscalationStepAlert{Step: 1})
+					var ids []string
+					for _, ch := range channels {
+						ids = append(ids, w.delivery(t, dead, ch, domain.PhoneReasonStormLimited))
+						_, child := w.retryChild(t, "", ch, domain.PhoneReasonQuotaExceeded)
+						ids = append(ids, child)
 					}
-					c, err := w.st.ClaimPhoneFallback(w.ctx, domain.PhoneFallbackClaimInput{ProjectID: w.project,
-						FallbackChannelID: w.slack, FallbackLive: true, DeliveryIDs: dueIDs, Final: true})
-					if err != nil {
-						return err
+					// Earlier rows the fallback took: its deletion SET-NULLs them.
+					earlier := w.event(t)
+					for _, ch := range channels {
+						id := w.delivery(t, earlier, ch, domain.PhoneReasonQuietHoursDeferred)
+						w.exec(t, `UPDATE phone_deliveries SET fallback_status = 'delivered', fallback_channel_id = $2 WHERE id = $1`, id, w.slack)
 					}
-					return w.st.FinishPhoneFallback(w.ctx, c, true)
-				}
-				remove := func() error {
-					switch what {
-					case "project":
-						return w.st.deleteProjectOnce(w.ctx, w.org, w.project)
-					case "phone channel":
-						return w.st.DeletePhoneChannel(w.ctx, channels[i%len(channels)], w.actor, nil)
-					default:
-						return w.st.DeleteNotificationChannel(w.ctx, w.slack)
+					for _, id := range ids {
+						w.aged(t, id, domain.PhoneFallbackSweepMargin+time.Minute)
 					}
-				}
-				var wg sync.WaitGroup
-				errs := make([]error, 3)
-				start := make(chan struct{})
-				for k, f := range []func() error{sweep, remove, sweep} {
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
-						<-start
-						errs[k] = f()
-					}()
-				}
-				close(start)
-				wg.Wait()
-				for _, err := range errs {
-					var pgErr *pgconn.PgError
-					if errors.As(err, &pgErr) && pgErr.Code == "40P01" {
-						t.Fatalf("iteration %d: deadlock: %v", i, err)
+					if what == "fallback channel" {
+						// Not deletable while named: the phone channels name another one, and the rows the sweep
+						// holds name this one as the channel that took their message.
+						other := w.textChannel(t, "other")
+						w.exec(t, `UPDATE notification_channels SET fallback_channel_id = $2 WHERE fallback_channel_id = $1`, w.slack, other)
 					}
-					if err != nil {
-						t.Fatalf("iteration %d: %v", i, err)
+					sweep := func() error {
+						due, err := w.st.DuePhoneFallbacks(w.ctx, 100)
+						if err != nil {
+							return err
+						}
+						var dueIDs []string
+						for _, d := range due {
+							dueIDs = append(dueIDs, d.ID)
+						}
+						c, err := w.st.ClaimPhoneFallback(w.ctx, domain.PhoneFallbackClaimInput{ProjectID: w.project,
+							FallbackChannelID: w.slack, FallbackLive: true, DeliveryIDs: dueIDs, Final: true})
+						if err != nil {
+							return err
+						}
+						return w.st.FinishPhoneFallback(w.ctx, c, true)
 					}
-				}
-				// Two sweeps: every row that is left was told once, and none is left claimed.
-				var claimed int
-				if err := w.st.pool.QueryRow(w.ctx, `SELECT count(*) FROM phone_deliveries
-					 WHERE id = ANY($1::uuid[]) AND (fallback_status IS NULL OR fallback_claimed_at IS NOT NULL)`, ids).Scan(&claimed); err != nil {
-					t.Fatal(err)
-				}
-				if claimed != 0 && what != "project" {
-					// A row the deletion held when the sweeps read was skipped: the next pass takes it.
-					if left := w.due(t, 100); len(left) != claimed {
-						t.Fatalf("iteration %d: %d rows left unjudged, %d due", i, claimed, len(left))
+					remove := func() error {
+						switch what {
+						case "project":
+							return w.st.deleteProjectOnce(w.ctx, w.org, w.project)
+						case "phone channel":
+							return w.st.DeletePhoneChannel(w.ctx, channels[i%len(channels)], w.actor, nil)
+						default:
+							return w.st.DeleteNotificationChannel(w.ctx, w.slack)
+						}
 					}
-				}
+					var wg sync.WaitGroup
+					errs := make([]error, 3)
+					start := make(chan struct{})
+					for k, f := range []func() error{sweep, remove, sweep} {
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							<-start
+							errs[k] = f()
+						}()
+					}
+					close(start)
+					wg.Wait()
+					for _, err := range errs {
+						var pgErr *pgconn.PgError
+						if errors.As(err, &pgErr) && pgErr.Code == "40P01" {
+							t.Fatalf("iteration %d: deadlock: %v", i, err)
+						}
+						if err != nil {
+							t.Fatalf("iteration %d: %v", i, err)
+						}
+					}
+					// Two sweeps: every row that is left was told once, and none is left claimed.
+					var claimed int
+					if err := w.st.pool.QueryRow(w.ctx, `SELECT count(*) FROM phone_deliveries
+						 WHERE id = ANY($1::uuid[]) AND (fallback_status IS NULL OR fallback_claimed_at IS NOT NULL)`, ids).Scan(&claimed); err != nil {
+						t.Fatal(err)
+					}
+					if claimed != 0 && what != "project" {
+						// A row the deletion held when the sweeps read was skipped: the next pass takes it.
+						if left := w.due(t, 100); len(left) != claimed {
+							t.Fatalf("iteration %d: %d rows left unjudged, %d due", i, claimed, len(left))
+						}
+					}
+				})
 			}
 		})
 	}

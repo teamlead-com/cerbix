@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -156,6 +157,7 @@ func (h *Handler) createStatusPage(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "create_status_page", err)
 		return
 	}
+	h.audit(r, created.OrgID, "statuspage.create", statusPageCreateAuditTarget(created))
 	writeJSON(w, http.StatusCreated, statusPageFor(p, created))
 }
 
@@ -184,6 +186,46 @@ func statusPageCreateRefused(err error) bool {
 	return false
 }
 
+// statusPageAuditTarget names a page in an audit row: "page <slug> · id <id>" — the slug a person
+// knows it by, and the id, because a deleted page's slug can be taken again (defect B, iter-0229).
+// Built from these two fields only, so the unlisted page's secret token can never reach an audit
+// row through it.
+func statusPageAuditTarget(sp domain.StatusPage) string {
+	return "page " + sp.Slug + " · id " + sp.ID
+}
+
+// statusPageCreateAuditTarget is a new page's target: its name, its visibility and, for a page of
+// one project, the project's id.
+func statusPageCreateAuditTarget(sp domain.StatusPage) string {
+	t := statusPageAuditTarget(sp) + " · visibility " + string(sp.Visibility)
+	if sp.ProjectID != "" {
+		t += " · project " + sp.ProjectID
+	}
+	return t
+}
+
+// statusPageUpdateAuditTarget is an edit's target: the page and what the edit changed — "title"
+// (its text is not repeated: the page shows it), "visibility <old> → <new>", or "nothing". The token
+// an edit to unlisted mints is implied by the visibility and never named.
+func statusPageUpdateAuditTarget(before, after domain.StatusPage) string {
+	var changed []string
+	if after.Title != before.Title {
+		changed = append(changed, "title")
+	}
+	if after.Visibility != before.Visibility {
+		changed = append(changed, "visibility "+string(before.Visibility)+" → "+string(after.Visibility))
+	}
+	return statusPageAuditTarget(after) + " · changed: " + changedList(changed)
+}
+
+// changedList joins the names of changed fields, or says "nothing".
+func changedList(changed []string) string {
+	if len(changed) == 0 {
+		return "nothing"
+	}
+	return strings.Join(changed, ", ")
+}
+
 // getStatusPage returns a status page's configuration (status_page:read).
 func (h *Handler) getStatusPage(w http.ResponseWriter, r *http.Request) {
 	sp, ok := h.statusPageAccess(w, r, false)
@@ -202,6 +244,7 @@ func (h *Handler) updateStatusPage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	before := sp
 	var body updateStatusPageRequest
 	if !decodeJSON(w, r, &body) {
 		return
@@ -227,10 +270,16 @@ func (h *Handler) updateStatusPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated, err := h.store.UpdateStatusPage(r.Context(), sp)
+	if errors.Is(err, store.ErrNotFound) {
+		// Deleted after statusPageAccess read it (defect G, iter-0229).
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	if err != nil {
 		h.serverError(w, "update_status_page", err)
 		return
 	}
+	h.audit(r, updated.OrgID, "statuspage.update", statusPageUpdateAuditTarget(before, updated))
 	p, _ := h.principal(r)
 	writeJSON(w, http.StatusOK, statusPageFor(p, updated))
 }
@@ -242,9 +291,15 @@ func (h *Handler) deleteStatusPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.store.DeleteStatusPage(r.Context(), sp.ID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			// Deleted after statusPageAccess read it (defect G, iter-0229).
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
 		h.serverError(w, "delete_status_page", err)
 		return
 	}
+	h.audit(r, sp.OrgID, "statuspage.delete", statusPageAuditTarget(sp))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -329,7 +384,13 @@ func (h *Handler) createComponent(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "create_component", err)
 		return
 	}
+	h.audit(r, sp.OrgID, "statuspage.component.create", componentAuditTarget(sp, created))
 	writeJSON(w, http.StatusCreated, created)
+}
+
+// componentAuditTarget names a component in an audit row: "page <slug> · component <id> · <name>".
+func componentAuditTarget(sp domain.StatusPage, c domain.Component) string {
+	return "page " + sp.Slug + " · component " + c.ID + " · " + c.Name
 }
 
 // deleteComponent removes a component (org admin on its page's org).
@@ -344,6 +405,11 @@ func (h *Handler) deleteComponent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sp, err := h.store.GetStatusPage(r.Context(), c.StatusPageID)
+	if errors.Is(err, store.ErrNotFound) {
+		// The page was deleted after the component was read (defect G, iter-0229).
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	if err != nil {
 		h.serverError(w, "get_status_page", err)
 		return
@@ -358,9 +424,15 @@ func (h *Handler) deleteComponent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.store.DeleteComponent(r.Context(), c.ID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			// Deleted, or its page deleted, after it was read (defect G, iter-0229).
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
 		h.serverError(w, "delete_component", err)
 		return
 	}
+	h.audit(r, sp.OrgID, "statuspage.component.delete", componentAuditTarget(sp, c))
 	w.WriteHeader(http.StatusNoContent)
 }
 

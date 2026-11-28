@@ -79,6 +79,8 @@ func newFBMAuthOver(t *testing.T, mock func() *mockOIDC) *fbmAuth {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
+	// Registered before the stops below (D-0294), and before the drop's Cleanup, which runs first.
+	t.Cleanup(func() { _ = adminConn.Close(context.Background()) })
 	name := fmt.Sprintf("cerbix_test_auth_fbmachine_%d_%d", os.Getpid(), time.Now().UnixNano())
 	if _, err := adminConn.Exec(ctx, `CREATE DATABASE `+name); err != nil {
 		t.Fatalf("create database %s (requires CREATEDB): %v", name, err)
@@ -89,7 +91,6 @@ func newFBMAuthOver(t *testing.T, mock func() *mockOIDC) *fbmAuth {
 		if _, err := adminConn.Exec(dctx, `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`); err != nil {
 			t.Errorf("drop database %s: %v", name, err)
 		}
-		_ = adminConn.Close(dctx)
 	})
 	u.Path = "/" + name
 	dsn := u.String()

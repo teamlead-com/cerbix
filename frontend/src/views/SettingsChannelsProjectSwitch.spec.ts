@@ -297,6 +297,36 @@ describe("SettingsView channels · the open channel form across a switch", () =>
 });
 
 describe("SettingsView channels · other writes across a switch (sweep)", () => {
+  // iter-0229 (D-0294): the view holds Add channel, Edit and Verify disabled while PhoneChannelForm
+  // saves; a switch during that save unmounts the form, and B's actions are not left disabled by it.
+  it("A's phone create in flight at the switch leaves B's Add channel and Edit enabled", async () => {
+    const v = await mountOnA();
+    await openAdd(v);
+    await v.get('[data-testid="channel-type"]').setValue("sms");
+    await v.get('[data-testid="channel-name"]').setValue("alpha duty phone");
+    await flushPromises();
+    await v.get('[data-testid="phone-send-to-number"]').setValue(true);
+    await v.get('[data-testid="phone-number-input"]').setValue("+15550101");
+    await v.get('[data-testid="phone-channel-submit"]').trigger("click");
+    await flushPromises();
+    const create = take("POST", CHANNELS, "pA");
+    const addChannel = () => v.findAll("button").find((b) => norm(b.text()) === "Add channel")!.element as HTMLButtonElement;
+    expect(addChannel().disabled, "Add channel while A's phone create is in flight").toBe(true);
+
+    await switchTo("pB");
+    take("GET", TELEPHONY, "pB").resolve(ok(eff(true, true)));
+    take("GET", CHANNELS, "pB").resolve(ok([B_SLACK]));
+    await flushPromises();
+    expect(addChannel().disabled, "B's Add channel").toBe(false);
+    const edit = v.findAll('[data-testid="channel-row"]')[0].findAll("button").find((b) => norm(b.text()) === "Edit")!;
+    expect((edit.element as HTMLButtonElement).disabled, "B's row Edit").toBe(false);
+
+    create.resolve(fail(400, { error: "alpha refused" }));
+    await flushPromises();
+    expect(addChannel().disabled, "B's Add channel after A's answer").toBe(false);
+    expect(v.text()).not.toContain("alpha refused");
+  });
+
   it("A's text channel created after the switch is not added to B's list", async () => {
     const v = await mountOnA();
     await openAdd(v);

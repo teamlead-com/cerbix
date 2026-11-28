@@ -903,7 +903,7 @@ func TestAnAuditInsertFailureAbortsTheMutation(t *testing.T) {
 //
 // The mutation that must kill this: drop the rows-affected check.
 func TestAnAuditInsertThatWroteNothingFails(t *testing.T) {
-	st, ctx, orgID, _ := auditIncidentFixture(t)
+	st, ctx, orgID, projID := auditIncidentFixture(t)
 	actor := AuditActor{ActorUserID: "", ViaToken: true, Label: "token:ops"}
 
 	tx, err := st.pool.Begin(ctx)
@@ -932,18 +932,20 @@ func TestAnAuditInsertThatWroteNothingFails(t *testing.T) {
 
 	// And the ordinary path still writes exactly one row, so the check refuses only the case it is
 	// about: a guard that refused everything would pass the assertion above and break the product.
-	st2, ctx2, orgID2, projID2 := auditIncidentFixture(t)
-	tx2, err := st2.pool.Begin(ctx2)
+	// It runs on the same store and the same organization, whose trail is empty at this point: a
+	// second fixture would truncate from a second store while this one is still open (D-0294).
+	tx2, err := st.pool.Begin(ctx)
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
-	if err := insertProjectAudit(ctx2, tx2, projID2, actor, string(IncidentAuditCreate), "incident y"); err != nil {
+	defer tx2.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
+	if err := insertProjectAudit(ctx, tx2, projID, actor, string(IncidentAuditCreate), "incident y"); err != nil {
 		t.Fatalf("a resolvable project was refused: %v", err)
 	}
-	if err := tx2.Commit(ctx2); err != nil {
+	if err := tx2.Commit(ctx); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	if rows := auditRows(t, st2, ctx2, orgID2); len(rows) != 1 {
+	if rows := auditRows(t, st, ctx, orgID); len(rows) != 1 {
 		t.Fatalf("the ordinary path wrote %d audit rows, want 1", len(rows))
 	}
 }

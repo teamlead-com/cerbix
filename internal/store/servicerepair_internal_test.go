@@ -11,6 +11,18 @@ import (
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
 
+// openRepairRanges counts the service's ranges not yet complete (pending, running or failed).
+func openRepairRanges(t *testing.T, st *Store, ctx context.Context, serviceID string) int {
+	t.Helper()
+	var n int
+	if err := st.pool.QueryRow(ctx,
+		`SELECT count(*) FROM service_repair_ranges WHERE service_id = $1 AND state <> 'complete'`,
+		serviceID).Scan(&n); err != nil {
+		t.Fatalf("count open repair ranges: %v", err)
+	}
+	return n
+}
+
 func rangeRows(t *testing.T, st *Store, ctx context.Context, serviceID string) []RepairRange {
 	t.Helper()
 	rows, err := st.pool.Query(ctx,
@@ -118,6 +130,27 @@ func TestRunningRangeIsNotAbsorbed(t *testing.T) {
 	state, _ := rangeState(t, st, ctx, claimed.ID)
 	if state != "running" {
 		t.Errorf("the claimed range is %q, want running", state)
+	}
+
+	// The next claim takes the new pending range and never the running one, whose lease is live; once
+	// both run, there is nothing to claim. A claim that stole a live lease left this test green
+	// (iter-0227 item 19, iter-0229 F): two leaders would have worked one range at once.
+	second, ok, err := claimWithinBudget(t, st, ctx, st.pool)
+	if err != nil || !ok {
+		t.Fatalf("claim of the pending range: %v ok=%v", err, ok)
+	}
+	if second.ID == claimed.ID {
+		t.Fatalf("the claim took the running range %s under its live lease instead of the pending one", claimed.ID)
+	}
+	if third, ok, err := claimWithinBudget(t, st, ctx, st.pool); err != nil {
+		t.Fatalf("claim with both ranges running: %v", err)
+	} else if ok {
+		t.Fatalf("the claim took range %s under a live lease; both ranges are running", third.ID)
+	}
+	for _, id := range []string{claimed.ID, second.ID} {
+		if state, _ := rangeState(t, st, ctx, id); state != "running" {
+			t.Errorf("range %s is %q, want running", id, state)
+		}
 	}
 }
 

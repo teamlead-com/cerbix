@@ -59,6 +59,37 @@ func sameAnswer(t *testing.T, label string, got, want *httptest.ResponseRecorder
 
 const absentProject = "00000000-0000-4000-8000-0000000000bb"
 
+// plantPastProjectOrgKey writes one row as a database from before migration 00124 holds it: the
+// composite key status_pages_project_org_fkey, which refuses a page on another organization's
+// project, is dropped and put back NOT VALID around the statement, in one transaction.
+func plantPastProjectOrgKey(t *testing.T, d *boundsDB, query string, args ...any) string {
+	t.Helper()
+	tx, err := d.conn.Begin(d.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(d.ctx) //nolint:errcheck // no-op after commit
+	var def string
+	if err := tx.QueryRow(d.ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint
+		 WHERE conrelid = 'status_pages'::regclass AND conname = 'status_pages_project_org_fkey'`).Scan(&def); err != nil {
+		t.Fatalf("read status_pages_project_org_fkey: %v", err)
+	}
+	if _, err := tx.Exec(d.ctx, `ALTER TABLE status_pages DROP CONSTRAINT status_pages_project_org_fkey`); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	if err := tx.QueryRow(d.ctx, query, args...).Scan(&id); err != nil {
+		t.Fatalf("plant: %v", err)
+	}
+	if _, err := tx.Exec(d.ctx, `ALTER TABLE status_pages ADD CONSTRAINT status_pages_project_org_fkey `+def); err != nil {
+		t.Fatalf("restore status_pages_project_org_fkey: %v", err)
+	}
+	if err := tx.Commit(d.ctx); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
 // Creating a page of organization B on organization A's project answers exactly what a project that
 // does not exist answers — 400 {"error":"could not create status page"} — for B's administrator and
 // for a global administrator alike, and writes nothing.
@@ -114,11 +145,8 @@ func TestUpdateStatusPageCannotRebindItsProject(t *testing.T) {
 func TestAPageStoredOnAnotherOrganizationsProjectShowsNothingOfIt(t *testing.T) {
 	d := newBoundsDB(t)
 	b := newTenantB(t, d)
-	var foreignID string
-	if err := d.conn.QueryRow(d.ctx, `INSERT INTO status_pages (org_id, project_id, slug, title, visibility)
-		 VALUES ($1, $2, 'planted', 'Planted', 'public') RETURNING id`, b.orgID, d.projID).Scan(&foreignID); err != nil {
-		t.Fatalf("plant: %v", err)
-	}
+	foreignID := plantPastProjectOrgKey(t, d, `INSERT INTO status_pages (org_id, project_id, slug, title, visibility)
+		 VALUES ($1, $2, 'planted', 'Planted', 'public') RETURNING id`, b.orgID, d.projID)
 	d.created("organization A's own page", d.do(http.MethodPost, "/api/v1/organizations/"+d.orgID+"/status-pages",
 		`{"slug":"a-own","title":"A","visibility":"public","project_id":"`+d.projID+`"}`))
 	now := time.Now()

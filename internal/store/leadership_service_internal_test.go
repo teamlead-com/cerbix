@@ -59,7 +59,7 @@ func TestFencedRepairSliceCannotCommitAfterLosingTheLock(t *testing.T) {
 		}
 		session = s
 		// A second contender must be refused while the first holds it.
-		if _, ok2, err := st.TryBecomeLeaderSession(ctx, key); err != nil {
+		if _, ok2, err := leaderSessionForTest(t, st, ctx, key); err != nil {
 			t.Fatalf("second election: %v", err)
 		} else if ok2 {
 			t.Fatal("two sessions hold one leadership key")

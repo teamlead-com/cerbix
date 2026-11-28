@@ -175,7 +175,7 @@ func SummaryStatus(statuses []ComponentStatus) ComponentStatus {
 type StatusPage struct {
 	ID            string     `json:"id"`
 	OrgID         string     `json:"org_id"`
-	ProjectID     string     `json:"project_id,omitempty"`
+	ProjectID     string     `json:"project_id,omitempty" tenantref:"status-page-project"`
 	Slug          string     `json:"slug"`
 	Title         string     `json:"title"`
 	Visibility    Visibility `json:"visibility"`

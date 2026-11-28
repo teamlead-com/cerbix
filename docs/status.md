@@ -3,7 +3,13 @@
 Statuses: `TODO`, `IN_PROGRESS`, `DONE`. `DEFERRED` is not permitted. Every `DONE` links to code,
 tests, and metrics.
 
-## Latest closed iteration (iter-0227 — small defects found outside the tasks, A–P: a status page cannot be bound to another organization's project, and fifteen smaller fixes; no spec (defect fixes) and no mock; OPENED 2026-11-27, CLOSED 2026-11-28 by the owner after the external code review (APPROVED 0/0/0/2 at `3fe45c7d`; P3-2 answered at `dc4dd338`, P3-1 moved to iter-0229); D-0292; no migration; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0227](iterations/iter-0227.md))
+## Latest closed iteration (iter-0229 — small defects found outside the tasks, second round, A–K: a status page's project is in its organization by schema, status pages and their components are audited, and nine smaller fixes; no spec (defect fixes) and no mock; OPENED 2026-11-28, CLOSED 2026-11-29 by the owner after the external code review (APPROVED 0/0/0/2 at `c33b4ad3`; both notes moved to iter-0230); D-0294; migration 00124; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0229](iterations/iter-0229.md))
+
+| ID | Acceptance criterion | Status | Evidence |
+| --- | --- | --- | --- |
+| DoD-0229 | Every defect fixed has a test that was red before its fix; `make race-both` in both modes, `make docs-check`, the SPA build, vitest, `make spa-snapshot` and `make dev-test` are green and the review is answered. | DONE | [`iter-0229.md`](iterations/iter-0229.md) and D-0294: 38 packages ok in each mode, vitest 199 / 2,574, `make dev-test` 112 passed + 1 skipped; the reviewer's own runs and 18 mutants, all red. |
+
+## Previous closed iteration (iter-0227 — small defects found outside the tasks, A–P: a status page cannot be bound to another organization's project, and fifteen smaller fixes; no spec (defect fixes) and no mock; OPENED 2026-11-27, CLOSED 2026-11-28 by the owner after the external code review (APPROVED 0/0/0/2 at `3fe45c7d`; P3-2 answered at `dc4dd338`, P3-1 moved to iter-0229); D-0292; no migration; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0227](iterations/iter-0227.md))
 
 | ID | Acceptance criterion | Status | Evidence |
 | --- | --- | --- | --- |

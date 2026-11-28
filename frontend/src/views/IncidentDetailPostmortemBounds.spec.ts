@@ -58,7 +58,7 @@ async function mountView(storedBody?: string) {
     if (path.endsWith("/updates")) return Promise.resolve({ data: [] });
     if (path.endsWith("/postmortem"))
       return Promise.resolve(
-        storedBody === undefined ? { error: { error: "not found" } } : { data: { body: storedBody, author: "ada@example.com", published_at: "2026-08-17T12:00:00Z" } },
+        storedBody === undefined ? { error: { error: "not found" }, response: { ok: false, status: 404 } } : { data: { body: storedBody, author: "ada@example.com", published_at: "2026-08-17T12:00:00Z" } },
       );
     if (path.endsWith("/phone-activity")) return Promise.resolve({ data: { deliveries: [] } });
     return Promise.resolve({ data: INCIDENT });

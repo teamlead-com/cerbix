@@ -299,6 +299,9 @@ func probeDatabaseAt(
 		*notices = append(*notices, n.Message)
 	}
 	db := stdlib.OpenDB(*cfg)
+	// Registered before the stops below (D-0294). The returned cleanup closes it first, before its
+	// DROP DATABASE; a second Close of a sql.DB is a no-op.
+	t.Cleanup(func() { _ = db.Close() })
 	goose.SetBaseFS(migrationsFS)
 	if err := goose.SetDialect("postgres"); err != nil {
 		t.Fatalf("goose dialect: %v", err)

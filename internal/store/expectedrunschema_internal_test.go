@@ -167,6 +167,7 @@ func TestTheLedgerForeignKeysAreComposite(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read constraints for %s: %v", table, err)
 		}
+		defer rows.Close()
 		found := 0
 		for rows.Next() {
 			var name string

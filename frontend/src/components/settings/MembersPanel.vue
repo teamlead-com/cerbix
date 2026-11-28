@@ -5,6 +5,7 @@ import type { components } from "@/api/schema";
 import { useSession } from "@/stores/session";
 import { useWorkspace } from "@/stores/workspace";
 import AuditRows from "@/components/settings/AuditRows.vue";
+import { AUDIT_ACTION_LABELS, DESTRUCTIVE_AUDIT_ACTIONS } from "@/lib/auditActions";
 import { relTime } from "@/lib/incident";
 import { utcDayLabel } from "@/lib/wallclock";
 
@@ -201,8 +202,8 @@ async function load() {
   }
 }
 
-// Audit trail (org admin): recent member/token changes. The window widens on
-// demand (30 → 100 → 500, the backend cap) instead of a silent 30-row cut.
+// Audit trail (org admin): every recorded change in the organization, labelled by @/lib/auditActions.
+// The window widens on demand (30 → 100 → 500, the backend cap) instead of a silent 30-row cut.
 const audit = ref<AuditEntry[]>([]);
 const auditLimit = ref(30);
 const AUDIT_STEPS = [30, 100, 500];
@@ -219,24 +220,6 @@ async function moreAudit() {
   auditLimit.value = AUDIT_STEPS[Math.min(AUDIT_STEPS.indexOf(auditLimit.value) + 1, AUDIT_STEPS.length - 1)];
   await loadAudit();
 }
-const actionLabel: Record<string, string> = {
-  "member.add": "added a member",
-  "member.role_change": "changed a member's role",
-  "member.remove": "removed a member",
-  "token.create": "created an API token",
-  "token.delete": "revoked an API token",
-  // FR-041b, mock-phone-alerts-b §7a. A phone's acknowledgement and snooze end their target in
-  // `· via=sms|voice`, shown as it comes; an in-app acknowledgement has no suffix.
-  "incident.acknowledge": "acknowledged an incident",
-  "incident.snooze": "snoozed an incident's escalation",
-  // FR-041c §6.5, mock-phone-alerts-c §7c. A project's own provider block: storing and changing it
-  // are one action, removing it is destructive; the targets (`telephony · project <name>`,
-  // `telephony routes · project <name>`) are shown as the server writes them.
-  "project.telephony.update": "changed a project's telephony settings",
-  "project.telephony.delete": "removed a project's own telephony settings",
-  "project.telephony.routes.regenerate": "regenerated a project's inbound phone URLs",
-};
-
 // Invite by email — the user must have signed in at least once so it resolves to a real account.
 const showInvite = ref(false);
 const invite = reactive<{ email: string; project_id: string; role: Role }>({
@@ -443,12 +426,12 @@ watch(() => ws.orgId, orgChanged);
     <div v-if="canManage" class="mt-7">
       <div class="mb-3 flex items-center gap-[10px]">
         <h3 class="text-[13px] font-semibold">Audit log</h3>
-        <span class="font-mono text-[12px] text-ink-3">member & token changes</span>
+        <span class="font-mono text-[12px] text-ink-3">every recorded change in this organization</span>
       </div>
       <AuditRows
         :entries="audit"
-        :labels="actionLabel"
-        :destructive="['member.remove', 'token.delete', 'project.telephony.delete']"
+        :labels="AUDIT_ACTION_LABELS"
+        :destructive="DESTRUCTIVE_AUDIT_ACTIONS"
         :has-more="auditHasMore"
         @more="moreAudit"
       />

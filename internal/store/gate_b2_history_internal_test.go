@@ -71,6 +71,7 @@ func TestGateOverrideHistoryIsTheNewestFiftyInIndexOrderWithoutASort(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var r row
 		if err := rows.Scan(&r.id, &r.at); err != nil {
@@ -133,6 +134,7 @@ func TestGateOverrideHistoryIsTheNewestFiftyInIndexOrderWithoutASort(t *testing.
 	if err != nil {
 		t.Fatalf("explain: %v", err)
 	}
+	defer prows.Close()
 	for prows.Next() {
 		var line string
 		if err := prows.Scan(&line); err != nil {

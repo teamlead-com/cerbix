@@ -130,6 +130,7 @@ func TestReencryptCommandSurvivesAPhoneCollision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer holder.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	if _, err := holder.Exec(ctx, `SELECT 1 FROM user_phones WHERE user_id = $1 FOR KEY SHARE`, onNew.ID); err != nil {
 		t.Fatal(err)
 	}

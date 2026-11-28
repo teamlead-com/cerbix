@@ -340,6 +340,7 @@ const fr044LastMigration = 122
 // it owns: the only schema lines that may differ from 00122's are lines of those tables, added.
 var fr044LaterMigrations = map[int64]string{
 	123: "outbox_deliveries", // FR-045 (iter-0224)
+	124: "status_pages",      // iter-0229 (D-0294): one constraint, status_pages_project_org_fkey
 }
 
 // fr044LineOfTable reports whether a schemaFingerprint line is one of table's own: its column

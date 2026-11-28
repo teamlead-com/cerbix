@@ -133,6 +133,8 @@ func newP14RigWired(t *testing.T, wiring p14Wiring) *p14Rig {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
+	// Registered before the stops below (D-0294), and before the drop's Cleanup, which runs first.
+	t.Cleanup(func() { _ = admin.Close(context.Background()) })
 	name := fmt.Sprintf("cerbix_test_outbox_p14_%d_%d", os.Getpid(), time.Now().UnixNano())
 	if _, err := admin.Exec(ctx, `CREATE DATABASE `+name); err != nil {
 		t.Fatalf("create database %s (requires CREATEDB): %v", name, err)
@@ -143,7 +145,6 @@ func newP14RigWired(t *testing.T, wiring p14Wiring) *p14Rig {
 		if _, err := admin.Exec(dctx, `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`); err != nil {
 			t.Errorf("drop database %s: %v", name, err)
 		}
-		_ = admin.Close(dctx)
 	})
 	u.Path = "/" + name
 	dsn := u.String()
@@ -339,6 +340,7 @@ func (r *p14Rig) passAt(label string, offset int) {
 	if err != nil {
 		r.t.Fatal(err)
 	}
+	defer rows.Close()
 	var all []domain.EscalationStepAlert
 	for rows.Next() {
 		var raw string
@@ -411,6 +413,7 @@ func (r *p14Rig) golden() string {
 	if err != nil {
 		r.t.Fatal(err)
 	}
+	defer rows.Close()
 	var obs []outboxRow
 	for rows.Next() {
 		var o outboxRow

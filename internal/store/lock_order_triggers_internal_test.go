@@ -228,17 +228,31 @@ func TestIncidentCorrelationDoesNotDeadlockUnderAnotherCascadeOrder(t *testing.T
 // of the one statement, in the order of their check triggers' names. Fresh, the organization's check
 // fires first; here the project's does, so the insert holds the project while it waits for the
 // organization that DeleteOrganization holds while its cascade waits for that project.
+//
+// A table may have more than one key to projects: since migration 00124 status_pages has both
+// status_pages_project_id_fkey and the composite status_pages_project_org_fkey, and each key-shares the
+// project. Every project key's check is forced ahead of the organization's, so the insert holds the
+// project through whichever of them fires first.
 func TestTenantInsertsDoNotDeadlockUnderAnotherCheckOrder(t *testing.T) {
 	storeFor := privateLockOrderStore(t, func(st *Store, ctx context.Context) {
 		for _, table := range []string{"memberships", "api_tokens", "webhooks", "status_pages"} {
-			var orgFK, projectFK string
+			var orgFK string
+			var projectFKs []string
 			if err := st.pool.QueryRow(ctx, `SELECT
 				   (SELECT conname FROM pg_constraint WHERE contype = 'f' AND conrelid = $1::regclass AND confrelid = 'organizations'::regclass),
-				   (SELECT conname FROM pg_constraint WHERE contype = 'f' AND conrelid = $1::regclass AND confrelid = 'projects'::regclass)`,
-				table).Scan(&orgFK, &projectFK); err != nil {
+				   ARRAY(SELECT conname::text FROM pg_constraint WHERE contype = 'f' AND conrelid = $1::regclass AND confrelid = 'projects'::regclass
+				          ORDER BY conname)`,
+				table).Scan(&orgFK, &projectFKs); err != nil {
 				t.Fatalf("%s: %v", table, err)
 			}
-			forceFKTriggerOrder(t, st, ctx, table, true, lockOrderFK{table, projectFK}, lockOrderFK{table, orgFK})
+			if len(projectFKs) == 0 {
+				t.Fatalf("%s has no foreign key to projects", table)
+			}
+			fks := make([]lockOrderFK, 0, len(projectFKs)+1)
+			for _, name := range projectFKs {
+				fks = append(fks, lockOrderFK{table, name})
+			}
+			forceFKTriggerOrder(t, st, ctx, table, true, append(fks, lockOrderFK{table, orgFK})...)
 		}
 	})
 	org := []string{byOrgDeletion}

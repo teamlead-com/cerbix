@@ -235,6 +235,7 @@ func TestEveryIncidentWriterGetsARef(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	svc, created, err := st.OpenServiceIncidentTx(ctx, tx, f.serviceID, f.projectID, "checkout down",
 		domain.ServiceAlertDown, domain.DefaultImpactMapping(), 2, governingRevision(t, st, ctx, f.serviceID))
 	if err != nil || !created {

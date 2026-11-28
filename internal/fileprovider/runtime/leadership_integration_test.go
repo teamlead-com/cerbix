@@ -31,24 +31,26 @@ func TestProviderLeadershipFailover(t *testing.T) {
 
 	key := leaderKeyFor("failover-probe")
 
-	// Candidate A wins.
+	// Candidate A wins. The store closes with a defer, so A's release is a defer too, once-only so
+	// that the test can still release A early: a stop while A is held would otherwise keep its
+	// connection out of the pool, and st.Close would wait for it until the package timeout.
 	sA, okA, err := st.TryBecomeLeaderSession(ctx, key)
 	if err != nil || !okA {
 		t.Fatalf("candidate A must acquire: ok=%v err=%v", okA, err)
 	}
+	var releasedA sync.Once
+	defer releasedA.Do(sA.Release)
 	// Candidate B is excluded while A holds.
 	sB, okB, err := st.TryBecomeLeaderSession(ctx, key)
 	if err != nil {
 		t.Fatalf("candidate B error: %v", err)
 	}
 	if okB {
-		if sB != nil {
-			sB.Release()
-		}
+		sB.Release()
 		t.Fatal("two providers held leadership simultaneously (split brain)")
 	}
 	// A releases → a candidate can fail over and acquire.
-	sA.Release()
+	releasedA.Do(sA.Release)
 	acquired := false
 	for i := 0; i < 50; i++ {
 		s2, ok, _ := st.TryBecomeLeaderSession(ctx, key)

@@ -130,6 +130,7 @@ func TestTenantKeyShareTakesEverySpellingOfTheProjectID(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer tx.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 		if err := keyShareTenantTx(ctx, tx, spelling); err != nil {
 			t.Fatalf("%q: %v", spelling, err)
 		}

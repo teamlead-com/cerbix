@@ -19,15 +19,11 @@ import (
 // release function. Every gate write serializes on this row (lockServiceRowTx).
 func holdServiceRow(t *testing.T, st *Store, ctx context.Context, serviceID string) (release func()) {
 	t.Helper()
-	conn, err := st.pool.Acquire(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tx, err := conn.Begin(ctx)
-	if err != nil {
-		conn.Release()
-		t.Fatal(err)
-	}
+	// The holder is given back by t.Cleanup too, registered before anything here can stop the test:
+	// a stop while it is held would keep the connection out of the pool, and the store's Close would
+	// wait for it until the package timeout (iter-0229 F).
+	conn := acquireForTest(t, st.pool, ctx)
+	tx := beginForTest(t, conn, ctx)
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM services WHERE id = $1 FOR UPDATE`, serviceID); err != nil {
 		t.Fatal(err)
 	}

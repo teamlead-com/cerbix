@@ -38,7 +38,18 @@ const selectedID = ref<string | null>(null);
 const selected = computed(() => incidents.value.find((i) => i.id === selectedID.value) ?? null);
 const updates = ref<IncidentUpdate[]>([]);
 const postmortem = ref<Postmortem | null>(null);
+// The selected incident's postmortem could not be read (refused, or its read rejected): the panel
+// then does not say there is none (iter-0229). A postmortem that does not exist answers 404.
+const pmUnread = ref(false);
 const affected = ref<Monitor | null>(null);
+/** A read the server refused: an error answer — also one whose body was empty — not a 2xx. */
+const refusedRead = (r: { error?: unknown; response?: { ok?: boolean } }) => r.error !== undefined || r.response?.ok === false;
+type ReadAnswer<T> = { data?: T; error?: unknown; response?: { ok?: boolean; status?: number } };
+/** A read whose request was rejected (fetch threw), as a failed answer with no status: it is never a 404. */
+const REJECTED_READ: ReadAnswer<never> = { data: undefined, error: {}, response: { ok: false, status: 0 } };
+function settledRead<R>(r: PromiseSettledResult<R>): R | ReadAnswer<never> {
+  return r.status === "fulfilled" ? r.value : REJECTED_READ;
+}
 
 // The SUBJECT names, resolved ONCE per screen rather than per row (FR-022). Two requests at most,
 // and only when some incident actually carries that anchor: a list of N incidents must not become
@@ -98,6 +109,7 @@ function resetProjectState() {
   selectedID.value = null;
   updates.value = [];
   postmortem.value = null;
+  pmUnread.value = false;
   affected.value = null;
   detailLoading.value = false;
   detailError.value = "";
@@ -166,6 +178,11 @@ async function load() {
       params: { path: { projectID: scope.pid } },
     });
     if (!isCurrent(scope)) return;
+    // A refused read is not an empty list (iter-0229): the page's load error says so.
+    if (refusedRead(res)) {
+      error.value = "Could not load incidents.";
+      return;
+    }
     incidents.value = res.data ?? [];
     // Best-effort: a failed name lookup leaves the chips stating the KIND alone, which is still
     // the answer they exist to give. It must never take the incident list down with it.
@@ -193,27 +210,42 @@ async function select(id: string) {
   detailError.value = "";
   updates.value = [];
   postmortem.value = null;
+  pmUnread.value = false;
   affected.value = null;
-  let timelineRead = false;
+  // A read REFUSED by the server is said in the same line as a rejected one, not drawn as empty data
+  // (iter-0229); every failed read of the selection is named. Each read settles on its own (iter-0229
+  // round 2, D-0294 I): a rejected read is a failed read of that part, exactly as its refusal, and never
+  // discards the answers of the others — the affected monitor is read whatever the timeline answered.
+  const failures: string[] = [];
   try {
     const inc = incidents.value.find((i) => i.id === id);
-    const [u, pm] = await Promise.all([
+    const reads = await Promise.allSettled([
       api.GET("/api/v1/incidents/{incidentID}/updates", { params: { path: { incidentID: id } } }),
       api.GET("/api/v1/incidents/{incidentID}/postmortem", { params: { path: { incidentID: id } } }),
     ]);
+    const [u, pm] = [settledRead(reads[0]), settledRead(reads[1])];
     if (!mine()) return;
-    updates.value = u.data ?? [];
-    postmortem.value = pm.data ?? null;
-    timelineRead = true;
+    if (refusedRead(u)) failures.push("Could not load the timeline.");
+    else updates.value = u.data ?? [];
+    if (refusedRead(pm)) {
+      if (pm.response?.status !== 404) {
+        pmUnread.value = true;
+        failures.push("Could not load the postmortem.");
+      }
+    } else postmortem.value = pm.data ?? null;
     if (inc?.monitor_id) {
-      const m = await api.GET("/api/v1/monitors/{monitorID}", { params: { path: { monitorID: inc.monitor_id } } });
+      const [mRead] = await Promise.allSettled([api.GET("/api/v1/monitors/{monitorID}", { params: { path: { monitorID: inc.monitor_id } } })]);
+      const m = settledRead(mRead);
       if (!mine()) return;
-      affected.value = m.data ?? null;
+      if (refusedRead(m)) failures.push("Could not load the affected monitor.");
+      else affected.value = m.data ?? null;
     }
+    detailError.value = failures.join(" ");
   } catch {
-    // Dropped for a selection replaced by a newer one, or made for the project just left.
+    // Nothing above throws once every read is settled; should anything, the panel claims no "none".
     if (!mine()) return;
-    detailError.value = timelineRead ? "Could not load the affected monitor." : "Could not load the timeline.";
+    pmUnread.value = true;
+    detailError.value = [...failures, "Could not load the timeline."].join(" ");
   } finally {
     if (mine()) detailLoading.value = false;
   }
@@ -255,6 +287,11 @@ async function setStatus(status: string, body = "") {
     changed = true;
     const list = await api.GET("/api/v1/projects/{projectID}/incidents", { params: { path: { projectID: scope.pid } } });
     if (!isCurrent(scope)) return;
+    // A refused re-read keeps the list shown and says so, as a rejected one does (iter-0229).
+    if (refusedRead(list)) {
+      statusError.value = "The status was changed, but the incidents could not be reloaded.";
+      return;
+    }
     incidents.value = list.data ?? [];
     await select(id); // keep this incident selected to show the new state
   } catch {
@@ -450,7 +487,7 @@ watch(() => [ws.orgId, ws.projectId], projectChanged);
               <div class="mb-3 flex items-center gap-[10px]">
                 <h3 class="text-[14px] font-semibold">Postmortem</h3>
                 <span v-if="postmortem?.published_at" class="rounded-full bg-up-weak px-[8px] py-[2px] text-[10.5px] font-bold uppercase tracking-[0.05em] text-up">Published</span>
-                <RouterLink v-if="selected.status === 'resolved' && canWrite" :to="{ name: 'incident', params: { id: selected.id } }" class="ml-auto inline-flex h-[30px] items-center gap-[6px] rounded-sm border border-border px-[11px] text-[12.5px] text-ink hover:border-border-strong">
+                <RouterLink v-if="selected.status === 'resolved' && canWrite && !detailLoading && !pmUnread" :to="{ name: 'incident', params: { id: selected.id } }" class="ml-auto inline-flex h-[30px] items-center gap-[6px] rounded-sm border border-border px-[11px] text-[12.5px] text-ink hover:border-border-strong">
                   <svg viewBox="0 0 24 24" class="h-[13px] w-[13px]" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h4L18.5 9.5a2.1 2.1 0 0 0-3-3L5 17v3z" /></svg>
                   {{ postmortem ? "Edit postmortem" : "Write postmortem" }}
                 </RouterLink>
@@ -461,8 +498,10 @@ watch(() => [ws.orgId, ws.projectId], projectChanged);
                   <p class="whitespace-pre-wrap text-[13.5px] leading-relaxed text-ink-2">{{ sec.content }}</p>
                 </div>
               </div>
-              <p v-else-if="selected.status === 'resolved'" class="text-[13px] text-ink-3">No postmortem yet. Document what happened for the team and the status page.</p>
-              <p v-else class="text-[13px] text-ink-3">A postmortem can be written once the incident is resolved.</p>
+              <!-- An unread postmortem is not a missing one: the detail error line says it could not be read.
+                   Nor is one still being read (iter-0229 round 2 I): no "none" and no editor link until it is. -->
+              <p v-else-if="selected.status === 'resolved' && !pmUnread && !detailLoading" class="text-[13px] text-ink-3">No postmortem yet. Document what happened for the team and the status page.</p>
+              <p v-else-if="selected.status !== 'resolved'" class="text-[13px] text-ink-3">A postmortem can be written once the incident is resolved.</p>
               <div v-if="postmortem" class="mt-[14px] text-[12px] text-ink-3">
                 <template v-if="postmortem.author">Published by <b class="font-semibold text-ink-2">{{ postmortem.author }}</b> · </template>
                 also available via <span class="font-mono">GET /api/v1/incidents/{{ selected.id?.slice(0, 8) }}/postmortem</span>

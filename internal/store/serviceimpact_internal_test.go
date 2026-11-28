@@ -240,6 +240,7 @@ func TestCorrelateResolveBarrier(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM incidents WHERE id = $1 FOR UPDATE`, parent.ID); err != nil {
 		t.Fatalf("hold lock: %v", err)
 	}
@@ -488,6 +489,7 @@ func TestCorrelateSnapshotBarrierGraphReplace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	if err := lockServiceGraph(ctx, tx, f.projectID); err != nil {
 		t.Fatalf("hold graph lock: %v", err)
 	}
@@ -531,6 +533,7 @@ func TestCorrelateSnapshotBarrierMembershipChange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	if err := lockServiceMembership(ctx, tx, f.projectID); err != nil {
 		t.Fatalf("hold membership lock: %v", err)
 	}

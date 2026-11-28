@@ -163,6 +163,7 @@ func TestServiceOnlyChangeWritesARevisionAndTouchesNoMonitor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read monitors: %v", err)
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var m mon
 		if err := rows.Scan(&m.id, &m.rev); err != nil {

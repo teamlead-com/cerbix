@@ -29,12 +29,16 @@ func TestLeaderSessionFencing(t *testing.T) {
 
 	const key int64 = 0x6365726269781999 // test-only key
 
+	// The store closes with a defer here, so every release below is a defer too: a t.Cleanup would
+	// run after the Close it has to unblock.
 	s1, ok, err := st.TryBecomeLeaderSession(ctx, key)
 	if err != nil || !ok {
 		t.Fatalf("s1 must acquire: ok=%v err=%v", ok, err)
 	}
+	defer s1.Release() // best-effort once its conn is dead
 	// Second candidate is excluded while s1 holds the lock.
-	if _, ok2, _ := st.TryBecomeLeaderSession(ctx, key); ok2 {
+	if s, ok2, _ := st.TryBecomeLeaderSession(ctx, key); ok2 {
+		s.Release()
 		t.Fatal("two leaders held the lock simultaneously")
 	}
 
@@ -47,6 +51,7 @@ func TestLeaderSessionFencing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin on leader conn: %v", err)
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once the fencing assertion has run
 	if _, err := tx.Exec(ctx, `SELECT 1`); err != nil {
 		t.Fatalf("tx write: %v", err)
 	}
@@ -79,5 +84,4 @@ func TestLeaderSessionFencing(t *testing.T) {
 	if held, _ := s1.Check(ctx); held {
 		t.Fatal("former leader still reports holding the lock after backend death")
 	}
-	s1.Release() // best-effort; conn already dead
 }

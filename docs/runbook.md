@@ -825,8 +825,12 @@ Before iter-0227, an organization admin could create a status page in their own 
 another organization's `project_id`. `status_pages.project_id` references only `projects(id)`, and the
 scope trigger fires only on UPDATE, so nothing stopped it. The create door and the store now refuse
 such a project with the answer a nonexistent project gets. The reads ignore a foreign binding that is
-already stored, so the page shows and mails nothing of that project. Rows already stored are **not
-changed** by the upgrade. Run this read-only query once after upgrading:
+already stored, so the page shows and mails nothing of that project. Since iter-0229 (D-0294) the schema
+refuses it too: migration 00124 adds the foreign key `status_pages_project_org_fkey`, `(project_id,
+org_id) → projects (id, org_id)`, and every new page and every change of a page's `project_id` or
+`org_id` to another organization's project fails with SQLSTATE 23503 on that constraint. The key is
+added `NOT VALID`, so an upgrade over such a row does not fail. Rows already stored are **not
+changed** by the upgrade and stay editable. Run this read-only query once after upgrading:
 
 ```sql
 SELECT kind, page_id, page_slug, page_org, component_id, ref_id, ref_org
@@ -874,8 +878,10 @@ After the upgrade the page shows and mails nothing of that project. What to do:
 
 1. Treat it as a confidentiality incident of `ref_org` and inform its owners.
 2. Find who created the page. Use `status_pages.created_at` and the `http_request` access log lines for
-   `POST /api/v1/organizations/<page_org>/status-pages` with status 201. Page creation writes no audit
-   row.
+   `POST /api/v1/organizations/<page_org>/status-pages` with status 201. A page created before iter-0229
+   has no audit row; since then creating, editing and deleting a page write `statuspage.create`,
+   `statuspage.update` and `statuspage.delete` to `page_org`'s audit log, with the target
+   `page <slug> · id <page_id> …`.
 3. Find who read it. Use the `http_request` lines for `GET /api/v1/public/status-pages/<page_slug>` and
    its `/history` and `/feed`, and for `/api/v1/status-pages/<page_id>/render`, `/history` and `/feed`.
 4. Find who was mailed. List the page's confirmed subscribers. Where `outbox_deliveries` exists
@@ -899,11 +905,11 @@ After the upgrade the page shows and mails nothing of that project. What to do:
 5. Remove the binding. Either the page's organization deletes the page
    (`DELETE /api/v1/status-pages/<page_id>`), or an operator unbinds it:
    `UPDATE status_pages SET project_id = NULL WHERE id = '<page_id>';`. An operator can also set it to a
-   project of `page_org` that the page's owners name, and only with the statement below: the schema does
-   not check the project's organization, so a mistyped id of another organization's project would
-   otherwise be stored. The statement changes no row unless the project is the page's organization's
-   (`UPDATE 0` means the id is wrong); the scope trigger refuses it if a component conflicts with the new
-   scope.
+   project of `page_org` that the page's owners name, with the statement below. Since migration 00124 the
+   schema refuses a mistyped id of another organization's project (23503 on
+   `status_pages_project_org_fkey`); the statement also changes no row unless the project is the page's
+   organization's (`UPDATE 0` means the id is wrong); the scope trigger refuses it if a component
+   conflicts with the new scope.
 
    ```sql
    UPDATE status_pages
@@ -912,6 +918,22 @@ After the upgrade the page shows and mails nothing of that project. What to do:
       AND EXISTS (SELECT 1 FROM projects p
                    WHERE p.id = '<project_id>' AND p.org_id = status_pages.org_id);
    ```
+
+6. Validate the key. When the query above returns no `page_project` row, on a database migrated to
+   00124 or later, run once:
+
+   ```sql
+   ALTER TABLE status_pages VALIDATE CONSTRAINT status_pages_project_org_fkey;
+   ```
+
+   It reads every page and changes none; it takes a `SHARE UPDATE EXCLUSIVE` lock on `status_pages` and
+   a `ROW SHARE` lock on `projects`, so pages and projects stay readable and writable while it runs.
+   From then on the key covers every row and `pg_constraint.convalidated` is `true` for it. An error
+   `insert or update on table "status_pages" violates foreign key constraint
+   "status_pages_project_org_fkey"` (SQLSTATE 23503) means a page is still bound to another
+   organization's project: the error's `DETAIL` names the `(project_id, org_id)` pair. Nothing was
+   changed; run the query again, handle the row it finds with steps 1–5 and validate again. Until it is
+   validated, the key still checks every new write; only the rows stored before 00124 are unchecked.
 
 **A `component_*` row** should be impossible: migration 00081's composite foreign keys refuse it. If one
 appears, those constraints were dropped or bypassed. Restore them before anything else, then handle the

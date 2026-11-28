@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -486,10 +487,15 @@ func TestLeadershipMutualExclusion(t *testing.T) {
 	st, ctx := testStore(t)
 	const key int64 = 0x123456
 
+	// Each won leadership is released in a Cleanup registered at once (iter-0229 F): a stop while
+	// one is held would otherwise keep its connection out of the pool, and the store's Close would
+	// wait for it until the package timeout.
 	release1, check1, ok1, err := st.TryBecomeLeader(ctx, key)
 	if err != nil || !ok1 {
 		t.Fatalf("first acquire: ok=%v err=%v", ok1, err)
 	}
+	var released1 sync.Once
+	t.Cleanup(func() { released1.Do(release1) })
 	// The leader's liveness check reports the lock is still held.
 	if held, err := check1(ctx); err != nil || !held {
 		t.Fatalf("check while held: held=%v err=%v, want true", held, err)
@@ -503,7 +509,7 @@ func TestLeadershipMutualExclusion(t *testing.T) {
 		release2()
 		t.Fatal("second acquire should fail while lock held")
 	}
-	release1()
+	released1.Do(release1)
 	// After release, it can be acquired again.
 	release3, _, ok3, err := st.TryBecomeLeader(ctx, key)
 	if err != nil || !ok3 {

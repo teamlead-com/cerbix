@@ -45,8 +45,11 @@
 // quota reads "Not sent:" / "Not called:" before the server's sentence (3q).
 //
 // Emits: `created` (a channel now exists — add its row), `saved` (a row changed — replace it),
-// `cancel` (close the form), `stale` (the list is out of date — re-read it). A person channel emits
-// `created` then `cancel`; a number channel emits `created` and stays open.
+// `cancel` (close the form), `stale` (the list is out of date — re-read it), `busy` (a request of this
+// form is in flight, or no longer is). A person channel emits `created` then `cancel`; a number
+// channel emits `created` and stays open. iter-0229 (D-0294): the view keeps its Type, Name, Add
+// channel, every row's Edit and Verify disabled while `busy` is true — each of them re-opens, resets
+// or unmounts this form, and the answer in flight then wrote into a form that no longer showed it.
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api } from "@/api/client";
 import type { components } from "@/api/schema";
@@ -87,7 +90,7 @@ const props = withDefaults(defineProps<{
    *  `undefined`: Vue reads an absent boolean prop as false.) */
   canCall?: boolean | null;
 }>(), { verify: false, channels: () => [], canCall: null });
-const emit = defineEmits<{ created: [ch: Channel]; saved: [ch: Channel]; cancel: []; stale: [] }>();
+const emit = defineEmits<{ created: [ch: Channel]; saved: [ch: Channel]; cancel: []; stale: []; busy: [busy: boolean] }>();
 
 const session = useSession();
 
@@ -123,6 +126,17 @@ const recipientsError = ref("");
 const recipientId = ref(props.channel?.recipient_user_id ?? "");
 const busy = ref(false);
 const error = ref("");
+// Synchronously, so the view sees the request in flight before anything can be clicked; a form
+// unmounted while busy (a project switch) says it is no longer busy on its way out (onBeforeUnmount).
+watch(busy, (b) => emit("busy", b), { flush: "sync" });
+// A refusal is about the type it was sent as: picking the other phone type drops it (the view keeps
+// this form mounted across SMS ↔ Voice call).
+watch(
+  () => props.type,
+  () => {
+    error.value = "";
+  },
+);
 
 // ── FR-041c: the fallback channel (3j–3k″) ──────────────────────────────────────────────────────
 /** The stored fallback's id, "" for none. */
@@ -249,6 +263,7 @@ watch(
   },
 );
 onBeforeUnmount(() => {
+  if (busy.value) emit("busy", false);
   alive = false;
   typed.value = "";
   code.value = "";
@@ -339,6 +354,7 @@ async function save() {
 
 async function submit() {
   if (!canSubmit.value) return;
+  const sentType = props.type;
   busy.value = true;
   error.value = "";
   try {
@@ -347,6 +363,9 @@ async function submit() {
     error.value = isEdit.value ? SAVE_FAILED : CREATE_FAILED;
   } finally {
     busy.value = false;
+    // The view disables Type while this form is busy; should the type change anyway, the answer's
+    // refusal is not shown above the other type's fields.
+    if (props.type !== sentType) error.value = "";
   }
 }
 
@@ -476,7 +495,7 @@ const SEG = "relative cursor-pointer border-r border-border px-3 py-[7px] text-[
         <span :class="LABEL">Send to</span>
         <div class="inline-flex w-fit overflow-hidden rounded-sm border border-border" role="radiogroup" aria-label="Send to">
           <label :class="[SEG, mode === 'user' ? 'bg-accent-weak font-medium text-accent' : 'bg-surface text-ink-2']">
-            <input v-model="mode" type="radio" value="user" class="sr-only" data-testid="phone-send-to-user" />A person
+            <input v-model="mode" type="radio" value="user" :disabled="busy" class="sr-only" data-testid="phone-send-to-user" />A person
           </label>
           <label
             :class="[
@@ -484,7 +503,7 @@ const SEG = "relative cursor-pointer border-r border-border px-3 py-[7px] text-[
               !isAdmin ? 'cursor-not-allowed bg-surface-2 text-ink-3 line-through decoration-border-strong' : mode === 'number' ? 'bg-accent-weak font-medium text-accent' : 'bg-surface text-ink-2',
             ]"
           >
-            <input v-model="mode" type="radio" value="number" :disabled="!isAdmin" class="sr-only" data-testid="phone-send-to-number" />A fixed number
+            <input v-model="mode" type="radio" value="number" :disabled="!isAdmin || busy" class="sr-only" data-testid="phone-send-to-number" />A fixed number
           </label>
         </div>
         <span :class="HINT" data-testid="phone-send-to-hint">{{ isAdmin ? "Fixed when the channel is created." : "A fixed number can be added by a project admin." }}</span>
@@ -493,7 +512,7 @@ const SEG = "relative cursor-pointer border-r border-border px-3 py-[7px] text-[
       <!-- A person: the admin's picker, or the editor's own line (3a, 3c, 3d person) -->
       <div v-if="mode === 'user'" class="flex flex-col gap-[6px]">
         <span :class="LABEL">Person</span>
-        <select v-if="isAdmin" v-model="recipientId" :class="[FIELD, 'max-w-[480px]']" aria-label="Person" data-testid="phone-recipient-select">
+        <select v-if="isAdmin" v-model="recipientId" :disabled="busy" :class="[FIELD, 'max-w-[480px]']" aria-label="Person" data-testid="phone-recipient-select">
           <option v-if="isEdit && !channel?.recipient_user_id" value="" disabled>A deleted account</option>
           <option v-else-if="!recipientsLoaded && !recipientsError" value="" disabled>Loading…</option>
           <option v-for="o in options" :key="o.value" :value="o.value">{{ o.label }}</option>
@@ -519,7 +538,7 @@ const SEG = "relative cursor-pointer border-r border-border px-3 py-[7px] text-[
             type="tel"
             autocomplete="off"
             :placeholder="isEdit ? `${channel?.number_masked ?? ''} — type a new number to replace it` : '+44 7700 900199'"
-            :disabled="!canHold"
+            :disabled="!canHold || busy"
             :class="[FIELD, 'max-w-[320px] font-mono']"
             data-testid="phone-number-input"
           />
@@ -537,7 +556,7 @@ const SEG = "relative cursor-pointer border-r border-border px-3 py-[7px] text-[
         <span :class="LABEL">Fallback channel <span class="normal-case text-ink-3/70">(optional)</span></span>
         <select
           v-model="fallbackId"
-          :disabled="!canHold || !picker.usable"
+          :disabled="!canHold || !picker.usable || busy"
           :class="[FIELD, 'max-w-[480px]']"
           aria-label="Fallback channel"
           data-testid="phone-fallback-select"
@@ -559,7 +578,8 @@ const SEG = "relative cursor-pointer border-r border-border px-3 py-[7px] text-[
         <button v-if="canHold" type="button" :disabled="!canSubmit" :class="BTN_PRI" data-testid="phone-channel-submit" @click="submit">
           {{ busy ? (isEdit ? "Saving…" : "Creating…") : isEdit ? "Save" : "Create" }}
         </button>
-        <button type="button" :class="BTN_SEC" data-testid="phone-channel-cancel" @click="emit('cancel')">Cancel</button>
+        <!-- Disabled while saving: Cancel unmounts this form, and the answer in flight must find it. -->
+        <button type="button" :disabled="busy" :class="BTN_SEC" data-testid="phone-channel-cancel" @click="emit('cancel')">Cancel</button>
       </div>
     </template>
 

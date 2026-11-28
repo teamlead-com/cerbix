@@ -387,6 +387,7 @@ func TestAWaitingWriterStampsItsUpdateAfterTheWait(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin holder: %v", err)
 	}
+	defer hold.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	var one int
 	if err := hold.QueryRow(ctx, `SELECT 1 FROM incidents WHERE id = $1 FOR UPDATE`, inc.ID).Scan(&one); err != nil {
 		t.Fatalf("hold the incident row: %v", err)
@@ -491,6 +492,7 @@ func TestAWaitingAcknowledgementStampsAfterItsWait(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin holder: %v", err)
 	}
+	defer hold.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	var one int
 	if err := hold.QueryRow(ctx, `SELECT 1 FROM incidents WHERE id = $1 FOR UPDATE`, inc.ID).Scan(&one); err != nil {
 		t.Fatalf("hold the incident row: %v", err)
@@ -812,6 +814,7 @@ func TestServiceAutoIncidentPathsCarryTheSameSequence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	inc, created, err := st.OpenServiceIncidentTx(ctx, tx, svc.ID, proj.ID, "Checkout is down", domain.ServiceAlertDown, domain.DefaultImpactMapping(), 3, nil)
 	if err != nil {
 		_ = tx.Rollback(ctx)

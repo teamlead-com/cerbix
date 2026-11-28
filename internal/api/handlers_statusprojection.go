@@ -2,7 +2,11 @@ package api
 
 import (
 	"errors"
+	"math"
 	"net/http"
+	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/authz"
@@ -28,6 +32,12 @@ func (h *Handler) componentAccess(w http.ResponseWriter, r *http.Request) (domai
 		return domain.Component{}, domain.StatusPage{}, false
 	}
 	sp, err := h.store.GetStatusPage(r.Context(), c.StatusPageID)
+	if errors.Is(err, store.ErrNotFound) {
+		// The page was deleted after the component was read (defect G, iter-0229): the answer for a
+		// missing page, not a server failure.
+		writeError(w, http.StatusNotFound, "not found")
+		return domain.Component{}, domain.StatusPage{}, false
+	}
 	if err != nil {
 		h.serverError(w, "get_status_page", err)
 		return domain.Component{}, domain.StatusPage{}, false
@@ -93,11 +103,62 @@ func (h *Handler) updateComponent(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not found")
 		return
-	case err != nil:
+	case componentUpdateRefused(err, next.Position):
+		// Kept as it answered before defect G: 400 and the store's text.
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	case err != nil:
+		// Anything else is the server's, and a 400 would tell the caller their request was wrong
+		// when it was not (defect G, iter-0229; createComponent's iter-0227 B).
+		h.serverError(w, "update_component", err)
+		return
 	}
+	h.audit(r, sp.OrgID, "statuspage.component.update", componentUpdateAuditTarget(sp, c, updated))
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// componentUpdateRefused reports a store error of UpdateComponent the request itself caused. Two
+// can reach the store past the handler's checks, and both answered 400 with the store's text before
+// defect G (iter-0229), which they keep byte for byte:
+//   - 22021: a name, description or group with a NUL character, which PostgreSQL's text refuses;
+//   - pgx's "failed to encode args[…]" for a position outside PostgreSQL's integer, which pgx refuses
+//     before sending the statement. pgx has no error type for it, so it is recognised by its text
+//     and only with a position that cannot be encoded: the same text with a position in range is
+//     not the request's.
+//
+// Every other error is the server's (500).
+func componentUpdateRefused(err error, position int) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "22021"
+	}
+	return (position > math.MaxInt32 || position < math.MinInt32) &&
+		strings.Contains(err.Error(), "failed to encode args[")
+}
+
+// componentUpdateAuditTarget is a component edit's target: the component, by its new name, and the
+// presentation fields the edit changed, or "nothing" (defect B, iter-0229). Texts are not repeated.
+func componentUpdateAuditTarget(sp domain.StatusPage, before, after domain.Component) string {
+	var changed []string
+	if after.Name != before.Name {
+		changed = append(changed, "name")
+	}
+	if after.Description != before.Description {
+		changed = append(changed, "description")
+	}
+	if after.GroupName != before.GroupName {
+		changed = append(changed, "group")
+	}
+	if after.Position != before.Position {
+		changed = append(changed, "position")
+	}
+	if after.ManualStatus != before.ManualStatus {
+		changed = append(changed, "manual_status")
+	}
+	return componentAuditTarget(sp, after) + " · changed: " + changedList(changed)
 }
 
 // conversionTargetBody is the shared request shape of preview and confirm.

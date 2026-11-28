@@ -205,7 +205,11 @@ func (s *Store) claimRepairRangeBounded(ctx context.Context, db dbConn, deadline
 		claimBy = deadline
 	}
 	if time.Until(claimBy) <= 0 {
-		return RepairRange{}, false, nil
+		// Past the deadline before the claim could start: a stall between the caller fixing the
+		// deadline and this check. That is a refusal for the budget, in the shape every other one
+		// has — never "nothing to claim", which callers read as an empty queue (RunServiceSlice
+		// would go on to the forward pass with a repair backlog pending). iter-0229 F, D-0294.
+		return RepairRange{}, false, fmt.Errorf("store: claim repair range: %w", errSliceBudget)
 	}
 	beginCtx, cancelBegin := context.WithDeadline(ctx, claimBy)
 	rawTx, err := db.Begin(beginCtx)

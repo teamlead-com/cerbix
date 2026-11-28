@@ -105,3 +105,38 @@ describe("InstanceAuditPanel · telephony (FR-041b)", () => {
     for (const r of w.findAll('[data-testid="audit-row"]')) expect(r.html()).toContain("bg-accent");
   });
 });
+
+// iter-0229 J: the instance trail shows every org-less action the server writes — an organization's
+// deletion, a person's own phone number, a machine account turned into a person — worded from the same
+// shared vocabulary as the org trail; an action the SPA does not know reads as itself.
+describe("InstanceAuditPanel · every server action is worded (iter-0229 J)", () => {
+  it("words org.delete, user.phone.*, user.kind_human and the telephony settings; an unknown action reads as itself", async () => {
+    apiMock.GET.mockResolvedValue({
+      data: [
+        entry({ id: "i1", action: "org.delete", target: "o-77" }),
+        entry({ id: "i2", action: "user.phone.set", target: "user u1" }),
+        entry({ id: "i3", action: "user.phone.verify", target: "user u1" }),
+        entry({ id: "i4", action: "user.phone.delete", target: "user u1" }),
+        entry({ id: "i5", action: "user.kind_human", target: "ci@example.com · user u2" }),
+        entry({ id: "i6", action: "settings.telephony.update", target: "telephony" }),
+        entry({ id: "i7", action: "frobnicate.instance", target: "x" }),
+      ],
+    });
+    const w = mount(InstanceAuditPanel);
+    await flushPromises();
+
+    const found = w.findAll('[data-testid="audit-row"]');
+    const got = found.map((r) => r.text().replace(/\s+/g, " "));
+    expect(got).toHaveLength(7);
+    expect(got[0]).toContain("Grace Hopper deleted an organization · o-77");
+    expect(got[1]).toContain("Grace Hopper set their phone number · user u1");
+    expect(got[2]).toContain("Grace Hopper verified their phone number · user u1");
+    expect(got[3]).toContain("Grace Hopper removed their phone number · user u1");
+    expect(got[4]).toContain("Grace Hopper turned from a machine account into a person on sign-in · ci@example.com");
+    expect(got[5]).toContain("Grace Hopper changed the telephony settings · telephony");
+    for (let i = 0; i < 6; i++) expect(got[i]).not.toMatch(/org\.delete|user\.phone|user\.kind_human|settings\.telephony/);
+    expect(got[6]).toContain("Grace Hopper frobnicate.instance · x");
+    for (const i of [0, 3]) expect(found[i].html()).toContain("bg-down");
+    for (const i of [1, 2, 4, 5, 6]) expect(found[i].html()).toContain("bg-accent");
+  });
+});

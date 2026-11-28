@@ -104,6 +104,24 @@ func TestDeclaringAServiceMakesItMaterializeWithoutAnyoneAskingTwice(t *testing.
 	if !through.After(base.Add(9 * time.Minute)) {
 		t.Errorf("sealed_through = %s, want past the last observed bucket %s", *through, base.Add(9*time.Minute))
 	}
+
+	// A late observation behind the watermark. Ingest queues its correction (a late-data repair
+	// range) in the same write, and only the leader's repair claim can apply it: the forward pass
+	// never rewrites a sealed bucket. The same ordinary slices must claim and work it — a claim that
+	// answered "no work" on a pending queue (iter-0227 item 19) left this test green, and the sealed
+	// number wrong for ever (iter-0229 F).
+	late := base.Add(5 * time.Minute)
+	beat(t, st, ctx, f.http, late.Add(40*time.Second), false)
+	if n := openRepairRanges(t, st, ctx, f.serviceID); n == 0 {
+		t.Fatal("the late observation queued no repair range — the fixture no longer reaches the repair queue")
+	}
+	leaderSliceFor(t, st, ctx, 40)
+	if n := openRepairRanges(t, st, ctx, f.serviceID); n != 0 {
+		t.Fatalf("%d repair ranges still open after the leader ran — the slice never claimed the pending queue", n)
+	}
+	if fact, ok := readFact(t, st, ctx, f.serviceID, late); !ok || fact.bad == 0 {
+		t.Fatalf("bucket %s after the repair: %+v (found %v) — the late DOWN observation never reached the sealed fact", late, fact, ok)
+	}
 }
 
 // The driver's cursor is PROGRESS and the watermark is EVIDENCE. A service that declared no

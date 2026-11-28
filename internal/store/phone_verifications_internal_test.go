@@ -213,11 +213,11 @@ func TestPhoneVerificationNumberLockCoversEveryKey(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		release := func() { _ = tx.Rollback(w.ctx) }
+		t.Cleanup(release)
 		if _, err := tx.Exec(w.ctx, `SELECT pg_advisory_xact_lock(hashtext('phone_verification_number'), hashtext($1))`, hOld); err != nil {
 			t.Fatal(err)
 		}
-		release := func() { _ = tx.Rollback(w.ctx) }
-		t.Cleanup(release)
 		return release, hOld
 	}
 

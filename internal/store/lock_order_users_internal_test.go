@@ -211,6 +211,7 @@ func TestConcurrentRecoveryCodeReplacementsLeaveOneSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer rows.Close()
 	var got []string
 	for rows.Next() {
 		var h string

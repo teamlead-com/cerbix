@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
@@ -54,8 +56,16 @@ func (h *Handler) subscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	created, err := h.store.CreateSubscriber(r.Context(), sub)
+	if subscriberPageGone(err) {
+		// The page was deleted after it was read by its slug (defect G, iter-0229): the answer for a
+		// page that does not exist.
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "could not subscribe")
+		// Every other error is the server's. It answered 400 "could not subscribe" before defect G;
+		// nothing a request sends past sub.Validate reaches the store as an error of its own.
+		h.serverError(w, "create_subscriber", err)
 		return
 	}
 	if created.ConfirmedAt != nil {
@@ -110,4 +120,12 @@ func (h *Handler) unsubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// subscriberPageGone reports the subscriber's key to its page refusing the insert (23503 on
+// subscribers_status_page_id_fkey): the page was deleted between the handler's read and the insert.
+func subscriberPageGone(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23503" &&
+		pgErr.ConstraintName == "subscribers_status_page_id_fkey"
 }

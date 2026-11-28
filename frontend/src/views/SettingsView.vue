@@ -608,7 +608,20 @@ const channelForm = reactive<{ type: ChannelType; name: string; config: Record<s
   config: {},
 });
 const channelBusy = ref(false);
+// iter-0229 (D-0294): a request of PhoneChannelForm is in flight (its `busy` event). The form's Type,
+// Name, Add channel, every row's Edit and Verify each re-open, reset or unmount the form the answer in
+// flight belongs to, so they are disabled while either form saves.
+const phoneFormBusy = ref(false);
+const channelFormBusy = computed(() => channelBusy.value || phoneFormBusy.value);
 const channelFormError = ref("");
+// A refusal is about the type it was sent as: picking another type drops it, so it is never shown
+// above the fields of a type it was not about (iter-0229). An edit cannot change the type.
+watch(
+  () => channelForm.type,
+  () => {
+    channelFormError.value = "";
+  },
+);
 // FR-044 D1/D3: a channel's door trims the name first, for the text types and for sms / voice alike,
 // so it is counted trimmed. `channelLoadedName` is the stored name an edit opened on (null on create):
 // an over-long name left equal to it is kept, with the hint under the Name input; any other over-long
@@ -670,6 +683,7 @@ function resetChannelForm() {
 }
 
 function toggleChannelAdd() {
+  if (channelFormBusy.value) return;
   if (showChannelAdd.value) {
     showChannelAdd.value = false;
     resetChannelForm();
@@ -686,7 +700,7 @@ function toggleChannelAdd() {
  * config: it opens PhoneChannelForm on the channel instead (mock 3d). */
 function startEditChannel(c: Channel) {
   const t = c.type;
-  if (!c.id || !t) return;
+  if (!c.id || !t || channelFormBusy.value) return;
   resetChannelForm();
   channelEditId.value = c.id;
   channelForm.type = t;
@@ -710,7 +724,7 @@ function startEditChannel(c: Channel) {
 /** The row's Verify (3e): the verification steps of an existing number channel (3b-2), in the form
  * above the table, without Type and Name — as after creating one. */
 function startVerifyChannel(c: Channel) {
-  if (!c.id || !isPhoneChannel(c.type)) return;
+  if (!c.id || !isPhoneChannel(c.type) || channelFormBusy.value) return;
   resetChannelForm();
   channelEditId.value = c.id;
   channelForm.type = c.type;
@@ -771,6 +785,14 @@ const fallbackInUse = ref<Record<string, { lead: string; rest: string; channels:
 // A refused switch or delete on a phone row reads the server's sentence under that row (§14 point 9);
 // the list stays.
 const rowErrors = ref<Record<string, string>>({});
+// iter-0229 round 2 (D-0294) H: the rows whose own delete or switch is in flight — that row's Delete and
+// switch are disabled until its answer, so a second click never sends the same change twice.
+const rowBusy = ref<Record<string, boolean>>({});
+function setRowBusy(id: string, busy: boolean) {
+  const { [id]: _was, ...others } = rowBusy.value;
+  void _was;
+  rowBusy.value = busy ? { ...others, [id]: true } : others;
+}
 // The channel whose deliveries are open under the table (mock 3g, decision 15).
 const deliveriesFor = ref<{ id: string; name: string } | null>(null);
 function openDeliveries(c: Channel) {
@@ -844,12 +866,18 @@ async function addChannel() {
     });
     if (!isCurrentProject(scope)) return;
     if (res.error || !res.data) {
-      channelFormError.value = (res.error as { error?: string })?.error || "Could not create the channel.";
+      // Type is disabled while the create is in flight; should it change anyway, the refusal is not
+      // shown above the other type's fields.
+      if (channelForm.type === t) channelFormError.value = (res.error as { error?: string })?.error || "Could not create the channel.";
       return;
     }
     channels.value.push(res.data);
     showChannelAdd.value = false;
     resetChannelForm();
+  } catch {
+    // iter-0229 round 2 (D-0294) H: a rejected request (fetch threw) is said in the same line, under the
+    // same rules as a refusal — only while the type is the one sent, and never on the project switched to.
+    if (isCurrentProject(scope) && channelForm.type === t) channelFormError.value = "Could not create the channel.";
   } finally {
     if (isCurrentProject(scope)) channelBusy.value = false;
   }
@@ -886,6 +914,8 @@ async function editChannel() {
     channels.value = channels.value.map((c) => (c.id === id ? updated : c));
     showChannelAdd.value = false;
     resetChannelForm();
+  } catch {
+    if (isCurrentProject(scope)) channelFormError.value = "Could not save the channel.";
   } finally {
     if (isCurrentProject(scope)) channelBusy.value = false;
   }
@@ -896,7 +926,8 @@ function submitChannelForm() {
 }
 
 async function deleteChannel(c: Channel) {
-  if (!c.id || !confirm(`Delete channel "${c.name}"? Monitors linked to it stop notifying here.`)) return;
+  if (!c.id || channelFormBusy.value || rowBusy.value[c.id]) return;
+  if (!confirm(`Delete channel "${c.name}"? Monitors linked to it stop notifying here.`)) return;
   const id = c.id;
   const { [id]: _was, ...others } = fallbackInUse.value;
   void _was;
@@ -905,24 +936,32 @@ async function deleteChannel(c: Channel) {
   void _err;
   rowErrors.value = rest;
   const scope = projectScope();
-  const res = await api.DELETE("/api/v1/notification-channels/{channelID}", {
-    params: { path: { channelID: id } },
-  });
-  // A delete sent on the previous project: its answer and its refusal stay with that project.
-  if (!isCurrentProject(scope)) return;
-  if (!res.error) {
-    channels.value = channels.value.filter((x) => x.id !== id);
-    if (deliveriesFor.value?.id === id) deliveriesFor.value = null;
-    return;
+  setRowBusy(id, true);
+  try {
+    const res = await api.DELETE("/api/v1/notification-channels/{channelID}", {
+      params: { path: { channelID: id } },
+    });
+    // A delete sent on the previous project: its answer and its refusal stay with that project.
+    if (!isCurrentProject(scope)) return;
+    if (!res.error) {
+      channels.value = channels.value.filter((x) => x.id !== id);
+      if (deliveriesFor.value?.id === id) deliveriesFor.value = null;
+      return;
+    }
+    // FR-041c 3m‴: 409 `fallback_in_use` — a refusal, not a warning to confirm; nothing changed.
+    const backs = fallbackInUseChannels(res.error);
+    if (backs) {
+      const words = fallbackInUseSentence(c.name ?? "", backs, phoneErrorMessage(res.error, "Could not delete the channel."));
+      fallbackInUse.value = { ...fallbackInUse.value, [id]: { ...words, channels: backs } };
+      return;
+    }
+    rowErrors.value = { ...rowErrors.value, [id]: phoneErrorMessage(res.error, "Could not delete the channel.") };
+  } catch {
+    // iter-0229 round 2 H: a rejected delete is said under its row, as a refused one is.
+    if (isCurrentProject(scope)) rowErrors.value = { ...rowErrors.value, [id]: "Could not delete the channel." };
+  } finally {
+    if (isCurrentProject(scope)) setRowBusy(id, false);
   }
-  // FR-041c 3m‴: 409 `fallback_in_use` — a refusal, not a warning to confirm; nothing changed.
-  const backs = fallbackInUseChannels(res.error);
-  if (backs) {
-    const words = fallbackInUseSentence(c.name ?? "", backs, phoneErrorMessage(res.error, "Could not delete the channel."));
-    fallbackInUse.value = { ...fallbackInUse.value, [id]: { ...words, channels: backs } };
-    return;
-  }
-  rowErrors.value = { ...rowErrors.value, [id]: phoneErrorMessage(res.error, "Could not delete the channel.") };
 }
 
 // iter-0220: API tokens and webhooks belong to ONE organization. A request captures the organization
@@ -1110,23 +1149,39 @@ async function toggleWebhook(h: Webhook) {
   h.enabled = res.data.enabled;
 }
 
+// iter-0229 round 2 (D-0294) H: a text row's switch says a refusal and a rejection under its row, as a
+// phone row's switch and every delete do. Its refusal used to go to the list's error, which the re-read
+// that followed cleared at once, so it was never seen. The re-read after an answer is best-effort: the
+// row already says what happened, and a failed re-read keeps the list shown.
 async function toggleChannel(c: Channel) {
+  const id = c.id;
+  if (!id || channelFormBusy.value || rowBusy.value[id]) return;
   if (isPhoneChannel(c.type)) return togglePhoneChannel(c);
+  const { [id]: _cleared, ...rest } = rowErrors.value;
+  void _cleared;
+  rowErrors.value = rest;
   const scope = projectScope();
-  const res = await api.PATCH("/api/v1/notification-channels/{channelID}", {
-    params: { path: { channelID: c.id! } },
-    body: { enabled: !c.enabled },
-  });
-  if (!isCurrentProject(scope)) return;
-  if (res.error || !res.data) {
-    channelsError.value = (res.error as { error?: string })?.error || "Could not update the channel.";
-    await loadChannels();
-    return;
+  setRowBusy(id, true);
+  try {
+    const res = await api.PATCH("/api/v1/notification-channels/{channelID}", {
+      params: { path: { channelID: id } },
+      body: { enabled: !c.enabled },
+    });
+    if (!isCurrentProject(scope)) return;
+    if (res.error || !res.data) {
+      rowErrors.value = { ...rowErrors.value, [id]: phoneErrorMessage(res.error, "Could not update the channel.") };
+      await loadChannels({ keepRowErrors: true }).catch(() => {});
+      return;
+    }
+    c.enabled = res.data.enabled;
+    // FR-041c (3k″, 3m): switching a fallback changes its phone channels' `fallback_live` and route
+    // state, which only the server computes — re-read the list.
+    if (channels.value.some((x) => isPhoneChannel(x.type) && x.fallback_channel_id === id)) await loadChannels({ keepRowErrors: true }).catch(() => {});
+  } catch {
+    if (isCurrentProject(scope)) rowErrors.value = { ...rowErrors.value, [id]: "Could not update the channel." };
+  } finally {
+    if (isCurrentProject(scope)) setRowBusy(id, false);
   }
-  c.enabled = res.data.enabled;
-  // FR-041c (3k″, 3m): switching a fallback changes its phone channels' `fallback_live` and route
-  // state, which only the server computes — re-read the list.
-  if (channels.value.some((x) => isPhoneChannel(x.type) && x.fallback_channel_id === c.id)) await loadChannels({ keepRowErrors: true });
 }
 
 /** A phone row's switch (FR-041a): the answer carries the route state, so it replaces the row. A
@@ -1140,6 +1195,7 @@ async function togglePhoneChannel(c: Channel) {
   void _cleared;
   rowErrors.value = rest;
   const scope = projectScope();
+  setRowBusy(id, true);
   try {
     const res = await api.PATCH("/api/v1/notification-channels/{channelID}", {
       params: { path: { channelID: id } },
@@ -1150,7 +1206,8 @@ async function togglePhoneChannel(c: Channel) {
       rowErrors.value = { ...rowErrors.value, [id]: phoneErrorMessage(res.error, "Could not update the channel.") };
       if (phoneErrorReason(res.error) === "telephony_disabled") {
         void session.fetchMe();
-        await loadChannels({ keepRowErrors: true });
+        // Best-effort (iter-0229 round 2 H): a failed re-read no longer replaces the server's sentence.
+        await loadChannels({ keepRowErrors: true }).catch(() => {});
       }
       return;
     }
@@ -1158,6 +1215,8 @@ async function togglePhoneChannel(c: Channel) {
     channels.value = channels.value.map((x) => (x.id === id ? updated : x));
   } catch {
     if (isCurrentProject(scope)) rowErrors.value = { ...rowErrors.value, [id]: "Could not update the channel." };
+  } finally {
+    if (isCurrentProject(scope)) setRowBusy(id, false);
   }
 }
 
@@ -1422,10 +1481,12 @@ watch(
     channels.value = [];
     channelsError.value = "";
     rowErrors.value = {};
+    rowBusy.value = {};
     fallbackInUse.value = {};
     projectPhone.value = null;
     projectPhoneFor = "";
     channelBusy.value = false;
+    phoneFormBusy.value = false;
     cancelChannelForm();
     if (tab.value === "channels") void loadChannels();
   },
@@ -1489,7 +1550,7 @@ watch(tab, loadActive);
       <template v-if="tab === 'channels' && !activeError">
         <div class="mb-3 flex items-center justify-between">
           <div class="text-[13px] text-ink-3">{{ ws.projectName }} · {{ channels.length }} channel(s)</div>
-          <button v-if="canWriteChannels" type="button" :disabled="channelBusy" class="h-[32px] rounded-sm bg-accent px-[13px] text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50 disabled:hover:bg-accent" @click="toggleChannelAdd">Add channel</button>
+          <button v-if="canWriteChannels" type="button" :disabled="channelFormBusy" class="h-[32px] rounded-sm bg-accent px-[13px] text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50 disabled:hover:bg-accent" @click="toggleChannelAdd">Add channel</button>
         </div>
         <div v-if="showChannelAdd && canWriteChannels" ref="channelFormEl" data-testid="channel-form" class="mb-5 flex flex-col gap-3 rounded border border-border bg-surface p-4 shadow-card">
           <PhoneOnlyRouteWarning
@@ -1503,13 +1564,13 @@ watch(tab, loadActive);
           <div v-if="!phoneVerifying" class="grid grid-cols-[200px_1fr] gap-3 max-[720px]:grid-cols-1">
             <label class="flex flex-col gap-[6px]">
               <span class="text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">Type</span>
-              <select v-model="channelForm.type" :disabled="isChannelEdit" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent disabled:opacity-60" data-testid="channel-type">
+              <select v-model="channelForm.type" :disabled="isChannelEdit || channelFormBusy" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent disabled:opacity-60" data-testid="channel-type">
                 <option v-for="ct in channelTypes" :key="ct.key" :value="ct.key" :disabled="ct.disabled">{{ ct.label }}</option>
               </select>
             </label>
             <label class="flex flex-col gap-[6px]">
               <span class="text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">Name</span>
-              <input v-model="channelForm.name" type="text" data-testid="channel-name" placeholder="e.g. oncall-slack" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent" />
+              <input v-model="channelForm.name" type="text" :disabled="channelFormBusy" data-testid="channel-name" placeholder="e.g. oncall-slack" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent disabled:opacity-60" />
               <span v-if="channelNameBound.hint" class="text-[11.5px] text-ink-3" data-testid="channel-name-bound-hint">{{ channelNameBound.hint }}</span>
             </label>
           </div>
@@ -1528,12 +1589,13 @@ watch(tab, loadActive);
             @saved="onPhoneSaved"
             @cancel="cancelChannelForm"
             @stale="loadChannels({ keepRowErrors: true })"
+            @busy="phoneFormBusy = $event"
           />
           <template v-else>
           <div class="grid grid-cols-2 gap-3 max-[720px]:grid-cols-1">
             <label v-for="f in channelTypeFields" :key="f.key" class="flex flex-col gap-[6px]">
               <span class="text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">{{ f.label }}<span v-if="f.optional" class="ml-1 normal-case text-ink-3/70">(optional)</span></span>
-              <input v-model="channelForm.config[f.key]" type="text" :data-testid="`channel-field-${f.key}`" :placeholder="isChannelEdit && SECRET_CHANNEL_KEYS.has(f.key) ? 'unchanged — type a new value to replace it' : f.placeholder" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent" />
+              <input v-model="channelForm.config[f.key]" type="text" :disabled="channelBusy" :data-testid="`channel-field-${f.key}`" :placeholder="isChannelEdit && SECRET_CHANNEL_KEYS.has(f.key) ? 'unchanged — type a new value to replace it' : f.placeholder" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13px] outline-none focus:border-accent disabled:opacity-60" />
               <span v-if="channelFieldBounds[f.key]?.hint" class="text-[11.5px] text-ink-3" :data-testid="`channel-field-${f.key}-bound-hint`">{{ channelFieldBounds[f.key].hint }}</span>
             </label>
           </div>
@@ -1600,7 +1662,8 @@ watch(tab, loadActive);
                       <button
                         v-else
                         type="button"
-                        class="inline-flex h-[19px] w-[34px] items-center rounded-full transition-colors"
+                        :disabled="channelFormBusy || !!rowBusy[c.id ?? '']"
+                        class="inline-flex h-[19px] w-[34px] items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45"
                         :class="c.enabled ? 'bg-up' : 'bg-border-strong'"
                         :title="c.enabled ? 'Click to pause this channel' : 'Paused — click to resume'"
                         :aria-label="c.enabled ? 'Disable channel' : 'Enable channel'"
@@ -1610,10 +1673,10 @@ watch(tab, loadActive);
                     <span v-else class="text-ink-2">{{ c.enabled ? "enabled" : "disabled" }}</span>
                   </td>
                   <td class="whitespace-nowrap border-b border-border px-4 py-[11px] text-right align-top" data-testid="channel-actions">
-                    <button v-if="canVerify(c)" type="button" :disabled="channelBusy" class="mr-3 text-[12.5px] text-accent hover:underline disabled:opacity-50 disabled:hover:no-underline" data-testid="channel-verify" @click="startVerifyChannel(c)">Verify</button>
+                    <button v-if="canVerify(c)" type="button" :disabled="channelFormBusy" class="mr-3 text-[12.5px] text-accent hover:underline disabled:opacity-50 disabled:hover:no-underline" data-testid="channel-verify" @click="startVerifyChannel(c)">Verify</button>
                     <button v-if="isPhoneChannel(c.type)" type="button" class="mr-3 text-[12.5px] text-accent hover:underline" data-testid="channel-deliveries-open" @click="openDeliveries(c)">Deliveries</button>
-                    <button v-if="canHoldChannel(c)" type="button" :disabled="channelBusy" class="mr-3 text-[12.5px] text-ink-2 hover:underline disabled:opacity-50 disabled:hover:no-underline" @click="startEditChannel(c)">Edit</button>
-                    <button v-if="canHoldChannel(c)" type="button" class="text-[12.5px] text-down hover:underline" @click="deleteChannel(c)">Delete</button>
+                    <button v-if="canHoldChannel(c)" type="button" :disabled="channelFormBusy" class="mr-3 text-[12.5px] text-ink-2 hover:underline disabled:opacity-50 disabled:hover:no-underline" @click="startEditChannel(c)">Edit</button>
+                    <button v-if="canHoldChannel(c)" type="button" :disabled="channelFormBusy || !!rowBusy[c.id ?? '']" class="text-[12.5px] text-down hover:underline disabled:opacity-50 disabled:hover:no-underline" @click="deleteChannel(c)">Delete</button>
                   </td>
                 </tr>
                 <tr v-if="c.id && rowErrors[c.id]">

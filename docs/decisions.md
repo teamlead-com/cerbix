@@ -10849,3 +10849,85 @@ Round 2 (2026-11-28), the defects this iteration found outside its task:
 - New UI texts in M and E without a mock.
 - The scheduler can still lose leadership on a slow database until the owner chooses among P's
   options.
+
+## D-0294 — small defects outside the tasks, second round: the channel form is locked during any save, status pages and their components are audited, a refused read on the incident pages is an error, a posted note refreshes the incident page in place, a status page's project is in its organization by schema (migration 00124, NOT VALID), and the store tests release what they hold, tell a late claim from an empty queue, survive a leftover backend and catch O's mutants; round 2: status-page handlers answer 500 for a server error and 404 for a page gone meanwhile, the channel rows' actions catch and wait for a save, a rejected incident read keeps the page, every audit action has a label, and tests release raw connections and never truncate from a second store (iter-0229, 2026-11-29)
+
+**Context.** iter-0227 left a review note (P3-1), item 4 of its round-1 list and items 9, 11–13 and 16–19 of
+its round-2 list open. They are taken as one iteration without a spec, by the owner's decision. Details, red
+lines and proofs are in [`iter-0229.md`](iterations/iter-0229.md).
+
+**Decision.**
+1. **Channel form (A).** `PhoneChannelForm` reports its saving state to `SettingsView` through a typed
+   `busy` emit. Add channel, Edit, Verify, Type and Name are disabled while either form saves; the text
+   type's fields while the text form saves. A refusal belongs to the type it was sent as and is cleared on a
+   type change.
+2. **Audit (B).** Create, update and delete of a status page and of a component write one `audit_logs` row
+   through `h.audit`, after the store accepted the write. Action names reuse the entity spelling of the
+   stored `statuspage.component.converted`: `statuspage.{create,update,delete}` and
+   `statuspage.component.{create,update,delete}`. Targets carry slug, ids, visibility and the names of the
+   changed fields — never the unlisted token or a text's value. `audit_logs.action` has no whitelist, so no
+   migration is needed for it. Anonymous subscribe, confirm and unsubscribe are not audited: no principal,
+   personal data only, and an anonymous visitor could flood the log.
+3. **Incident reads (C).** A read is refused when the client answers an error or a response that is not
+   `ok`; a postmortem 404 is "none". A refusal is shown in the block's existing error line; no element is
+   added. The postmortem save error follows the button's label. The tenant-switch guards are unchanged.
+4. **Note refresh (D).** `addUpdate` calls a `refresh()` that re-reads in place without moving
+   `loadTicket` or clearing; `load()` and `clearLoadedData()` stay for a change of incident or workspace.
+5. **Schema (E).** Migration 00124 adds `status_pages_project_org_fkey`, `(project_id, org_id) → projects
+   (id, org_id) ON DELETE CASCADE NOT VALID`, onto the existing `projects_id_org_id_key`. It is not
+   validated by the migration, so an upgrade over a binding stored before iter-0227 succeeds; the operator
+   validates it after the runbook's cleanup. `CreateStatusPage`'s own check stays, because it is what gives a
+   foreign project and a missing one the same 400.
+6. **Test harness (F).**
+   - (a) Every test that holds a leader session, an acquired connection, a transaction or open rows
+     registers the release before anything can stop it (`leaderSessionForTest`, `acquireForTest`,
+     `beginForTest`, or a `defer`); `TestNoTestHoldsAPooledConnectionAcrossAStop` enforces it over every
+     test file.
+   - (b) `claimRepairRangeBounded` answers a deadline already passed with `errSliceBudget`, the shape of the
+     other budget refusals, instead of "nothing to claim". This is the one product change of F; an empty
+     queue within the deadline answers as before.
+   - (c) `TruncateAll` ends only backends of the same test database that hold a table lock and have sat idle
+     in a transaction, or waited on a lock, for 2 s or more; it runs the TRUNCATE under a 3 s
+     `lock_timeout` and retries 40P01 and 55P03 up to six times. The "name contains test" gate still comes
+     first.
+   - (d) Three tests are extended so that iter-0227's O mutants ("claim reports no work", "claim takes the
+     range but answers none", "claim steals a live lease") are red.
+7. **Not changed:** the scheduler's leadership on a slow database, the deposed leader on a dead connection,
+   `session.Check` and `Release` without a deadline — FR-049's own spec.
+
+Round 2 (2026-11-29), items 1–8, 11 and 12 of round 1's own list of defects outside the task:
+8. **Status-page handlers (G).** A server-side store error is `serverError` (500); the causes a request can
+   make keep their 400 with the previous text — for `updateComponent` a NUL character (22021) and a position
+   outside `int4`. A page or component deleted between two reads is 404 in `componentAccess`,
+   `deleteComponent`, `updateStatusPage` and `deleteStatusPage`. The public `subscribe` answers 404 for a page
+   deleted between its read and the insert (23503 on `subscribers_status_page_id_fkey`, the same race as the
+   others and the answer an unknown slug gets) and 500 for any other store error, instead of `400 could not
+   subscribe`. No `openapi.yaml` change: every endpoint concerned documents 404, and 500 is not documented for
+   them, as for `createStatusPage`.
+9. **Channel rows (H).** Create and save catch a rejection into the form's error line; Delete and each switch
+   catch into the row's error line and are disabled while either form saves or their own row is in flight;
+   the re-read after a switch is best effort. Only existing texts are used.
+10. **Incident reads (I).** The incident page and Incidents read with `Promise.allSettled`; a rejection is
+    handled as C's refusal, and only the incident read itself takes the page down. A reader without write
+    rights on a resolved incident without a postmortem reads "No postmortem yet."; Incidents waits for its reads
+    before saying so and hides "Write postmortem" when the postmortem was not read.
+11. **Audit labels (J).** One map, `frontend/src/lib/auditActions.ts`, labels every action the server writes
+    and the red-dot list, for both panels; `TestEveryAuditActionTheServerWritesHasASPALabel` derives the
+    server's set from the Go source and fails on an action without a label, an action it cannot resolve, or a
+    change in the run-time composed actions. The organization panel's subtitle names every recorded change.
+12. **Test connections (K).** Raw connections register their release before any stop, and no test truncates
+    from a second store while its first is open; `TestNoTestLeaksARawConnectionAcrossAStop` and
+    `TestNoTestTruncatesFromASecondStore` enforce it from source. Product code is not changed.
+13. **Not changed:** `LeaderSession.Release` (not idempotent) and `Store.Close` (no deadline) — FR-049's spec.
+
+**Accepted.**
+- A store refusal of the late claim is counted as `RecordServiceSlice("error")` and logged as
+  `service_slice_failed`, like every other budget refusal today (iter-0227 P, complement E, is FR-049's).
+- Rows bound to another organization's project before iter-0227 stay until the operator's cleanup; the key
+  is not validated until then.
+- New UI texts in C and D without a mock; no new element.
+- G's `subscribe` change: a client that read `400 could not subscribe` as "try another address" now gets 500
+  or 404; the SPA has its own fallback text.
+- `updateComponent`'s request-caused 400 bodies still carry the store's raw text, as the task required.
+- New UI texts in round 2: "No postmortem yet." on the incident page, the audit labels and the organization
+  panel's subtitle, without a mock.

@@ -254,6 +254,7 @@ func TestMaintenanceWindowsAreReadOncePerStatementNotPerHeartbeat(t *testing.T) 
 			if err != nil {
 				t.Fatalf("begin: %v", err)
 			}
+			defer tx.Rollback(f.ctx) //nolint:errcheck // a no-op once the test ended it
 			// The pilot's planner chose, on its own, a per-heartbeat index probe of
 			// maintenance_windows. A small test table lets the planner prefer one materialized seq
 			// scan instead, which hides the problem — the first run of this test passed against the

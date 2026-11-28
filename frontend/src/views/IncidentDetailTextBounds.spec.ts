@@ -38,7 +38,7 @@ async function mountView() {
   apiMock.POST.mockReset();
   apiMock.GET.mockImplementation((path: string) => {
     if (path.endsWith("/updates")) return Promise.resolve({ data: [] });
-    if (path.endsWith("/postmortem")) return Promise.resolve({ error: { error: "not found" } });
+    if (path.endsWith("/postmortem")) return Promise.resolve({ error: { error: "not found" }, response: { ok: false, status: 404 } });
     if (path.endsWith("/phone-activity")) return Promise.resolve({ data: { deliveries: [] } });
     return Promise.resolve({ data: INCIDENT });
   });

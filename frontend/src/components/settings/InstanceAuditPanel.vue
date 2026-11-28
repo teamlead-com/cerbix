@@ -15,6 +15,7 @@
 import { computed, onMounted, ref } from "vue";
 
 import AuditRows from "@/components/settings/AuditRows.vue";
+import { AUDIT_ACTION_LABELS, DESTRUCTIVE_AUDIT_ACTIONS } from "@/lib/auditActions";
 import { api } from "@/api/client";
 import type { components } from "@/api/schema";
 
@@ -51,22 +52,6 @@ async function more() {
   limit.value = STEPS[Math.min(STEPS.indexOf(limit.value) + 1, STEPS.length - 1)];
   await load();
 }
-
-// Instance-level vocabulary. Unknown actions render verbatim rather than being hidden.
-const labels: Record<string, string> = {
-  "user.global_admin": "granted or revoked global admin",
-  "user.delete": "deleted a user",
-  "provider.reload": "reloaded a file provider",
-  "provider.disable": "disabled a file provider",
-  "outbox.replay": "replayed a dead outbox event",
-  "outbox.replay_all": "replayed every dead outbox event",
-  "agenttoken.create": "issued an agent token",
-  "agenttoken.revoke": "revoked an agent token",
-  // Phone alerts (FR-041a/b, mock-phone-alerts-b §7b); the regenerate target names the instance, never a key.
-  "settings.telephony.update": "changed the telephony settings",
-  "telephony.routes.regenerate": "regenerated the inbound phone URLs",
-};
-const destructive = ["user.delete", "provider.disable", "agenttoken.revoke"];
 </script>
 
 <template>
@@ -85,8 +70,8 @@ const destructive = ["user.delete", "provider.disable", "agenttoken.revoke"];
     <AuditRows
       v-else
       :entries="entries"
-      :labels="labels"
-      :destructive="destructive"
+      :labels="AUDIT_ACTION_LABELS"
+      :destructive="DESTRUCTIVE_AUDIT_ACTIONS"
       :has-more="hasMore"
       empty-text="No instance-level actions recorded yet."
       @more="more"

@@ -36,6 +36,7 @@ func reacquirePid(t *testing.T, st *Store, ctx context.Context, pid, tries int) 
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer conn.Release()
 		var got int
 		if err := conn.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&got); err != nil {
 			conn.Release()
@@ -407,20 +408,21 @@ func TestGateMaintUnprovenReleaseHijacksWithinTheDeadline(t *testing.T) {
 // returns the connection and the lock, and a second acquisition of the key succeeds at once.
 func TestGateMaintReleaseProvedExportedPath(t *testing.T) {
 	st, ctx := gateMaintStore(t)
-	ls, ok, err := st.TryBecomeLeaderSession(ctx, GateMaintenanceLockKey)
+	ls, ok, err := leaderSessionForTest(t, st, ctx, GateMaintenanceLockKey)
 	if err != nil || !ok {
 		t.Fatalf("acquire: ok=%v err=%v", ok, err)
 	}
-	if _, _, err := st.TryBecomeLeaderSession(ctx, GateMaintenanceLockKey); err != nil {
+	if _, _, err := leaderSessionForTest(t, st, ctx, GateMaintenanceLockKey); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok2, _ := st.TryBecomeLeaderSession(ctx, GateMaintenanceLockKey); ok2 {
+	if _, ok2, _ := leaderSessionForTest(t, st, ctx, GateMaintenanceLockKey); ok2 {
 		t.Fatal("the gate lock was acquired twice")
 	}
+	ls.handOver() // ReleaseProved gives the connection back itself, proven or not
 	if err := ls.ReleaseProved(time.Now().Add(gateReleaseBudget)); err != nil {
 		t.Fatalf("ReleaseProved: %v", err)
 	}
-	ls2, ok, err := st.TryBecomeLeaderSession(ctx, GateMaintenanceLockKey)
+	ls2, ok, err := leaderSessionForTest(t, st, ctx, GateMaintenanceLockKey)
 	if err != nil || !ok {
 		t.Fatalf("reacquire after a proven release: ok=%v err=%v", ok, err)
 	}
@@ -433,7 +435,7 @@ func TestGateMaintReleaseProvedExportedPath(t *testing.T) {
 // deadline plus scheduling slack — the old floor puts it at ≥ 600 ms and fails this.
 func TestGateMaintUnprovenReleaseEndsAtTheAbsoluteDeadline(t *testing.T) {
 	st, ctx := gateMaintStore(t)
-	ls, acquired, err := st.TryBecomeLeaderSession(ctx, GateMaintenanceLockKey)
+	ls, acquired, err := leaderSessionForTest(t, st, ctx, GateMaintenanceLockKey)
 	if err != nil || !acquired {
 		t.Fatalf("acquire gate session: acquired=%v err=%v", acquired, err)
 	}
@@ -446,6 +448,7 @@ func TestGateMaintUnprovenReleaseEndsAtTheAbsoluteDeadline(t *testing.T) {
 		_, err := conn.Exec(ctx, `SELECT pg_sleep(30)`) // never answers within the budget
 		return err
 	}}
+	ls.handOver() // releaseProved gives the connection back itself, proven or not
 	start := time.Now()
 	err = ls.releaseProved(start.Add(budget), time.Now, hooks)
 	elapsed := time.Since(start)

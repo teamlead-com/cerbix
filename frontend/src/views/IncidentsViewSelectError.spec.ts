@@ -145,6 +145,8 @@ describe("IncidentsView: a rejected read of the selected incident", () => {
     expect(vm(v).detailLoading).toBe(true);
 
     take("GET", UPDATES, "iA2").reject(new TypeError("Failed to fetch"));
+    // iter-0229 round 2 I: the postmortem read settles on its own; it answers that there is none.
+    take("GET", POSTMORTEM, "iA2").resolve({ data: undefined, error: { error: "not found" }, response: { ok: false, status: 404 } });
     await settle();
     expect(unhandled, "no unhandled rejection").toEqual([]);
     expect(detailError(v).exists(), "the error is shown").toBe(true);
@@ -156,10 +158,13 @@ describe("IncidentsView: a rejected read of the selected incident", () => {
   it("the automatic selection after the list is read: a rejected postmortem read says so", async () => {
     const v = await mountView();
     await listA(v);
+    // iter-0229 round 2 I: the timeline read settles on its own, and the rejection is the postmortem's.
+    take("GET", UPDATES, "iA").resolve(ok([update("uA", "alpha timeline note")]));
     take("GET", POSTMORTEM, "iA").reject(new TypeError("Failed to fetch"));
     await settle();
     expect(unhandled, "no unhandled rejection").toEqual([]);
-    expect(detailError(v).text()).toBe("Could not load the timeline.");
+    expect(detailError(v).text()).toBe("Could not load the postmortem.");
+    expect(v.text(), "the timeline's answer is kept").toContain("alpha timeline note");
     expect(vm(v).detailLoading).toBe(false);
   });
 
@@ -183,6 +188,8 @@ describe("IncidentsView: a rejected read of the selected incident", () => {
     await row(v, "Alpha second")!.trigger("click");
     await flushPromises();
     take("GET", UPDATES, "iA2").reject(new TypeError("Failed to fetch"));
+    // iter-0229 round 2 I: the postmortem read settles on its own; it answers that there is none.
+    take("GET", POSTMORTEM, "iA2").resolve({ data: undefined, error: { error: "not found" }, response: { ok: false, status: 404 } });
     await settle();
     expect(detailError(v).exists()).toBe(true);
 
@@ -234,6 +241,8 @@ describe("IncidentsView: a rejected read of the selected incident", () => {
     await row(v, "Alpha second")!.trigger("click");
     await flushPromises();
     take("GET", UPDATES, "iA2").reject(new TypeError("Failed to fetch"));
+    // iter-0229 round 2 I: the postmortem read settles on its own; it answers that there is none.
+    take("GET", POSTMORTEM, "iA2").resolve({ data: undefined, error: { error: "not found" }, response: { ok: false, status: 404 } });
     await settle();
     expect(detailError(v).exists()).toBe(true);
 

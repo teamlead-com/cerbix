@@ -408,9 +408,10 @@ func probeDatabase(ctx context.Context, t *testing.T, gate string) string {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
+	// Registered before the stops below (D-0294), and before the drop's Cleanup, which runs first.
+	t.Cleanup(func() { _ = admin.Close(context.Background()) })
 	name := fmt.Sprintf("cerbix_test_scheduler_%d_%d", os.Getpid(), time.Now().UnixNano())
 	if _, err := admin.Exec(ctx, `CREATE DATABASE `+name); err != nil {
-		admin.Close(context.Background()) //nolint:errcheck // test teardown
 		t.Fatalf("create probe database %s (requires CREATEDB): %v", name, err)
 	}
 	t.Cleanup(func() {
@@ -419,7 +420,6 @@ func probeDatabase(ctx context.Context, t *testing.T, gate string) string {
 		if _, err := admin.Exec(dctx, `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`); err != nil {
 			t.Errorf("drop probe database %s: %v", name, err)
 		}
-		admin.Close(dctx) //nolint:errcheck // test teardown
 	})
 	u.Path = "/" + name
 	return u.String()

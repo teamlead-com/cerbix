@@ -541,6 +541,7 @@ func TestAttachingAPolicyDoesNotPageAnAlreadyOpenIncident(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	inc, created, err := st.OpenServiceIncidentTx(ctx, tx, f.serviceID, f.projectID, "checkout down", domain.ServiceAlertDown, domain.DefaultImpactMapping(), 2,
 		governingRevision(t, st, ctx, f.serviceID))
 	if err != nil || !created {
@@ -587,6 +588,7 @@ func TestAttachingAPolicyDoesNotPageAnAlreadyOpenIncident(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	defer tx2.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	if _, _, err := st.OpenServiceIncidentTx(ctx, tx2, f.serviceID, f.projectID, "checkout down again", domain.ServiceAlertDown, domain.DefaultImpactMapping(), 2,
 		governingRevision(t, st, ctx, f.serviceID)); err != nil {
 		t.Fatalf("second open: %v", err)

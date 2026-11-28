@@ -70,7 +70,7 @@ function mountWith(detail: Record<string, unknown>) {
   apiMock.POST.mockReset();
   apiMock.GET.mockImplementation((path: string) => {
     if (path.endsWith("/updates")) return Promise.resolve({ data: [] });
-    if (path.endsWith("/postmortem")) return Promise.resolve({ error: { error: "not found" } });
+    if (path.endsWith("/postmortem")) return Promise.resolve({ error: { error: "not found" }, response: { ok: false, status: 404 } });
     if (path.endsWith("/phone-activity")) return Promise.resolve({ data: { deliveries: [] } });
     return Promise.resolve({ data: detail });
   });
@@ -135,7 +135,7 @@ describe("IncidentDetailView workspace fencing", () => {
         return late.promise;
       }
       if (path.endsWith("/updates")) return Promise.resolve({ data: [] });
-      if (path.endsWith("/postmortem")) return Promise.resolve({ error: { error: "not found" } });
+      if (path.endsWith("/postmortem")) return Promise.resolve({ error: { error: "not found" }, response: { ok: false, status: 404 } });
       if (path.endsWith("/phone-activity")) return Promise.resolve({ data: { deliveries: [] } });
       return Promise.resolve({ data: undefined });
     });
@@ -174,7 +174,7 @@ describe("IncidentDetailView subject chip", () => {
   function mountAnchored(anchor: Record<string, unknown>, subject: Record<string, unknown> | null) {
     apiMock.GET.mockImplementation((path: string) => {
       if (path.endsWith("/updates")) return Promise.resolve({ data: [] });
-      if (path.endsWith("/postmortem")) return Promise.resolve({ error: { error: "not found" } });
+      if (path.endsWith("/postmortem")) return Promise.resolve({ error: { error: "not found" }, response: { ok: false, status: 404 } });
       if (path.endsWith("/phone-activity")) return Promise.resolve({ data: { deliveries: [] } });
       if (path.includes("/services/")) return Promise.resolve({ data: subject ? { service: subject } : undefined });
       if (path.includes("/monitors/")) return Promise.resolve({ data: subject ?? undefined });
@@ -341,7 +341,7 @@ describe("IncidentDetailView impact basis", () => {
     apiMock.POST.mockReset();
     apiMock.GET.mockImplementation((path: string) => {
       if (path.endsWith("/updates")) return Promise.resolve({ data: updates });
-      if (path.endsWith("/postmortem")) return Promise.resolve({ error: { error: "not found" } });
+      if (path.endsWith("/postmortem")) return Promise.resolve({ error: { error: "not found" }, response: { ok: false, status: 404 } });
       if (path.endsWith("/phone-activity")) return Promise.resolve({ data: { deliveries: [] } });
       if (path.includes("/services/") || path.includes("/monitors/")) return Promise.resolve({ data: undefined });
       return Promise.resolve({ data: detail });
@@ -539,7 +539,7 @@ describe("IncidentDetailView Phone panel", () => {
     apiMock.POST.mockReset();
     apiMock.GET.mockImplementation((path: string) => {
       if (path.endsWith("/updates")) return Promise.resolve({ data: [] });
-      if (path.endsWith("/postmortem")) return Promise.resolve({ error: { error: "not found" } });
+      if (path.endsWith("/postmortem")) return Promise.resolve({ error: { error: "not found" }, response: { ok: false, status: 404 } });
       if (path.endsWith("/phone-activity")) return phone instanceof Error ? Promise.reject(phone) : Promise.resolve(phone);
       if (path.includes("/monitors/")) return Promise.resolve({ data: undefined });
       return Promise.resolve({ data: detail });

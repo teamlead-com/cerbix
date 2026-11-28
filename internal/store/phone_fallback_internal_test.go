@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 	"testing"
@@ -361,81 +362,85 @@ func TestPhoneFallbackFinishRacesDeletes(t *testing.T) {
 	for _, what := range []string{"channel", "project"} {
 		t.Run(what, func(t *testing.T) {
 			for i := 0; i < 12; i++ {
-				w := newFallbackWorld(t)
-				other := w.textChannel(t, "other")
-				ev := w.event(t)
-				var channels []string
-				for j := 0; j < 4; j++ {
-					ch := w.phone(t, string(rune('A'+j)), w.slack)
-					channels = append(channels, ch)
-					w.delivery(t, ev, ch, domain.PhoneReasonStormLimited)
-				}
-				// Rows whose fallback this channel took earlier: the deletion SET-NULLs them in scan order.
-				earlier := w.event(t)
-				for _, ch := range channels {
-					w.delivery(t, earlier, ch, domain.PhoneReasonQuietHoursDeferred)
-				}
-				prev := w.claim(t, w.input(earlier, w.slack, true, channels...))
-				if err := w.st.FinishPhoneFallback(w.ctx, prev, true); err != nil {
-					t.Fatal(err)
-				}
-				c := w.claim(t, w.input(ev, w.slack, true, channels...))
-				w.exec(t, `UPDATE notification_channels SET fallback_channel_id = $2 WHERE fallback_channel_id = $1`, w.slack, other)
-
-				var wg sync.WaitGroup
-				var finishErr, deleteErr error
-				start := make(chan struct{})
-				remove := func() {
-					defer wg.Done()
-					<-start
-					if what == "channel" {
-						deleteErr = w.st.DeleteNotificationChannel(w.ctx, w.slack)
-					} else {
-						deleteErr = w.st.deleteProjectOnce(w.ctx, w.org, w.project)
+				// One subtest per iteration: its world (and the store that truncated for it) closes
+				// before the next one truncates, instead of staying open beside it (D-0294).
+				t.Run(fmt.Sprintf("iteration %d", i), func(t *testing.T) {
+					w := newFallbackWorld(t)
+					other := w.textChannel(t, "other")
+					ev := w.event(t)
+					var channels []string
+					for j := 0; j < 4; j++ {
+						ch := w.phone(t, string(rune('A'+j)), w.slack)
+						channels = append(channels, ch)
+						w.delivery(t, ev, ch, domain.PhoneReasonStormLimited)
 					}
-				}
-				wg.Add(2)
-				if i%2 == 1 {
-					// Every other iteration the deletion starts while the writer holds the project and
-					// the channel and has not yet locked a row — the interleaving a wrong order deadlocks.
-					phoneFallbackFinishStep = func(string) {
-						phoneFallbackFinishStep = nil
-						go remove()
-						close(start)
-						time.Sleep(100 * time.Millisecond)
+					// Rows whose fallback this channel took earlier: the deletion SET-NULLs them in scan order.
+					earlier := w.event(t)
+					for _, ch := range channels {
+						w.delivery(t, earlier, ch, domain.PhoneReasonQuietHoursDeferred)
 					}
-					finishErr = w.st.FinishPhoneFallback(w.ctx, c, true)
-					wg.Done()
-				} else {
-					go func() {
-						defer wg.Done()
-						<-start
-						finishErr = w.st.FinishPhoneFallback(w.ctx, c, true)
-					}()
-					go remove()
-					close(start)
-				}
-				wg.Wait()
-				phoneFallbackFinishStep = nil
-				for _, err := range []error{finishErr, deleteErr} {
-					var pgErr *pgconn.PgError
-					if errors.As(err, &pgErr) && pgErr.Code == "40P01" {
-						t.Fatalf("iteration %d: deadlock: %v", i, err)
-					}
-					if err != nil {
-						t.Fatalf("iteration %d: %v", i, err)
-					}
-				}
-				if what == "channel" {
-					var n int
-					if err := w.st.pool.QueryRow(w.ctx, `SELECT count(*) FROM phone_deliveries
-						 WHERE outbox_event_id = $1 AND fallback_status = 'delivered' AND fallback_channel_id IS NULL`, ev).Scan(&n); err != nil {
+					prev := w.claim(t, w.input(earlier, w.slack, true, channels...))
+					if err := w.st.FinishPhoneFallback(w.ctx, prev, true); err != nil {
 						t.Fatal(err)
 					}
-					if n != len(channels) {
-						t.Fatalf("iteration %d: %d rows delivered with no channel; want %d", i, n, len(channels))
+					c := w.claim(t, w.input(ev, w.slack, true, channels...))
+					w.exec(t, `UPDATE notification_channels SET fallback_channel_id = $2 WHERE fallback_channel_id = $1`, w.slack, other)
+
+					var wg sync.WaitGroup
+					var finishErr, deleteErr error
+					start := make(chan struct{})
+					remove := func() {
+						defer wg.Done()
+						<-start
+						if what == "channel" {
+							deleteErr = w.st.DeleteNotificationChannel(w.ctx, w.slack)
+						} else {
+							deleteErr = w.st.deleteProjectOnce(w.ctx, w.org, w.project)
+						}
 					}
-				}
+					wg.Add(2)
+					if i%2 == 1 {
+						// Every other iteration the deletion starts while the writer holds the project and
+						// the channel and has not yet locked a row — the interleaving a wrong order deadlocks.
+						phoneFallbackFinishStep = func(string) {
+							phoneFallbackFinishStep = nil
+							go remove()
+							close(start)
+							time.Sleep(100 * time.Millisecond)
+						}
+						finishErr = w.st.FinishPhoneFallback(w.ctx, c, true)
+						wg.Done()
+					} else {
+						go func() {
+							defer wg.Done()
+							<-start
+							finishErr = w.st.FinishPhoneFallback(w.ctx, c, true)
+						}()
+						go remove()
+						close(start)
+					}
+					wg.Wait()
+					phoneFallbackFinishStep = nil
+					for _, err := range []error{finishErr, deleteErr} {
+						var pgErr *pgconn.PgError
+						if errors.As(err, &pgErr) && pgErr.Code == "40P01" {
+							t.Fatalf("iteration %d: deadlock: %v", i, err)
+						}
+						if err != nil {
+							t.Fatalf("iteration %d: %v", i, err)
+						}
+					}
+					if what == "channel" {
+						var n int
+						if err := w.st.pool.QueryRow(w.ctx, `SELECT count(*) FROM phone_deliveries
+							 WHERE outbox_event_id = $1 AND fallback_status = 'delivered' AND fallback_channel_id IS NULL`, ev).Scan(&n); err != nil {
+							t.Fatal(err)
+						}
+						if n != len(channels) {
+							t.Fatalf("iteration %d: %d rows delivered with no channel; want %d", i, n, len(channels))
+						}
+					}
+				})
 			}
 		})
 	}

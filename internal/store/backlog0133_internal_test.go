@@ -1093,6 +1093,7 @@ func TestServiceEventCountersFireAtTheirSites(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	if err := bumpMetricEventTx(ctx, tx, metricEventEpochFanout, 1); err != nil {
 		t.Fatalf("bump: %v", err)
 	}

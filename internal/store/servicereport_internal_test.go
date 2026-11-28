@@ -884,6 +884,7 @@ func TestServiceHealthNowIncludesBreakpointsAtAsOf(t *testing.T) {
 		if err != nil {
 			t.Fatalf("begin: %v", err)
 		}
+		defer tx.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 		_, members, _, err := epochAt(ctx, tx, f.serviceID, at)
 		if err != nil || len(members) == 0 {
 			t.Fatalf("members: %v (%d)", err, len(members))

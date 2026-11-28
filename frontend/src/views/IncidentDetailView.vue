@@ -59,6 +59,24 @@ let loadTicket = 0;
 
 const loading = ref(true);
 const loadError = ref("");
+// iter-0229 (D-0294): a timeline or postmortem read REFUSED by the server is not empty data — it is
+// said in the page's error line, the timeline does not say "No updates yet." and the postmortem part
+// offers no editor of a new postmortem (whose Publish would replace the one that could not be read).
+// A postmortem that does not exist answers 404 and is simply none. `refreshError` is a failed re-read
+// after a posted note (`refresh`), which keeps what the page shows.
+const updatesUnread = ref(false);
+const pmUnread = ref(false);
+const refreshError = ref("");
+const pageError = computed(() =>
+  [
+    loadError.value,
+    updatesUnread.value ? "Could not load the timeline." : "",
+    pmUnread.value ? "Could not load the postmortem." : "",
+    refreshError.value,
+  ]
+    .filter(Boolean)
+    .join(" "),
+);
 const incident = ref<Incident | null>(null);
 const canWrite = computed(() => !!incident.value && session.canProjectWrite(ws.orgId, incident.value.project_id ?? ""));
 const updates = ref<IncidentUpdate[]>([]);
@@ -129,6 +147,9 @@ function clearLoadedData() {
   incident.value = null;
   updates.value = [];
   postmortem.value = null;
+  updatesUnread.value = false;
+  pmUnread.value = false;
+  refreshError.value = "";
   subjectName.value = "";
   preceded.value = [];
   precededLoading.value = false;
@@ -174,12 +195,15 @@ async function loadPreceded(ticket: number, generation: number, projectID: strin
   }
 }
 
-async function loadPhone(ticket: number, generation: number, projectID: string) {
-  phoneDeliveries.value = [];
-  phoneActions.value = [];
-  phoneSnooze.value = null;
+/** `inPlace` (the re-read after a note, iter-0229): the panel keeps what it shows until the answer. */
+async function loadPhone(ticket: number, generation: number, projectID: string, inPlace = false) {
+  if (!inPlace) {
+    phoneDeliveries.value = [];
+    phoneActions.value = [];
+    phoneSnooze.value = null;
+  }
   if (!incident.value || !isCurrentContext(ticket, generation, projectID)) return;
-  phoneState.value = "loading";
+  if (!inPlace) phoneState.value = "loading";
   try {
     const res = await api.GET("/api/v1/incidents/{incidentID}/phone-activity", {
       params: { path: { incidentID: id.value } },
@@ -304,11 +328,15 @@ async function load() {
       return;
     }
 
-    const [inc, ups, pm] = await Promise.all([
+    // iter-0229 round 2 (D-0294) I: each read settles on its own. A REJECTED timeline or postmortem
+    // read is a failed read of that part, exactly as its refusal: the incident stays and the part's
+    // line says it. Only a failure of the incident read itself is "Could not load the incident.".
+    const reads = await Promise.allSettled([
       api.GET("/api/v1/incidents/{incidentID}", { params: { path: { incidentID } } }),
       api.GET("/api/v1/incidents/{incidentID}/updates", { params: { path: { incidentID } } }),
       api.GET("/api/v1/incidents/{incidentID}/postmortem", { params: { path: { incidentID } } }),
     ]);
+    const [inc, ups, pm] = [settledRead(reads[0]), settledRead(reads[1]), settledRead(reads[2])];
     if (!isCurrentContext(ticket, generation, projectID)) return;
     if (inc.error || !inc.data) {
       clearLoadedData();
@@ -323,8 +351,8 @@ async function load() {
       return;
     }
     incident.value = inc.data;
-    updates.value = ups.data ?? [];
-    postmortem.value = pm.error ? null : (pm.data ?? null);
+    applyUpdatesRead(ups);
+    applyPostmortemRead(pm);
     subjectName.value = "";
     loading.value = false;
     loadSubjectName(ticket, generation, projectID).catch(() => {});
@@ -335,6 +363,75 @@ async function load() {
     clearLoadedData();
     loadError.value = "Could not load the incident.";
     loading.value = false;
+  }
+}
+
+type ReadAnswer<T> = { data?: T; error?: unknown; response?: { ok?: boolean; status?: number } };
+/** A read whose request was rejected (fetch threw), as a failed answer with no status: it is never a 404. */
+const REJECTED_READ: ReadAnswer<never> = { data: undefined, error: {}, response: { ok: false, status: 0 } };
+function settledRead<R>(r: PromiseSettledResult<R>): R | ReadAnswer<never> {
+  return r.status === "fulfilled" ? r.value : REJECTED_READ;
+}
+/** A read the server refused: an error answer — also one whose body was empty — not a 2xx. */
+const refusedRead = (r: ReadAnswer<unknown>) => r.error !== undefined || r.response?.ok === false;
+/** A postmortem read that failed for another reason than "there is none" (404). */
+const pmReadFailed = (r: ReadAnswer<unknown>) => refusedRead(r) && r.response?.status !== 404;
+function applyUpdatesRead(res: ReadAnswer<IncidentUpdate[]>) {
+  updatesUnread.value = refusedRead(res);
+  updates.value = updatesUnread.value ? [] : (res.data ?? []);
+}
+function applyPostmortemRead(res: ReadAnswer<Postmortem>) {
+  pmUnread.value = pmReadFailed(res);
+  postmortem.value = refusedRead(res) ? null : (res.data ?? null);
+}
+
+// iter-0229 (D-0294), iter-0227 round 1 item 4: the re-read after a posted note or a Resolve. `load()`
+// cleared the whole page and moved `loadTicket`, so the header, the timeline and the affected monitor
+// blanked while it re-read, the postmortem editor closed with its draft, and another action's answer in
+// flight (a publish) was dropped. This re-reads the incident, its timeline, its postmortem and the Phone
+// panel IN PLACE: nothing is cleared, `loadTicket` stays — so an answer in flight is still applied — and
+// its own answers are dropped, as every other, once another incident or workspace is open. A failed
+// re-read keeps what the page shows and says so; a postmortem saved while it was in flight is not
+// replaced by its older read (`pmSaves`).
+const REFRESH_FAILED = "The update was posted, but the incident could not be reloaded.";
+let pmSaves = 0;
+async function refresh() {
+  const ticket = loadTicket;
+  const generation = workspaceGeneration();
+  const projectID = incident.value?.project_id ?? "";
+  if (!incident.value || !isCurrentContext(ticket, generation, projectID)) return;
+  const incidentID = id.value;
+  const saves = pmSaves;
+  refreshError.value = "";
+  try {
+    // Each part settles on its own (iter-0229 round 2 I): a rejected part keeps what the page shows of
+    // it, as a refused one does, and the parts that were read are applied.
+    const reads = await Promise.allSettled([
+      api.GET("/api/v1/incidents/{incidentID}", { params: { path: { incidentID } } }),
+      api.GET("/api/v1/incidents/{incidentID}/updates", { params: { path: { incidentID } } }),
+      api.GET("/api/v1/incidents/{incidentID}/postmortem", { params: { path: { incidentID } } }),
+    ]);
+    const [inc, ups, pm] = [settledRead(reads[0]), settledRead(reads[1]), settledRead(reads[2])];
+    if (!isCurrentContext(ticket, generation, projectID)) return;
+    let failed = false;
+    if (inc.error || !inc.data) failed = true;
+    else if (inc.data.project_id !== projectID) {
+      // Never another tenant's incident on this page: as `load()` does it.
+      clearLoadedData();
+      loadError.value = "This incident does not belong to the selected project, or you cannot see it.";
+      return;
+    } else incident.value = inc.data;
+    if (refusedRead(ups)) failed = true;
+    else applyUpdatesRead(ups);
+    if (saves === pmSaves) {
+      if (pmReadFailed(pm)) failed = true;
+      else applyPostmortemRead(pm);
+    }
+    if (failed) refreshError.value = REFRESH_FAILED;
+    loadPhone(ticket, generation, projectID, true).catch(() => {});
+  } catch {
+    if (!isCurrentContext(ticket, generation, projectID)) return;
+    refreshError.value = REFRESH_FAILED;
   }
 }
 
@@ -398,9 +495,9 @@ async function addUpdate(forceResolve = false) {
     }
     composer.body = "";
     composer.status = "";
-    await load();
+    await refresh();
   } catch {
-    // The POST was rejected (`load()` catches its own failures); dropped after a switch.
+    // The POST was rejected (`refresh()` catches its own failures); dropped after a switch.
     if (!isCurrentContext(ticket, generation, projectID)) return;
     updateError.value = "Could not post the update.";
   } finally {
@@ -446,6 +543,9 @@ async function publishPostmortem() {
   const projectID = incident.value.project_id ?? "";
   if (!isCurrentContext(ticket, generation, projectID)) return;
   const epoch = draftEpoch;
+  // The error names what the button said when it was clicked (iter-0229): "Save postmortem" over a
+  // stored postmortem, "Publish postmortem" over none.
+  const failed = postmortem.value ? "Could not save the postmortem." : "Could not publish the postmortem.";
   pmPosting.value = true;
   pmError.value = "";
   try {
@@ -455,14 +555,16 @@ async function publishPostmortem() {
     });
     if (!isCurrentContext(ticket, generation, projectID)) return;
     if (res.error || !res.data) {
-      pmError.value = (res.error as { error?: string })?.error || "Could not publish the postmortem.";
+      pmError.value = (res.error as { error?: string })?.error || failed;
       return;
     }
+    pmSaves += 1;
     postmortem.value = res.data;
+    pmUnread.value = false;
     editingPm.value = false;
   } catch {
     if (!isCurrentContext(ticket, generation, projectID)) return;
-    pmError.value = "Could not publish the postmortem.";
+    pmError.value = failed;
   } finally {
     if (epoch === draftEpoch) pmPosting.value = false;
   }
@@ -535,12 +637,12 @@ watch(
         <button type="button" class="text-[12px] text-ink-3 hover:text-ink" @click="switchNotice = ''">Dismiss</button>
       </div>
       <div
-        v-if="loadError"
+        v-if="pageError"
         role="alert"
         data-testid="incident-load-error"
         class="mb-5 rounded border border-down/40 bg-down-weak px-4 py-3 text-[13px] text-down"
       >
-        {{ loadError }}
+        {{ pageError }}
       </div>
 
       <div v-if="incident" class="mb-5">
@@ -722,7 +824,7 @@ watch(
               <p v-if="u.body" class="mt-1 whitespace-pre-wrap text-ink-2" :class="systemNoteKind(u.body) ? 'font-mono text-[12.5px]' : 'text-[13px]'">{{ u.body }}</p>
             </div>
           </li>
-          <li v-if="!updates.length && !loading" class="px-4 py-6 text-center text-[13px] text-ink-3">No updates yet.</li>
+          <li v-if="!updates.length && !loading && !updatesUnread" class="px-4 py-6 text-center text-[13px] text-ink-3">No updates yet.</li>
         </ol>
       </section>
 
@@ -793,7 +895,7 @@ watch(
         </div>
 
         <!-- structured editor (new, or editing an existing one) -->
-        <div v-else-if="canWrite && (editingPm || isResolved)" class="flex flex-col gap-4">
+        <div v-else-if="canWrite && (editingPm || (isResolved && !pmUnread))" class="flex flex-col gap-4">
           <label v-for="sec in pmSections" :key="sec.key" class="flex flex-col gap-[6px]">
             <span class="text-[12px] font-semibold text-ink-2">{{ sec.heading }}</span>
             <textarea v-model="pm[sec.key]" rows="3" :placeholder="sec.placeholder" class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13.5px] outline-none focus:border-accent"></textarea>
@@ -809,7 +911,10 @@ watch(
           </div>
         </div>
 
-        <p v-else class="text-[13px] text-ink-3">A postmortem can be published once the incident is resolved.</p>
+        <!-- An unread postmortem (its read failed; the page's error line says so) offers nothing. A reader
+             without write rights on a resolved incident is told there is none yet (iter-0229 round 2 I):
+             "can be published once the incident is resolved" is about neither this incident nor this reader. -->
+        <p v-else-if="!pmUnread" class="text-[13px] text-ink-3">{{ isResolved ? "No postmortem yet." : "A postmortem can be published once the incident is resolved." }}</p>
       </section>
     </div>
   </AppShell>

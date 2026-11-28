@@ -430,6 +430,7 @@ func TestTheTimelineRowAndTheBumpShareOneTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	if _, err := tx.Exec(ctx, `UPDATE monitors SET `+revisionFenceSetSQL+` WHERE id = $1`, mon.ID); err != nil {
 		_ = tx.Rollback(ctx)
 		t.Fatalf("fence: %v", err)

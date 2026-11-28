@@ -517,6 +517,7 @@ func TestTheWindowsTheFenceAndTheAdvanceShareOneTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	if _, err := tx.Exec(ctx, reserveExpectationsSQL,
 		[]string{m.ID}, []*string{&[]string{ledgerJobA}[0]}, []*string{nil},
 		[]time.Time{now.Add(time.Minute)}, []int32{60},

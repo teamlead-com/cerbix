@@ -203,6 +203,7 @@ func TestTheMachineLeavesAHumanIncidentAlone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	resolved, err := st.ResolveServiceIncidentTx(ctx, tx, f.serviceID, "Resolved automatically.")
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
@@ -913,6 +914,7 @@ func TestAServiceIncidentResolvesAfterTheWaitItActuallyDid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin setup: %v", err)
 	}
+	defer setup.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	if _, _, err := st.OpenServiceIncidentTx(ctx, setup, f.serviceID, f.projectID, "down", domain.ServiceAlertDown, domain.DefaultImpactMapping(), 3, nil); err != nil {
 		_ = setup.Rollback(ctx)
 		t.Fatalf("open: %v", err)
@@ -926,6 +928,7 @@ func TestAServiceIncidentResolvesAfterTheWaitItActuallyDid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin blocker: %v", err)
 	}
+	defer blocker.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	var held string
 	if err := blocker.QueryRow(ctx,
 		`SELECT id FROM incidents WHERE service_id = $1 FOR UPDATE`, f.serviceID).Scan(&held); err != nil {

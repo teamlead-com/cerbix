@@ -75,7 +75,7 @@ describe("IncidentDetailView with the production workspace store", () => {
       }
       if (path === "/api/v1/incidents/{incidentID}/updates") return Promise.resolve({ data: [] });
       if (path === "/api/v1/incidents/{incidentID}/postmortem") {
-        return Promise.resolve({ error: { error: "not found" } });
+        return Promise.resolve({ error: { error: "not found" }, response: { ok: false, status: 404 } });
       }
       if (path === "/api/v1/incidents/{incidentID}/phone-activity") return Promise.resolve({ data: { deliveries: [] } });
       return Promise.resolve({ data: undefined });

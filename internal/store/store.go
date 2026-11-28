@@ -448,10 +448,52 @@ func (s *Store) TruncateAll(ctx context.Context) error {
 	if !strings.Contains(strings.ToLower(dbName), "test") {
 		return fmt.Errorf("store: refusing TruncateAll on non-test database %q (name must contain \"test\")", dbName)
 	}
-	_, err := s.pool.Exec(ctx,
-		`TRUNCATE instance_settings, phone_verifications, phone_deliveries, outbox_deliveries, phone_quota_usage, user_phones, oidc_settings, region_worker_alerts, escalation_policies, oncall_schedules, oncall_overrides, pull_jobs, pull_tests, agent_heartbeats, agent_tokens, outbox_events, heartbeats_daily, monitor_notifications, notification_channels, webhooks, api_tokens, components, status_pages, postmortems, incident_updates, incidents, sla_targets, maintenance_windows, heartbeats, monitors, sessions, auth_flows, memberships, projects, users, organizations RESTART IDENTITY CASCADE`)
-	if err != nil {
-		return fmt.Errorf("store: truncate all: %w", err)
+	// A test process killed mid-test leaves its backends behind (the server notices a dead client
+	// only when it next writes to it), and one of them can sit in a transaction holding a lock on a
+	// table emptied here: the TRUNCATE then waited on it until ctx ended, or — when the leftover was
+	// itself waiting on a table the TRUNCATE had taken — answered 40P01 (iter-0229 F, D-0294). So each
+	// attempt first ends such backends, then truncates under a lock_timeout, and a lock refusal
+	// (40P01, 55P03) is tried again with a bounded backoff while ctx lives.
+	//
+	// Who is ended — every condition at once, so that nothing else is: a client backend of THIS
+	// database only (the gate above ran first; no other database is ever touched); not this
+	// connection; idle in a transaction, or waiting on a lock; in that state for longer than
+	// truncateAllStaleAfter (server clock against server clock); and holding a granted table lock in
+	// this database. Pooled connections of the running process are idle between statements and hold
+	// no table locks, so they are not candidates; a transaction of the running process that blocks
+	// the TRUNCATE for that long would have made it wait until ctx ended anyway.
+	// One TRUNCATE attempt, its lock waits bounded by truncateAllLockWait. It stays inside TruncateAll:
+	// scripts/check-docs-references.py allows exactly this function to empty pull_jobs (FR-032 §13.0).
+	truncateOnce := func() error {
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = '%dms'`, truncateAllLockWait.Milliseconds())); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx,
+			`TRUNCATE instance_settings, phone_verifications, phone_deliveries, outbox_deliveries, phone_quota_usage, user_phones, oidc_settings, region_worker_alerts, escalation_policies, oncall_schedules, oncall_overrides, pull_jobs, pull_tests, agent_heartbeats, agent_tokens, outbox_events, heartbeats_daily, monitor_notifications, notification_channels, webhooks, api_tokens, components, status_pages, postmortems, incident_updates, incidents, sla_targets, maintenance_windows, heartbeats, monitors, sessions, auth_flows, memberships, projects, users, organizations RESTART IDENTITY CASCADE`)
+		if err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	var err error
+	for attempt := 1; ; attempt++ {
+		s.endStaleLockHolders(ctx)
+		if err = truncateOnce(); err == nil {
+			break
+		}
+		if code := pgErrCode(err); (code != "40P01" && code != "55P03") || attempt >= truncateAllAttempts {
+			return fmt.Errorf("store: truncate all: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("store: truncate all: %w", err)
+		case <-time.After(time.Duration(attempt) * 100 * time.Millisecond):
+		}
 	}
 	// TRUNCATE empties rows but leaves the daily heartbeat partitions that are
 	// created at runtime (EnsureHeartbeatPartitions / tests). Drop them so the
@@ -474,6 +516,35 @@ func (s *Store) TruncateAll(ctx context.Context) error {
 	// decision failed until a gate-maintenance test happened to re-run the bootstrap
 	// (FLAKE-0206, iter-0207). The block is idempotent — registered days are skipped.
 	return s.runGateLedgerBootstrap(ctx)
+}
+
+// TruncateAll's bounds for a leftover backend: how long one must have sat idle in a transaction
+// (or waited on a lock) before it is ended, how long one TRUNCATE attempt waits on a lock, and how
+// many attempts there are. A leftover of a killed run has sat far longer than truncateAllStaleAfter
+// by the time the next run starts; the lock wait lets one that was still fresh at the first attempt
+// become stale before the second.
+const (
+	truncateAllStaleAfter = 2 * time.Second
+	truncateAllLockWait   = 3 * time.Second
+	truncateAllAttempts   = 6
+)
+
+// endStaleLockHolders ends the backends TruncateAll's comment describes. Best effort: a failure
+// here (a role without pg_signal_backend, say) leaves the TRUNCATE to answer for itself.
+func (s *Store) endStaleLockHolders(ctx context.Context) {
+	_, _ = s.pool.Exec(ctx, `
+		SELECT pg_terminate_backend(a.pid)
+		  FROM pg_stat_activity a
+		 WHERE a.datname = current_database()
+		   AND a.pid <> pg_backend_pid()
+		   AND a.backend_type = 'client backend'
+		   AND (a.state IN ('idle in transaction', 'idle in transaction (aborted)')
+		        OR (a.state = 'active' AND a.wait_event_type = 'Lock'))
+		   AND a.state_change < clock_timestamp() - make_interval(secs => $1)
+		   AND EXISTS (SELECT 1 FROM pg_locks l
+		                WHERE l.pid = a.pid AND l.granted AND l.locktype = 'relation'
+		                  AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()))`,
+		truncateAllStaleAfter.Seconds())
 }
 
 // runGateLedgerBootstrap re-runs migration 00093's gate-ledger bootstrap block — the days

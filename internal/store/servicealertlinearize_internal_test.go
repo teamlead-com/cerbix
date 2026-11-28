@@ -31,6 +31,9 @@ func startWriterHoldingTheService(
 	if err != nil {
 		t.Fatalf("begin writer: %v", err)
 	}
+	// The writer outlives this helper (the returned func commits it), so its safety-net rollback is a
+	// Cleanup, not a defer: a stop while it is open must not keep its connection from the pool.
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
 	if _, err := tx.Exec(ctx,
 		`SELECT 1 FROM services WHERE id = $1 FOR UPDATE`, serviceID); err != nil {
 		t.Fatalf("writer lock: %v", err)
@@ -193,6 +196,7 @@ func TestAWaitingWriterStampsTheCloseAfterItsWait(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin blocker: %v", err)
 	}
+	defer blocker.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	if _, err := blocker.Exec(ctx,
 		`SELECT 1 FROM services WHERE id = $1 FOR UPDATE`, f.serviceID); err != nil {
 		t.Fatalf("blocker lock: %v", err)
@@ -272,6 +276,7 @@ func TestConcurrentPartialPatchesBothSurvive(t *testing.T) {
 			if err != nil {
 				t.Fatalf("begin blocker: %v", err)
 			}
+			defer blocker.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 			if _, err := blocker.Exec(ctx,
 				`SELECT 1 FROM services WHERE id = $1 FOR UPDATE`, f.serviceID); err != nil {
 				t.Fatalf("blocker lock: %v", err)

@@ -373,14 +373,8 @@ func gateRegistryAgreesWithCatalog(t *testing.T, st *Store, ctx context.Context)
 // and returns a release func. The lock is what a blocked ATTACH/DETACH waits behind.
 func holdLock(t *testing.T, st *Store, ctx context.Context, mode string, rels ...string) func() {
 	t.Helper()
-	conn, err := st.pool.Acquire(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tx, err := conn.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn := acquireForTest(t, st.pool, ctx)
+	tx := beginForTest(t, conn, ctx)
 	if _, err := tx.Exec(ctx, fmt.Sprintf(`LOCK TABLE %s IN %s MODE`, strings.Join(rels, ", "), mode)); err != nil {
 		t.Fatalf("lock %v %s: %v", rels, mode, err)
 	}
@@ -620,6 +614,7 @@ func TestGateMaintLogicalThenPhysicalRetentionAndTheSnapshotGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer otx.Rollback(ctx) //nolint:errcheck // a no-op once the test ended it
 	if _, err := otx.Exec(ctx, `SELECT 1`); err != nil {
 		t.Fatal(err)
 	}

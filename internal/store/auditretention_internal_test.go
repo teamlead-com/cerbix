@@ -147,7 +147,7 @@ func TestAuditRetentionPostgreSQLMatrix(t *testing.T) {
 		}
 		defer other.Close()
 
-		owner, acquired, err := st.TryBecomeLeaderSession(ctx, AuditRetentionMaintenanceLockKey)
+		owner, acquired, err := leaderSessionForTest(t, st, ctx, AuditRetentionMaintenanceLockKey)
 		if err != nil || !acquired {
 			t.Fatalf("first node acquire: acquired=%v err=%v", acquired, err)
 		}
@@ -173,7 +173,7 @@ func TestAuditRetentionPostgreSQLMatrix(t *testing.T) {
 		}
 		defer other.Close()
 
-		owner, acquired, err := st.TryBecomeLeaderSession(ctx, AuditRetentionMaintenanceLockKey)
+		owner, acquired, err := leaderSessionForTest(t, st, ctx, AuditRetentionMaintenanceLockKey)
 		if err != nil || !acquired {
 			t.Fatalf("first node acquire: acquired=%v err=%v", acquired, err)
 		}
@@ -267,30 +267,26 @@ func auditRetentionTestStore(t *testing.T) (*Store, string, context.Context) {
 		t.Fatalf("parse test DSN: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	t.Cleanup(cancel)
 	admin, err := pgxpool.New(ctx, baseDSN)
 	if err != nil {
-		cancel()
 		t.Fatalf("open admin database: %v", err)
 	}
+	// Registered before the stops below (D-0294), and before the drop's Cleanup, which runs first.
+	t.Cleanup(admin.Close)
 	databaseName := fmt.Sprintf("cerbix_test_audit_retention_%d_%d", os.Getpid(), time.Now().UnixNano())
 	if _, err := admin.Exec(ctx, `CREATE DATABASE `+databaseName); err != nil {
-		admin.Close()
-		cancel()
 		t.Fatalf("create audit retention probe database: %v", err)
 	}
 	parsed.Path = "/" + databaseName
 	dsn := parsed.String()
 	if err := Migrate(ctx, dsn); err != nil {
 		_, _ = admin.Exec(context.Background(), `DROP DATABASE IF EXISTS `+databaseName+` WITH (FORCE)`)
-		admin.Close()
-		cancel()
 		t.Fatalf("migrate audit retention probe: %v", err)
 	}
 	st, err := Open(ctx, dsn)
 	if err != nil {
 		_, _ = admin.Exec(context.Background(), `DROP DATABASE IF EXISTS `+databaseName+` WITH (FORCE)`)
-		admin.Close()
-		cancel()
 		t.Fatalf("open audit retention probe: %v", err)
 	}
 	t.Cleanup(func() {
@@ -307,8 +303,6 @@ func auditRetentionTestStore(t *testing.T) (*Store, string, context.Context) {
 		if _, err := admin.Exec(dropCtx, `DROP DATABASE IF EXISTS `+databaseName+` WITH (FORCE)`); err != nil {
 			t.Errorf("drop audit retention probe: %v", err)
 		}
-		admin.Close()
-		cancel()
 	})
 	return st, dsn, ctx
 }

@@ -11,6 +11,8 @@ import (
 	"sort"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/authz"
 	"github.com/teamlead-com/cerbix/internal/domain"
@@ -146,12 +148,40 @@ func (h *Handler) createStatusPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	created, err := h.store.CreateStatusPage(r.Context(), sp)
-	if err != nil {
-		// Slug uniqueness / cross-org project FK violations land here.
+	if statusPageCreateRefused(err) {
 		writeError(w, http.StatusBadRequest, "could not create status page")
 		return
 	}
+	if err != nil {
+		h.serverError(w, "create_status_page", err)
+		return
+	}
 	writeJSON(w, http.StatusCreated, statusPageFor(p, created))
+}
+
+// statusPageCreateRefused reports a store error the request itself caused, answered 400 "could not
+// create status page": a slug already taken (23505), a project that does not exist (23503), a project
+// id that is not a UUID (22P02), and an index entry too large (FR-046 D6), all of which answered so
+// before; and a project that is not the organization's (store.ErrStatusPageProjectNotFound, defect K,
+// iter-0227), which the store now returns for a project that does not exist too — one answer, so the
+// door does not tell whether another organization's project exists. Every other error is the
+// server's (500).
+func statusPageCreateRefused(err error) bool {
+	if errors.Is(err, store.ErrStatusPageProjectNotFound) {
+		return true
+	}
+	if _, ok := store.IndexEntryTooLarge(err); ok {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	switch pgErr.Code {
+	case "23505", "23503", "22P02":
+		return true
+	}
+	return false
 }
 
 // getStatusPage returns a status page's configuration (status_page:read).

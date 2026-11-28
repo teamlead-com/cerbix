@@ -430,9 +430,10 @@ type ResultSink interface {
 // PushRecorder applies a push (dead-man's-switch) heartbeat via its dedicated trusted
 // entrypoint — NOT the shared ResultSink/dispatcher. receivedAt is the ingress DB clock
 // from the token lookup; observedAt is the optional raw client timestamp (zero = absent).
+// Record returns an error only when the result could not be written (the push answers 503).
 // Satisfied by *ingest.PushRecorder. Optional and nil-safe.
 type PushRecorder interface {
-	Record(ctx context.Context, monitorID string, up bool, msg string, receivedAt, observedAt time.Time)
+	Record(ctx context.Context, monitorID string, up bool, msg string, receivedAt, observedAt time.Time) error
 }
 
 // Handler holds API dependencies.

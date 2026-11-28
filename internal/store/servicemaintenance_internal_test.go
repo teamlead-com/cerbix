@@ -398,30 +398,26 @@ func TestConfirmedAnnulActuallyRewritesTheSealedFacts(t *testing.T) {
 
 // drainRepair runs the leader's service slice until the queue empties, exactly as the
 // scheduler sub-tick does.
+//
+// Each slice's claim and closing lifecycle write run under lifecycleWriteBound, 100 ms of host
+// clock. On a slow database one of them refuses — the product's own contract, not a repair defect:
+// a missed write leaves the range `running` under its 60 s lease for the next leader to resume at
+// the durable cursor (D-0225 saw `complete repair range: timeout: context deadline exceeded` on the
+// CI service container). The loop used to stand in for that recovery by expiring the lease by hand
+// on a deadline error; budgetLeader now runs any such refusal again on a fresh session with the
+// queue re-armed, so a refused claim, a server-side refusal and a closed leader connection are
+// covered as well. A non-budget error is still fatal.
 func drainRepair(t *testing.T, st *Store, ctx context.Context) {
 	t.Helper()
-	ls, ok, err := st.TryBecomeLeaderSession(ctx, time.Now().UnixNano())
-	if err != nil || !ok {
-		t.Fatalf("leader session: %v ok=%v", err, ok)
-	}
-	defer ls.Release()
-	for i := 0; i < 50; i++ {
-		worked, err := ls.RunServiceRepairSlice(ctx, time.Now().Add(2*time.Second))
-		if err != nil && errors.Is(err, context.DeadlineExceeded) {
-			// The slice's closing lifecycle write missed the slice deadline. That is the product's
-			// own contract under a slow database, not a repair defect: the range stays `running`
-			// under its 60 s lease and the NEXT leader to claim it resumes at the durable cursor.
-			// D-0225 saw exactly this on the CI service container (`complete repair range:
-			// timeout: context deadline exceeded`, 942 s for the store suite). The test mirrors the
-			// recovery instead of waiting a minute for it: the lease is expired by hand, and the
-			// loop claims again. A NON-deadline error is still fatal.
-			t.Logf("repair slice missed its deadline (%v); expiring the lease as the clock would", err)
-			if _, uerr := st.pool.Exec(ctx,
-				`UPDATE service_repair_ranges SET lease_expires_at = now() - interval '1 second' WHERE state = 'running'`); uerr != nil {
-				t.Fatalf("expire lease: %v", uerr)
-			}
-			continue
+	leader := electBudgetLeader(t, st, ctx)
+	defer func() {
+		if leader.ls != nil {
+			leader.ls.Release()
+			leader.ls = nil
 		}
+	}()
+	for i := 0; i < 50; i++ {
+		worked, err := leader.repairSlice(ctx, 2*time.Second, anyRefusal, nil)
 		if err != nil {
 			t.Fatalf("repair slice: %v", err)
 		}

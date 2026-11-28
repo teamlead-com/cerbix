@@ -40,7 +40,12 @@ func (h *Handler) pushHeartbeat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// observedAt (raw client timestamp) is not accepted by this endpoint yet → zero/absent.
-	h.pushRecorder.Record(r.Context(), mon.ID, up, msg, receivedAt, time.Time{})
+	if err := h.pushRecorder.Record(r.Context(), mon.ID, up, msg, receivedAt, time.Time{}); err != nil {
+		// The recorder has logged record_push_result_failed. The sender retries on its next
+		// interval; a 200 here would acknowledge a result that was never stored.
+		writeError(w, http.StatusServiceUnavailable, "could not record the result")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "monitor_id": mon.ID, "up": up})
 }
 

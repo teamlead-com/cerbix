@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"unicode/utf8"
 
 	"github.com/teamlead-com/cerbix/internal/authz"
 	"github.com/teamlead-com/cerbix/internal/domain"
@@ -170,11 +171,33 @@ func (a *Authenticator) principalFromJWT(ctx context.Context, raw string) (authz
 	return principal, true, nil
 }
 
-// refuseBearer logs `oidc_bearer_refused` and counts it by reason.
+// refusalLogValueMaxBytes bounds the subject and the client in a refusal's log line: a token from
+// any client may carry a claim of any size, and the line must not grow with it.
+const refusalLogValueMaxBytes = 255
+
+// refuseBearer logs `oidc_bearer_refused` and counts it by reason. The subject and the client are
+// logged cut to refusalLogValueMaxBytes at a character boundary; a cut value is followed by its
+// original length in bytes (sub_bytes, client_bytes).
 func (a *Authenticator) refuseBearer(level slog.Level, reason, claimName, client, issuer, sub string) {
-	a.logger.Log(context.Background(), level, "oidc_bearer_refused",
-		"reason", reason, "client_claim", claimName, "client", client, "issuer", issuer, "sub", sub)
+	attrs := []any{"reason", reason, "client_claim", claimName}
+	attrs = appendCutForLog(attrs, "client", "client_bytes", client)
+	attrs = append(attrs, "issuer", issuer)
+	attrs = appendCutForLog(attrs, "sub", "sub_bytes", sub)
+	a.logger.Log(context.Background(), level, "oidc_bearer_refused", attrs...)
 	if a.bearerRefusals != nil {
 		a.bearerRefusals.RecordOIDCBearerRefused(reason)
 	}
+}
+
+// appendCutForLog appends key=value cut to refusalLogValueMaxBytes without splitting a character,
+// and, when it was cut, bytesKey=the value's original length in bytes.
+func appendCutForLog(attrs []any, key, bytesKey, value string) []any {
+	if len(value) <= refusalLogValueMaxBytes {
+		return append(attrs, key, value)
+	}
+	n := refusalLogValueMaxBytes
+	for n > 0 && !utf8.RuneStart(value[n]) {
+		n--
+	}
+	return append(attrs, key, value[:n], bytesKey, len(value))
 }

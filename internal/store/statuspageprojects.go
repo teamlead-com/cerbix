@@ -19,9 +19,17 @@ import (
 // `source`: a conversion deliberately keeps the DORMANT binding's `source_project`, and the renderer
 // already resolves such a component to that project, so filtering here would silently narrow what
 // the page shows compared to what it emails about.
+//
+// Only projects of the PAGE'S organization (defect K, iter-0227). `status_pages.project_id` references
+// `projects (id)` alone, so a page stored before CreateStatusPage checked the organization can name
+// another organization's project; the join below leaves such a project out, and the page then shows
+// none of its incidents or maintenance and mails nobody about them. The components' arm needs no such
+// join: migration 00081 ties `components.org_id` to the page's and `source_project` to that
+// organization by composite foreign keys.
 const statusPageProjectsSQL = `
 	  SELECT sp.project_id FROM status_pages sp
-	   WHERE sp.id = $1 AND sp.project_id IS NOT NULL
+	    JOIN projects p ON p.id = sp.project_id AND p.org_id = sp.org_id
+	   WHERE sp.id = $1
 	   UNION
 	  SELECT c.source_project FROM components c
 	   WHERE c.status_page_id = $1 AND c.source_project IS NOT NULL`
@@ -32,11 +40,13 @@ const statusPageProjectsSQL = `
 // (forward query)` would express it in one string, but it would make the subscriber fan-out a
 // correlated scan of every page for every project; this keeps the text shared and the plan sane.
 //
-// `$1` is the PROJECT and `sp` is the page in the caller's FROM.
+// `$1` is the PROJECT and `sp` is the page in the caller's FROM. The page must be of the project's
+// organization, as in the forward query: the uncorrelated subquery is evaluated once, not per page.
 const statusPageReportsProjectSQL = `(
-		    sp.project_id = $1
-		    OR EXISTS (SELECT 1 FROM components c
-		                WHERE c.status_page_id = sp.id AND c.source_project = $1)
+		    sp.org_id = (SELECT p.org_id FROM projects p WHERE p.id = $1)
+		    AND (sp.project_id = $1
+		         OR EXISTS (SELECT 1 FROM components c
+		                     WHERE c.status_page_id = sp.id AND c.source_project = $1))
 		)`
 
 // StatusPageProjectIDs is the FORWARD direction: which projects' incidents this page reports.

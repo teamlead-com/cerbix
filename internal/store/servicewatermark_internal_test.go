@@ -45,14 +45,13 @@ func TestForwardAdvanceKeepsUpWithALongEra(t *testing.T) {
 	plantRange(t, st, ctx, rf, epochID, era, through, minute, 0, 0, 0, "sealed")
 	setWatermark(t, st, ctx, rf, era, through)
 
-	ls, ok, err := st.TryBecomeLeaderSession(ctx, time.Now().UnixNano())
-	if err != nil || !ok {
-		t.Fatalf("leader session: ok=%v err=%v", ok, err)
-	}
-	defer ls.Release()
+	// The production 250 ms is this test's subject; the repair claim each slice opens with, and a
+	// closing lifecycle write, run under lifecycleWriteBound instead, and a refusal of either is run
+	// again on a fresh session (budgetLeader). A refusal of the forward pass is still the verdict.
+	leader := electBudgetLeader(t, st, ctx)
 
 	for i := 0; i < 5; i++ {
-		if _, err := ls.RunServiceSlice(ctx, time.Now().Add(250*time.Millisecond)); err != nil {
+		if _, err := leader.serviceSlice(ctx, 250*time.Millisecond, claimOrLifecycleRefusals, nil); err != nil {
 			t.Fatalf("slice %d failed: %v — the watermark recompute must not depend on the era's length", i, err)
 		}
 	}

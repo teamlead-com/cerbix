@@ -3,7 +3,13 @@
 Statuses: `TODO`, `IN_PROGRESS`, `DONE`. `DEFERRED` is not permitted. Every `DONE` links to code,
 tests, and metrics.
 
-## Latest closed iteration (iter-0226 — FR-047 / NFR-040: a notification channel's settings have a length, and an identity that cannot be stored is a refused sign-in, built to the approved spec revision 3 with no mock (no new screen, the owner's decision); OPENED 2026-11-27, CLOSED 2026-11-27 by the owner after the external code review (APPROVED 0/0/0/4 at `8b974cc9`, answered; confirming pass APPROVED 0/0/0/0 at `d073cefa`); D-0291; no migration; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0226](iterations/iter-0226.md))
+## Latest closed iteration (iter-0227 — small defects found outside the tasks, A–P: a status page cannot be bound to another organization's project, and fifteen smaller fixes; no spec (defect fixes) and no mock; OPENED 2026-11-27, CLOSED 2026-11-28 by the owner after the external code review (APPROVED 0/0/0/2 at `3fe45c7d`; P3-2 answered at `dc4dd338`, P3-1 moved to iter-0229); D-0292; no migration; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0227](iterations/iter-0227.md))
+
+| ID | Acceptance criterion | Status | Evidence |
+| --- | --- | --- | --- |
+| DoD-0227 | Every defect fixed has a test that was red before its fix; D is withdrawn as not a defect of the product and P is left for its own spec; `make race-both` in both modes, `make docs-check`, the SPA build, vitest, `make spa-snapshot` and `make dev-test` are green and the review is answered. | DONE | [`iter-0227.md`](iterations/iter-0227.md) and D-0292: 38 packages ok in each mode, vitest 194 / 2,487, `make dev-test` 112 passed + 1 skipped; the reviewer's own runs and 23 mutants, all red. |
+
+## Previous closed iteration (iter-0226 — FR-047 / NFR-040: a notification channel's settings have a length, and an identity that cannot be stored is a refused sign-in, built to the approved spec revision 3 with no mock (no new screen, the owner's decision); OPENED 2026-11-27, CLOSED 2026-11-27 by the owner after the external code review (APPROVED 0/0/0/4 at `8b974cc9`, answered; confirming pass APPROVED 0/0/0/0 at `d073cefa`); D-0291; no migration; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0226](iterations/iter-0226.md))
 
 | ID | Acceptance criterion | Status | Evidence |
 | --- | --- | --- | --- |

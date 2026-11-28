@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
 
@@ -102,7 +104,7 @@ func TestRunningRangeIsNotAbsorbed(t *testing.T) {
 	if err := st.EnqueueRepairRange(ctx, f.projectID, f.serviceID, base, base.Add(time.Hour), ReasonBackfill); err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
-	claimed, ok, err := st.ClaimRepairRange(ctx)
+	claimed, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 	if err != nil || !ok {
 		t.Fatalf("claim: %v ok=%v", err, ok)
 	}
@@ -132,11 +134,11 @@ func TestRunRepairRangeMaterializesAndCompletes(t *testing.T) {
 	if err := st.EnqueueRepairRange(ctx, f.projectID, f.serviceID, base, base.Add(5*time.Minute), ReasonBackfill); err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
-	r, ok, err := st.ClaimRepairRange(ctx)
+	r, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 	if err != nil || !ok {
 		t.Fatalf("claim: %v ok=%v", err, ok)
 	}
-	if err := st.RunRepairRange(ctx, r, time.Now().Add(30*time.Second)); err != nil {
+	if err := runWithinBudget(t, st, ctx, st.pool, r, time.Now().Add(30*time.Second), standaloneLifecycle); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	state, cursor := rangeState(t, st, ctx, r.ID)
@@ -167,12 +169,12 @@ func TestRangeOutOfSliceResumesFromItsCursor(t *testing.T) {
 	if err := st.EnqueueRepairRange(ctx, f.projectID, f.serviceID, base, base.Add(2*time.Hour), ReasonBackfill); err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
-	r, ok, err := st.ClaimRepairRange(ctx)
+	r, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 	if err != nil || !ok {
 		t.Fatalf("claim: %v ok=%v", err, ok)
 	}
 	// A deadline already in the past: the very first check must release rather than run.
-	if err := st.RunRepairRange(ctx, r, time.Now().Add(-time.Second)); err != nil {
+	if err := runWithinBudget(t, st, ctx, st.pool, r, time.Now().Add(-time.Second), standaloneLifecycle); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	state, cursor := rangeState(t, st, ctx, r.ID)
@@ -184,14 +186,14 @@ func TestRangeOutOfSliceResumesFromItsCursor(t *testing.T) {
 	}
 
 	// A claim resumes from the cursor, and the second run finishes the whole range.
-	r2, ok, err := st.ClaimRepairRange(ctx)
+	r2, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 	if err != nil || !ok {
 		t.Fatalf("second claim: %v ok=%v", err, ok)
 	}
 	if !r2.Cursor.Equal(cursor) {
 		t.Errorf("the claim resumed at %s, want the stored cursor %s", r2.Cursor, cursor)
 	}
-	if err := st.RunRepairRange(ctx, r2, time.Now().Add(60*time.Second)); err != nil {
+	if err := runWithinBudget(t, st, ctx, st.pool, r2, time.Now().Add(60*time.Second), standaloneLifecycle); err != nil {
 		t.Fatalf("second run: %v", err)
 	}
 	if state, _ := rangeState(t, st, ctx, r2.ID); state != "complete" {
@@ -211,7 +213,7 @@ func TestMaintenanceMutationSupersedesARunningBatch(t *testing.T) {
 	if err := st.EnqueueRepairRange(ctx, f.projectID, f.serviceID, base, base.Add(2*time.Hour), ReasonBackfill); err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
-	r, ok, err := st.ClaimRepairRange(ctx)
+	r, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 	if err != nil || !ok {
 		t.Fatalf("claim: %v ok=%v", err, ok)
 	}
@@ -224,7 +226,7 @@ func TestMaintenanceMutationSupersedesARunningBatch(t *testing.T) {
 		t.Fatalf("bump generation: %v", err)
 	}
 
-	if err := st.RunRepairRange(ctx, r, time.Now().Add(30*time.Second)); err != nil {
+	if err := runWithinBudget(t, st, ctx, st.pool, r, time.Now().Add(30*time.Second), standaloneLifecycle); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	state, _ := rangeState(t, st, ctx, r.ID)
@@ -259,18 +261,18 @@ func TestConcurrentClaimsTakeDifferentRanges(t *testing.T) {
 	if err := st.EnqueueRepairRange(ctx, f.projectID, f.serviceID, base.Add(2*time.Hour), base.Add(3*time.Hour), ReasonMaintenance); err != nil {
 		t.Fatalf("b: %v", err)
 	}
-	first, ok, err := st.ClaimRepairRange(ctx)
+	first, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 	if err != nil || !ok {
 		t.Fatalf("first claim: %v ok=%v", err, ok)
 	}
-	second, ok, err := st.ClaimRepairRange(ctx)
+	second, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 	if err != nil || !ok {
 		t.Fatalf("second claim: %v ok=%v", err, ok)
 	}
 	if first.ID == second.ID {
 		t.Error("two claims returned the same range")
 	}
-	third, ok, err := st.ClaimRepairRange(ctx)
+	third, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 	if err != nil {
 		t.Fatalf("third claim: %v", err)
 	}
@@ -327,16 +329,32 @@ func TestACrashedLeadersClaimIsReclaimedAfterItsLease(t *testing.T) {
 		t.Fatalf("enqueue: %v", err)
 	}
 
-	// Claim on a dedicated connection, then destroy that backend — a leader losing its node.
-	conn, err := st.pool.Acquire(ctx)
-	if err != nil {
-		t.Fatalf("acquire: %v", err)
-	}
+	// Claim on a dedicated connection, then destroy that backend — a leader losing its node. The
+	// claim runs under lifecycleWriteBound; a refusal for it is run again, on a fresh connection
+	// (the client net closes the one it refused on), with the queue re-armed.
+	var conn *pgxpool.Conn
+	defer func() {
+		if conn != nil {
+			conn.Release() // a test that fails holding it would hang the store's Close
+		}
+	}()
 	var pid int32
-	if err := conn.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
-		t.Fatalf("pid: %v", err)
-	}
-	claimed, ok, err := st.claimRepairRangeOn(ctx, conn)
+	var claimed RepairRange
+	var ok bool
+	err := repairStepWithinBudget(t, st, ctx, func(error) bool { return true }, func(ctx context.Context, _ bool) error {
+		if conn != nil {
+			conn.Release()
+		}
+		var err error
+		if conn, err = st.pool.Acquire(ctx); err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+		if err := conn.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+			t.Fatalf("pid: %v", err)
+		}
+		claimed, ok, err = st.claimRepairRangeOn(ctx, conn)
+		return err
+	})
 	if err != nil || !ok {
 		t.Fatalf("claim: %v ok=%v", err, ok)
 	}
@@ -347,6 +365,7 @@ func TestACrashedLeadersClaimIsReclaimedAfterItsLease(t *testing.T) {
 	// instead of lending the corpse to the next caller.
 	_, _ = conn.Exec(ctx, `SELECT 1`)
 	conn.Release()
+	conn = nil
 
 	if state, _ := rangeState(t, st, ctx, claimed.ID); state != "running" {
 		t.Fatalf("state = %q after the leader died, want running (the claim was committed)", state)
@@ -354,7 +373,7 @@ func TestACrashedLeadersClaimIsReclaimedAfterItsLease(t *testing.T) {
 
 	// Nobody may steal it while the lease is live — otherwise a slow but healthy leader has
 	// its own range worked concurrently by a second one.
-	if _, ok, err := st.claimRepairRangeOn(ctx, st.pool); err != nil {
+	if _, ok, err := claimWithinBudget(t, st, ctx, st.pool); err != nil {
 		t.Fatalf("claim during lease: %v", err)
 	} else if ok {
 		t.Fatal("a live lease was stolen; two leaders would work the same range at once")
@@ -368,7 +387,7 @@ func TestACrashedLeadersClaimIsReclaimedAfterItsLease(t *testing.T) {
 		t.Fatalf("expire lease: %v", err)
 	}
 
-	reclaimed, ok, err := st.claimRepairRangeOn(ctx, st.pool)
+	reclaimed, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 	if err != nil {
 		t.Fatalf("reclaim: %v", err)
 	}
@@ -472,16 +491,23 @@ func TestLongRepairProgressesUnderProductionSlices(t *testing.T) {
 		}
 	})
 
-	ls, ok, err := st.TryBecomeLeaderSession(ctx, time.Now().UnixNano())
-	if err != nil || !ok {
-		t.Fatalf("leader session: ok=%v err=%v", ok, err)
+	// The slices' own 250 ms is this test's subject; the claim and the closing lifecycle write each
+	// slice runs under lifecycleWriteBound are not. A refusal of either is run again on a fresh
+	// session from the durable cursor (budgetLeader); "no failure counted" is checked after every
+	// attempt, refused or not.
+	leader := electBudgetLeader(t, st, ctx)
+	noFailureCounted := func(i int) func(bool, error) {
+		return func(bool, error) {
+			if _, attempts := repairRangeState(t, st, ctx, rid); attempts != 0 {
+				t.Fatalf("slice %d counted a failure (attempts=%d): running out of slice is a stop, not an error", i, attempts)
+			}
+		}
 	}
-	defer ls.Release()
 
 	prev := from
 	state := ""
 	for i := 0; i < 12 && state != "complete"; i++ {
-		if _, err := ls.RunServiceRepairSlice(ctx, time.Now().Add(250*time.Millisecond)); err != nil {
+		if _, err := leader.repairSlice(ctx, 250*time.Millisecond, claimOrLifecycleRefusals, noFailureCounted(i)); err != nil {
 			t.Logf("slice %d: %v", i, err)
 		}
 		var cursor time.Time
@@ -569,15 +595,18 @@ func repairRangeState(t *testing.T, st *Store, ctx context.Context, rid string) 
 func TestRepairTailTimeoutOnOneBucketIsNotAFault(t *testing.T) {
 	st, ctx, rid, base := lateRepairRange(t)
 	bucketWriteTrigger(t, st, ctx, `PERFORM pg_sleep(0.075)`)
-	ls, ok, err := st.TryBecomeLeaderSession(ctx, time.Now().UnixNano())
-	if err != nil || !ok {
-		t.Fatalf("leader session: ok=%v err=%v", ok, err)
-	}
-	defer ls.Release()
+	// A refused claim or closing lifecycle write (lifecycleWriteBound, not this test's subject) is
+	// run again from the durable cursor (budgetLeader); "no failure counted" is checked after every
+	// attempt.
+	leader := electBudgetLeader(t, st, ctx)
 
 	prev := base
 	for i := 0; i < 3; i++ {
-		if _, err := ls.RunServiceRepairSlice(ctx, time.Now().Add(250*time.Millisecond)); err != nil {
+		if _, err := leader.repairSlice(ctx, 250*time.Millisecond, claimOrLifecycleRefusals, func(bool, error) {
+			if _, attempts := repairRangeState(t, st, ctx, rid); attempts != 0 {
+				t.Fatalf("slice %d: running out at the slice's tail counted as a fault (attempts=%d)", i, attempts)
+			}
+		}); err != nil {
 			t.Logf("slice %d: %v", i, err)
 		}
 		cursor, attempts := repairRangeState(t, st, ctx, rid)
@@ -628,14 +657,14 @@ func TestRepairTimeoutIsAReleaseAfterProgressAndAFaultOnAFreshBucket(t *testing.
 	bucketWriteTrigger(t, st, ctx, fmt.Sprintf(
 		`IF NEW.bucket_start >= '%s'::timestamptz THEN PERFORM nextval('iter0198_slow_reached'); PERFORM pg_sleep(1); END IF`,
 		base.Add(time.Minute).Format(time.RFC3339)))
-	ls, ok, err := st.TryBecomeLeaderSession(ctx, time.Now().UnixNano())
-	if err != nil || !ok {
-		t.Fatalf("leader session: ok=%v err=%v", ok, err)
-	}
-	defer ls.Release()
+	// A refused CLAIM (lifecycleWriteBound) is run again on a fresh session (budgetLeader). Slice 0's
+	// closing release is not: a retry would open a fresh slice on the slow bucket and count the fault
+	// that slice 1 exists to show, so a refused release there stays this test's failure. Slice 1's
+	// closing fail write is run again from the same cursor, which meets the same slow bucket again.
+	leader := electBudgetLeader(t, st, ctx)
 
 	first := base.Add(time.Minute)
-	if _, err := ls.RunServiceRepairSlice(ctx, time.Now().Add(250*time.Millisecond)); err != nil {
+	if _, err := leader.repairSlice(ctx, 250*time.Millisecond, claimRefusals, nil); err != nil {
 		t.Errorf("slice 0: a timeout after progress must release, got %v", err)
 	}
 	if n := reached(); n < 1 {
@@ -646,7 +675,7 @@ func TestRepairTimeoutIsAReleaseAfterProgressAndAFaultOnAFreshBucket(t *testing.
 	}
 
 	before := reached()
-	_, err = ls.RunServiceRepairSlice(ctx, time.Now().Add(250*time.Millisecond))
+	_, err := leader.repairSlice(ctx, 250*time.Millisecond, claimOrLifecycleRefusals, nil)
 	if reached() <= before {
 		t.Fatalf("test setup: slice 1 never reached the slow statement")
 	}
@@ -665,13 +694,11 @@ func TestRepairLockTimeoutKeepsTheFailurePath(t *testing.T) {
 	bucketWriteTrigger(t, st, ctx, fmt.Sprintf(
 		`IF NEW.bucket_start >= '%s'::timestamptz THEN RAISE EXCEPTION 'iter0198 forced lock timeout' USING ERRCODE = '55P03'; END IF`,
 		base.Add(time.Minute).Format(time.RFC3339)))
-	ls, ok, err := st.TryBecomeLeaderSession(ctx, time.Now().UnixNano())
-	if err != nil || !ok {
-		t.Fatalf("leader session: ok=%v err=%v", ok, err)
-	}
-	defer ls.Release()
+	// A refused claim or closing fail write (lifecycleWriteBound) is run again from the durable
+	// cursor on a fresh session (budgetLeader); the 55P03 is never budget-shaped, so it is the verdict.
+	leader := electBudgetLeader(t, st, ctx)
 
-	_, err = ls.RunServiceRepairSlice(ctx, time.Now().Add(250*time.Millisecond))
+	_, err := leader.repairSlice(ctx, 250*time.Millisecond, claimOrLifecycleRefusals, nil)
 	if pgErrCode(err) != "55P03" {
 		t.Errorf("slice error = %v, want the 55P03", err)
 	}

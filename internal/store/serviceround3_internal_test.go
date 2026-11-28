@@ -259,21 +259,14 @@ func TestForwardSliceLeavesTheLeaderSessionUnpoisoned(t *testing.T) {
 		beat(t, st, ctx, f.http, base.Add(time.Duration(i)*time.Minute+10*time.Second), true)
 	}
 
-	ls, ok, err := st.TryBecomeLeaderSession(ctx, time.Now().UnixNano())
-	if err != nil || !ok {
-		t.Fatalf("leader session: %v ok=%v", err, ok)
-	}
-	released := false
-	defer func() {
-		if !released {
-			ls.Release()
-		}
-	}()
-
 	// Run REAL slices on the pinned connection, with a deadline tight enough that the
-	// timeouts are set to a small value.
+	// timeouts are set to a small value. Each slice opens with a repair claim under
+	// lifecycleWriteBound; a claim or closing lifecycle write refused for it is run again on a fresh
+	// session (budgetLeader), and the checks below run on the session that ran the last slices. Any
+	// other refusal of a slice is still this test's failure.
+	leader := electBudgetLeader(t, st, ctx)
 	for i := 0; i < 10; i++ {
-		worked, err := ls.RunServiceSlice(ctx, time.Now().Add(250*time.Millisecond))
+		worked, err := leader.serviceSlice(ctx, 250*time.Millisecond, claimOrLifecycleRefusals, nil)
 		if err != nil {
 			t.Fatalf("slice %d: %v", i, err)
 		}
@@ -281,6 +274,7 @@ func TestForwardSliceLeavesTheLeaderSessionUnpoisoned(t *testing.T) {
 			break
 		}
 	}
+	ls := leader.ls
 
 	// The session's timeouts are the defaults again. If a slice's SET leaked, everything
 	// that runs on this connection from now on — the leadership Check included — inherits a
@@ -336,7 +330,7 @@ func TestForwardSliceLeavesTheLeaderSessionUnpoisoned(t *testing.T) {
 	// Release frees the lock for a successor — the unlock ran on a healthy session.
 	key := ls.key
 	ls.Release()
-	released = true
+	leader.ls = nil
 	successor, ok2, err := st.TryBecomeLeaderSession(ctx, key)
 	if err != nil || !ok2 {
 		t.Fatalf("the released lock could not be re-acquired: ok=%v err=%v", ok2, err)
@@ -404,13 +398,11 @@ func TestRecomputeOverDestroyedEvidenceFailsClosed(t *testing.T) {
 	if err := st.EnqueueRepairRange(ctx, f.projectID, f.serviceID, base, base.Add(3*time.Minute), ReasonAdmin); err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
-	ls, lok, err := st.TryBecomeLeaderSession(ctx, time.Now().UnixNano())
-	if err != nil || !lok {
-		t.Fatalf("leader: %v ok=%v", err, lok)
-	}
-	defer ls.Release()
+	// Each slice's claim and closing lifecycle write run under lifecycleWriteBound; a refusal for it
+	// is run again on a fresh session (budgetLeader), the queue re-armed.
+	leader := electBudgetLeader(t, st, ctx)
 	for i := 0; i < 10; i++ {
-		worked, err := ls.RunServiceRepairSlice(ctx, time.Now().Add(2*time.Second))
+		worked, err := leader.repairSlice(ctx, 2*time.Second, anyRefusal, nil)
 		if !worked {
 			break
 		}
@@ -1156,8 +1148,9 @@ func TestABlockedReleaseFallsBackToTheLease(t *testing.T) {
 	}
 
 	// Claim first — the queue must be free for that — THEN block the table, so the batch's
-	// budget expires and the release write is what hits the lock.
-	claimed, ok, err := st.claimRepairRangeOn(ctx, st.pool)
+	// budget expires and the release write is what hits the lock. The claim is setup, not the
+	// subject: a refusal for its own lifecycleWriteBound is run again (claimWithinBudget).
+	claimed, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 	if err != nil || !ok {
 		t.Fatalf("claim: %v ok=%v", err, ok)
 	}
@@ -1203,7 +1196,7 @@ func TestABlockedReleaseFallsBackToTheLease(t *testing.T) {
 		claimed.ID); err != nil {
 		t.Fatalf("lapse lease: %v", err)
 	}
-	reclaimed, ok, err := st.claimRepairRangeOn(ctx, st.pool)
+	reclaimed, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 	if err != nil || !ok {
 		t.Fatalf("reclaim after the missed release: %v ok=%v", err, ok)
 	}
@@ -1221,7 +1214,8 @@ func TestALifecycleWriteIsCappedUnderAGenerousDeadline(t *testing.T) {
 	if err := st.EnqueueRepairRange(ctx, f.projectID, f.serviceID, base, base.Add(10*time.Minute), ReasonBackfill); err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
-	claimed, ok, err := st.claimRepairRangeOn(ctx, st.pool)
+	// The claim is setup; a refusal for its own lifecycleWriteBound is run again (claimWithinBudget).
+	claimed, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 	if err != nil || !ok {
 		t.Fatalf("claim: %v ok=%v", err, ok)
 	}
@@ -1376,7 +1370,7 @@ func TestAFullSliceBlockedAtTheLifecycleWriteHoldsCadence(t *testing.T) {
 		rangeID); err != nil {
 		t.Fatalf("lapse lease: %v", err)
 	}
-	reclaimed, ok, err := st.claimRepairRangeOn(ctx, st.pool)
+	reclaimed, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 	if err != nil || !ok {
 		t.Fatalf("reclaim after the lapsed lease: %v ok=%v", err, ok)
 	}

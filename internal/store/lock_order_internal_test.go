@@ -688,7 +688,8 @@ func TestServiceAndMaintenanceWritersDoNotDeadlockWithDeletions(t *testing.T) {
 			if err := st.EnqueueRepairRange(ctx, f.projectID, f.serviceID, base, base.Add(2*time.Minute), ReasonMaintenance); err != nil {
 				t.Fatal(err)
 			}
-			r, ok, err := st.ClaimRepairRange(ctx)
+			// The claim is setup, under its own lifecycleWriteBound: a refusal for it is run again.
+			r, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 			if err != nil || !ok {
 				t.Fatalf("claim the repair range: %v ok=%v", err, ok)
 			}

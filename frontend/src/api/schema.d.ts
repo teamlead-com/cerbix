@@ -6754,6 +6754,15 @@ export interface paths {
                     };
                 };
                 404: components["responses"]["NotFound"];
+                /** @description The result could not be recorded (a store failure, including a deadlock on every run of the write): `{"error": "could not record the result"}`. Nothing was recorded; push again. */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         delete?: never;

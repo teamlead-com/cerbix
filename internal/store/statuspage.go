@@ -27,6 +27,11 @@ func scanStatusPage(row pgx.Row) (domain.StatusPage, error) {
 	return sp, nil
 }
 
+// ErrStatusPageProjectNotFound is returned when a status page names a project that is not a project
+// of the page's own organization: one that does not exist and one of another organization answer
+// alike, because the difference between them is a cross-tenant existence oracle.
+var ErrStatusPageProjectNotFound = errors.New("store: status page project not found in its organization")
+
 // CreateStatusPage inserts a status page (validated in domain).
 func (s *Store) CreateStatusPage(ctx context.Context, sp domain.StatusPage) (domain.StatusPage, error) {
 	if err := sp.Validate(); err != nil {
@@ -38,13 +43,30 @@ func (s *Store) CreateStatusPage(ctx context.Context, sp domain.StatusPage) (dom
 	}
 	// The organization first (iter-0220, insertUnderOrgTx): a project's page checks the
 	// organization and the project in one statement.
+	//
+	// The project must be one of the PAGE'S organization (defect K, iter-0227). The foreign key
+	// `status_pages.project_id → projects (id)` proves only that the project exists, so this is
+	// checked in the INSERT itself: no row is written unless the project is the organization's. The
+	// subquery takes the project FOR KEY SHARE, the lock the foreign key check takes on it anyway, in
+	// the same place in the lock order (organization, then project). Under READ COMMITTED a locking
+	// read re-checks `org_id` on the newest committed version of the row, and while it is held the
+	// project can be neither deleted nor given another `org_id` — a column of the unique key
+	// (id, org_id), so changing it conflicts with FOR KEY SHARE. No code moves a project between
+	// organizations; the statement does not rely on that.
 	var created domain.StatusPage
 	err := s.insertUnderOrgTx(ctx, sp.OrgID, "", func(tx pgx.Tx) error {
 		var err error
 		created, err = scanStatusPage(tx.QueryRow(ctx,
 			`INSERT INTO status_pages (org_id, project_id, slug, title, visibility, unlisted_token)
-			 VALUES ($1,$2,$3,$4,$5,$6) RETURNING `+statusPageColumns,
+			 SELECT $1::uuid, $2::uuid, $3::text, $4::text, $5::text, $6::text
+			  WHERE $2::uuid IS NULL
+			     OR EXISTS (SELECT 1 FROM projects p WHERE p.id = $2::uuid AND p.org_id = $1::uuid FOR KEY SHARE)
+			 RETURNING `+statusPageColumns,
 			sp.OrgID, projID, sp.Slug, sp.Title, sp.Visibility, sp.UnlistedToken))
+		if noRows(err) {
+			// A project that does not exist and one of another organization: one answer.
+			return ErrStatusPageProjectNotFound
+		}
 		return err
 	})
 	if err != nil {

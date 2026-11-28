@@ -3677,6 +3677,13 @@ paths:
                   monitor_id: { type: string, format: uuid }
                   up: { type: boolean }
         '404': { $ref: '#/components/responses/NotFound' }
+        '503':
+          description: >-
+            The result could not be recorded (a store failure, including a deadlock on every run of
+            the write): `{"error": "could not record the result"}`. Nothing was recorded; push again.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
   /api/v1/organizations/{orgID}/tokens:
     parameters: [ { $ref: '#/components/parameters/OrgID' } ]

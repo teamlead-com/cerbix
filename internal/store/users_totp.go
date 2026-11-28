@@ -142,12 +142,34 @@ func (s *Store) DisableTOTP(ctx context.Context, userID string) error {
 
 // ReplaceRecoveryCodes deletes any existing recovery codes and stores the given
 // hashes (one per code).
+//
+// The user's row is locked FIRST (iter-0220 § 7 item 3): DeleteUser locks the user FOR UPDATE and
+// then, deleting it, cascades into the recovery codes. Deleting the old codes first and meeting the
+// user only at the new codes' foreign key (FOR KEY SHARE) closed a cycle with a deletion in between
+// (40P01).
+//
+// The lock is FOR NO KEY UPDATE, so two replacements for one person run one after the other
+// (iter-0227, item 6 of the defects found outside the task). Under FOR KEY SHARE both passed the
+// lock together; the second's DELETE took its snapshot before the first committed, could not see the
+// codes the first inserted, and both sets survived. Now the second waits at the user row, and its
+// DELETE, a later statement, sees and removes the first set: one set remains, the later commit's.
+// It is the lock EnableTOTP's FOR UPDATE and DisableTOTP's UPDATE of the user also conflict with,
+// taken in the same order (the user before the codes). It does not conflict with the FOR KEY SHARE a
+// session or code insert takes through its foreign key, and a code consumption locks only the code row.
+// For a user that does not exist it locks nothing, and the replacement answers as it did before: an
+// INSERT refused by the foreign key, or nil when there is nothing to insert. A malformed id never
+// reaches the lock (pgUUIDText): the DELETE below refuses it as before.
 func (s *Store) ReplaceRecoveryCodes(ctx context.Context, userID string, hashes []string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: begin recovery codes: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	if pgUUIDText(userID) {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE`, userID); err != nil {
+			return fmt.Errorf("store: lock user for recovery codes: %w", err)
+		}
+	}
 	if err := replaceRecoveryCodes(ctx, tx, userID, hashes); err != nil {
 		return err
 	}

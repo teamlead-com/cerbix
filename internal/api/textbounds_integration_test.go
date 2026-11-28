@@ -173,9 +173,30 @@ func refused(t *testing.T, label string, rec *httptest.ResponseRecorder, field s
 
 func truncate(s string) string {
 	if len(s) > 300 {
-		return s[:300] + "…"
+		n := 300
+		for n > 0 && !utf8.RuneStart(s[n]) { // never split a character
+			n--
+		}
+		return s[:n] + "…"
 	}
 	return s
+}
+
+// TestTruncateCutsAtCharacterBoundary: the failure-message helper above never splits a character —
+// a message of multibyte text whose 300th byte falls inside a character is cut before it, and the
+// result is valid UTF-8 of at most 300 bytes plus the ellipsis.
+func TestTruncateCutsAtCharacterBoundary(t *testing.T) {
+	s := strings.Repeat("a", 299) + strings.Repeat("я", 10) // byte 300 is the middle of the first "я"
+	got := truncate(s)
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncate split a character: %q", got[len(got)-8:])
+	}
+	if body := strings.TrimSuffix(got, "…"); body != strings.Repeat("a", 299) {
+		t.Fatalf("truncate kept %d bytes %q, want the 299 bytes before the split character", len(body), body[len(body)-4:])
+	}
+	if short := "ok я"; truncate(short) != short {
+		t.Fatalf("truncate changed a short message: %q", truncate(short))
+	}
 }
 
 func (d *boundsDB) stored(table, col, id string) string {

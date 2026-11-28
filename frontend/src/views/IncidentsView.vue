@@ -68,6 +68,9 @@ async function loadSubjectNames(list: Incident[], scope: ProjectScope) {
   monitorNames.value = m;
 }
 const detailLoading = ref(false);
+// A rejected read of the selected incident, in its Timeline block (iter-0227 M); cleared by the next
+// selection and by a project switch.
+const detailError = ref("");
 
 // ── The project a request belongs to ────────────────────────────────────────────────────────────
 // A project is a tenant boundary: an answer sent for project A must never be drawn as B's (iter-0223,
@@ -97,9 +100,11 @@ function resetProjectState() {
   postmortem.value = null;
   affected.value = null;
   detailLoading.value = false;
+  detailError.value = "";
   serviceSlugs.value = {};
   monitorNames.value = {};
   resolving.value = false;
+  statusError.value = "";
 }
 function projectChanged() {
   resetProjectState();
@@ -181,11 +186,15 @@ async function select(id: string) {
   const scope = projectScope();
   const seq = ++selectSeq;
   const mine = () => seq === selectSeq && isCurrent(scope);
+  // A failed status change belongs to the incident it was sent for, not to the one selected next.
+  if (id !== selectedID.value) statusError.value = "";
   selectedID.value = id;
   detailLoading.value = true;
+  detailError.value = "";
   updates.value = [];
   postmortem.value = null;
   affected.value = null;
+  let timelineRead = false;
   try {
     const inc = incidents.value.find((i) => i.id === id);
     const [u, pm] = await Promise.all([
@@ -195,11 +204,16 @@ async function select(id: string) {
     if (!mine()) return;
     updates.value = u.data ?? [];
     postmortem.value = pm.data ?? null;
+    timelineRead = true;
     if (inc?.monitor_id) {
       const m = await api.GET("/api/v1/monitors/{monitorID}", { params: { path: { monitorID: inc.monitor_id } } });
       if (!mine()) return;
       affected.value = m.data ?? null;
     }
+  } catch {
+    // Dropped for a selection replaced by a newer one, or made for the project just left.
+    if (!mine()) return;
+    detailError.value = timelineRead ? "Could not load the affected monitor." : "Could not load the timeline.";
   } finally {
     if (mine()) detailLoading.value = false;
   }
@@ -215,6 +229,10 @@ const canDeclare = computed(() => !!ws.projectId && session.canProjectWrite(ws.o
 // The working statuses shown as a segmented control (resolve has its own button).
 const workingStatuses = computed(() => forwardStatuses(selected.value?.status));
 const resolving = ref(false);
+// A status change refused by the server, or whose request was rejected, says so under the status
+// controls of the selected incident; cleared by the next attempt, by selecting another incident and by
+// a project switch.
+const statusError = ref("");
 async function setStatus(status: string, body = "") {
   const inc = selected.value;
   if (!inc?.id || resolving.value || !ws.projectId || inc.status === status) return;
@@ -222,18 +240,27 @@ async function setStatus(status: string, body = "") {
   // A change sent for one project is never applied to, or shown on, the next one (iter-0223).
   const scope = projectScope();
   resolving.value = true;
+  statusError.value = "";
+  let changed = false;
   try {
     const res = await api.POST("/api/v1/incidents/{incidentID}/updates", {
       params: { path: { incidentID: id } },
       body: { status: status as IncidentUpdate["status"], body },
     });
     if (!isCurrent(scope)) return;
-    if (!res.error) {
-      const list = await api.GET("/api/v1/projects/{projectID}/incidents", { params: { path: { projectID: scope.pid } } });
-      if (!isCurrent(scope)) return;
-      incidents.value = list.data ?? [];
-      await select(id); // keep this incident selected to show the new state
+    if (res.error) {
+      statusError.value = (res.error as { error?: string })?.error || "Could not change the status.";
+      return;
     }
+    changed = true;
+    const list = await api.GET("/api/v1/projects/{projectID}/incidents", { params: { path: { projectID: scope.pid } } });
+    if (!isCurrent(scope)) return;
+    incidents.value = list.data ?? [];
+    await select(id); // keep this incident selected to show the new state
+  } catch {
+    // Dropped after a switch, as every answer of a change sent for the project just left.
+    if (!isCurrent(scope)) return;
+    statusError.value = changed ? "The status was changed, but the incidents could not be reloaded." : "Could not change the status.";
   } finally {
     if (isCurrent(scope)) resolving.value = false;
   }
@@ -390,27 +417,32 @@ watch(() => [ws.orgId, ws.projectId], projectChanged);
                   @click="setStatus(s)"
                 >{{ st(s).label }}</button>
               </div>
+              <p v-if="statusError" role="alert" class="mt-[10px] text-[12.5px] text-down" data-testid="incident-status-error">{{ statusError }}</p>
             </div>
 
             <!-- timeline -->
             <div class="px-5 pb-[18px] pt-2">
               <div class="py-[12px] text-[11px] font-semibold uppercase tracking-[0.07em] text-ink-3">Timeline</div>
               <p v-if="detailLoading" class="text-[13px] text-ink-3">Loading…</p>
-              <ul v-else-if="updates.length" class="m-0 list-none p-0">
-                <li v-for="(u, i) in updates" :key="u.id" class="relative pb-[14px] pl-[26px]">
-                  <span class="absolute left-[5px] top-[6px] h-[9px] w-[9px] rounded-full ring-[3px] ring-surface" :class="st(u.status).dot"></span>
-                  <span v-if="i < updates.length - 1" class="absolute left-[9px] top-[16px] bottom-0 w-[1.5px] bg-border"></span>
-                  <div class="mb-[5px] flex items-center gap-[9px]">
-                    <span class="inline-flex h-[22px] items-center gap-[6px] rounded-full px-[7px] text-[11.5px] font-semibold" :class="st(u.status).chip">
-                      <span class="h-[7px] w-[7px] rounded-full" :class="st(u.status).dot"></span>{{ st(u.status).label }}
-                    </span>
-                    <span class="ml-auto font-mono text-[11.5px] text-ink-3">{{ relTime(u.created_at) }}</span>
-                  </div>
-                  <div class="whitespace-pre-wrap text-[13.5px] leading-relaxed text-ink-2">{{ u.body }}</div>
-                  <div v-if="u.author" class="mt-[5px] text-[12px] text-ink-3">by <b class="font-semibold text-ink-2">{{ u.author }}</b></div>
-                </li>
-              </ul>
-              <p v-else class="text-[13px] text-ink-3">No updates yet.</p>
+              <template v-else>
+                <!-- A failed read is not an empty timeline: the error takes the place of "No updates yet.". -->
+                <p v-if="detailError" role="alert" class="text-down" :class="updates.length ? 'mb-[10px] text-[12.5px]' : 'text-[13px]'" data-testid="incident-detail-error">{{ detailError }}</p>
+                <ul v-if="updates.length" class="m-0 list-none p-0">
+                  <li v-for="(u, i) in updates" :key="u.id" class="relative pb-[14px] pl-[26px]">
+                    <span class="absolute left-[5px] top-[6px] h-[9px] w-[9px] rounded-full ring-[3px] ring-surface" :class="st(u.status).dot"></span>
+                    <span v-if="i < updates.length - 1" class="absolute left-[9px] top-[16px] bottom-0 w-[1.5px] bg-border"></span>
+                    <div class="mb-[5px] flex items-center gap-[9px]">
+                      <span class="inline-flex h-[22px] items-center gap-[6px] rounded-full px-[7px] text-[11.5px] font-semibold" :class="st(u.status).chip">
+                        <span class="h-[7px] w-[7px] rounded-full" :class="st(u.status).dot"></span>{{ st(u.status).label }}
+                      </span>
+                      <span class="ml-auto font-mono text-[11.5px] text-ink-3">{{ relTime(u.created_at) }}</span>
+                    </div>
+                    <div class="whitespace-pre-wrap text-[13.5px] leading-relaxed text-ink-2">{{ u.body }}</div>
+                    <div v-if="u.author" class="mt-[5px] text-[12px] text-ink-3">by <b class="font-semibold text-ink-2">{{ u.author }}</b></div>
+                  </li>
+                </ul>
+                <p v-else-if="!detailError" class="text-[13px] text-ink-3">No updates yet.</p>
+              </template>
             </div>
 
             <!-- postmortem -->

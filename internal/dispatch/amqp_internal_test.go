@@ -9,7 +9,7 @@ import "testing"
 // drive those transitions directly and assert the callback sequence, plus nil-safety.
 func TestBrokerStateHook(t *testing.T) {
 	var got []bool
-	d := &AMQP{brokerUp: true} // as NewAMQP leaves it after a successful dial
+	d := &AMQP{brokerUp: true}                                 // as NewAMQP leaves it after a successful dial
 	d.WithBrokerState(func(up bool) { got = append(got, up) }) // immediate: the current state, up
 	d.setBrokerState(false)                                    // broker_lost
 	d.setBrokerState(true)                                     // broker_reconnected

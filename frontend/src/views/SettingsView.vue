@@ -1489,7 +1489,7 @@ watch(tab, loadActive);
       <template v-if="tab === 'channels' && !activeError">
         <div class="mb-3 flex items-center justify-between">
           <div class="text-[13px] text-ink-3">{{ ws.projectName }} · {{ channels.length }} channel(s)</div>
-          <button v-if="canWriteChannels" type="button" class="h-[32px] rounded-sm bg-accent px-[13px] text-[13px] font-medium text-accent-ink hover:bg-accent-2" @click="toggleChannelAdd">Add channel</button>
+          <button v-if="canWriteChannels" type="button" :disabled="channelBusy" class="h-[32px] rounded-sm bg-accent px-[13px] text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50 disabled:hover:bg-accent" @click="toggleChannelAdd">Add channel</button>
         </div>
         <div v-if="showChannelAdd && canWriteChannels" ref="channelFormEl" data-testid="channel-form" class="mb-5 flex flex-col gap-3 rounded border border-border bg-surface p-4 shadow-card">
           <PhoneOnlyRouteWarning
@@ -1544,7 +1544,8 @@ watch(tab, loadActive);
           <div v-if="channelFormError" class="text-[12.5px] text-down">{{ channelFormError }}</div>
           <div class="flex items-center gap-2">
             <button type="button" :disabled="!channelForm.name.trim() || channelBusy || channelNameBound.state === 'blocked' || channelFieldsBlocked" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="submitChannelForm">{{ channelBusy ? (isChannelEdit ? "Saving…" : "Creating…") : isChannelEdit ? "Save" : "Create" }}</button>
-            <button type="button" class="h-[34px] rounded-sm border border-border px-4 text-[13px] text-ink-2 hover:border-border-strong" @click="cancelChannelForm">Cancel</button>
+            <!-- Disabled while saving: the answer closes and clears the form, so it must find the form it was sent from. -->
+            <button type="button" :disabled="channelBusy" class="h-[34px] rounded-sm border border-border px-4 text-[13px] text-ink-2 hover:border-border-strong disabled:opacity-50" @click="cancelChannelForm">Cancel</button>
           </div>
           </template>
         </div>
@@ -1609,9 +1610,9 @@ watch(tab, loadActive);
                     <span v-else class="text-ink-2">{{ c.enabled ? "enabled" : "disabled" }}</span>
                   </td>
                   <td class="whitespace-nowrap border-b border-border px-4 py-[11px] text-right align-top" data-testid="channel-actions">
-                    <button v-if="canVerify(c)" type="button" class="mr-3 text-[12.5px] text-accent hover:underline" data-testid="channel-verify" @click="startVerifyChannel(c)">Verify</button>
+                    <button v-if="canVerify(c)" type="button" :disabled="channelBusy" class="mr-3 text-[12.5px] text-accent hover:underline disabled:opacity-50 disabled:hover:no-underline" data-testid="channel-verify" @click="startVerifyChannel(c)">Verify</button>
                     <button v-if="isPhoneChannel(c.type)" type="button" class="mr-3 text-[12.5px] text-accent hover:underline" data-testid="channel-deliveries-open" @click="openDeliveries(c)">Deliveries</button>
-                    <button v-if="canHoldChannel(c)" type="button" class="mr-3 text-[12.5px] text-ink-2 hover:underline" @click="startEditChannel(c)">Edit</button>
+                    <button v-if="canHoldChannel(c)" type="button" :disabled="channelBusy" class="mr-3 text-[12.5px] text-ink-2 hover:underline disabled:opacity-50 disabled:hover:no-underline" @click="startEditChannel(c)">Edit</button>
                     <button v-if="canHoldChannel(c)" type="button" class="text-[12.5px] text-down hover:underline" @click="deleteChannel(c)">Delete</button>
                   </td>
                 </tr>

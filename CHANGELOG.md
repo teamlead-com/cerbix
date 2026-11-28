@@ -49,6 +49,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   - **Rollback.** Disable every phone channel before rolling back; turning telephony off is not enough. Migration 00120 gives `incidents.ref` a database default, so an older binary keeps creating incidents on the new schema.
   - **Snoozes and mixed versions.** A process from an earlier release ignores a snooze made from a phone and fires the escalation steps it was holding. Upgrade every `all`, `api` and `scheduler` process before people start replying to alerts.
 - **`cerbix reencrypt` has a new exit code, `3`.** `0` still means every secret was re-encrypted, `1` a failure and `2` a usage error. `3` means the run completed but skipped a phone number it could not settle while the number's row was in use (logged as `user_phone_rehash_skipped`). On `3`, keep the previous key in `security.previous_keys` and run the command again; the next run normally exits `0`. Automation that treats every non-zero exit as a failure, or that removes the old key on anything but `0`, must be updated.
+- **A status page can no longer show another organization's project, and you should check for pages that already do (D-0292).**
+  - **What was wrong.** An organization admin could create a status page in their own organization bound to another organization's `project_id`. Such a page showed that project's incidents, postmortems and maintenance in its render, history and RSS feed, and its confirmed subscribers were mailed the project's incident notifications.
+  - **What changed.** The create door and the store refuse another organization's project with the answer a nonexistent project gets, `400 {"error":"could not create status page"}`. A page bound that way before the upgrade now shows and mails nothing of the foreign project.
+  - **What the upgrade does not do.** It does not change or delete any stored row. Run this read-only query once after upgrading:
+
+    ```sql
+    SELECT sp.id AS page_id, sp.slug AS page_slug, sp.org_id AS page_org,
+           sp.project_id AS foreign_project, p.org_id AS project_org
+      FROM status_pages sp JOIN projects p ON p.id = sp.project_id
+     WHERE p.org_id <> sp.org_id;
+    ```
+
+  - **If it returns rows.** Each row is a page that exposed another organization's project until the upgrade. `docs/runbook.md`, "Status pages bound to another organization's project", has:
+    - the full query, which also checks components;
+    - a query for the mails that were sent;
+    - how to find who created and who read the page;
+    - how to unbind or delete it.
+  - **No migration.**
 
 ### 🔒 Security
 
@@ -172,7 +190,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   - **The channel form says so before sending**, naming the field by its label (`Slack webhook URL must be at most 2000 characters`, `SMTP port must be a number from 1 to 65535`), and sends a field nobody touched exactly as it was loaded, with a hint under it when the stored value breaks its rule.
   - **A sign-in whose identity does not fit its database index** — the issuer and subject together — answers `401 invalid id token` (browser) or 401 (client-credentials token, counted as `cerbix_oidc_bearer_refused_total{reason="identity_too_long"}`) and writes nothing, logged with `reason=identity_too_long` and no subject. Activating SSO with an issuer over 1024 bytes logs the warning `oidc_issuer_too_long`; nothing refuses the start.
 
+- **A push whose result could not be stored no longer answers 200.** When the database failed the write, or the write lost a deadlock on every one of its three runs, the push endpoint still answered `200 {"ok":true}`; the ping was lost, and the dead-man's switch could later mark the monitor DOWN. It now answers `503 {"error":"could not record the result"}`, so the sender knows to push again (D-0292).
+- **Creating a status page during a database failure answers 500, not 400.** Every store error used to answer `400 could not create status page`, which told the caller to fix a request that was fine. A slug already taken, an unknown or malformed project id, and an over-long value still answer that same 400 (D-0292).
+- **A refused bearer token no longer writes a subject or client of any size to the log.** `oidc_bearer_refused` logs both cut to 255 bytes, never inside a character, with `sub_bytes` or `client_bytes` giving the full length when it cut (D-0292).
+- **A password reset, or new two-factor recovery codes, while an administrator deletes that same user** no longer fails with an internal error; it now waits for the deletion and answers as for a deleted user (D-0292).
+- **Incidents: a status change that cannot reach the server says so.** Set status or Resolve on the Incidents page showed nothing when the request itself failed (a network error); it now shows "Could not change the status." under the status row, or, when the change was made but the list could not be re-read, says that (D-0292).
+- **Settings: the notification channel form cannot be re-opened while it saves.** Cancel and each channel's Edit could be clicked during a save, and the first save's answer then closed or overwrote the form just opened; they are disabled until the save answers (D-0292).
+- **Settings: "Add channel" and a phone channel's "Verify" are disabled while a channel saves**, like Cancel and Edit, so a save's answer can no longer close or overwrite a form opened meanwhile (D-0292).
+- **The incident pages say when an action or a read fails.**
+  - On an incident's page, Acknowledge, Post update, Resolve and Publish postmortem now show "Could not …" next to the control when the request itself fails, instead of doing nothing. Acknowledge also shows the server's refusal.
+  - On the Incidents page, a timeline that cannot be loaded after a click on an incident says so in the Timeline. A status change the server refuses shows the server's reason.
+  - A message for an organization or project you have switched away from is dropped (D-0292).
+
 ### Upgrade notes
+
+- **Two answers change (D-0292).** `POST /api/v1/public/push/{token}` answers `503 {"error":"could not record the result"}` when the result could not be stored; it used to answer 200. A pusher that treats any non-2xx as a failure and retries needs no change; one that alerts on a non-2xx will now see a database outage it used to miss. `POST /api/v1/organizations/{orgID}/status-pages` answers `500 {"error":"internal error"}` on a database failure; it used to answer `400 could not create status page`, which it still answers for a slug already taken, an unknown or malformed project id and an over-long value.
 
 - **New refusals from FR-047.** A script that creates or edits a notification channel and sends a `config` key its type does not have (for example `url` on a Telegram channel, or a key of its own), an SMTP port that is not a number (`"abc"`, `" 587"`, `"+587"`), or a port with a leading zero (`"0465"`, `"0587"`) now gets 400 where it got 201 or 200. A channel stored with such a value is not changed, and an edit that does not name the key, or repeats it unchanged, keeps it. Values over the limits of "A notification channel's settings have a length" are refused too. No migration; no stored row is changed (runbook, "Notification channel settings").
 - **New refusals from FR-046.** Requests that send a value over the limits of "The remaining typed fields have a length" now answer 400 where most were accepted; a script that creates agent tokens with an upper-case or dotted region now gets `400 region must be 1 to 40 lower-case letters, digits or hyphens`. An Alertmanager key beginning with `sha256:` is now stored hashed, so an incident opened before the upgrade under such a key is not found by it again. No migration; no stored row is changed (runbook, "Field bounds").

@@ -391,7 +391,9 @@ organization) and logged as `oidc_machine_became_human`.
 
 **Diagnosing a 401 on the bearer path.** Every refused token logs `oidc_bearer_refused` with
 `reason`, `client_claim`, `client`, `issuer` and `sub`, and counts
-`cerbix_oidc_bearer_refused_total{reason}`:
+`cerbix_oidc_bearer_refused_total{reason}`. `client` and `sub` are logged cut to their first 255 bytes,
+never inside a character; a value that was cut is followed by its full length in bytes, `client_bytes` or
+`sub_bytes` (D-0292). `subject_too_long` and `identity_too_long` log an empty `sub`, as before:
 
 | `reason` | Meaning and fix |
 | --- | --- |
@@ -476,6 +478,16 @@ Distributed roles run as separate processes over the RabbitMQ dispatcher (`--rol
 `--role=agent` transport. `--role=all` remains the single-process dev mode. All MVP monitor
 types are implemented, including ICMP (`internal/prober/icmp.go`, D-0032; unprivileged-first
 socket) and push (dead-man's-switch, D-0028).
+
+**A push that could not be recorded** (`POST /api/v1/public/push/{token}`) answers
+`503 {"error":"could not record the result"}` and logs `record_push_result_failed` with the monitor id and
+the store's error (D-0292). That includes a write that lost a deadlock on each of the three runs
+`RecordPushResult` makes. Nothing was stored: the sender should push again, and an ordinary cron-style
+pusher does so on its next interval. Earlier builds answered 200, so a lost ping looked accepted and the
+dead-man's switch could later mark the monitor DOWN. A push for a monitor deleted since its token was read
+(`push_result_for_deleted_monitor`) and one dropped because the monitor was disabled or changed type in
+between (`push_result_dropped`) still answer 200. Repeated 503s point at the database: check its health
+and the API's log for the error.
 
 ### Stop the outbox owners before migrating across 00088
 
@@ -806,6 +818,104 @@ For JSONB references, inspect escalation `steps` and schedule `participants` aga
 project-scoped API where possible. A successful retry needs no manual backfill and emits no new
 high-cardinality metric; migration failure and existing API error telemetry are the operational
 signals.
+
+## Status pages bound to another organization's project (iter-0227, D-0292 K)
+
+Before iter-0227, an organization admin could create a status page in their own organization with
+another organization's `project_id`. `status_pages.project_id` references only `projects(id)`, and the
+scope trigger fires only on UPDATE, so nothing stopped it. The create door and the store now refuse
+such a project with the answer a nonexistent project gets. The reads ignore a foreign binding that is
+already stored, so the page shows and mails nothing of that project. Rows already stored are **not
+changed** by the upgrade. Run this read-only query once after upgrading:
+
+```sql
+SELECT kind, page_id, page_slug, page_org, component_id, ref_id, ref_org
+  FROM (
+    SELECT 'page_project' AS kind, sp.id AS page_id, sp.slug AS page_slug, sp.org_id AS page_org,
+           NULL::uuid AS component_id, sp.project_id AS ref_id, p.org_id AS ref_org
+      FROM status_pages sp JOIN projects p ON p.id = sp.project_id
+     WHERE p.org_id <> sp.org_id
+    UNION ALL
+    SELECT 'component_org', sp.id, sp.slug, sp.org_id, c.id, c.org_id, c.org_id
+      FROM components c JOIN status_pages sp ON sp.id = c.status_page_id
+     WHERE c.org_id <> sp.org_id
+    UNION ALL
+    SELECT 'component_project', sp.id, sp.slug, sp.org_id, c.id, c.source_project, p.org_id
+      FROM components c JOIN status_pages sp ON sp.id = c.status_page_id
+      JOIN projects p ON p.id = c.source_project
+     WHERE p.org_id <> sp.org_id
+    UNION ALL
+    SELECT 'component_monitor', sp.id, sp.slug, sp.org_id, c.id, c.monitor_id, p.org_id
+      FROM components c JOIN status_pages sp ON sp.id = c.status_page_id
+      JOIN monitors m ON m.id = c.monitor_id JOIN projects p ON p.id = m.project_id
+     WHERE p.org_id <> sp.org_id
+    UNION ALL
+    SELECT 'component_service', sp.id, sp.slug, sp.org_id, c.id, c.service_id, p.org_id
+      FROM components c JOIN status_pages sp ON sp.id = c.status_page_id
+      JOIN services s ON s.id = c.service_id JOIN projects p ON p.id = s.project_id
+     WHERE p.org_id <> sp.org_id
+  ) found
+ ORDER BY kind, page_slug, component_id;
+```
+
+`TestTheForeignPageBindingQueryFindsExactlyThePlantedRows` runs this query. Its only difference is text
+casts for the test's scan. No rows means there is nothing to do.
+
+**A `page_project` row** means the page `page_slug` of organization `page_org` was bound to project
+`ref_id` of organization `ref_org`. Until the upgrade, that page exposed the foreign project to anyone
+who could open the page:
+- through the render, the history and the RSS feed: the project's incidents (title, status, impact,
+  timeline, and the postmortems of incidents resolved in the last 90 days) and its active and upcoming
+  maintenance;
+- by mail: the page's confirmed subscribers were sent the foreign project's incident notifications;
+- by deletion: deleting the project in `ref_org` cascade-deleted the page.
+
+After the upgrade the page shows and mails nothing of that project. What to do:
+
+1. Treat it as a confidentiality incident of `ref_org` and inform its owners.
+2. Find who created the page. Use `status_pages.created_at` and the `http_request` access log lines for
+   `POST /api/v1/organizations/<page_org>/status-pages` with status 201. Page creation writes no audit
+   row.
+3. Find who read it. Use the `http_request` lines for `GET /api/v1/public/status-pages/<page_slug>` and
+   its `/history` and `/feed`, and for `/api/v1/status-pages/<page_id>/render`, `/history` and `/feed`.
+4. Find who was mailed. List the page's confirmed subscribers. Where `outbox_deliveries` exists
+   (migration 00123), this query lists the foreign project's incident mails that reached them, matched
+   by the address hash that table keeps:
+
+   ```sql
+   SELECT sp.org_id, sp.slug, sub.email, e.id AS event_id,
+          e.payload->'incident'->>'title' AS incident, d.delivered_at
+     FROM status_pages sp
+     JOIN projects p ON p.id = sp.project_id AND p.org_id <> sp.org_id
+     JOIN subscribers sub ON sub.status_page_id = sp.id
+     JOIN outbox_deliveries d ON d.target_kind = 'subscriber'
+          AND d.target_key = encode(sha256(convert_to(sub.email, 'UTF8')), 'hex')
+     JOIN outbox_events e ON e.id = d.outbox_event_id
+    WHERE e.topic = 'incident_event'
+      AND e.payload->'incident'->>'project_id' = sp.project_id::text
+    ORDER BY d.delivered_at;
+   ```
+
+5. Remove the binding. Either the page's organization deletes the page
+   (`DELETE /api/v1/status-pages/<page_id>`), or an operator unbinds it:
+   `UPDATE status_pages SET project_id = NULL WHERE id = '<page_id>';`. An operator can also set it to a
+   project of `page_org` that the page's owners name, and only with the statement below: the schema does
+   not check the project's organization, so a mistyped id of another organization's project would
+   otherwise be stored. The statement changes no row unless the project is the page's organization's
+   (`UPDATE 0` means the id is wrong); the scope trigger refuses it if a component conflicts with the new
+   scope.
+
+   ```sql
+   UPDATE status_pages
+      SET project_id = '<project_id>'
+    WHERE id = '<page_id>'
+      AND EXISTS (SELECT 1 FROM projects p
+                   WHERE p.id = '<project_id>' AND p.org_id = status_pages.org_id);
+   ```
+
+**A `component_*` row** should be impossible: migration 00081's composite foreign keys refuse it. If one
+appears, those constraints were dropped or bypassed. Restore them before anything else, then handle the
+row like a `page_project` row.
 
 ## Synthetic scenarios and their secrets (FR-028)
 

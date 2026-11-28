@@ -139,6 +139,7 @@ function clearLoadedData() {
   phoneActions.value = [];
   phoneSnooze.value = null;
   editingPm.value = false;
+  ackError.value = "";
 }
 
 async function loadPreceded(ticket: number, generation: number, projectID: string) {
@@ -235,6 +236,10 @@ function compareRoute(c: IncidentChange) {
   return { path: `/services/${c.change.service_id}/changes/compare`, query: { source: c.change.source, external_id: c.change.external_id } };
 }
 
+// A refused or rejected acknowledge, in a line next to its button (iter-0227 M): cleared by the next
+// attempt, by a reload of the incident and by another incident or workspace.
+const ackError = ref("");
+
 async function acknowledge() {
   if (!incident.value || ws.transitionPending) return;
   const ticket = loadTicket;
@@ -243,6 +248,7 @@ async function acknowledge() {
   if (!isCurrentContext(ticket, generation, projectID)) return;
   const epoch = draftEpoch;
   posting.value = true;
+  ackError.value = "";
   try {
     const res = await api.POST("/api/v1/incidents/{incidentID}/acknowledge", {
       params: { path: { incidentID: id.value } },
@@ -255,7 +261,11 @@ async function acknowledge() {
     // impact BASIS (FR-042 §4.6, D15): the acknowledge response never carries it, so without the
     // carry-over the line under the header would turn into "basis not recorded" after a click.
     // The incident's short `ref` (FR-041a D21) is on the authed detail only, so it is carried too.
-    if (!res.error && res.data && incident.value) {
+    if (res.error || !res.data) {
+      ackError.value = (res.error as { error?: string } | undefined)?.error || "Could not acknowledge the incident.";
+      return;
+    }
+    if (incident.value) {
       incident.value = {
         ...res.data,
         ref: incident.value.ref,
@@ -265,6 +275,10 @@ async function acknowledge() {
         impact_basis_unavailable: incident.value.impact_basis_unavailable,
       } as Incident;
     }
+  } catch {
+    // A transport failure; dropped after another incident or workspace, as the answer would be.
+    if (!isCurrentContext(ticket, generation, projectID)) return;
+    ackError.value = "Could not acknowledge the incident.";
   } finally {
     if (epoch === draftEpoch) posting.value = false;
   }
@@ -385,6 +399,10 @@ async function addUpdate(forceResolve = false) {
     composer.body = "";
     composer.status = "";
     await load();
+  } catch {
+    // The POST was rejected (`load()` catches its own failures); dropped after a switch.
+    if (!isCurrentContext(ticket, generation, projectID)) return;
+    updateError.value = "Could not post the update.";
   } finally {
     if (epoch === draftEpoch) posting.value = false;
   }
@@ -442,6 +460,9 @@ async function publishPostmortem() {
     }
     postmortem.value = res.data;
     editingPm.value = false;
+  } catch {
+    if (!isCurrentContext(ticket, generation, projectID)) return;
+    pmError.value = "Could not publish the postmortem.";
   } finally {
     if (epoch === draftEpoch) pmPosting.value = false;
   }
@@ -464,6 +485,7 @@ function resetDrafts() {
   Object.assign(pm, emptySections());
   pmError.value = "";
   pmPosting.value = false;
+  ackError.value = "";
   switchNotice.value = "";
 }
 
@@ -484,6 +506,7 @@ watch(
 <template>
   <AppShell active="incidents" :crumbs="[{ label: ws.orgName || 'cerbix' }, { label: ws.projectName || '…', to: { name: 'dashboard' } }, { label: 'Incidents', to: { name: 'incidents' } }, { label: incident?.title || '…' }]">
     <template #actions>
+      <p v-if="ackError" role="alert" class="text-[12.5px] text-down" data-testid="incident-ack-error">{{ ackError }}</p>
       <button
         v-if="incident && !isResolved && !isAcked && canWrite"
         type="button"
@@ -734,7 +757,7 @@ watch(
         </div>
         <textarea v-model="composer.body" rows="3" data-testid="update-body" placeholder="What changed (optional, markdown)." class="rounded-sm border border-border bg-surface-2 px-3 py-2 text-[13.5px] outline-none focus:border-accent"></textarea>
         <div v-if="bodyBound.error" class="text-[12.5px] text-down" data-testid="update-body-bound-error">{{ bodyBound.error }}</div>
-        <div v-if="updateError" class="text-[12.5px] text-down">{{ updateError }}</div>
+        <div v-if="updateError" class="text-[12.5px] text-down" data-testid="update-error">{{ updateError }}</div>
         <div>
           <button type="button" :disabled="posting || bodyBlocked" data-testid="update-post" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="addUpdate(false)">
             {{ posting ? "Posting…" : willChangeStatus ? `Change to ${statusBadge(composer.status).label}` : "Post update" }}
@@ -777,7 +800,7 @@ watch(
           </label>
           <p v-if="pmBound.hint" class="text-[11.5px] text-ink-3" data-testid="postmortem-bound-hint">{{ pmBound.hint }}</p>
           <div v-if="pmBound.error" class="text-[12.5px] text-down" data-testid="postmortem-bound-error">{{ pmBound.error }}</div>
-          <div v-if="pmError" class="text-[12.5px] text-down">{{ pmError }}</div>
+          <div v-if="pmError" class="text-[12.5px] text-down" data-testid="postmortem-error">{{ pmError }}</div>
           <div class="flex items-center gap-2">
             <button type="button" :disabled="pmPosting || !pmHasContent || pmBlocked" class="h-[34px] rounded-sm bg-accent px-4 text-[13px] font-medium text-accent-ink hover:bg-accent-2 disabled:opacity-50" @click="publishPostmortem">
               {{ pmPosting ? "Saving…" : postmortem ? "Save postmortem" : "Publish postmortem" }}

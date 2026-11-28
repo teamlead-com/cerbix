@@ -34,20 +34,25 @@ func NewPushRecorder(store PushStore, reconciler *Reconciler, recorder Recorder,
 
 // Record applies one push ping. receivedAt is the trusted ingress DB clock captured at the
 // token lookup; observedAt is the optional raw client timestamp (zero = absent).
-func (p *PushRecorder) Record(ctx context.Context, monitorID string, up bool, msg string, receivedAt, observedAt time.Time) {
+//
+// It returns the store's error when the result could not be written — including a deadlock that
+// took every run RecordPushResult makes — so the push endpoint does not acknowledge a result it
+// lost. A monitor deleted since the lookup, and a result dropped by the state re-check, are not
+// write failures: nil, as an accepted result.
+func (p *PushRecorder) Record(ctx context.Context, monitorID string, up bool, msg string, receivedAt, observedAt time.Time) error {
 	o, err := p.store.RecordPushResult(ctx, monitorID, up, msg, receivedAt, observedAt)
 	if errors.Is(err, store.ErrNotFound) {
 		p.logger.Info("push_result_for_deleted_monitor", "monitor_id", monitorID)
-		return
+		return nil
 	}
 	if err != nil {
 		p.logger.Error("record_push_result_failed", "monitor_id", monitorID, "error", err.Error())
-		return
+		return err
 	}
 	if !o.Applied && !o.Inserted && o.Reason == "" {
 		// Dropped by the current-state re-check: disabled/retyped between lookup and apply.
 		p.logger.Info("push_result_dropped", "monitor_id", monitorID)
-		return
+		return nil
 	}
 	if p.recorder != nil {
 		if o.Reason != "" {
@@ -61,4 +66,5 @@ func (p *PushRecorder) Record(ctx context.Context, monitorID string, up bool, ms
 		hb := domain.Heartbeat{MonitorID: monitorID, Up: up, Msg: msg, Ts: receivedAt}
 		p.reconciler.Reconcile(ctx, hb, o.Prev, o.Cur, o.Suppressed, o.Recovery)
 	}
+	return nil
 }

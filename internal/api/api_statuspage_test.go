@@ -1,7 +1,12 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"slices"
@@ -9,6 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/teamlead-com/cerbix/internal/api"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
 )
@@ -617,4 +625,67 @@ func TestPublicRenderReportsThePagesOwnProject(t *testing.T) {
 			"a project's status page sees nothing about that project's outage",
 			len(render.ActiveIncidents))
 	}
+}
+
+// createPageErrStore is the fake store with CreateStatusPage failing with err, wrapped as the real
+// store wraps it.
+type createPageErrStore struct {
+	*fakeStore
+	err error
+}
+
+func (s createPageErrStore) CreateStatusPage(context.Context, domain.StatusPage) (domain.StatusPage, error) {
+	return domain.StatusPage{}, fmt.Errorf("store: create status page: %w", s.err)
+}
+
+// createStatusPage answers 400 "could not create status page" only for what the request caused —
+// a slug already taken (23505), a project that does not exist (23503), a project id that is not a
+// UUID (22P02), an index entry too large (54000, FR-046 D6), a project that is not the organization's
+// (store.ErrStatusPageProjectNotFound, defect K) — and 500 for every other store error.
+func TestCreateStatusPageStoreErrors(t *testing.T) {
+	const path = "/api/v1/organizations/o1/status-pages"
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantCode int
+		wantErr  string
+	}{
+		{"generic", errors.New("connection reset by peer"), http.StatusInternalServerError, "internal error"},
+		{"other pg error", &pgconn.PgError{Code: "57P01"}, http.StatusInternalServerError, "internal error"},
+		{"slug taken", &pgconn.PgError{Code: "23505", ConstraintName: "status_pages_slug_key"}, http.StatusBadRequest, "could not create status page"},
+		{"unknown project", &pgconn.PgError{Code: "23503", ConstraintName: "status_pages_project_id_fkey"}, http.StatusBadRequest, "could not create status page"},
+		{"malformed project id", &pgconn.PgError{Code: "22P02"}, http.StatusBadRequest, "could not create status page"},
+		{"project outside the organization", store.ErrStatusPageProjectNotFound, http.StatusBadRequest, "could not create status page"},
+		{"index entry too large", &pgconn.PgError{Code: "54000", Routine: "_bt_check_third_page"}, http.StatusBadRequest, "could not create status page"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := api.New(createPageErrStore{fakeStore: seededStore(), err: tc.err}, slog.New(slog.NewTextHandler(io.Discard, nil)), 8).Router()
+			rec := do(h, o1Admin, http.MethodPost, path, `{"slug":"s","title":"S"}`)
+			var body map[string]string
+			_ = json.Unmarshal(rec.Body.Bytes(), &body)
+			if rec.Code != tc.wantCode || body["error"] != tc.wantErr || len(body) != 1 {
+				t.Fatalf("create status page on %v = %d %s, want %d {\"error\":%q}", tc.err, rec.Code, strings.TrimSpace(rec.Body.String()), tc.wantCode, tc.wantErr)
+			}
+		})
+	}
+}
+
+// The same over the real store: the errors it returns carry the codes the handler classifies.
+func TestCreateStatusPageStoreErrorsRealStore(t *testing.T) {
+	d := newBoundsDB(t)
+	path := "/api/v1/organizations/" + d.orgID + "/status-pages"
+	d.created("first page", d.do(http.MethodPost, path, `{"slug":"taken","title":"T"}`))
+	for _, tc := range []struct{ name, body string }{
+		{"slug taken", `{"slug":"taken","title":"T"}`},
+		{"unknown project", `{"slug":"p1","title":"T","project_id":"00000000-0000-4000-8000-000000000001"}`},
+		{"malformed project id", `{"slug":"p2","title":"T","project_id":"not-a-uuid"}`},
+	} {
+		rec := d.do(http.MethodPost, path, tc.body)
+		var body map[string]string
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+		if rec.Code != http.StatusBadRequest || body["error"] != "could not create status page" || len(body) != 1 {
+			t.Errorf("%s = %d %s, want 400 {\"error\":\"could not create status page\"}", tc.name, rec.Code, truncate(rec.Body.String()))
+		}
+	}
+	d.created("a page of the organization's project", d.do(http.MethodPost, path, `{"slug":"p3","title":"T","project_id":"`+d.projID+`"}`))
 }

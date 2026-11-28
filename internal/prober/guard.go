@@ -179,8 +179,8 @@ func (g Guard) HTTPClient(timeout time.Duration) *http.Client {
 	tr.DialContext = g.dialContext(&net.Dialer{})
 	tr.Proxy = nil
 	return &http.Client{
-		Timeout:   timeout,
-		Transport: tr,
+		Timeout:       timeout,
+		Transport:     tr,
 		CheckRedirect: RefuseRedirects,
 	}
 }

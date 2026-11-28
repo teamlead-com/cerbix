@@ -10760,3 +10760,92 @@ evidence are in [`iter-0226.md`](iterations/iter-0226.md).
   does not cut it.
 - The warning fires on a successful activation only; a failed discovery under a long issuer logs
   `oidc_build_failed` as before, without it.
+
+## D-0292 — small defects outside the tasks: a push that could not be stored answers 503, a status page that could not be created for a server reason answers 500, a bearer refusal's log line is bounded, the user row is locked first against `DeleteUser`, two load-sensitive tests wait on a real refusal only; round 2: a status page cannot be bound to another organization's project, the incident pages and the channel form close their remaining gaps, concurrent recovery-code replacements serialize, every budgeted test step waits on a real refusal, and the scheduler's leadership loss on a slow database is diagnosed for an owner decision (iter-0227, 2026-11-28)
+
+**Context.** Defects left open by iter-0220 (§ 7 items 2, 3 and 5), iter-0223 (§ Not done) and FR-046 / FR-047,
+taken as one iteration without a spec, by the owner's decision. No migration and no schema change. Details,
+red lines and proofs are in [`iter-0227.md`](iterations/iter-0227.md).
+
+**Decision.**
+1. **Push (A).** `ingest.PushRecorder.Record` returns the store's error; `pushHeartbeat` answers
+   `503 {"error":"could not record the result"}` for it, a result lost to a deadlock on every run of
+   `RecordPushResult` included. A deleted monitor and a result dropped by the state re-check answer 200 as
+   before. `openapi.yaml` documents the 503.
+2. **Status page creation (B).** `statusPageCreateRefused` keeps `400 could not create status page` for
+   23505, 23503, 22P02 and an index entry too large; any other store error goes through `serverError`
+   (500). 22P02 and the index entry are kept at 400: both answered so before and both are the request's
+   fault; the length answers do not change. Taken by the executor, confirmed by the architect.
+3. **Bearer refusal log (C).** `refuseBearer` logs `client` and `sub` cut to 255 bytes at a character
+   boundary, followed by `client_bytes` / `sub_bytes` only when cut. `subject_too_long` and
+   `identity_too_long` still log an empty subject; the counter and answers are unchanged.
+4. **Incident page (D) is not changed.** The defect iter-0223 described needs a note and a postmortem
+   publish on one incident at once, and the server allows the first only on an unresolved incident and the
+   second only on a resolved one. The owner withdrew it as not a product defect.
+5. **Incidents (E).** `setStatus` catches a rejected request and shows it in a new `statusError` line under
+   the selected incident's status row, added without a mock (confirmed by the architect); a failure after a
+   project switch is dropped; the busy flag resets as before.
+6. **Channel form (F).** Cancel and every row's Edit are disabled while `channelBusy`.
+7. **Lock order against `DeleteUser` (G).** `ResetPasswordWithToken` reads the token's user unlocked, takes
+   the user `FOR NO KEY UPDATE`, then consumes the token matched on that user; `ReplaceRecoveryCodes` takes
+   the user `FOR KEY SHARE` before deleting the old codes. The user row comes first, the rule of D-0286; no
+   retry on 40P01 is added; every answer is unchanged.
+8. **Formatting and a test helper (H, I).** Two files `gofmt`-ed; the bounds test's `truncate` cuts at a
+   character boundary.
+9. **Load-sensitive tests (J).** The cause is in the tests: each needed a product step to fit its 100 ms
+   budget (D-0159) on a loaded host. `untilWithinBudget` re-runs an attempt only on a budget-shaped refusal
+   that came at least the full budget late; everything the tests proved is still asserted on every attempt,
+   and the slice test now also pins the one-statement cost. The product is not changed.
+
+Round 2 (2026-11-28), the defects this iteration found outside its task:
+
+10. **Status page tenant isolation (K).**
+    - `CreateStatusPage` inserts only when the project is in the page's organization, checked in the
+      INSERT itself under `FOR KEY SHARE`. Otherwise it returns `ErrStatusPageProjectNotFound`, and the
+      handler answers it exactly as for a nonexistent project.
+    - The reads that find a page's projects match only projects of the page's organization:
+      `statusPageProjectsSQL`, which feeds render, history and feed, and `statusPageReportsProjectSQL`,
+      which feeds the subscriber fan-out. A foreign binding stored before the fix shows and mails nothing.
+    - PATCH, components (migration 00081's composite keys), Monitoring-as-Code (no status pages) and the
+      other doors were checked and were already closed.
+    - No migration: the store check closes the door. Stored rows are not changed; the runbook has the
+      detection query and the steps, and the CHANGELOG puts it under "Read before upgrading".
+11. **Channel form (L).** "Add channel" and the phone row's "Verify" are disabled while `channelBusy`, like
+    F's Cancel and Edit.
+12. **Incident pages (M).**
+    - On `IncidentDetailView`, a rejected Acknowledge, Post update/Resolve and Publish postmortem shows in
+      the action's own error line: a new `ackError`, the existing `updateError` and `pmError`.
+      Acknowledge also shows a server refusal.
+    - On `IncidentsView`, a rejected `select()` read shows in a new Timeline line, and `setStatus` shows a
+      server refusal in E's line.
+    - Every handler keeps the iter-0223 context guard.
+    - No mock, as for E.
+13. **Recovery codes (N).** `ReplaceRecoveryCodes` takes the user `FOR NO KEY UPDATE` instead of G's
+    `FOR KEY SHARE`, still first. Two replacements for one person now serialize and leave the later set.
+    The lock does not conflict with the foreign-key `FOR KEY SHARE` of session and code inserts. No
+    product path calls the method today; `EnableTOTP` already locks the user `FOR UPDATE`.
+14. **Budgeted test steps (O).** Every test-side claim and closing lifecycle write under
+    `lifecycleWriteBound` goes through `untilWithinBudget`, except where the budget or the refusal is the
+    test's subject. A retry restores the queue's lifecycle columns, runs on a fresh leader session, and
+    re-checks the test's properties on every attempt. The product is not changed.
+15. **Scheduler leadership on a slow database (P) is not changed.**
+    - The cause: the advisory lock and the budgeted fenced work share one connection (`ls.conn`). pgx's
+      default deadline handler closes that connection when D-0159's client deadline fires first, and the
+      lock goes with it.
+    - It was reproduced at 0.05 CPU and with a server-side delay of 20 ms or more.
+    - No local fix keeps both D-0159's bound and the lock. The options are in the iteration report:
+      - A: a cancel-request deadline handler;
+      - B: separate lock and work connections with an epoch fence, which needs a migration and a spec
+        change;
+      - C: a larger tolerance;
+      - plus D: step down on a closed connection, and E: budget refusals at WARN.
+    - Recommended: B + D + E. **For the owner.**
+
+**Accepted.**
+- A pusher that alerts on any non-2xx now sees a database outage it used to miss (CHANGELOG, Upgrade notes).
+- Status pages already stored with another organization's project are not changed by the upgrade.
+  They are found by the runbook's query and handled by an operator. GET of such a page still returns
+  the foreign `project_id`.
+- New UI texts in M and E without a mock.
+- The scheduler can still lose leadership on a slow database until the owner chooses among P's
+  options.

@@ -1,17 +1,25 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/teamlead-com/cerbix/internal/api"
 	"github.com/teamlead-com/cerbix/internal/domain"
+	"github.com/teamlead-com/cerbix/internal/ingest"
+	"github.com/teamlead-com/cerbix/internal/store"
 )
 
 // fakeResultSink captures results published to the ingest pipeline — still used by the
@@ -51,10 +59,11 @@ type pushCall struct {
 	receivedAt time.Time
 }
 
-func (r *fakePushRecorder) Record(_ context.Context, monitorID string, up bool, msg string, receivedAt, _ time.Time) {
+func (r *fakePushRecorder) Record(_ context.Context, monitorID string, up bool, msg string, receivedAt, _ time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.calls = append(r.calls, pushCall{monitorID, up, msg, receivedAt})
+	return nil
 }
 
 func (r *fakePushRecorder) last() (pushCall, bool) {
@@ -110,5 +119,55 @@ func TestCreatePushMonitorGetsToken(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &mon)
 	if mon.PushToken == "" {
 		t.Fatal("push monitor should be issued a push_token")
+	}
+}
+
+// pushStore is the store surface of the real ingest.PushRecorder, answering every write with out
+// and err.
+type pushStore struct {
+	out store.ResultOutcome
+	err error
+}
+
+func (s pushStore) RecordPushResult(context.Context, string, bool, string, time.Time, time.Time) (store.ResultOutcome, error) {
+	return s.out, s.err
+}
+
+// A push whose write fails answers 503 {"error":"could not record the result"} — a store error, and
+// a deadlock that took all three runs of RecordPushResult — and still logs record_push_result_failed.
+// A push for a monitor deleted since the token lookup, and one dropped by the store's state re-check
+// (disabled or retyped meanwhile), answer 200 as before.
+func TestPushHeartbeatWriteFailureIs503(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		st       pushStore
+		wantCode int
+		wantLog  string
+	}{
+		{"store error", pushStore{err: errors.New("store: begin push result: connection refused")}, http.StatusServiceUnavailable, "record_push_result_failed"},
+		{"deadlock after every run", pushStore{err: fmt.Errorf("store: push result lock: %w", &pgconn.PgError{Code: "40P01"})}, http.StatusServiceUnavailable, "record_push_result_failed"},
+		{"deleted monitor", pushStore{err: store.ErrNotFound}, http.StatusOK, "push_result_for_deleted_monitor"},
+		{"dropped by the re-check", pushStore{}, http.StatusOK, "push_result_dropped"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			h := api.New(seededStore(), logger, 8).WithPushRecorder(ingest.NewPushRecorder(tc.st, nil, nil, logger)).PublicRouter()
+			rec := do(h, outsider, http.MethodPost, "/api/v1/public/push/tok-push", "")
+			var body map[string]any
+			_ = json.Unmarshal(rec.Body.Bytes(), &body)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("push = %d %s, want %d", rec.Code, strings.TrimSpace(rec.Body.String()), tc.wantCode)
+			}
+			if tc.wantCode == http.StatusServiceUnavailable && (body["error"] != "could not record the result" || len(body) != 1) {
+				t.Fatalf("push body = %s, want {\"error\":\"could not record the result\"}", strings.TrimSpace(rec.Body.String()))
+			}
+			if tc.wantCode == http.StatusOK && (body["ok"] != true || body["monitor_id"] != "monp" || body["up"] != true) {
+				t.Fatalf("push body = %s, want today's {\"ok\":true,\"monitor_id\":\"monp\",\"up\":true}", strings.TrimSpace(rec.Body.String()))
+			}
+			if !strings.Contains(logs.String(), "msg="+tc.wantLog) {
+				t.Fatalf("log lacks %s:\n%s", tc.wantLog, logs.String())
+			}
+		})
 	}
 }

@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/teamlead-com/cerbix/internal/authz"
 	"github.com/teamlead-com/cerbix/internal/config"
@@ -375,5 +377,133 @@ func TestCallbackFlipLogsAndRegrantsBootstrapOnlyIfVerified(t *testing.T) {
 				t.Fatalf("verified=%v: log lacks %q:\n%s", verified, want, logs.String())
 			}
 		}
+	}
+}
+
+// tooLongStore is the fake store with the machine upsert refusing as the real store does for an
+// identity that cannot be stored (FR-046 D5 / FR-047 D5).
+type tooLongStore struct {
+	*fakeStore
+	err error
+}
+
+func (s tooLongStore) UpsertMachineUserByOIDCIdentity(context.Context, string, string, string, string) (domain.User, error) {
+	return domain.User{}, s.err
+}
+
+// lastRefusalLine decodes the last oidc_bearer_refused line of a JSON log.
+func lastRefusalLine(t *testing.T, logs *bytes.Buffer) map[string]any {
+	t.Helper()
+	var last map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("log line is not JSON: %v", err)
+		}
+		if m["msg"] == "oidc_bearer_refused" {
+			last = m
+		}
+	}
+	if last == nil {
+		t.Fatal("no oidc_bearer_refused line was logged")
+	}
+	return last
+}
+
+// assertLoggedCut asserts the field holds orig cut to at most 255 bytes at a character boundary,
+// and that bytesKey carries orig's length exactly when it was cut.
+func assertLoggedCut(t *testing.T, line map[string]any, key, bytesKey, orig string) {
+	t.Helper()
+	got, _ := line[key].(string)
+	if len(got) > 255 || !utf8.ValidString(got) || !strings.HasPrefix(orig, got) {
+		t.Fatalf("%s: logged %d bytes (valid UTF-8 %v, a prefix of the value %v), want at most 255 bytes of whole characters",
+			key, len(got), utf8.ValidString(got), strings.HasPrefix(orig, got))
+	}
+	n, present := line[bytesKey]
+	if len(orig) <= 255 {
+		if got != orig || present {
+			t.Fatalf("%s: a value of %d bytes is logged as %d bytes with %s=%v, want it whole and no %s", key, len(orig), len(got), bytesKey, n, bytesKey)
+		}
+		return
+	}
+	if _, next := utf8.DecodeRuneInString(orig[len(got):]); len(got)+next <= 255 {
+		t.Fatalf("%s: logged %d bytes of %d, want the longest whole-character prefix within 255", key, len(got), len(orig))
+	}
+	if f, ok := n.(float64); !ok || int(f) != len(orig) {
+		t.Fatalf("%s = %v, want %d (the original length in bytes)", bytesKey, n, len(orig))
+	}
+}
+
+// The bearer refusals that log a subject or a client log at most 255 bytes of each, cut at a
+// character boundary; a cut value carries its original length (sub_bytes, client_bytes). The two
+// too_long refusals still log an empty subject. Answers and the counter are unchanged.
+func TestBearerRefusalLogCutsSubjectAndClient(t *testing.T) {
+	// "€" is 3 bytes: with 253 (subject) and 254 (client) ASCII bytes before it, byte 255 falls
+	// inside a character.
+	longSub := strings.Repeat("s", 253) + strings.Repeat("€", 400)
+	longClient := strings.Repeat("c", 254) + strings.Repeat("€", 400)
+
+	t.Run("invalid_claims", func(t *testing.T) {
+		f := newBearerFixture(t, "svc")
+		f.a.logger = slog.New(slog.NewJSONHandler(f.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		f.expectRefused(t, f.mint(t, longSub, map[string]any{"azp": 7}), "invalid_claims")
+		line := lastRefusalLine(t, f.logs)
+		assertLoggedCut(t, line, "sub", "sub_bytes", longSub)
+		assertLoggedCut(t, line, "client", "client_bytes", "")
+	})
+	t.Run("client_not_listed", func(t *testing.T) {
+		f := newBearerFixture(t, "svc")
+		f.a.logger = slog.New(slog.NewJSONHandler(f.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		f.expectRefused(t, f.mint(t, longSub, map[string]any{"azp": longClient}), "client_not_listed")
+		line := lastRefusalLine(t, f.logs)
+		assertLoggedCut(t, line, "sub", "sub_bytes", longSub)
+		assertLoggedCut(t, line, "client", "client_bytes", longClient)
+	})
+	t.Run("delegated_sid", func(t *testing.T) {
+		f := newBearerFixture(t, "svc")
+		f.a.logger = slog.New(slog.NewJSONHandler(f.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		f.expectRefused(t, f.mint(t, longSub, map[string]any{"azp": "svc", "sid": "s-1"}), "delegated_sid")
+		line := lastRefusalLine(t, f.logs)
+		assertLoggedCut(t, line, "sub", "sub_bytes", longSub)
+		assertLoggedCut(t, line, "client", "client_bytes", "svc")
+	})
+	t.Run("subject_is_human", func(t *testing.T) {
+		f := newBearerFixture(t, "svc")
+		f.a.logger = slog.New(slog.NewJSONHandler(f.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		if _, err := f.fs.upsertHuman(context.Background(), f.mock.server.URL, longSub, "h@x.com", "H"); err != nil {
+			t.Fatalf("human: %v", err)
+		}
+		f.expectRefused(t, f.mint(t, longSub, map[string]any{"azp": "svc"}), "subject_is_human")
+		line := lastRefusalLine(t, f.logs)
+		assertLoggedCut(t, line, "sub", "sub_bytes", longSub)
+		assertLoggedCut(t, line, "client", "client_bytes", "svc")
+	})
+	t.Run("short values are whole", func(t *testing.T) {
+		f := newBearerFixture(t, "svc")
+		f.a.logger = slog.New(slog.NewJSONHandler(f.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		sub255 := strings.Repeat("s", 252) + "€" // exactly 255 bytes: not cut
+		f.expectRefused(t, f.mint(t, sub255, map[string]any{"azp": "other-app"}), "client_not_listed")
+		line := lastRefusalLine(t, f.logs)
+		assertLoggedCut(t, line, "sub", "sub_bytes", sub255)
+		assertLoggedCut(t, line, "client", "client_bytes", "other-app")
+	})
+	for reason, err := range map[string]error{
+		"subject_too_long":  store.ErrOIDCSubjectTooLong,
+		"identity_too_long": store.ErrOIDCIdentityTooLong,
+	} {
+		t.Run(reason, func(t *testing.T) {
+			f := newBearerFixture(t, "svc")
+			f.a.logger = slog.New(slog.NewJSONHandler(f.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			f.a.store = tooLongStore{fakeStore: f.fs, err: err}
+			f.expectRefused(t, f.mint(t, longSub, map[string]any{"azp": "svc"}), reason)
+			line := lastRefusalLine(t, f.logs)
+			if sub, ok := line["sub"].(string); !ok || sub != "" {
+				t.Fatalf("%s: sub = %v, want an empty subject", reason, line["sub"])
+			}
+			if n, present := line["sub_bytes"]; present {
+				t.Fatalf("%s: sub_bytes = %v, want none", reason, n)
+			}
+			assertLoggedCut(t, line, "client", "client_bytes", "svc")
+		})
 	}
 }

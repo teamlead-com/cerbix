@@ -23,19 +23,20 @@ import (
 // result-recording the ingest pipeline calls, and the leader slice the scheduler calls.
 
 // leaderSliceFor drives the service queue exactly as the scheduler's sub-tick does — on a
-// real lock-owning session, not through the pool.
+// real lock-owning session, not through the pool. Every slice opens with a repair claim under
+// lifecycleWriteBound (100 ms of host clock), on an empty queue too; a slice refused for its budget
+// on a host too slow is run again on a fresh session with the queue re-armed (budgetLeader).
 func leaderSliceFor(t *testing.T, st *Store, ctx context.Context, rounds int) {
 	t.Helper()
-	ls, ok, err := st.TryBecomeLeaderSession(ctx, time.Now().UnixNano())
-	if err != nil {
-		t.Fatalf("leader session: %v", err)
-	}
-	if !ok {
-		t.Fatal("could not take leadership in a test that owns the database")
-	}
-	defer ls.Release()
+	leader := electBudgetLeader(t, st, ctx)
+	defer func() {
+		if leader.ls != nil {
+			leader.ls.Release()
+			leader.ls = nil
+		}
+	}()
 	for i := 0; i < rounds; i++ {
-		worked, err := ls.RunServiceSlice(ctx, time.Now().Add(2*time.Second))
+		worked, err := leader.serviceSlice(ctx, 2*time.Second, anyRefusal, nil)
 		if err != nil {
 			t.Fatalf("service slice %d: %v", i, err)
 		}

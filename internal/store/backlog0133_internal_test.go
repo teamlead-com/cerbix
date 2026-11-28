@@ -406,8 +406,9 @@ func TestServiceReliabilityStatsSnapshot(t *testing.T) {
 		t.Fatalf("watermark lag %.3f, want > 0 for a service that sealed nothing yet", stat.WatermarkLagSeconds)
 	}
 
-	// A claim moves the row to running; the snapshot follows the state, not the history.
-	if _, ok, err := st.claimRepairRangeOn(ctx, st.pool); err != nil || !ok {
+	// A claim moves the row to running; the snapshot follows the state, not the history. The claim
+	// runs under lifecycleWriteBound, and a refusal for it is run again (claimWithinBudget).
+	if _, ok, err := claimWithinBudget(t, st, ctx, st.pool); err != nil || !ok {
 		t.Fatalf("claim: %v ok=%v", err, ok)
 	}
 	stat, err = st.ServiceReliabilityStats(ctx)
@@ -776,11 +777,13 @@ func TestArchiveFencesAnInFlightRepairBatch(t *testing.T) {
 
 	// Run the enqueued repair to completion FIRST: every bucket now has a fact row (the
 	// future ones excluded under the window), so a fact row exists to hold hostage.
-	first, ok, err := st.claimRepairRangeOn(ctx, st.pool)
+	// The claims and the runs' closing lifecycle writes run under lifecycleWriteBound; a refusal
+	// for it is run again (claimWithinBudget, runWithinBudget), on the test's queue.
+	first, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 	if err != nil || !ok {
 		t.Fatalf("first claim: %v ok=%v", err, ok)
 	}
-	if err := st.runRepairRangeOn(ctx, st.pool, first, time.Now().Add(30*time.Second), standaloneLifecycle); err != nil {
+	if err := runWithinBudget(t, st, ctx, st.pool, first, time.Now().Add(30*time.Second), standaloneLifecycle); err != nil {
 		t.Fatalf("first run: %v", err)
 	}
 	// F is a bucket well AFTER the coming cancel instant (~now): excluded today, and the
@@ -803,7 +806,7 @@ func TestArchiveFencesAnInFlightRepairBatch(t *testing.T) {
 	if err := st.EnqueueRepairRange(ctx, f.projectID, f.serviceID, starts, ends, ReasonAdmin); err != nil {
 		t.Fatalf("enqueue recompute: %v", err)
 	}
-	claimed, ok, err := st.claimRepairRangeOn(ctx, st.pool)
+	claimed, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 	if err != nil || !ok {
 		t.Fatalf("claim: %v ok=%v", err, ok)
 	}
@@ -821,7 +824,7 @@ func TestArchiveFencesAnInFlightRepairBatch(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		done <- st.runRepairRangeOn(ctx, st.pool, claimed, time.Now().Add(15*time.Second), standaloneLifecycle)
+		done <- runWithinBudget(t, st, ctx, st.pool, claimed, time.Now().Add(15*time.Second), standaloneLifecycle)
 	}()
 	waitForQueryLockWait(t, ctx, st, "INSERT INTO service_reliability_buckets")
 
@@ -849,14 +852,14 @@ func TestArchiveFencesAnInFlightRepairBatch(t *testing.T) {
 	// truncated span; the unfenced (mutant) flow has already completed with the stale one
 	// and leaves NOTHING to rerun — its stale fact is the final state.
 	for {
-		next, ok, err := st.claimRepairRangeOn(ctx, st.pool)
+		next, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 		if err != nil {
 			t.Fatalf("drain claim: %v", err)
 		}
 		if !ok {
 			break
 		}
-		if err := st.runRepairRangeOn(ctx, st.pool, next, time.Now().Add(30*time.Second), standaloneLifecycle); err != nil {
+		if err := runWithinBudget(t, st, ctx, st.pool, next, time.Now().Add(30*time.Second), standaloneLifecycle); err != nil {
 			t.Fatalf("drain run: %v", err)
 		}
 	}
@@ -1048,15 +1051,18 @@ func TestServiceEventCountersFireAtTheirSites(t *testing.T) {
 	if err := st.EnqueueRepairRange(ctx, f.projectID, f.serviceID, base, base.Add(2*domain.CanonicalBucket), ReasonAdmin); err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
-	claimed, ok, err := st.claimRepairRangeOn(ctx, st.pool)
+	// The claim and the closing COMPLETE run under lifecycleWriteBound (iter-0227's TimescaleDB gate
+	// saw this claim refused for it); a refusal for it is run again (claimWithinBudget,
+	// runWithinBudget). A refused lifecycle write records no outcome, so the count below stays exact.
+	claimed, ok, err := claimWithinBudget(t, st, ctx, st.pool)
 	if err != nil || !ok {
 		t.Fatalf("claim: %v ok=%v", err, ok)
 	}
-	if err := st.runRepairRangeOn(ctx, st.pool, claimed, time.Now().Add(30*time.Second), standaloneLifecycle); err != nil {
+	if err := runWithinBudget(t, st, ctx, st.pool, claimed, time.Now().Add(30*time.Second), standaloneLifecycle); err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if rec.outcomes["complete/admin"] == 0 {
-		t.Fatalf("a completed admin range recorded no reason-attributed outcome: %v", rec.outcomes)
+	if got := rec.outcomes["complete/admin"]; got != 1 {
+		t.Fatalf("a completed admin range recorded %d reason-attributed outcomes, want 1: %v", got, rec.outcomes)
 	}
 
 	// A heartbeat behind the seal is a late-arrival event — through the HISTORICAL path,
@@ -1425,16 +1431,40 @@ func TestALifecycleOutcomeNeedsARow(t *testing.T) {
 	if err := st.EnqueueRepairRange(ctx, f.projectID, f.serviceID, base, base.Add(10*time.Minute), ReasonAdmin); err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
-	claimed, ok, err := st.claimRepairRangeOn(ctx, st.pool)
-	if err != nil || !ok {
-		t.Fatalf("claim: %v ok=%v", err, ok)
+	// The claim and the COMPLETE write each run under the product's lifecycleWriteBound of HOST
+	// clock. A host too loaded to fit one in it gets a refusal, which is not this test's subject:
+	// untilWithinBudget runs that step again (leadership_service_internal_test.go). A refused claim
+	// may still have committed, so each claim attempt first puts the range back in the queue.
+	var claimed RepairRange
+	err := untilWithinBudget(t, ctx, lifecycleWriteBound, func(ctx context.Context) error {
+		if _, err := st.pool.Exec(ctx,
+			`UPDATE service_repair_ranges SET state = 'pending', lease_expires_at = NULL, next_attempt_at = now()
+			  WHERE service_id = $1`, f.serviceID); err != nil {
+			t.Fatalf("requeue range: %v", err)
+		}
+		r, ok, err := st.claimRepairRangeOn(ctx, st.pool)
+		if err == nil && !ok {
+			t.Fatal("claim: nothing to claim although a range was pending")
+		}
+		claimed = r
+		return err
+	})
+	if err != nil {
+		t.Fatalf("claim: %v", err)
 	}
 	// The range vanishes under the claim — the cascade-delete race, made deterministic.
 	if _, err := st.pool.Exec(ctx, `DELETE FROM service_repair_ranges WHERE id=$1`, claimed.ID); err != nil {
 		t.Fatalf("delete range: %v", err)
 	}
 	claimed.Cursor = claimed.To // straight to the COMPLETE lifecycle write
-	if err := st.runRepairRangeOn(ctx, st.pool, claimed, time.Now().Add(10*time.Second), standaloneLifecycle); err != nil {
+	err = untilWithinBudget(t, ctx, lifecycleWriteBound, func(ctx context.Context) error {
+		err := st.runRepairRangeOn(ctx, st.pool, claimed, time.Now().Add(10*time.Second), standaloneLifecycle)
+		if len(rec.outcomes) != 0 {
+			t.Fatalf("a zero-row lifecycle write recorded outcomes: %v (run answered %v)", rec.outcomes, err)
+		}
+		return err
+	})
+	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if len(rec.outcomes) != 0 {

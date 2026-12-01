@@ -216,12 +216,15 @@ async function select(id: string) {
   // (iter-0229); every failed read of the selection is named. Each read settles on its own (iter-0229
   // round 2, D-0294 I): a rejected read is a failed read of that part, exactly as its refusal, and never
   // discards the answers of the others — the affected monitor is read whatever the timeline answered.
+  // The monitor's id is on the list's row, so its read starts together with the timeline's and the
+  // postmortem's, not after them (iter-0230, D-0295 F20): the panel waits one round trip, not two.
   const failures: string[] = [];
   try {
-    const inc = incidents.value.find((i) => i.id === id);
+    const monitorID = incidents.value.find((i) => i.id === id)?.monitor_id;
     const reads = await Promise.allSettled([
       api.GET("/api/v1/incidents/{incidentID}/updates", { params: { path: { incidentID: id } } }),
       api.GET("/api/v1/incidents/{incidentID}/postmortem", { params: { path: { incidentID: id } } }),
+      monitorID ? api.GET("/api/v1/monitors/{monitorID}", { params: { path: { monitorID } } }) : Promise.resolve(null),
     ]);
     const [u, pm] = [settledRead(reads[0]), settledRead(reads[1])];
     if (!mine()) return;
@@ -233,11 +236,9 @@ async function select(id: string) {
         failures.push("Could not load the postmortem.");
       }
     } else postmortem.value = pm.data ?? null;
-    if (inc?.monitor_id) {
-      const [mRead] = await Promise.allSettled([api.GET("/api/v1/monitors/{monitorID}", { params: { path: { monitorID: inc.monitor_id } } })]);
-      const m = settledRead(mRead);
-      if (!mine()) return;
-      if (refusedRead(m)) failures.push("Could not load the affected monitor.");
+    if (monitorID) {
+      const m = settledRead(reads[2]);
+      if (m === null || refusedRead(m)) failures.push("Could not load the affected monitor.");
       else affected.value = m.data ?? null;
     }
     detailError.value = failures.join(" ");

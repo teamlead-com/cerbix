@@ -238,15 +238,34 @@ function takeOIDCBounded(d: { issuer?: string; button_label?: string }) {
   oidcLoaded.button_label = d.button_label ?? "";
 }
 
+// iter-0230 (D-0295) E: every read a tab makes on opening it says when it failed, in the error line
+// that tab already has, and never draws an empty list or a form of defaults in its place. A read failed
+// when the request was rejected (fetch threw), or when the client answers an `error` or a response that
+// is not ok — an error answer with an empty body has no `error`. Only a 403 is about rights.
+type ReadAnswer = { error?: unknown; response?: { ok?: boolean; status?: number } };
+const refusedRead = (r: ReadAnswer) => r.error !== undefined || r.response?.ok === false;
+const forbiddenRead = (r: ReadAnswer) => r.response?.status === 403;
+
+let oidcSeq = 0;
 async function loadOIDC() {
+  const seq = ++oidcSeq;
   oidc.error = "";
-  const res = await api.GET("/api/v1/settings/oidc");
-  if (res.error) {
-    oidc.error = "You need global-admin rights to manage authentication.";
+  let res;
+  try {
+    res = await api.GET("/api/v1/settings/oidc");
+  } catch {
+    if (seq !== oidcSeq) return;
+    oidc.error = "Could not load the authentication settings.";
     oidc.loaded = true;
     return;
   }
-  const d = res.data!;
+  if (seq !== oidcSeq) return;
+  if (refusedRead(res) || !res.data) {
+    oidc.error = forbiddenRead(res) ? "You need global-admin rights to manage authentication." : "Could not load the authentication settings.";
+    oidc.loaded = true;
+    return;
+  }
+  const d = res.data;
   oidc.configured = !!d.configured;
   oidc.active = !!d.active;
   oidc.clientSecretSet = !!d.client_secret_set;
@@ -308,18 +327,18 @@ async function saveOIDC() {
 
 // ── Instance settings groups (branding / alerting / monitor defaults) ──────
 const brand = reactive({
-  loaded: false, saving: false, error: "", saved: false,
+  loaded: false, loadError: "", saving: false, error: "", saved: false,
   form: { product_name: "", accent_color: "", logo_url: "", footer_text: "", support_url: "",
     announcement: { enabled: false, text: "", level: "info" } },
 });
-const alerting = reactive({ loaded: false, saving: false, saved: false, enabled: false, until: "" });
+const alerting = reactive({ loaded: false, loadError: "", saving: false, saved: false, enabled: false, until: "" });
 // <input type=datetime-local> speaks local time without a zone; the API speaks RFC 3339.
 function isoToLocalInput(iso?: string | null): string {
   if (!iso) return "";
   return localDatetimeInputValue(new Date(iso));
 }
 const monDefaults = reactive({
-  loaded: false, saving: false, error: "", saved: false,
+  loaded: false, loadError: "", saving: false, error: "", saved: false,
   form: { interval_seconds: 60, timeout_seconds: 10, retries: 0, failure_threshold: 1, renotify_seconds: 0, auto_incident: true },
 });
 
@@ -353,14 +372,46 @@ function flash(o: { saved: boolean }) {
   setTimeout(() => (o.saved = false), 1600);
 }
 
-async function loadBranding() {
-  const res = await api.GET("/api/v1/settings/branding");
-  const d = res.data;
-  if (d) {
-    brand.form.accent_color = d.accent_color || "";
-    brand.form.announcement = { enabled: d.announcement?.enabled ?? false, text: d.announcement?.text || "", level: d.announcement?.level || "info" };
-    takeBrandBounded(d);
+// iter-0230 (D-0295) E: an instance group's read. A failed read hides the group's form — a form of
+// defaults would be saved over the stored settings — and is said in the page's error line
+// (`activeError`); the group has no line of its own before its form. Only the newest read of a group
+// is applied, so an older read failing after a newer one answered is dropped. Round 2 (P2-3): a 2xx
+// answer without a body is no read either — its form would be the defaults just the same; nor is a JSON
+// `null`, which these groups never answer on 200 (each GET writes its settings struct by value; none is
+// a 404).
+interface SettingsGroup {
+  loaded: boolean;
+  loadError: string;
+}
+const groupSeq = new Map<SettingsGroup, number>();
+async function readGroup<T>(group: SettingsGroup, failed: string, read: () => Promise<ReadAnswer & { data?: T }>): Promise<T | null> {
+  const seq = (groupSeq.get(group) ?? 0) + 1;
+  groupSeq.set(group, seq);
+  group.loadError = "";
+  const fail = () => {
+    group.loaded = false;
+    group.loadError = failed;
+  };
+  try {
+    const res = await read();
+    if (groupSeq.get(group) !== seq) return null;
+    if (refusedRead(res) || res.data == null) {
+      fail();
+      return null;
+    }
+    return res.data;
+  } catch {
+    if (groupSeq.get(group) === seq) fail();
+    return null;
   }
+}
+
+async function loadBranding() {
+  const d = await readGroup(brand, "Could not load the branding settings.", () => api.GET("/api/v1/settings/branding"));
+  if (d === null) return;
+  brand.form.accent_color = d.accent_color || "";
+  brand.form.announcement = { enabled: d.announcement?.enabled ?? false, text: d.announcement?.text || "", level: d.announcement?.level || "info" };
+  takeBrandBounded(d);
   brand.loaded = true;
 }
 async function saveBranding() {
@@ -376,9 +427,10 @@ async function saveBranding() {
 }
 
 async function loadAlerting() {
-  const res = await api.GET("/api/v1/settings/alerting");
-  alerting.enabled = res.data?.global_silence?.enabled ?? false;
-  alerting.until = isoToLocalInput(res.data?.global_silence?.until);
+  const d = await readGroup(alerting, "Could not load the alerting settings.", () => api.GET("/api/v1/settings/alerting"));
+  if (d === null) return;
+  alerting.enabled = d.global_silence?.enabled ?? false;
+  alerting.until = isoToLocalInput(d.global_silence?.until);
   alerting.loaded = true;
 }
 async function saveAlerting(enabled: boolean) {
@@ -396,15 +448,13 @@ async function saveAlerting(enabled: boolean) {
 }
 
 async function loadMonDefaults() {
-  const res = await api.GET("/api/v1/settings/monitor-defaults");
-  const d = res.data;
-  if (d) {
-    monDefaults.form = {
-      interval_seconds: d.interval_seconds ?? 60, timeout_seconds: d.timeout_seconds ?? 10,
-      retries: d.retries ?? 0, failure_threshold: d.failure_threshold ?? 1,
-      renotify_seconds: d.renotify_seconds ?? 0, auto_incident: d.auto_incident ?? true,
-    };
-  }
+  const d = await readGroup(monDefaults, "Could not load the monitor defaults.", () => api.GET("/api/v1/settings/monitor-defaults"));
+  if (d === null) return;
+  monDefaults.form = {
+    interval_seconds: d.interval_seconds ?? 60, timeout_seconds: d.timeout_seconds ?? 10,
+    retries: d.retries ?? 0, failure_threshold: d.failure_threshold ?? 1,
+    renotify_seconds: d.renotify_seconds ?? 0, auto_incident: d.auto_incident ?? true,
+  };
   monDefaults.loaded = true;
 }
 async function saveMonDefaults() {
@@ -424,19 +474,17 @@ async function saveMonDefaults() {
 
 // ── Auth policy (in the Authentication tab) ───────────────────────────────
 const authPolicy = reactive({
-  loaded: false, saving: false, error: "", saved: false,
+  loaded: false, loadError: "", saving: false, error: "", saved: false,
   form: { min_password_len: 8, session_ttl_seconds: 86400, require_totp: "none", allowed_email_domains: [] as string[] },
   domainInput: "",
 });
 async function loadAuthPolicy() {
-  const res = await api.GET("/api/v1/settings/auth-policy");
-  const d = res.data;
-  if (d) {
-    authPolicy.form = {
-      min_password_len: d.min_password_len ?? 8, session_ttl_seconds: d.session_ttl_seconds ?? 86400,
-      require_totp: d.require_totp || "none", allowed_email_domains: d.allowed_email_domains ? [...d.allowed_email_domains] : [],
-    };
-  }
+  const d = await readGroup(authPolicy, "Could not load the login policy.", () => api.GET("/api/v1/settings/auth-policy"));
+  if (d === null) return;
+  authPolicy.form = {
+    min_password_len: d.min_password_len ?? 8, session_ttl_seconds: d.session_ttl_seconds ?? 86400,
+    require_totp: d.require_totp || "none", allowed_email_domains: d.allowed_email_domains ? [...d.allowed_email_domains] : [],
+  };
   authPolicy.loaded = true;
 }
 async function saveAuthPolicy() {
@@ -455,24 +503,22 @@ async function saveAuthPolicy() {
 
 // ── Email / SMTP (Email tab) ──────────────────────────────────────────────
 const mailS = reactive({
-  loaded: false, saving: false, error: "", saved: false, passwordSet: false, deliverable: false,
+  loaded: false, loadError: "", saving: false, error: "", saved: false, passwordSet: false, deliverable: false,
   form: { enabled: false, smtp_host: "", smtp_port: 587, smtp_username: "", smtp_password: "", from: "", public_base_url: "" },
 });
 // FR-046 D1/D3: the public base URL, compared exactly with what the GET (then each save) returned.
 const mailLoadedBaseURL = ref("");
 const mailBaseURLBound = computed(() => checkBound("public_base_url", URL_MAX, mailS.form.public_base_url, mailLoadedBaseURL.value, { ...EXACT, trim: true, label: "Public base URL" }));
 async function loadMail() {
-  const res = await api.GET("/api/v1/settings/mail");
-  const d = res.data;
-  if (d) {
-    mailS.passwordSet = d.smtp_password_set ?? false;
-    mailS.deliverable = d.deliverable ?? false;
-    mailS.form = {
-      enabled: d.enabled ?? false, smtp_host: d.smtp_host || "", smtp_port: d.smtp_port || 587,
-      smtp_username: d.smtp_username || "", smtp_password: "", from: d.from || "", public_base_url: d.public_base_url || "",
-    };
-    mailLoadedBaseURL.value = d.public_base_url ?? "";
-  }
+  const d = await readGroup(mailS, "Could not load the email settings.", () => api.GET("/api/v1/settings/mail"));
+  if (d === null) return;
+  mailS.passwordSet = d.smtp_password_set ?? false;
+  mailS.deliverable = d.deliverable ?? false;
+  mailS.form = {
+    enabled: d.enabled ?? false, smtp_host: d.smtp_host || "", smtp_port: d.smtp_port || 587,
+    smtp_username: d.smtp_username || "", smtp_password: "", from: d.from || "", public_base_url: d.public_base_url || "",
+  };
+  mailLoadedBaseURL.value = d.public_base_url ?? "";
   mailS.loaded = true;
 }
 async function saveMail() {
@@ -815,6 +861,11 @@ function cancelChannelForm() {
 }
 
 let channelsSeq = 0;
+/** Reads the project's channels. `keepRowErrors` is a RE-READ of the list on screen, after a row's answer
+ * or a phone form's `stale`: it keeps the rows' sentences, and — iter-0230 (D-0295) E — a failed re-read
+ * keeps the list shown, as iter-0229 H made a rejected one do: the row or the form already says what
+ * happened, and the list's error line would hide the whole section. A failed first read of the tab is
+ * said in that line, and never drawn as "No channels yet.". */
 async function loadChannels(opts: { keepRowErrors?: boolean } = {}) {
   const seq = ++channelsSeq;
   const scope = projectScope();
@@ -826,19 +877,32 @@ async function loadChannels(opts: { keepRowErrors?: boolean } = {}) {
   void loadProjectPhone();
   if (!scope.pid) {
     channels.value = [];
-    channelsError.value = "Select a project to manage its notification channels.";
+    // Round 2 (item 11): with the workspace unread there is no project to choose — the list could not be read.
+    channelsError.value = workspaceFailed.value ? "Could not load the notification channels." : "Select a project to manage its notification channels.";
     return;
   }
-  const res = await api.GET("/api/v1/projects/{projectID}/notification-channels", {
-    params: { path: { projectID: scope.pid } },
-  });
-  // Another project's list (or its refusal) is never drawn here; nor an older read of this one.
-  if (seq !== channelsSeq || !isCurrentProject(scope)) return;
-  if (res.error) {
-    channelsError.value = "You need editor rights on this project to view channels.";
+  let res;
+  try {
+    res = await api.GET("/api/v1/projects/{projectID}/notification-channels", {
+      params: { path: { projectID: scope.pid } },
+    });
+  } catch {
+    // iter-0230 E: a rejected read is said in the tab's error line, under the same rules as a refusal.
+    if (seq !== channelsSeq || !isCurrentProject(scope) || opts.keepRowErrors) return;
+    channelsError.value = "Could not load the notification channels.";
     channels.value = [];
     return;
   }
+  // Another project's list (or its refusal) is never drawn here; nor an older read of this one.
+  if (seq !== channelsSeq || !isCurrentProject(scope)) return;
+  // Round 2 (P2-3): a 2xx answer without a body is no list — never drawn as "No channels yet.".
+  if (refusedRead(res) || res.data === undefined) {
+    if (opts.keepRowErrors) return;
+    channelsError.value = forbiddenRead(res) ? "You need editor rights on this project to view channels." : "Could not load the notification channels.";
+    channels.value = [];
+    return;
+  }
+  // A JSON `null` is the API's empty list (a nil slice); only a body-less answer is no list.
   channels.value = res.data ?? [];
 }
 
@@ -981,7 +1045,10 @@ const isCurrentOrg = (s: OrgScope) => s.epoch === orgEpoch && s.org === ws.orgId
 
 // ── API tokens (org-scoped) ───────────────────────────────────────────────
 const tokens = ref<ApiToken[]>([]);
+// The tab's error line. iter-0230 round 2 (item 10): it also says a failed revoke — under which the list
+// stays shown; only a list that could not be read (`tokensListFailed`) is hidden by it.
 const tokensError = ref("");
+const tokensListFailed = ref(false);
 const showTokenAdd = ref(false);
 // FR-025 D12 (D-0210 item 6): `actions` is the optional ALLOW-LIST — empty means the role decides,
 // as every token has always meant; a non-empty list is intersected with the role inside authz.Can and
@@ -1018,19 +1085,40 @@ function staleCreation(what: string, secret: string, replace: string, scope: Org
   staleCreationNotice.value = `${what} was created in ${where} after you switched organizations. Its ${secret} cannot be shown again: ${replace} in ${where}.`;
 }
 
+// iter-0230 E: only the newest read of the list is applied — an older one failing after it is dropped.
+let tokensSeq = 0;
 async function loadTokens() {
   const scope = orgScope();
-  tokensError.value = "";
-  if (!scope.org) return;
-  const res = await api.GET("/api/v1/organizations/{orgID}/tokens", {
-    params: { path: { orgID: scope.org } },
-  });
-  if (!isCurrentOrg(scope)) return;
-  if (res.error) {
-    tokensError.value = "You need org-admin rights to manage API tokens.";
+  const seq = ++tokensSeq;
+  const current = () => seq === tokensSeq && isCurrentOrg(scope);
+  const failed = (sentence = "Could not load the API tokens.") => {
+    tokensError.value = sentence;
+    tokensListFailed.value = true;
     tokens.value = [];
+  };
+  tokensError.value = "";
+  tokensListFailed.value = false;
+  if (!scope.org) {
+    // Round 2 (item 11): with the workspace unread there is no organization — the list could not be read.
+    if (workspaceFailed.value) failed();
     return;
   }
+  let res;
+  try {
+    res = await api.GET("/api/v1/organizations/{orgID}/tokens", {
+      params: { path: { orgID: scope.org } },
+    });
+  } catch {
+    if (current()) failed();
+    return;
+  }
+  if (!current()) return;
+  // Round 2 (P2-3): a 2xx answer without a body is no list — never drawn as "No tokens yet.".
+  if (refusedRead(res) || res.data === undefined) {
+    failed(forbiddenRead(res) ? "You need org-admin rights to manage API tokens." : undefined);
+    return;
+  }
+  // A JSON `null` is the API's empty list (a nil slice); only a body-less answer is no list.
   tokens.value = res.data ?? [];
 }
 
@@ -1069,16 +1157,32 @@ async function addToken() {
   }
 }
 
+// iter-0230 round 2 (item 10): a revoke that was rejected, or refused — an empty-bodied refusal included —
+// is said in the tab's error line and removes nothing.
 async function deleteToken(t: ApiToken) {
   if (!t.id || !confirm(`Revoke token "${t.name}"? Callers using it lose access immediately.`)) return;
   const scope = orgScope();
-  const res = await api.DELETE("/api/v1/tokens/{tokenID}", { params: { path: { tokenID: t.id } } });
-  if (!res.error && isCurrentOrg(scope)) tokens.value = tokens.value.filter((x) => x.id !== t.id);
+  const id = t.id;
+  tokensError.value = "";
+  try {
+    const res = await api.DELETE("/api/v1/tokens/{tokenID}", { params: { path: { tokenID: id } } });
+    if (!isCurrentOrg(scope)) return;
+    if (refusedRead(res)) {
+      tokensError.value = (res.error as { error?: string } | undefined)?.error || "Could not revoke the token.";
+      return;
+    }
+    tokens.value = tokens.value.filter((x) => x.id !== id);
+  } catch {
+    if (isCurrentOrg(scope)) tokensError.value = "Could not revoke the token.";
+  }
 }
 
 // ── Webhooks (org-scoped) ─────────────────────────────────────────────────
 const webhooks = ref<Webhook[]>([]);
+// The tab's error line. iter-0230 round 2 (items 9, 10): it also says a failed toggle or delete — under
+// which the list stays shown; only a list that could not be read (`webhooksListFailed`) is hidden by it.
 const webhooksError = ref("");
+const webhooksListFailed = ref(false);
 const showWebhookAdd = ref(false);
 const webhookForm = reactive<{ url: string; project_id: string }>({ url: "", project_id: "" });
 const webhookBusy = ref(false);
@@ -1086,19 +1190,45 @@ const webhookFormError = ref("");
 // FR-046 D1: the webhook's URL as sent (trimmed), in code points; the server checks its format after.
 const webhookURLBound = computed(() => checkBound("url", URL_MAX, webhookForm.url.trim()));
 
-async function loadWebhooks() {
+let webhooksSeq = 0;
+/** Reads the organization's webhooks. `reread` is a RE-READ of the list on screen after a toggle's
+ * failure (iter-0230 round 2, item 9): it keeps the error line, which says what the toggle met, and a
+ * failed re-read keeps the list shown — as the channels' re-read does. */
+async function loadWebhooks(opts: { reread?: boolean } = {}) {
   const scope = orgScope();
-  webhooksError.value = "";
-  if (!scope.org) return;
-  const res = await api.GET("/api/v1/organizations/{orgID}/webhooks", {
-    params: { path: { orgID: scope.org } },
-  });
-  if (!isCurrentOrg(scope)) return;
-  if (res.error) {
-    webhooksError.value = "You need org-admin rights to manage webhooks.";
+  const seq = ++webhooksSeq;
+  const current = () => seq === webhooksSeq && isCurrentOrg(scope);
+  const failed = (sentence = "Could not load the webhooks.") => {
+    if (opts.reread) return;
+    webhooksError.value = sentence;
+    webhooksListFailed.value = true;
     webhooks.value = [];
+  };
+  if (!opts.reread) {
+    webhooksError.value = "";
+    webhooksListFailed.value = false;
+  }
+  if (!scope.org) {
+    // Round 2 (item 11): with the workspace unread there is no organization — the list could not be read.
+    if (workspaceFailed.value) failed();
     return;
   }
+  let res;
+  try {
+    res = await api.GET("/api/v1/organizations/{orgID}/webhooks", {
+      params: { path: { orgID: scope.org } },
+    });
+  } catch {
+    if (current()) failed();
+    return;
+  }
+  if (!current()) return;
+  // Round 2 (P2-3): a 2xx answer without a body is no list — never drawn as "No webhooks yet.".
+  if (refusedRead(res) || res.data === undefined) {
+    failed(forbiddenRead(res) ? "You need org-admin rights to manage webhooks." : undefined);
+    return;
+  }
+  // A JSON `null` is the API's empty list (a nil slice); only a body-less answer is no list.
   webhooks.value = res.data ?? [];
 }
 
@@ -1133,20 +1263,30 @@ async function addWebhook() {
 }
 
 // Toggles pause delivery without losing the secret/config; on failure the
-// switch snaps back via a reload.
+// switch snaps back via a reload. iter-0230 round 2 (item 9): the failure — a rejection, or a refusal
+// with or without a body — is said in the tab's error line, and the re-read that follows keeps it.
 async function toggleWebhook(h: Webhook) {
   const scope = orgScope();
-  const res = await api.PATCH("/api/v1/webhooks/{webhookID}", {
-    params: { path: { webhookID: h.id! } },
-    body: { enabled: !h.enabled },
-  });
-  if (!isCurrentOrg(scope)) return;
-  if (res.error || !res.data) {
-    webhooksError.value = (res.error as { error?: string })?.error || "Could not update the webhook.";
-    await loadWebhooks();
-    return;
+  webhooksError.value = "";
+  let sentence = "";
+  try {
+    const res = await api.PATCH("/api/v1/webhooks/{webhookID}", {
+      params: { path: { webhookID: h.id! } },
+      body: { enabled: !h.enabled },
+    });
+    if (!isCurrentOrg(scope)) return;
+    if (refusedRead(res) || !res.data) {
+      sentence = (res.error as { error?: string } | undefined)?.error || "Could not update the webhook.";
+    } else {
+      h.enabled = res.data.enabled;
+      return;
+    }
+  } catch {
+    if (!isCurrentOrg(scope)) return;
+    sentence = "Could not update the webhook.";
   }
-  h.enabled = res.data.enabled;
+  webhooksError.value = sentence;
+  await loadWebhooks({ reread: true });
 }
 
 // iter-0229 round 2 (D-0294) H: a text row's switch says a refusal and a rejection under its row, as a
@@ -1220,11 +1360,24 @@ async function togglePhoneChannel(c: Channel) {
   }
 }
 
+// iter-0230 round 2 (item 10): a delete that was rejected, or refused — an empty-bodied refusal
+// included — is said in the tab's error line and removes nothing.
 async function deleteWebhook(h: Webhook) {
   if (!h.id || !confirm(`Delete webhook to ${h.url}?`)) return;
   const scope = orgScope();
-  const res = await api.DELETE("/api/v1/webhooks/{webhookID}", { params: { path: { webhookID: h.id } } });
-  if (!res.error && isCurrentOrg(scope)) webhooks.value = webhooks.value.filter((x) => x.id !== h.id);
+  const id = h.id;
+  webhooksError.value = "";
+  try {
+    const res = await api.DELETE("/api/v1/webhooks/{webhookID}", { params: { path: { webhookID: id } } });
+    if (!isCurrentOrg(scope)) return;
+    if (refusedRead(res)) {
+      webhooksError.value = (res.error as { error?: string } | undefined)?.error || "Could not delete the webhook.";
+      return;
+    }
+    webhooks.value = webhooks.value.filter((x) => x.id !== id);
+  } catch {
+    if (isCurrentOrg(scope)) webhooksError.value = "Could not delete the webhook.";
+  }
 }
 
 // ── Two-factor auth (account-scoped, local users only) ────────────────────
@@ -1277,19 +1430,23 @@ async function changePassword() {
 // otpauth:// URI encoded as a QR the authenticator app can scan (rendered via a
 // data: image built from a tiny inline generator would be heavy; we show the URI
 // and the manual secret, which every TOTP app accepts).
+// iter-0230 round 2 (item 10): each two-factor action says a rejected request, and a refusal with or
+// without a body, in the two-factor block's error line; a refusal never counts as done.
 async function startEnroll() {
   totpBusy.value = true;
   totpError.value = "";
   try {
     const res = await api.POST("/api/v1/me/totp/enroll");
-    if (res.error || !res.data) {
-      totpError.value = (res.error as { error?: string })?.error || "Could not start enrollment.";
+    if (refusedRead(res) || !res.data) {
+      totpError.value = (res.error as { error?: string } | undefined)?.error || "Could not start enrollment.";
       return;
     }
     totpSecret.value = res.data.secret ?? "";
     totpUri.value = res.data.uri ?? "";
     totpCode.value = "";
     totpStep.value = "confirming";
+  } catch {
+    totpError.value = "Could not start enrollment.";
   } finally {
     totpBusy.value = false;
   }
@@ -1301,8 +1458,12 @@ async function confirmEnable() {
   totpError.value = "";
   try {
     const res = await api.POST("/api/v1/me/totp/enable", { body: { code: totpCode.value.trim() } });
-    if (res.error || !res.data) {
-      totpError.value = (res.error as { error?: string })?.error || "That code didn't match.";
+    if (refusedRead(res) || !res.data) {
+      // Only a refusal of the request (4xx) can be about the code; a server failure, or a success
+      // without a body, is not.
+      const status = res.response?.status ?? 0;
+      const code = status >= 400 && status < 500;
+      totpError.value = (res.error as { error?: string } | undefined)?.error || (code ? "That code didn't match." : "Could not enable two-factor.");
       return;
     }
     recoveryCodes.value = res.data.recovery_codes ?? [];
@@ -1311,6 +1472,8 @@ async function confirmEnable() {
     totpSecret.value = "";
     totpUri.value = "";
     totpCode.value = "";
+  } catch {
+    totpError.value = "Could not enable two-factor.";
   } finally {
     totpBusy.value = false;
   }
@@ -1330,14 +1493,16 @@ async function disableTotp() {
   totpError.value = "";
   try {
     const res = await api.POST("/api/v1/me/totp/disable", { body: { password: disablePassword.value } });
-    if (res.error) {
-      totpError.value = (res.error as { error?: string })?.error || "Could not disable two-factor.";
+    if (refusedRead(res)) {
+      totpError.value = (res.error as { error?: string } | undefined)?.error || "Could not disable two-factor.";
       return;
     }
     session.totpEnabled = false;
     showDisable.value = false;
     disablePassword.value = "";
     recoveryCodes.value = [];
+  } catch {
+    totpError.value = "Could not disable two-factor.";
   } finally {
     totpBusy.value = false;
   }
@@ -1345,6 +1510,10 @@ async function disableTotp() {
 
 // ── loading ───────────────────────────────────────────────────────────────
 const loading = ref(true);
+// iter-0230 round 2 (item 11): the workspace read failed. The workspace switcher says why; the tabs that
+// need its organization or project say they could not be loaded instead of drawing an empty list, and
+// the others read what they do not need it for.
+const workspaceFailed = ref(false);
 
 async function loadActive() {
   revealedSecret.value = null;
@@ -1364,7 +1533,12 @@ async function load() {
   const pEpoch = projectEpoch;
   loading.value = true;
   try {
-    await ws.init();
+    try {
+      await ws.init();
+      workspaceFailed.value = false;
+    } catch {
+      workspaceFailed.value = true;
+    }
     // The organization changed while the workspace was read: `orgChanged` has started its own load,
     // which reads everything again, so this one reads nothing (and, above all, no longer clears
     // what the current organization's page now holds). A project change alone re-reads its
@@ -1385,12 +1559,14 @@ function orgChanged() {
   revealedSecret.value = null;
   tokens.value = [];
   tokensError.value = "";
+  tokensListFailed.value = false;
   showTokenAdd.value = false;
   Object.assign(tokenForm, { name: "", role: "viewer", project_id: "", actions: [] });
   tokenBusy.value = false;
   tokenFormError.value = "";
   webhooks.value = [];
   webhooksError.value = "";
+  webhooksListFailed.value = false;
   showWebhookAdd.value = false;
   Object.assign(webhookForm, { url: "", project_id: "" });
   webhookBusy.value = false;
@@ -1398,15 +1574,35 @@ function orgChanged() {
   void load();
 }
 
-const activeError = computed(() =>
-  tab.value === "channels"
-    ? channelsError.value
-    : tab.value === "tokens"
-      ? tokensError.value
-      : tab.value === "webhooks"
-        ? webhooksError.value
-        : "",
-);
+// The page's error line. The lists' own errors, and — iter-0230 E — an instance group's failed read: the
+// group's form is not shown then, and these tabs have no other line before it (the SSO block has its
+// own, `oidc.error`).
+const activeError = computed(() => {
+  switch (tab.value) {
+    case "channels":
+      return channelsError.value;
+    case "tokens":
+      return tokensError.value;
+    case "webhooks":
+      return webhooksError.value;
+    case "authentication":
+      return authPolicy.loadError;
+    case "branding":
+      return brand.loadError;
+    case "alerting":
+      return alerting.loadError;
+    case "monitordefaults":
+      return monDefaults.loadError;
+    case "email":
+      return mailS.loadError;
+    case "security":
+      // The enroll block's idle step has no error line of its own (its other two states do), so a
+      // failed start is said in the tab's line rather than by a new element.
+      return !session.totpEnabled && totpStep.value === "idle" ? totpError.value : "";
+    default:
+      return "";
+  }
+});
 
 async function copy(v: string) {
   try {
@@ -1968,7 +2164,7 @@ watch(tab, loadActive);
             <span v-if="brand.error" class="text-[12.5px] text-down">{{ brand.error }}</span>
           </div>
         </section>
-        <div v-else class="text-[13px] text-ink-3">Loading…</div>
+        <div v-else-if="!activeError" class="text-[13px] text-ink-3">Loading…</div>
       </template>
 
       <!-- ── Alerting ── -->
@@ -1998,7 +2194,7 @@ watch(tab, loadActive);
           </div>
           <span v-if="alerting.saved" class="text-[12.5px] text-up">✓ Saved</span>
         </section>
-        <div v-else class="text-[13px] text-ink-3">Loading…</div>
+        <div v-else-if="!activeError" class="text-[13px] text-ink-3">Loading…</div>
       </template>
 
       <!-- ── Monitor defaults ── -->
@@ -2025,7 +2221,7 @@ watch(tab, loadActive);
             <span v-if="monDefaults.error" class="text-[12.5px] text-down">{{ monDefaults.error }}</span>
           </div>
         </section>
-        <div v-else class="text-[13px] text-ink-3">Loading…</div>
+        <div v-else-if="!activeError" class="text-[13px] text-ink-3">Loading…</div>
       </template>
 
       <!-- ── Email / SMTP ── -->
@@ -2066,7 +2262,7 @@ watch(tab, loadActive);
             <span v-if="mailS.error" class="text-[12.5px] text-down">{{ mailS.error }}</span>
           </div>
         </section>
-        <div v-else class="text-[13px] text-ink-3">Loading…</div>
+        <div v-else-if="!activeError" class="text-[13px] text-ink-3">Loading…</div>
       </template>
 
       <!-- ── Telephony (instance-wide, global admin, self-loading panel; FR-041a §4.1) ── -->
@@ -2097,7 +2293,7 @@ watch(tab, loadActive);
       <OrgDangerZonePanel v-else-if="tab === 'orgdanger'" />
 
       <!-- ── Tokens ── -->
-      <template v-else-if="tab === 'tokens' && !activeError">
+      <template v-else-if="tab === 'tokens' && !tokensListFailed">
         <div class="mb-3 flex items-center justify-between">
           <div class="text-[13px] text-ink-3">{{ ws.orgName }} · {{ tokens.length }} token(s)</div>
           <button v-if="canManageOrg" type="button" class="h-[32px] rounded-sm bg-accent px-[13px] text-[13px] font-medium text-accent-ink hover:bg-accent-2" @click="showTokenAdd = !showTokenAdd">Issue token</button>
@@ -2208,7 +2404,7 @@ watch(tab, loadActive);
       </template>
 
       <!-- ── Webhooks ── -->
-      <template v-else-if="tab === 'webhooks' && !activeError">
+      <template v-else-if="tab === 'webhooks' && !webhooksListFailed">
         <div class="mb-3 flex items-center justify-between">
           <div class="text-[13px] text-ink-3">{{ ws.orgName }} · {{ webhooks.length }} webhook(s)</div>
           <button v-if="canManageOrg" type="button" class="h-[32px] rounded-sm bg-accent px-[13px] text-[13px] font-medium text-accent-ink hover:bg-accent-2" @click="showWebhookAdd = !showWebhookAdd">Add webhook</button>

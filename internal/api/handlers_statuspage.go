@@ -37,7 +37,7 @@ type createComponentRequest struct {
 	Name         string `json:"name" contract:"required"`
 	Description  string `json:"description"`
 	Group        string `json:"group"`
-	Position     int    `json:"position"`
+	Position     int    `json:"position" contract:"format=int32"`
 	MonitorID    string `json:"monitor_id" contract:"format=uuid"`
 	ServiceID    string `json:"service_id" contract:"format=uuid"`
 	ManualStatus string `json:"manual_status"`
@@ -328,12 +328,7 @@ func (h *Handler) createComponent(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	if body.MonitorID != "" && !serviceUUIDPattern.MatchString(body.MonitorID) {
-		writeError(w, http.StatusBadRequest, "monitor_id must be a UUID")
-		return
-	}
-	if body.ServiceID != "" && !serviceUUIDPattern.MatchString(body.ServiceID) {
-		writeError(w, http.StatusBadRequest, "service_id must be a UUID")
+	if !bindingIDsWellFormed(w, body.MonitorID, body.ServiceID) || !positionWithin(w, body.Position) {
 		return
 	}
 	c := domain.Component{

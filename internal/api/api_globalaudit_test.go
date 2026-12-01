@@ -11,7 +11,7 @@ import (
 
 // The instance-level audit view (FR: global audit, iter-0155). Two properties, and the first is the
 // one that matters: an org admin must never reach it. Instance-level entries are what a GLOBAL
-// admin's own actions leave — `user.global_admin`, `user.delete`, provider and outbox operations —
+// admin's own actions leave — `user.global_admin`, `user.delete`, agent-token and dead-outbox operations —
 // so a leak here hands one tenant's admin the history of the whole installation.
 func TestGlobalAuditIsGlobalAdminOnly(t *testing.T) {
 	fs := seededStore()

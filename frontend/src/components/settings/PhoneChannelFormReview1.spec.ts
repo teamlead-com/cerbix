@@ -135,3 +135,53 @@ describe("PhoneChannelForm · review 1 finding 7: no /me re-read after unmount",
     w.unmount();
   });
 });
+
+// iter-0230 (D-0295) F19: the code input stayed editable while a code was being sent or verified. No
+// request was duplicated (Verify and Send are disabled while busy), but what is typed meanwhile is either
+// cleared by the send's answer or is not the code being verified; like every other control of the form,
+// the input is disabled for the duration of those requests.
+describe("PhoneChannelForm · the code input while a code is sent or verified (iter-0230 F19)", () => {
+  const codeInput = (w: VueWrapper) => tid(w, "phone-verify-code").element as HTMLInputElement;
+
+  it("is disabled while a new code is sent by SMS, and editable again after the answer", async () => {
+    const w = await onVerifySteps();
+    apiMock.POST.mockResolvedValueOnce(ok({}));
+    await click(w, "phone-verify-send");
+    expect(codeInput(w).disabled, "after the first code was sent").toBe(false);
+    const release = holdNext(apiMock.POST);
+    await click(w, "phone-verify-send");
+    expect(codeInput(w).disabled, "while a new code is sent").toBe(true);
+    release(ok({}));
+    await flushPromises();
+    expect(codeInput(w).disabled, "after the new code was sent").toBe(false);
+    w.unmount();
+  });
+
+  it("is disabled while a code is sent by a call", async () => {
+    sessionState.value!.telephonyCanCall = true;
+    const w = await onVerifySteps();
+    apiMock.POST.mockResolvedValueOnce(ok({}));
+    await click(w, "phone-verify-send");
+    const release = holdNext(apiMock.POST);
+    await click(w, "phone-verify-call");
+    expect(codeInput(w).disabled, "while the call is placed").toBe(true);
+    release(ok({}));
+    await flushPromises();
+    expect(codeInput(w).disabled).toBe(false);
+    w.unmount();
+  });
+
+  it("is disabled while the code is verified, and editable again after a refusal", async () => {
+    const w = await onVerifySteps();
+    apiMock.POST.mockResolvedValueOnce(ok({}));
+    await click(w, "phone-verify-send");
+    await tid(w, "phone-verify-code").setValue("123456");
+    const release = holdNext(apiMock.POST);
+    await click(w, "phone-verify-submit");
+    expect(codeInput(w).disabled, "while the code is verified").toBe(true);
+    release(fail(422, { error: "the code is not correct", reason: "code_incorrect" }));
+    await flushPromises();
+    expect(codeInput(w).disabled, "after the refusal").toBe(false);
+    w.unmount();
+  });
+});

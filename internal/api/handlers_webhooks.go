@@ -100,11 +100,11 @@ func (h *Handler) createWebhook(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "create_webhook", err)
 		return
 	}
+	h.audit(r, orgID, "webhook.create", webhookAuditTarget(created)) // iter-0230 D
 	// The secret is included here (creation only) so the subscriber can verify signatures.
 	writeJSON(w, http.StatusCreated, created)
 }
 
-// deleteWebhook removes a webhook (org admin on its org).
 // updateWebhook toggles deliveries for a webhook (org admin). Disabled is not
 // deleted — the secret and config survive a pause.
 func (h *Handler) updateWebhook(w http.ResponseWriter, r *http.Request) {
@@ -140,13 +140,14 @@ func (h *Handler) updateWebhook(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "set_webhook_enabled", err)
 		return
 	}
-	h.audit(r, hook.OrgID, "webhook.toggle", hook.URL+" → enabled="+strconv.FormatBool(*body.Enabled))
+	h.audit(r, hook.OrgID, "webhook.toggle", webhookAuditTarget(hook)+" → enabled="+strconv.FormatBool(*body.Enabled))
 	h.logEvent(r, "webhook_toggled", "webhook_id", hook.ID, "enabled", *body.Enabled, "org_id", hook.OrgID)
 	hook.Enabled = *body.Enabled
 	hook.Secret = ""
 	writeJSON(w, http.StatusOK, hook)
 }
 
+// deleteWebhook removes a webhook (org admin on its org).
 func (h *Handler) deleteWebhook(w http.ResponseWriter, r *http.Request) {
 	hook, err := h.store.GetWebhook(r.Context(), r.PathValue("webhookID"))
 	if errors.Is(err, store.ErrNotFound) {
@@ -170,6 +171,7 @@ func (h *Handler) deleteWebhook(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "delete_webhook", err)
 		return
 	}
+	h.audit(r, hook.OrgID, "webhook.delete", webhookAuditTarget(hook)) // iter-0230 D
 	w.WriteHeader(http.StatusNoContent)
 }
 

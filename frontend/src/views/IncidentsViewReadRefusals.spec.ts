@@ -433,3 +433,86 @@ describe("IncidentsView: the postmortem block while it is read and when it could
     expect(pmBlock(v)).toContain("A postmortem can be written once the incident is resolved.");
   });
 });
+
+// iter-0230 (D-0295) F20: the affected monitor was read only after the timeline and the postmortem had
+// answered, so the detail panel's "Loading…" lasted two round trips for a monitor incident. Its id is in
+// the list's row, so the three reads now start together; every rule of C and I still holds (each read
+// settles on its own and is named when it fails, a newer selection or a switch drops the older answers).
+describe("IncidentsView: the affected monitor is read together with the timeline and the postmortem (iter-0230 F20)", () => {
+  it("the monitor read is sent before the timeline and postmortem answer, and the panel waits for all three", async () => {
+    const v = await mountView();
+    await listA(v, { monitor_id: "m1" });
+    const reads = pending.filter((p) => p.method === "GET").map((p) => `${p.path} ${p.key}`);
+    expect(reads, "the three reads are in flight at once").toEqual(
+      expect.arrayContaining([`${UPDATES} iA`, `${POSTMORTEM} iA`, `${MONITOR} m1`]),
+    );
+    take("GET", MONITOR, "m1").resolve(ok({ id: "m1", name: "checkout-http", status: "down" }));
+    await flushPromises();
+    expect(vm(v).detailLoading, "still loading while the timeline and postmortem are read").toBe(true);
+    take("GET", UPDATES, "iA").resolve(ok([update("uA", "alpha timeline note")]));
+    take("GET", POSTMORTEM, "iA").resolve(refused(404, { error: "not found" }));
+    await settle();
+    expect(vm(v).detailLoading).toBe(false);
+    expect(detailError(v).exists()).toBe(false);
+    expect(v.text()).toContain("alpha timeline note");
+    expect(v.text(), "the affected monitor is shown").toContain("checkout-http");
+  });
+
+  it("an incident without a monitor reads no monitor", async () => {
+    const v = await mountView();
+    await listA(v);
+    expect(pending.some((p) => p.path === MONITOR), "no monitor read").toBe(false);
+    take("GET", UPDATES, "iA").resolve(ok([update("uA", "alpha timeline note")]));
+    take("GET", POSTMORTEM, "iA").resolve(refused(404, { error: "not found" }));
+    await settle();
+    expect(vm(v).detailLoading).toBe(false);
+    expect(detailError(v).exists()).toBe(false);
+  });
+
+  it("a monitor rejected first and a postmortem refused later are both named, in the panel's order", async () => {
+    const v = await mountView();
+    await listA(v, { monitor_id: "m1" });
+    take("GET", MONITOR, "m1").reject(new TypeError("Failed to fetch"));
+    await flushPromises();
+    take("GET", POSTMORTEM, "iA").resolve(refused(500));
+    take("GET", UPDATES, "iA").resolve(ok([update("uA", "alpha timeline note")]));
+    await settle();
+    expect(unhandled, "no unhandled rejection").toEqual([]);
+    expect(detailError(v).text()).toBe("Could not load the postmortem. Could not load the affected monitor.");
+    expect(v.text()).toContain("alpha timeline note");
+  });
+
+  it("the older selection's monitor answering after a newer selection is dropped", async () => {
+    const v = await mountView();
+    await listA(v, { monitor_id: "m1" });
+    const olderMonitor = take("GET", MONITOR, "m1");
+    await row(v, "Alpha second")!.trigger("click");
+    await flushPromises();
+    take("GET", UPDATES, "iA2").resolve(ok([update("uA2", "second timeline note")]));
+    take("GET", POSTMORTEM, "iA2").resolve(refused(404, { error: "not found" }));
+    take("GET", UPDATES, "iA").resolve(ok([update("uA", "alpha timeline note")]));
+    take("GET", POSTMORTEM, "iA").resolve(refused(404, { error: "not found" }));
+    await settle();
+    olderMonitor.resolve(ok({ id: "m1", name: "checkout-http", status: "down" }));
+    await settle();
+    expect(v.text()).toContain("second timeline note");
+    expect(v.text(), "the older selection's monitor is not shown").not.toContain("checkout-http");
+  });
+
+  it("A's monitor answering after the switch to B is not shown on B", async () => {
+    const v = await mountView();
+    await listA(v, { monitor_id: "m1" });
+    const monitorA = take("GET", MONITOR, "m1");
+    await switchOrg();
+    take("GET", LIST, "pB").resolve(ok([inc("iB", "pB", "Bravo outage")]));
+    await flushPromises();
+    take("GET", UPDATES, "iB").resolve(ok([update("uB", "bravo timeline note")]));
+    take("GET", POSTMORTEM, "iB").resolve(refused(404, { error: "not found" }));
+    await flushPromises();
+    monitorA.reject(new TypeError("Failed to fetch"));
+    await settle();
+    expect(unhandled, "no unhandled rejection").toEqual([]);
+    expect(detailError(v).exists(), "A's failure is not shown on B").toBe(false);
+    expect(v.text()).toContain("bravo timeline note");
+  });
+});

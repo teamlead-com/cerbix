@@ -1137,11 +1137,11 @@ class FR032DrainSurfaces(unittest.TestCase):
         got = self.find(migs={"none.sql": "SELECT 1;"})
         self.assertTrue(any("checked against an empty set" in m for m in got), got)
 
-    # TRUNCATE is scanned too, with ONE allowlisted exclusion: the exact (*Store).TruncateAll in
-    # internal/store/store.go. "The scan pattern happens not to match it" is not a decision
-    # (reviewer [392]).
-    ALLOWED = {"internal/store/store.go":
-               "package store\nfunc (s *Store) TruncateAll() {\n_ = `TRUNCATE pull_jobs, pull_tests`\n}\n"}
+    # TRUNCATE is scanned too, with ONE allowlisted exclusion: the exact plain function TruncateAll
+    # in internal/testdb/testdb.go — (*Store).TruncateAll in internal/store/store.go until iter-0230.
+    # "The scan pattern happens not to match it" is not a decision (reviewer [392]).
+    HELPER = "package testdb\nfunc TruncateAll() {\n_ = `TRUNCATE pull_jobs, pull_tests`\n}\n"
+    ALLOWED = {"internal/testdb/testdb.go": HELPER}
 
     def test_the_allowlisted_test_helper_is_not_a_terminal_path(self):
         self.assertEqual(self.find(stores={**self.STORES, **self.ALLOWED}), [])
@@ -1155,8 +1155,8 @@ class FR032DrainSurfaces(unittest.TestCase):
     # The allowlist is the exact receiver AND function, not the file.
     def test_another_function_in_the_same_file_truncating_a_surface_is_reported(self):
         allowed = dict(self.ALLOWED)
-        allowed["internal/store/store.go"] += ("func (s *Store) WipePull() {\n"
-                                               "_ = `TRUNCATE pull_tests`\n}\n")
+        allowed["internal/testdb/testdb.go"] += ("func WipePull() {\n"
+                                                 "_ = `TRUNCATE pull_tests`\n}\n")
         got = self.find(stores={**self.STORES, **allowed})
         self.assertTrue(any("WipePull TRUNCATEs `pull_tests`" in m for m in got), got)
 
@@ -1166,30 +1166,45 @@ class FR032DrainSurfaces(unittest.TestCase):
                                 "package store\nfunc (h *Helper) TruncateAll() {\n_ = `TRUNCATE pull_jobs`\n}\n"})
         self.assertTrue(any("(*Helper).TruncateAll" in m for m in got), got)
 
+    # The allowlisted function has NO receiver: a method of that name in the allowlisted file is
+    # another function.
+    def test_a_method_of_the_helper_name_in_the_allowlisted_file_is_reported(self):
+        allowed = dict(self.ALLOWED)
+        allowed["internal/testdb/testdb.go"] += ("func (s *Store) TruncateAll() {\n"
+                                                 "_ = `TRUNCATE pull_jobs`\n}\n")
+        got = self.find(stores={**self.STORES, **allowed})
+        self.assertTrue(any("internal/testdb/testdb.go:6 — (*Store).TruncateAll TRUNCATEs" in m for m in got), got)
+
+    # iter-0230 B: the helper's old place is no longer allowlisted.
+    def test_the_old_store_method_is_reported(self):
+        got = self.find(stores={**self.STORES, **self.ALLOWED,
+                                "internal/store/store.go":
+                                "package store\nfunc (s *Store) TruncateAll() {\n_ = `TRUNCATE pull_jobs`\n}\n"})
+        self.assertTrue(any(m.startswith("internal/store/store.go:3 — (*Store).TruncateAll TRUNCATEs")
+                            for m in got), got)
+
     # Reviewer [401]: `endswith` allowlisted any prefix carrying that tail. Only the literal
     # repo-relative path is silent; a suffix collision is reported.
     def test_a_suffix_colliding_path_is_not_allowlisted(self):
         got = self.find(stores={**self.STORES, **self.ALLOWED,
-                                "other/internal/store/store.go":
-                                "package store\nfunc (s *Store) TruncateAll() {\n_ = `TRUNCATE pull_jobs`\n}\n"})
-        self.assertTrue(any("other/internal/store/store.go" in m for m in got), got)
-        self.assertFalse(any(m.startswith("internal/store/store.go") for m in got),
+                                "other/internal/testdb/testdb.go": self.HELPER})
+        self.assertTrue(any("other/internal/testdb/testdb.go" in m for m in got), got)
+        self.assertFalse(any(m.startswith("internal/testdb/testdb.go") for m in got),
                          f"the literal allowlisted path must stay silent: {got}")
 
     # Reviewer [407]: `.lstrip("./")` strips a character SET, not a prefix, so a traversal path
     # collapsed to the allowlisted literal and walked past the check.
     def test_a_traversal_path_is_not_allowlisted(self):
         got = self.find(stores={**self.STORES, **self.ALLOWED,
-                                "../internal/store/store.go":
-                                "package store\nfunc (s *Store) TruncateAll() {\n_ = `TRUNCATE pull_jobs`\n}\n"})
-        self.assertTrue(any("../internal/store/store.go" in m for m in got), got)
-        self.assertFalse(any(m.startswith("internal/store/store.go") for m in got),
+                                "../internal/testdb/testdb.go": self.HELPER})
+        self.assertTrue(any("../internal/testdb/testdb.go" in m for m in got), got)
+        self.assertFalse(any(m.startswith("internal/testdb/testdb.go") for m in got),
                          f"the literal allowlisted path must stay silent: {got}")
 
     def test_the_allowlisted_path_is_recognised_when_written_with_a_dot_prefix(self):
-        """Normalized comparison: `./internal/store/store.go` is the same file."""
+        """Normalized comparison: `./internal/testdb/testdb.go` is the same file."""
         self.assertEqual(self.find(stores={**self.STORES,
-                                           "./internal/store/store.go": self.ALLOWED["internal/store/store.go"]}), [])
+                                           "./internal/testdb/testdb.go": self.HELPER}), [])
 
     def test_a_truncate_of_a_table_that_cannot_hold_v4_is_ignored(self):
         self.assertEqual(self.find(stores={**self.STORES, **self.ALLOWED,
@@ -1207,10 +1222,28 @@ class FR032DrainSurfaces(unittest.TestCase):
         self.assertTrue(self.find("### 13.1 nothing here\n"),
                         "with the real guard restored the same input must be reported")
 
+    # iter-0230 B: the helper that empties every table left internal/store for internal/testdb. A
+    # scanned set that does not hold it passes on any truncate anywhere else, because it sees none.
+    # The proof is the guard's own answer with nothing allowlisted: exactly one TRUNCATE of a V4
+    # surface in the whole tree, in the allowlisted function.
+    def test_the_scanned_set_holds_the_one_allowlisted_truncate(self):
+        stores = cdr.fr032_store_sources()
+        seen = [p for p, text in stores.items()
+                if any(re.search(r"\bTRUNCATE\b", l) and re.search(r"\bpull_jobs\b", l) for l in text.split("\n"))]
+        self.assertEqual(seen, ["internal/testdb/testdb.go"],
+                         "the drain guard's scanned set must hold the test helper's TRUNCATE of pull_jobs")
+        self.assertFalse(any(p.endswith("_test.go") for p in stores), "tests are not product code")
+        migs = {p: cdr.read(p) for p in sorted(glob.glob("internal/store/migrations/*.sql"))}
+        got = [m for m in cdr.check_fr032_drain_surfaces(
+            cdr.read("docs/specs/func-expected-run-ledger.md"), migs, stores, allowed_truncate=None)
+            if "TRUNCATEs" in m]
+        path, recv, fn = cdr.FR032_ALLOWED_TRUNCATE
+        self.assertEqual(len({m.split(" — ")[0] for m in got}), 1, got)
+        self.assertTrue(all(m.startswith(path + ":") and f" — {fn} TRUNCATEs" in m for m in got), got)
+
     def test_the_repository_itself_agrees(self):
         migs = {p: cdr.read(p) for p in sorted(glob.glob("internal/store/migrations/*.sql"))}
-        stores = {p: cdr.read(p) for p in sorted(glob.glob("internal/store/*.go"))
-                  if not p.endswith("_test.go")}
+        stores = cdr.fr032_store_sources()
         self.assertEqual(cdr.check_fr032_drain_surfaces(
             cdr.read("docs/specs/func-expected-run-ledger.md"), migs, stores), [])
 

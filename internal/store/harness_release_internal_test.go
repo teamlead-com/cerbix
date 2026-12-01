@@ -299,11 +299,11 @@ func mainWithoutT() int {
 // first store still uses). It works only while the first store happens to hold nothing.
 //
 // The rule, per package: a function may open at most one store before a truncating fixture runs.
-// A truncating fixture is a function of the package that calls TruncateAll, or another truncating
-// fixture; a store is opened by such a fixture or by Open itself. In one function (its closures
-// included), a call to a truncating fixture after another store was opened is a finding. A
-// fixture's own Open-then-TruncateAll is one store, and TruncateAll called directly on a store
-// already held is not a second one.
+// A truncating fixture is a function of the package that calls testdb.TruncateAll or
+// testdb.TruncateAllDSN, or another truncating fixture; a store is opened by such a fixture or by
+// Open itself. In one function (its closures included), a call to a truncating fixture after another
+// store was opened is a finding. A fixture's own Open-then-TruncateAll is one store, and a
+// truncation called directly for a store already held is not a second one.
 func TestNoTestTruncatesFromASecondStore(t *testing.T) {
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
@@ -379,10 +379,28 @@ func fixture(t *testing.T) *Store {
 		t.Fatal(err)
 	}
 	t.Cleanup(st.Close)
-	if err := st.TruncateAll(ctx); err != nil {
+	if err := testdb.TruncateAll(ctx, st.pool); err != nil {
 		t.Fatal(err)
 	}
 	return st
+}
+
+func dsnFixture(t *testing.T) *store.Store {
+	st, err := store.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	if err := testdb.TruncateAllDSN(ctx, dsn); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func dsnFixtureAfterAFixture(t *testing.T) {
+	a := fixture(t)
+	b := dsnFixture(t)
+	_, _ = a, b
 }
 
 func world(t *testing.T) *Store { return fixture(t) }
@@ -443,7 +461,10 @@ func exclusiveBranches(t *testing.T, service bool, kind string) {
 
 func truncateTheHeldStoreAgain(t *testing.T) {
 	st := fixture(t)
-	if err := st.TruncateAll(ctx); err != nil {
+	if err := testdb.TruncateAll(ctx, st.pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := testdb.TruncateAllDSN(ctx, dsn); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -479,7 +500,7 @@ func factoryClosure(t *testing.T) {
 	}
 	want := map[string]int{
 		"secondFixture": 1, "fixtureAfterAPlainOpen": 1, "fixtureInALoop": 1, "parentStoreThenSubtest": 1,
-		"parallelSubtests": 1,
+		"parallelSubtests": 1, "dsnFixtureAfterAFixture": 1,
 	}
 	for name, n := range want {
 		if got[name] != n {
@@ -641,8 +662,11 @@ func scanClauses(scan func(ast.Node, *bool, bool), body *ast.BlockStmt, opened *
 	*opened = after
 }
 
-// calledStoreFunc names the function a call reaches by a plain name (a package function, or a
-// method's name for TruncateAll), and says whether it is Open of the store package.
+// calledStoreFunc names the function a call reaches by a plain name (a package function, or
+// "TruncateAll" for a truncation), and says whether it is Open of the store package. A truncation is
+// testdb.TruncateAll (on the store's pool) or testdb.TruncateAllDSN (on a connection of its own);
+// iter-0230 B moved both out of the store, where it was the method x.TruncateAll, still matched by
+// its name.
 func calledStoreFunc(c *ast.CallExpr) (string, bool) {
 	switch f := c.Fun.(type) {
 	case *ast.Ident:
@@ -651,7 +675,7 @@ func calledStoreFunc(c *ast.CallExpr) (string, bool) {
 		if pkg, ok := f.X.(*ast.Ident); ok && pkg.Name == "store" && f.Sel.Name == "Open" {
 			return "", true
 		}
-		if f.Sel.Name == "TruncateAll" {
+		if f.Sel.Name == "TruncateAll" || f.Sel.Name == "TruncateAllDSN" {
 			return "TruncateAll", false
 		}
 	}

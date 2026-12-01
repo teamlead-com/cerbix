@@ -22,6 +22,14 @@ info:
     An operation that decodes a JSON request body answers 415 unless the body is sent as
     `Content-Type: application/json`; body-less requests need no content type.
 
+    A value of the request PostgreSQL cannot take is the request's fault, answered 400 and never
+    500 (iter-0230): an id that is not a UUID — in the path, the query or the body — is
+    `{"error":"an id in the request is not a UUID"}` where the store is what finds it out (an
+    operation that checks the id itself names it, e.g. `serviceID must be a UUID`), and a text with a
+    NUL character, or bytes that are not UTF-8, is `{"error":"a text value contains a NUL character
+    or is not valid UTF-8"}`. Where an operation answered 404 for a malformed id before, it still
+    does. No answer carries the text of a database error.
+
 servers:
   - url: /
     description: Same-origin (SPA is served by the API binary)
@@ -511,6 +519,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Organization' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     delete:
@@ -521,8 +530,11 @@ paths:
         their subtrees (monitors & history, incidents, SLA, escalation/on-call, channels),
         memberships, org-level status pages, and org-scoped tokens/webhooks. Irreversible.
         Global admin only; refused for organizations that own file-provider-managed projects.
+        Writes the instance audit row `org.delete`, which names the organization by slug, name and
+        id (`org <slug> · <name> · id <id>`): the organization's own trail goes with it.
       responses:
         '204': { description: No Content }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
@@ -542,6 +554,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/Project' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
@@ -561,6 +574,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Project' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
@@ -576,6 +590,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/Member' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
@@ -612,6 +627,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/AuditEntry' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -664,6 +680,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ProjectMembers' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
@@ -716,6 +733,7 @@ paths:
       summary: Remove a member from the project (project admin)
       responses:
         '204': { description: No Content }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -730,6 +748,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Project' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     patch:
@@ -765,6 +784,7 @@ paths:
         the owning organization; refused for projects owned by a file provider.
       responses:
         '204': { description: No Content }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
@@ -809,6 +829,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/Monitor' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
       tags: [monitors]
@@ -888,6 +909,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/ProjectSecret' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
       tags: [secrets]
@@ -967,6 +989,7 @@ paths:
         force-delete. Returns 404 `feature_disabled` when the feature is off.
       responses:
         '204': { description: No Content }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
@@ -999,6 +1022,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/ServiceSummary' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
       tags: [services]
@@ -1056,12 +1080,14 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ServiceDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
     delete:
       tags: [services]
       summary: Delete a service and everything derived from it (editor+)
       responses:
         '204': { description: No Content }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
@@ -1145,6 +1171,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ServiceGraph' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
     put:
       tags: [services]
@@ -1240,6 +1267,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ServiceHealthNow' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /api/v1/projects/{projectID}/services/{serviceID}/reliability/series:
@@ -1336,6 +1364,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ServiceAlerting' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
     patch:
       tags: [services]
@@ -1403,6 +1432,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ServiceAlertingState' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /api/v1/projects/{projectID}/services/{serviceID}/escalation-policy:
@@ -1588,6 +1618,7 @@ paths:
       summary: Read a project's inherited gate policy (viewer+)
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/GatePolicy' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     put:
@@ -2352,6 +2383,7 @@ paths:
                 type: object
                 properties:
                   sla_report_weekly: { type: boolean }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
@@ -2367,6 +2399,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/MaintenanceWindow' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
       tags: [sla]
@@ -2401,6 +2434,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Monitor' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
     patch:
       tags: [monitors]
@@ -2425,6 +2459,7 @@ paths:
       summary: Delete a monitor (editor+)
       responses:
         '204': { description: Deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -2443,6 +2478,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/Heartbeat' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /api/v1/monitors/{monitorID}/sla:
@@ -2482,6 +2518,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/DailyAvailability' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /api/v1/projects/{projectID}/availability:
@@ -2497,6 +2534,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/DailyAvailability' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /api/v1/monitors/{monitorID}/sla-target:
@@ -2536,6 +2574,7 @@ paths:
         different operation — see `/annul`.
       responses:
         '204': { description: Archived. }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -2564,6 +2603,7 @@ paths:
                 preview_id: { type: string, format: uuid }
       responses:
         '204': { description: Annulled; the affected ranges are queued for recompute. }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
@@ -2686,6 +2726,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/IncidentListItem' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
       tags: [incidents]
@@ -2742,6 +2783,7 @@ paths:
                   opened: { type: integer }
                   resolved: { type: integer }
                   ignored: { type: integer }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
@@ -2765,6 +2807,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AuthedIncident' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /api/v1/incidents/by-ref/{ref}:
@@ -2781,8 +2824,9 @@ paths:
       summary: Resolve an incident's short reference (project:read)
       description: >-
         FR-041a D21, the resolver behind the SPA route `/i/:ref`. 404 for a malformed, unknown or
-        invisible reference — one answer for all three, so the endpoint does not confirm existence;
-        403 when the incident's project is visible but the caller lacks `project:read`.
+        invisible reference — one answer for all three, so the endpoint does not confirm existence
+        (a reference with a NUL character or bytes that are not UTF-8 is a malformed one: 404, never
+        400); 403 when the incident's project is visible but the caller lacks `project:read`.
       responses:
         '200':
           description: OK
@@ -2809,6 +2853,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/PhoneActivity' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -2823,6 +2868,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/IncidentUpdate' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
       tags: [incidents]
@@ -2854,6 +2900,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Postmortem' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
     put:
       tags: [incidents]
@@ -2885,6 +2932,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Incident' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { description: The incident is already resolved. }
@@ -2900,6 +2948,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/EscalationPolicy' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
       tags: [escalation]
@@ -2944,6 +2993,7 @@ paths:
       summary: Delete an escalation policy (editor+)
       responses:
         '204': { description: No Content }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -2958,6 +3008,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/OnCallSchedule' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
       tags: [escalation]
@@ -2992,6 +3043,7 @@ paths:
                 properties:
                   schedule_id: { type: string }
                   channel_id: { type: string, description: 'the notification_channel on call now (empty if none)' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /api/v1/oncall-schedules/{scheduleID}/overrides:
@@ -3005,6 +3057,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/OnCallOverride' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
       tags: [escalation]
@@ -3031,6 +3084,7 @@ paths:
       summary: Remove an on-call override (editor+)
       responses:
         '204': { description: No Content }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -3059,6 +3113,7 @@ paths:
       summary: Delete an on-call schedule (editor+)
       responses:
         '204': { description: No Content }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -3073,6 +3128,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/StatusPage' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
@@ -3105,6 +3161,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/StatusPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     patch:
@@ -3130,6 +3187,7 @@ paths:
       summary: Delete a status page and its components (org admin)
       responses:
         '204': { description: No Content }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -3144,6 +3202,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/StatusPageRender' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -3196,6 +3255,7 @@ paths:
             application/feed+json: { schema: { type: string } }
             application/rss+xml: { schema: { type: string } }
             application/atom+xml: { schema: { type: string } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -3211,6 +3271,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/Subscriber' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -3223,6 +3284,7 @@ paths:
         - { in: path, name: subscriberID, required: true, schema: { type: string, format: uuid } }
       responses:
         '204': { description: Removed }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -3237,6 +3299,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/Component' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
@@ -3297,6 +3360,7 @@ paths:
       summary: Delete a component (org admin)
       responses:
         '204': { description: Deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -3411,6 +3475,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Monitor' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
@@ -3430,6 +3495,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Monitor' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
@@ -3510,6 +3576,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/StatusPageRender' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /api/v1/public/status-pages/{slug}/history:
@@ -3584,6 +3651,7 @@ paths:
             application/feed+json: { schema: { type: string } }
             application/rss+xml: { schema: { type: string } }
             application/atom+xml: { schema: { type: string } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /api/v1/public/status-pages/{slug}/subscribers:
@@ -3625,6 +3693,7 @@ paths:
       summary: Confirm an email subscription (double opt-in)
       responses:
         '200': { description: Confirmed. }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /api/v1/public/subscriptions/{token}:
@@ -3639,6 +3708,7 @@ paths:
       summary: Unsubscribe by token
       responses:
         '204': { description: Unsubscribed. }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /api/v1/public/push/{token}:
@@ -3656,7 +3726,10 @@ paths:
         required: false
         description: >
           The check message stored on the heartbeat. A message over 2,000 characters (code points)
-          is stored cut to 2,000 — it is never refused for its length (FR-046 D2).
+          is stored cut to 2,000 — it is never refused for its length (FR-046 D2). A message with a
+          NUL character, or bytes that are not UTF-8, cannot be stored and is refused with 400
+          `a text value contains a NUL character or is not valid UTF-8` before anything is recorded
+          (iter-0230; it was a 503, which told the sender to push the same message again).
         schema: { type: string }
     post:
       tags: [monitors]
@@ -3676,6 +3749,7 @@ paths:
                   ok: { type: boolean }
                   monitor_id: { type: string, format: uuid }
                   up: { type: boolean }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
         '503':
           description: >-
@@ -3696,6 +3770,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/ApiToken' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
@@ -3737,6 +3812,7 @@ paths:
         403 "api tokens are managed by people, not tokens".
       responses:
         '204': { description: Revoked. }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -3755,6 +3831,8 @@ paths:
       tags: [agent]
       summary: Issue a per-region pull-agent token (global admin). The secret is returned once.
       description: >-
+        Writes the instance audit row `agenttoken.create` (`<name> · region <region> · token <id>`;
+        never the secret or its hash).
         An agent authorised by the token names itself on every heartbeat
         (`POST /api/v1/agent/heartbeat?region=…&agent_id=…`, an agent route outside this document)
         by an `agent_id` of at most 300 characters (Unicode code points), by default
@@ -3798,8 +3876,11 @@ paths:
     delete:
       tags: [agent]
       summary: Revoke a pull-agent token (global admin)
+      description: >-
+        Writes the instance audit row `agenttoken.revoke` (`<name> · region <region> · token <id>`).
       responses:
         '204': { description: Revoked. }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -3814,11 +3895,16 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/Webhook' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
       tags: [webhooks]
       summary: Register a webhook (org admin). A signing secret is generated if omitted and returned once.
+      description: >-
+        Writes the organization's audit row `webhook.create` (`webhook <id> · <host>[ · project <id>]`):
+        the host only, since a webhook URL's path or query may itself be a credential, and never the
+        signing secret.
       requestBody:
         required: true
         content:
@@ -3858,8 +3944,10 @@ paths:
     delete:
       tags: [webhooks]
       summary: Delete a webhook subscription (org admin)
+      description: Writes the organization's audit row `webhook.delete` (`webhook <id> · <host>[ · project <id>]`).
       responses:
         '204': { description: Deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -3874,6 +3962,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/NotificationChannel' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
@@ -3982,6 +4071,7 @@ paths:
         phone channels, and nothing changes. Deleting the project is not refused.
       responses:
         '204': { description: Deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
@@ -4058,6 +4148,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/PhoneDeliveryList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -4108,6 +4199,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/PhoneRecipient' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -4122,6 +4214,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/NotificationChannel' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
     post:
       tags: [notifications]
@@ -4154,6 +4247,7 @@ paths:
       summary: Unlink a channel from a monitor (editor+)
       responses:
         '204': { description: Unlinked. }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -4301,6 +4395,7 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Alerting' } } } }
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Alerting' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
   /api/v1/monitor-defaults:
@@ -4483,6 +4578,7 @@ paths:
         provider. Nothing of the instance's own usage or limits.
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/PhoneQuotaUsage' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -4501,6 +4597,7 @@ paths:
         instance's switch is the master switch: no project's telephony is in effect while it is off.
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ProjectTelephonyRead' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
     put:
@@ -4560,6 +4657,7 @@ paths:
           description: Remove even though the removal leaves paging services without a route.
       responses:
         '204': { description: Removed. }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
@@ -4579,6 +4677,7 @@ paths:
         switch is.
       responses:
         '200': { description: The provider's answer., content: { application/json: { schema: { $ref: '#/components/schemas/TelephonyTestSMSResult' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
@@ -4603,6 +4702,7 @@ paths:
         <name>`); a key is never an audit target.
       responses:
         '200': { description: The new inbound object., content: { application/json: { schema: { $ref: '#/components/schemas/TelephonyInbound' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
@@ -4720,8 +4820,12 @@ paths:
       tags: [admin]
       summary: Instance-level audit entries (global admin)
       description: >
-        The entries a GLOBAL admin's own actions leave — `user.global_admin`, `user.delete`,
-        file-provider and outbox operations. They carry no organization (`org_id` is empty),
+        The entries that belong to no organization: a GLOBAL admin's own acts — `user.global_admin`,
+        `user.delete`, `org.delete`, `agenttoken.create` and `agenttoken.revoke`, `outbox.replay` and
+        `outbox.replay_all`, `settings.telephony.update`, `telephony.routes.regenerate` — and a
+        person's own account, which is no single organization's: `user.kind_human` and
+        `user.phone.set`, `user.phone.verify`, `user.phone.delete` (a phone number is the person's,
+        used by every organization they are in). They carry no organization (`org_id` is empty),
         which is exactly what separates them from `/organizations/{orgID}/audit`: an org admin
         must never read the installation's history, so this is a distinct read rather than the
         org listing with a wider filter. `limit` is clamped server-side (default 100, max 500).
@@ -4841,6 +4945,7 @@ paths:
                 required: [bundles]
                 properties:
                   bundles: { type: array, items: { $ref: '#/components/schemas/FileProviderDiagnostic' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
   /api/v1/admin/outbox/dead:
@@ -4867,6 +4972,7 @@ paths:
     post:
       tags: [admin]
       summary: Requeue every dead outbox event (global admin only)
+      description: Writes the instance audit row `outbox.replay_all` (`<n> events`).
       responses:
         '200':
           description: Number of events requeued.
@@ -4886,8 +4992,10 @@ paths:
     post:
       tags: [admin]
       summary: Requeue one dead outbox event for delivery (global admin only)
+      description: Writes the instance audit row `outbox.replay` (`event <id>`).
       responses:
         '204': { description: Requeued. }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
@@ -8121,7 +8229,7 @@ components:
         name: { type: string, maxLength: 120, description: 'At most 120 characters (Unicode code points), as sent.' }
         description: { type: string, maxLength: 500, description: 'At most 500 characters (Unicode code points), as sent; a longer description is refused with 400 `description must be at most 500 characters`.' }
         group: { type: string, maxLength: 120, description: 'At most 120 characters (Unicode code points), as sent; a longer group is refused with 400 `group must be at most 120 characters`.' }
-        position: { type: integer }
+        position: { type: integer, format: int32, minimum: -2147483648, maximum: 2147483647 }
         monitor_id: { type: string, format: uuid }
         service_id: { type: string, format: uuid }
         manual_status: { $ref: '#/components/schemas/ComponentStatus' }
@@ -8136,7 +8244,7 @@ components:
         name: { type: string, description: 'At most 120 characters (Unicode code points), as sent; a longer name is refused with 400 `name must be at most 120 characters` — unless the stored name is itself longer (an older value) and this one equals it once the white space at the ends is removed: then the stored name is kept as it is.' }
         description: { type: string, description: 'At most 500 characters (Unicode code points), as sent; omitted keeps the stored one. A longer description is refused with 400 `description must be at most 500 characters` — unless the stored description is itself longer (an older value) and this one equals it once the white space at the ends is removed: then the stored description is kept as it is.' }
         group: { type: string, description: 'At most 120 characters (Unicode code points), as sent; omitted keeps the stored one. A longer group is refused with 400 `group must be at most 120 characters` — unless the stored group is itself longer and this one equals it once the white space at the ends is removed: then the stored group is kept as it is.' }
-        position: { type: integer }
+        position: { type: integer, format: int32, minimum: -2147483648, maximum: 2147483647 }
         manual_status: { $ref: '#/components/schemas/ComponentStatus' }
     ConversionTarget:
       type: object

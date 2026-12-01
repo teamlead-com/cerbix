@@ -106,15 +106,19 @@ async function load() {
       signal: req.controller.signal,
     });
     if (!requestIsCurrent(req)) return;
-    if (res.error) {
-      if ((res.error as { error?: string })?.error === "feature_disabled") {
+    // iter-0230 (D-0295) E: a refusal is any error answer, one with an empty body included; only a 403
+    // is about access — any other is said as a rejected read is. Round 2 (P2-3): so is a 2xx answer
+    // without a body, which is no list.
+    if (res.error !== undefined || res.response?.ok === false || res.data === undefined) {
+      if ((res.error as { error?: string } | undefined)?.error === "feature_disabled") {
         featureDisabled.value = true;
       } else {
-        error.value = "You need access to this project to view its secrets.";
+        error.value = res.response?.status === 403 ? "You need access to this project to view its secrets." : "Could not load the project's secrets.";
       }
       secrets.value = [];
       return;
     }
+    // A JSON `null` is the API's empty list (a nil slice); only a body-less answer is no list.
     secrets.value = res.data ?? [];
   } catch {
     if (!requestIsCurrent(req)) return;

@@ -299,6 +299,14 @@ func (h *Handler) logCodeSendFailed(subjectKey, subjectID, via string, res telep
 		"http_status", res.HTTPStatus, "provider_code", res.Code)
 }
 
+// userAuditTarget is the target of a person's own phone row: "user <id>", never the number.
+//
+// The rows `user.phone.set`, `.verify` and `.delete` go to the instance trail (org NULL), not an
+// organization's (iter-0230 D, decided from the code): the request is `/api/v1/me/phone`, which names
+// no organization; the number is the person's (`user_phones` is keyed by the user alone), and every
+// `user`-mode phone channel in every project the person reaches pages it, whichever organization the
+// project is in; and a person may be in several organizations, or — a global admin — in none. No one
+// organization is the act's, so no organization's trail is chosen for it.
 func userAuditTarget(userID string) string { return "user " + userID }
 
 // writeMe completes GET /api/v1/me (§4.2): the phone as everyone sees it — the mask (D35) — or null,

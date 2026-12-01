@@ -16,6 +16,7 @@ import (
 
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/sla"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // FR-024 store core (func-reliability-gate §7 — *Decision algebra*, *Owners and parity*, *One
@@ -723,7 +724,7 @@ func TestGateAllWindowsStatementCountIsIndependentOfTargetCount(t *testing.T) {
 	statements = 0
 	gateDecide(t, st, ctx, one)
 	oneTargetStatements := statements
-	if err := st.TruncateAll(ctx); err != nil {
+	if err := testdb.TruncateAll(ctx, st.pool); err != nil {
 		t.Fatalf("reset one-target fixture: %v", err)
 	}
 	if _, err := st.pool.Exec(ctx, `DELETE FROM service_gate_decisions`); err != nil {

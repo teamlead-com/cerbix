@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/teamlead-com/cerbix/internal/domain"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // These tests assert the constraints migration 00064 exists FOR, not that its tables were
@@ -29,7 +30,7 @@ func serviceSchemaStore(t *testing.T) (*Store, context.Context) {
 		t.Fatalf("open: %v", err)
 	}
 	t.Cleanup(st.Close)
-	if err := st.TruncateAll(ctx); err != nil {
+	if err := testdb.TruncateAll(ctx, st.pool); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	return st, ctx

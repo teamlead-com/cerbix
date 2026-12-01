@@ -2,11 +2,7 @@ package api
 
 import (
 	"errors"
-	"math"
 	"net/http"
-	"strings"
-
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/authz"
@@ -16,6 +12,10 @@ import (
 
 // FR-021 §15.0/§15.5 API surface: the component source, the previewed conversion, and the
 // composite lifecycle.
+//
+// A request value PostgreSQL refuses — a NUL character in a component's text, an id that is not a
+// UUID — is answered 400 by serverError's net (requestvalues.go, iter-0230 C); what the store would
+// refuse with the statement's own text (a position outside int4) is refused here first.
 
 // componentAccess loads a component and checks the caller may manage its page. Access is decided
 // through the PAGE, never through the component's bindings: a component is a page's line, and the
@@ -60,7 +60,7 @@ type updateComponentRequest struct {
 	Name         string `json:"name" contract:"required"`
 	Description  string `json:"description"`
 	Group        string `json:"group"`
-	Position     int    `json:"position"`
+	Position     int    `json:"position" contract:"format=int32"`
 	ManualStatus string `json:"manual_status"`
 }
 
@@ -89,6 +89,9 @@ func (h *Handler) updateComponent(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !positionWithin(w, body.Position) { // iter-0230 C4: before pgx refuses it with the statement's text
+		return
+	}
 	next := domain.Component{
 		ID: c.ID, StatusPageID: c.StatusPageID, Name: name, Description: description,
 		GroupName: group, Position: body.Position,
@@ -103,40 +106,15 @@ func (h *Handler) updateComponent(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not found")
 		return
-	case componentUpdateRefused(err, next.Position):
-		// Kept as it answered before defect G: 400 and the store's text.
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
 	case err != nil:
-		// Anything else is the server's, and a 400 would tell the caller their request was wrong
-		// when it was not (defect G, iter-0229; createComponent's iter-0227 B).
+		// A text with a NUL character is the request's: serverError answers it 400 with a sentence
+		// of its own, never the store's text (iter-0230 C4). Anything else is the server's, and a 400
+		// would tell the caller their request was wrong when it was not (defect G, iter-0229).
 		h.serverError(w, "update_component", err)
 		return
 	}
 	h.audit(r, sp.OrgID, "statuspage.component.update", componentUpdateAuditTarget(sp, c, updated))
 	writeJSON(w, http.StatusOK, updated)
-}
-
-// componentUpdateRefused reports a store error of UpdateComponent the request itself caused. Two
-// can reach the store past the handler's checks, and both answered 400 with the store's text before
-// defect G (iter-0229), which they keep byte for byte:
-//   - 22021: a name, description or group with a NUL character, which PostgreSQL's text refuses;
-//   - pgx's "failed to encode args[…]" for a position outside PostgreSQL's integer, which pgx refuses
-//     before sending the statement. pgx has no error type for it, so it is recognised by its text
-//     and only with a position that cannot be encoded: the same text with a position in range is
-//     not the request's.
-//
-// Every other error is the server's (500).
-func componentUpdateRefused(err error, position int) bool {
-	if err == nil {
-		return false
-	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		return pgErr.Code == "22021"
-	}
-	return (position > math.MaxInt32 || position < math.MinInt32) &&
-		strings.Contains(err.Error(), "failed to encode args[")
 }
 
 // componentUpdateAuditTarget is a component edit's target: the component, by its new name, and the
@@ -205,7 +183,7 @@ func (h *Handler) previewComponentConversion(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var body conversionTargetBody
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || !bindingIDsWellFormed(w, body.MonitorID, body.ServiceID) {
 		return
 	}
 	plan, err := h.store.PreviewComponentConversion(r.Context(), sp.OrgID, c.ID, body.target())
@@ -226,7 +204,7 @@ func (h *Handler) confirmComponentConversion(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var body conversionTargetBody
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || !bindingIDsWellFormed(w, body.MonitorID, body.ServiceID) {
 		return
 	}
 	if body.Revision == nil || body.PageGeneration == nil {

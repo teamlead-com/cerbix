@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // iter-0229 F (c), iter-0227 item 18: a test process killed mid-test leaves its backends behind —
@@ -47,7 +49,7 @@ func backendsNamed(t *testing.T, st *Store, ctx context.Context, name string) in
 }
 
 // staleEnough waits until a leftover has been in its state for longer than TruncateAll's threshold.
-func staleEnough() { time.Sleep(truncateAllStaleAfter + 300*time.Millisecond) }
+func staleEnough() { time.Sleep(testdb.StaleAfter + 300*time.Millisecond) }
 
 // A leftover idle in a transaction that holds a lock on a truncated table: TruncateAll used to wait
 // on it until its context ended.
@@ -66,7 +68,7 @@ func TestTruncateAllEndsAnIdleLeftoverHoldingALock(t *testing.T) {
 	tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	started := time.Now()
-	if err := st.TruncateAll(tctx); err != nil {
+	if err := testdb.TruncateAll(tctx, st.pool); err != nil {
 		t.Fatalf("TruncateAll behind a leftover backend's lock: %v (after %v)", err, time.Since(started))
 	}
 	if _, err := leftover.Exec(ctx, `SELECT 1`); err == nil {
@@ -94,7 +96,7 @@ func TestTruncateAllSurvivesADeadlockWithALeftover(t *testing.T) {
 	tctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- st.TruncateAll(tctx) }()
+	go func() { done <- testdb.TruncateAll(tctx, st.pool) }()
 	// Wait for the TRUNCATE to queue behind the leftover's lock on users, then make the leftover
 	// queue behind the TRUNCATE's lock on instance_settings.
 	waitFor(t, 10*time.Second, "the TRUNCATE to wait on the leftover", func() bool {
@@ -165,7 +167,7 @@ func TestTruncateAllLeavesOtherDatabasesAndItsOwnProcessAlone(t *testing.T) {
 	}
 	staleEnough()
 
-	if err := st.TruncateAll(ctx); err != nil {
+	if err := testdb.TruncateAll(ctx, st.pool); err != nil {
 		t.Fatalf("TruncateAll: %v", err)
 	}
 	if _, err := other.Exec(ctx, `SELECT 1`); err != nil {
@@ -215,7 +217,7 @@ func TestTruncateAllRefusesANonTestDatabaseBeforeEndingAnyone(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pg.Close)
-	err = pg.TruncateAll(ctx)
+	err = testdb.TruncateAll(ctx, pg.pool)
 	if err == nil || !strings.Contains(err.Error(), "refusing TruncateAll on non-test database") {
 		t.Fatalf("TruncateAll on database postgres: %v, want the non-test refusal", err)
 	}

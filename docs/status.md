@@ -3,7 +3,13 @@
 Statuses: `TODO`, `IN_PROGRESS`, `DONE`. `DEFERRED` is not permitted. Every `DONE` links to code,
 tests, and metrics.
 
-## Latest closed iteration (iter-0229 — small defects found outside the tasks, second round, A–K: a status page's project is in its organization by schema, status pages and their components are audited, and nine smaller fixes; no spec (defect fixes) and no mock; OPENED 2026-11-28, CLOSED 2026-11-29 by the owner after the external code review (APPROVED 0/0/0/2 at `c33b4ad3`; both notes moved to iter-0230); D-0294; migration 00124; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0229](iterations/iter-0229.md))
+## Latest closed iteration (iter-0230 — small defects found outside the tasks, third round, A–F and the fixes of its code review: a request value is never a 500, a page or component gone during a component conversion is 404, the audit trail records what it claimed to, every Settings load and action says when it failed, and `TruncateAll` lives in a test package; no spec (defect fixes) and no mock; OPENED and CLOSED 2026-12-01 by the owner after the external code review (pass 1 CHANGES REQUIRED 0/0/3/4 at `30cb01cb`, pass 2 APPROVED 0/0/0/1 at `c0c69fdc`; the note and the 20 defects found outside the task go to the next round); D-0295; no migration; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0230](iterations/iter-0230.md))
+
+| ID | Acceptance criterion | Status | Evidence |
+| --- | --- | --- | --- |
+| DoD-0230 | Every defect fixed has a test that was red before its fix; `make race-both` in both modes, `make docs-check`, the SPA build, vitest, `make spa-snapshot` and `make dev-test` are green and both review passes are answered. | DONE | [`iter-0230.md`](iterations/iter-0230.md) and D-0295: 39 packages ok in each mode, vitest 206 / 2,718, `make dev-test` 112 passed + 1 skipped, the request-value sweep over 211 routes and 1,808 requests; the reviewer's own runs, with the same numbers. |
+
+## Previous closed iteration (iter-0229 — small defects found outside the tasks, second round, A–K: a status page's project is in its organization by schema, status pages and their components are audited, and nine smaller fixes; no spec (defect fixes) and no mock; OPENED 2026-11-28, CLOSED 2026-11-29 by the owner after the external code review (APPROVED 0/0/0/2 at `c33b4ad3`; both notes moved to iter-0230); D-0294; migration 00124; unreleased, CHANGELOG `[v0.4.0]`; see [iter-0229](iterations/iter-0229.md))
 
 | ID | Acceptance criterion | Status | Evidence |
 | --- | --- | --- | --- |

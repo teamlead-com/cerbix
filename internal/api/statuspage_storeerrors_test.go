@@ -59,13 +59,17 @@ func (s updateComponentErrStore) UpdateComponent(context.Context, string, domain
 const (
 	encodeOverMax  = "failed to encode args[5]: unable to encode 3000000000 into binary format for int4 (OID 23): 3000000000 is greater than maximum value for int4"
 	encodeUnderMin = "failed to encode args[5]: unable to encode -3000000000 into binary format for int4 (OID 23): -3000000000 is less than minimum value for int4"
-	nulRefusal     = `ERROR: invalid byte sequence for encoding "UTF8": 0x00 (SQLSTATE 22021)`
+	// The sentences the request's two causes are answered with (iter-0230 C4): neither quotes the
+	// store, the statement or PostgreSQL.
+	nulSentence      = "a text value contains a NUL character or is not valid UTF-8"
+	positionSentence = "position must be between -2147483648 and 2147483647"
 )
 
 // TestUpdateComponentStoreErrors: an infrastructure failure of UpdateComponent is 500 "internal
 // error" and its text is not in the answer; the two causes a request can make — a text with a NUL
-// character (22021) and a position outside PostgreSQL's integer (pgx's encode error) — keep the 400
-// with the store's text they had; a component gone meanwhile keeps 404.
+// character (22021) and a position outside PostgreSQL's integer — are 400 with a sentence of their
+// own and nothing of the store's text (iter-0230 C4: the position is refused before the store is
+// asked); a component gone meanwhile keeps 404.
 func TestUpdateComponentStoreErrors(t *testing.T) {
 	const path = "/api/v1/components/c1"
 	for _, tc := range []struct {
@@ -82,9 +86,9 @@ func TestUpdateComponentStoreErrors(t *testing.T) {
 		{"canceled", context.Canceled, `{"name":"API"}`, http.StatusInternalServerError, "internal error"},
 		// An encode failure with a position PostgreSQL can hold is not the request's: 500.
 		{"encode failure, position in range", errors.New(encodeOverMax), `{"name":"API","position":7}`, http.StatusInternalServerError, "internal error"},
-		{"NUL character", &pgconn.PgError{Severity: "ERROR", Code: "22021", Message: `invalid byte sequence for encoding "UTF8": 0x00`}, `{"name":"A\u0000PI"}`, http.StatusBadRequest, "store: update component: " + nulRefusal},
-		{"position over int4", errors.New(encodeOverMax), `{"name":"API","position":3000000000}`, http.StatusBadRequest, "store: update component: " + encodeOverMax},
-		{"position under int4", errors.New(encodeUnderMin), `{"name":"API","position":-3000000000}`, http.StatusBadRequest, "store: update component: " + encodeUnderMin},
+		{"NUL character", &pgconn.PgError{Severity: "ERROR", Code: "22021", Message: `invalid byte sequence for encoding "UTF8": 0x00`}, `{"name":"A\u0000PI"}`, http.StatusBadRequest, nulSentence},
+		{"position over int4", errors.New(encodeOverMax), `{"name":"API","position":3000000000}`, http.StatusBadRequest, positionSentence},
+		{"position under int4", errors.New(encodeUnderMin), `{"name":"API","position":-3000000000}`, http.StatusBadRequest, positionSentence},
 		{"component gone", store.ErrNotFound, `{"name":"API"}`, http.StatusNotFound, "not found"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -253,19 +257,19 @@ func (d *boundsDB) pageWithComponent() (pageID, componentID string) {
 	return pageID, componentID
 }
 
-// TestUpdateComponentStoreErrorsRealStore: over the real store, the causes a request can make keep
-// their 400 and the store's text byte for byte, and a real infrastructure failure (the database
-// call's deadline passed) is 500 with nothing of its text.
+// TestUpdateComponentStoreErrorsRealStore: over the real store, the causes a request can make are
+// 400 with their own sentence and nothing of the store's text (iter-0230 C4), and a real
+// infrastructure failure (the database call's deadline passed) is 500 with nothing of its text.
 func TestUpdateComponentStoreErrorsRealStore(t *testing.T) {
 	d := newBoundsDB(t)
 	_, cid := d.pageWithComponent()
 	path := "/api/v1/components/" + cid
 	for _, tc := range []struct{ name, body, want string }{
-		{"NUL in the name", `{"name":"W\u0000eb"}`, "store: update component: " + nulRefusal},
-		{"NUL in the description", `{"name":"Web","description":"a\u0000b"}`, "store: update component: " + nulRefusal},
-		{"NUL in the group", `{"name":"Web","group":"g\u0000"}`, "store: update component: " + nulRefusal},
-		{"position over int4", `{"name":"Web","position":3000000000}`, "store: update component: " + encodeOverMax},
-		{"position under int4", `{"name":"Web","position":-3000000000}`, "store: update component: " + encodeUnderMin},
+		{"NUL in the name", `{"name":"W\u0000eb"}`, nulSentence},
+		{"NUL in the description", `{"name":"Web","description":"a\u0000b"}`, nulSentence},
+		{"NUL in the group", `{"name":"Web","group":"g\u0000"}`, nulSentence},
+		{"position over int4", `{"name":"Web","position":3000000000}`, positionSentence},
+		{"position under int4", `{"name":"Web","position":-3000000000}`, positionSentence},
 	} {
 		wantError(t, tc.name, d.do(http.MethodPatch, path, tc.body), http.StatusBadRequest, tc.want)
 	}
@@ -347,5 +351,81 @@ func TestStatusPageDeletedBetweenReadsRealStore(t *testing.T) {
 	}
 	if rec := d.do(http.MethodDelete, "/api/v1/status-pages/"+pid, ""); rec.Code != http.StatusNoContent {
 		t.Errorf("delete page = %d %s, want 204", rec.Code, rec.Body.String())
+	}
+}
+
+// malformedIDSentence is the answer to an id the request carried that is not a UUID, when the
+// store is what found it out (iter-0230 C2).
+const malformedIDSentence = "an id in the request is not a UUID"
+
+// TestStatusPageDoorsRefuseRequestValues (iter-0230 C1–C3, iter-0229's item 13), on the real store:
+// a NUL character in any text of a status page or a component, a component's position outside
+// PostgreSQL's integer, a malformed id in the path and a malformed service or monitor id in a
+// conversion are 400 — never 500 — and say nothing of the store.
+func TestStatusPageDoorsRefuseRequestValues(t *testing.T) {
+	d := newBoundsDB(t)
+	pageID, cid := d.pageWithComponent()
+	pages := "/api/v1/organizations/" + d.orgID + "/status-pages"
+	for _, tc := range []struct {
+		name, method, path, body, want string
+	}{
+		{"create component: NUL in the name", http.MethodPost, "/api/v1/status-pages/" + pageID + "/components", `{"name":"W\u0000eb"}`, nulSentence},
+		{"create component: NUL in the description", http.MethodPost, "/api/v1/status-pages/" + pageID + "/components", `{"name":"Web","description":"a\u0000b"}`, nulSentence},
+		{"create component: NUL in the group", http.MethodPost, "/api/v1/status-pages/" + pageID + "/components", `{"name":"Web","group":"g\u0000"}`, nulSentence},
+		{"create component: position over int4", http.MethodPost, "/api/v1/status-pages/" + pageID + "/components", `{"name":"Web","position":3000000000}`, positionSentence},
+		{"create component: position under int4", http.MethodPost, "/api/v1/status-pages/" + pageID + "/components", `{"name":"Web","position":-3000000000}`, positionSentence},
+		{"create status page: NUL in the title", http.MethodPost, pages, `{"slug":"nul-title","title":"T\u0000"}`, nulSentence},
+		{"create status page: NUL in the slug", http.MethodPost, pages, `{"slug":"nul\u0000slug","title":"T"}`, nulSentence},
+		{"update status page: NUL in the title", http.MethodPatch, "/api/v1/status-pages/" + pageID, `{"title":"T\u0000"}`, nulSentence},
+		{"get status page: malformed id", http.MethodGet, "/api/v1/status-pages/not-a-uuid", "", malformedIDSentence},
+		{"update status page: malformed id", http.MethodPatch, "/api/v1/status-pages/not-a-uuid", `{"title":"T"}`, malformedIDSentence},
+		{"delete status page: malformed id", http.MethodDelete, "/api/v1/status-pages/not-a-uuid", "", malformedIDSentence},
+		{"components of a malformed page id", http.MethodGet, "/api/v1/status-pages/not-a-uuid/components", "", malformedIDSentence},
+		{"update component: malformed id", http.MethodPatch, "/api/v1/components/not-a-uuid", `{"name":"Web"}`, malformedIDSentence},
+		{"delete component: malformed id", http.MethodDelete, "/api/v1/components/not-a-uuid", "", malformedIDSentence},
+		{"delete subscriber: malformed id", http.MethodDelete, "/api/v1/status-pages/" + pageID + "/subscribers/not-a-uuid", "", malformedIDSentence},
+		{"preview: malformed service_id", http.MethodPost, "/api/v1/components/" + cid + "/conversion/preview", `{"source":"service","service_id":"not-a-uuid"}`, "service_id must be a UUID"},
+		{"preview: malformed monitor_id", http.MethodPost, "/api/v1/components/" + cid + "/conversion/preview", `{"source":"monitor","monitor_id":"not-a-uuid"}`, "monitor_id must be a UUID"},
+		{"confirm: malformed service_id", http.MethodPost, "/api/v1/components/" + cid + "/conversion", `{"source":"service","service_id":"not-a-uuid","revision":1,"page_generation":1}`, "service_id must be a UUID"},
+		{"confirm: malformed monitor_id", http.MethodPost, "/api/v1/components/" + cid + "/conversion", `{"source":"monitor","monitor_id":"not-a-uuid","revision":1,"page_generation":1}`, "monitor_id must be a UUID"},
+	} {
+		wantError(t, tc.name, d.do(tc.method, tc.path, tc.body), http.StatusBadRequest, tc.want)
+	}
+}
+
+// conversionErrStore is the fake store with a component conversion's preview and confirm failing
+// with err, wrapped as the store wraps the errors of its statements.
+type conversionErrStore struct {
+	*fakeStore
+	err error
+}
+
+func (s conversionErrStore) PreviewComponentConversion(context.Context, string, string, store.ComponentConversionTarget) (store.ComponentConversionPlan, error) {
+	return store.ComponentConversionPlan{}, fmt.Errorf("store: preview component conversion: %w", s.err)
+}
+
+func (s conversionErrStore) ConfirmComponentConversion(context.Context, string, string, store.ComponentConversionTarget, int64, int64, store.GraphActor) (domain.Component, error) {
+	return domain.Component{}, fmt.Errorf("store: confirm component conversion: %w", s.err)
+}
+
+// TestComponentConversionPageGoneMeanwhile (iter-0230 A, iter-0229's review note P3-1): when the
+// store reports the page or the component deleted between its statements as a wrapped not-found,
+// the preview and the confirm answer 404 "not found"; a real server error stays 500.
+func TestComponentConversionPageGoneMeanwhile(t *testing.T) {
+	const comp = "/api/v1/components/c1"
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantCode int
+		wantErr  string
+	}{
+		{"page or component deleted meanwhile", store.ErrNotFound, http.StatusNotFound, "not found"},
+		{"connection reset", errors.New("connection reset by peer"), http.StatusInternalServerError, "internal error"},
+	} {
+		h := quietHandler(conversionErrStore{fakeStore: seededStore(), err: tc.err}).Router()
+		wantError(t, "preview on "+tc.name, do(h, o1Admin, http.MethodPost, comp+"/conversion/preview", `{"source":"manual"}`),
+			tc.wantCode, tc.wantErr)
+		wantError(t, "confirm on "+tc.name, do(h, o1Admin, http.MethodPost, comp+"/conversion",
+			`{"source":"manual","revision":1,"page_generation":1}`), tc.wantCode, tc.wantErr)
 	}
 }

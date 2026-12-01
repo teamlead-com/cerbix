@@ -624,12 +624,12 @@ func runTelephonyRouteScenario(t *testing.T, st *Store, ctx context.Context, sav
 	if err := save(ctx, off, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
 		t.Fatalf("confirmed off: %v", err)
 	}
-	if on, _ := st.TelephonyEnabled(ctx); on {
-		t.Fatal("the confirmed save did not switch telephony off")
+	if on, err := st.TelephonyEnabled(ctx); err != nil || on {
+		t.Fatalf("the confirmed save did not switch telephony off: on=%v, err=%v", on, err)
 	}
 	// The kept token survived the confirmed blank write.
-	if got, _ := st.GetTelephonySettings(ctx); got.Twilio.AuthToken != tsAuthToken {
-		t.Fatal("the confirmed save lost the stored token")
+	if got, err := st.GetTelephonySettings(ctx); err != nil || got.Twilio.AuthToken != tsAuthToken {
+		t.Fatalf("the confirmed save lost the stored token (read error: %v)", err)
 	}
 }
 

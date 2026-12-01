@@ -1016,7 +1016,7 @@ One message builder in `internal/mailer` serves both senders, so neither concate
     - **`mail.smtp_host` empty** → the block is not checked, as today.
 
     The check sits beside the two the block already has: `smtp_port` and `public_base_url` when mail
-    is enabled (`internal/config/config.go:787-794`).
+    is enabled (`internal/config/config.go:792-799`).
   - **One rule, one copy.** The rule is one function in `internal/domain`. `internal/config` already
     imports that package (`domain.ValidRegion`, `internal/config/secrets.go:111`). The builder, the
     three `Validate` methods and `Config.Validate()` all call it.

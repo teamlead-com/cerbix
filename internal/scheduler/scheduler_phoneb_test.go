@@ -19,6 +19,7 @@ import (
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/secret"
 	"github.com/teamlead-com/cerbix/internal/store"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // instanceRoute is the instance's inbound route: a callback on it records the rows sent through the
@@ -257,7 +258,7 @@ func TestPhoneRetryOnLeaderChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.WithCipher(c)
-	if err := st.TruncateAll(ctx); err != nil {
+	if err := testdb.TruncateAllDSN(ctx, dsn); err != nil {
 		t.Fatal(err)
 	}
 	pool, err := pgxpool.New(ctx, dsn)

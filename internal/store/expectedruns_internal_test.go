@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/teamlead-com/cerbix/internal/domain"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // FR-032 phase B2 — §7.1's primitive, the ONE statement that moves an expectation forward.
@@ -33,7 +34,7 @@ func ledgerStore(t *testing.T) (*Store, context.Context) {
 		t.Fatalf("open: %v", err)
 	}
 	t.Cleanup(st.Close)
-	if err := st.TruncateAll(ctx); err != nil {
+	if err := testdb.TruncateAll(ctx, st.pool); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	// Daily partitions exist in production because the scheduler's maintenance pass creates them.

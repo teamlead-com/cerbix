@@ -126,8 +126,9 @@ async function load() {
       params: { path: { projectID: req.pid } },
     });
     if (!isCurrent(req)) return;
+    // iter-0230 (D-0295) E: only a 403 is about rights — any other refusal is said as a rejected read is.
     if (res.error || !res.data) {
-      error.value = "You need project-admin rights to manage this project's members.";
+      error.value = res.response?.status === 403 ? "You need project-admin rights to manage this project's members." : "Could not load the project's members.";
       members.value = [];
       inherited.value = [];
       return;

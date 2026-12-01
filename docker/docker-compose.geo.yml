@@ -65,7 +65,10 @@ services:
 
   rabbitmq:
     image: ${CERBIX_RABBITMQ_IMAGE:?set CERBIX_RABBITMQ_IMAGE to the broker image matching the persisted volume}
-    <<: [*infraLog, *dataCaps]
+    # The image's own `rabbitmq` user, never root, so no capability is needed — as in
+    # docker-compose.yml (iter-0230, D-0295).
+    user: "999:999"
+    <<: *infraLog
     hostname: cerbix-rabbit
     environment:
       RABBITMQ_DEFAULT_USER: golang
@@ -147,7 +150,7 @@ services:
   redis-geo1:
     image: redis:7-alpine
     profiles: ["geo1"]
-    # `*dataCaps` alongside `*infraLog`, exactly as postgres and rabbitmq take them: the redis
+    # `*dataCaps` alongside `*infraLog`, exactly as postgres takes them: the redis
     # entrypoint drops privileges with `setpriv`, which needs SETUID/SETGID, and `cap_drop: [ALL]`
     # alone makes it exit 127 with `setresuid failed`. Found by the first live run, where the
     # credential reached the prober and DNS then failed — the target had never started.

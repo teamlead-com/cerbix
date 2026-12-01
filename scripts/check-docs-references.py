@@ -1560,8 +1560,26 @@ def check_fr032_audit_totals(body, spec='docs/specs/func-expected-run-ledger.md'
     return out
 
 
+# The one function allowed to TRUNCATE a generation-4 surface: (repo-relative path, receiver,
+# function) — a plain function, so no receiver. It left `(*Store).TruncateAll` in
+# internal/store/store.go for a package the product never imports (iter-0230 B, D-0295).
+FR032_ALLOWED_TRUNCATE = ('internal/testdb/testdb.go', '', 'TruncateAll')
+
+
+def fr032_store_sources():
+    """Every non-test Go file under internal/ and cmd/, as {path: text}: the set §13.0's guard reads.
+
+    The whole tree, not internal/store alone: the allowlisted test helper lives outside the store,
+    and a set that missed it — or missed whatever package a future truncate lands in — would pass
+    because it saw nothing (iter-0230 B).
+    """
+    paths = sorted(glob.glob('internal/**/*.go', recursive=True) + glob.glob('cmd/**/*.go', recursive=True))
+    return {p: read(p) for p in paths if not p.endswith('_test.go')}
+
+
 def check_fr032_drain_surfaces(spec_body, migration_sources, store_sources,
-                               spec='docs/specs/func-expected-run-ledger.md'):
+                               spec='docs/specs/func-expected-run-ledger.md',
+                               allowed_truncate=FR032_ALLOWED_TRUNCATE):
     """§13.0's rollback-and-drain rule against the surfaces and terminal paths in the TREE.
 
     The approved paragraph called `pull_jobs` TTL expiry "the" drain mechanism and then generalized
@@ -1585,16 +1603,18 @@ def check_fr032_drain_surfaces(spec_body, migration_sources, store_sources,
     one that drops the constraint without replacing it does NOT — an unconstrained column accepts 4,
     so staying in the set is the conservative reading.
 
-    `TRUNCATE` is scanned too, with ONE allowlisted exclusion: `(*Store).TruncateAll` in
-    `internal/store/store.go` — compared as a NORMALIZED repo-relative path, not by suffix — the
-    test helper that empties every table. It removes V4 rows and
+    `TRUNCATE` is scanned too, with ONE allowlisted exclusion: `TruncateAll` in
+    `internal/testdb/testdb.go` (FR032_ALLOWED_TRUNCATE; `(*Store).TruncateAll` in
+    `internal/store/store.go` until iter-0230) — compared as a NORMALIZED repo-relative path, not by
+    suffix — the test helper that empties every table. It removes V4 rows and
     belongs in no operational drain rule. Anything else truncating an effective V4 surface is
     REPORTED — reviewer [392] — because "the scan pattern happens not to match it" is not a
     decision, and a truncate on an operational path is either a terminal path §13.0 must describe
     or a bug. The allowlist is the exact receiver and function, not the file: another function in
     `store.go` truncating a surface is still reported.
 
-    PURE: takes the spec text, the migration SQL and the store sources as {path: text}.
+    PURE: takes the spec text, the migration SQL and the Go sources as {path: text}
+    (fr032_store_sources() in the real run); `allowed_truncate=None` allowlists nothing.
     """
     out = []
     admits = {}
@@ -1618,7 +1638,7 @@ def check_fr032_drain_surfaces(spec_body, migration_sources, store_sources,
         return out
 
     # Every function that can remove a row from one of those surfaces, found where it lives.
-    ALLOWED_TRUNCATE = ('internal/store/store.go', '*Store', 'TruncateAll')
+    ALLOWED_TRUNCATE = allowed_truncate or (None, None, None)
     named = '|'.join(sorted(surfaces))
     paths, truncates = {}, []
     for path, text in sorted(store_sources.items()):
@@ -1646,13 +1666,14 @@ def check_fr032_drain_surfaces(spec_body, migration_sources, store_sources,
                         continue
                     truncates.append((path, lineno, recv, fn, surface))
 
+    allowed_shown = (f'({ALLOWED_TRUNCATE[1]}).{ALLOWED_TRUNCATE[2]}' if ALLOWED_TRUNCATE[1]
+                     else ALLOWED_TRUNCATE[2])
     for path, lineno, recv, fn, surface in truncates:
         shown = f'({recv}).{fn}' if recv else fn
         out.append(f'{path}:{lineno} — {shown} TRUNCATEs `{surface}`, an effective generation-4 '
                    f'surface, and is not the one allowlisted test helper '
-                   f'(*{ALLOWED_TRUNCATE[1].lstrip("*")}).{ALLOWED_TRUNCATE[2]} in '
-                   f'{ALLOWED_TRUNCATE[0]}. Either it is a terminal path §13.0 must describe, or it '
-                   f'is operational code discarding V4 work')
+                   f'{allowed_shown} in {ALLOWED_TRUNCATE[0]}. Either it is a terminal path §13.0 '
+                   f'must describe, or it is operational code discarding V4 work')
 
     if '**Rollback and drain.**' not in spec_body:
         out.append(f'{spec} §13.0 no longer carries a "Rollback and drain." paragraph, so the rule '
@@ -2000,9 +2021,7 @@ def check_enumerations():
     # rather than a matter of reading the indentation.
     if os.path.exists(spec):
         migs = {p: read(p) for p in sorted(glob.glob('internal/store/migrations/*.sql'))}
-        stores = {p: read(p) for p in sorted(glob.glob('internal/store/*.go'))
-                  if not p.endswith('_test.go')}
-        for msg in check_fr032_drain_surfaces(read(spec), migs, stores, spec):
+        for msg in check_fr032_drain_surfaces(read(spec), migs, fr032_store_sources(), spec):
             bad.append((spec, 1, 'enum', msg))
         for msg in check_fr032_transport_matrix(read(spec), spec):
             bad.append((spec, 1, 'enum', msg))

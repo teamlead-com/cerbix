@@ -11,6 +11,7 @@ import (
 
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/secret"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // iter-0220, second part: the paths that are safe only in the trigger order of a freshly migrated
@@ -127,7 +128,7 @@ func privateLockOrderStore(t *testing.T, reorder func(st *Store, ctx context.Con
 	reorder(st, ctx)
 	return func(t *testing.T) *Store {
 		t.Helper()
-		if err := st.TruncateAll(context.Background()); err != nil {
+		if err := testdb.TruncateAll(context.Background(), st.pool); err != nil {
 			t.Fatalf("truncate the private database: %v", err)
 		}
 		return st

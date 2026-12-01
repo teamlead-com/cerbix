@@ -162,8 +162,8 @@ func (c *rehashCollision) assertSettled(t *testing.T, keeper, loser string, keep
 	if _, ok := c.rowOf(loser); ok {
 		t.Fatalf("loser %s still holds a row", loser)
 	}
-	if got, _ := st.GetUserPhone(ctx, keeper); got == nil || got.Verified != keeperVerified {
-		t.Fatalf("keeper's phone: %+v, want verified=%v", got, keeperVerified)
+	if got, err := st.GetUserPhone(ctx, keeper); err != nil || got == nil || got.Verified != keeperVerified {
+		t.Fatalf("keeper's phone: %+v (read error: %v), want verified=%v", got, err, keeperVerified)
 	}
 	var enc string
 	if err := st.pool.QueryRow(ctx, `SELECT number_enc FROM user_phones WHERE user_id = $1`, keeper).Scan(&enc); err != nil {

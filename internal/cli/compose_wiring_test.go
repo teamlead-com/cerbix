@@ -276,6 +276,45 @@ func TestComposeRequiresPinnedRabbitMQImage(t *testing.T) {
 	}
 }
 
+// iter-0230 (D-0295) F23: the non-production brokers run as the image's own `rabbitmq` user (uid and gid
+// 999 in both the 3.12 and the 4.3 images), not as root. As root the entrypoint chowns the data directory
+// and drops to 999 itself, but every `docker exec` and every healthcheck then runs as root: one that ran
+// `rabbitmq-diagnostics` before the broker had written its `.erlang.cookie` wrote it as root, mode 0400,
+// and the broker died on `.erlang.cookie: eacces` (reproduced on a fresh volume). As 999 nothing needs a
+// capability, so the service takes none of `*dataCaps` — only `cap_drop: [ALL]`. Production's broker is
+// not changed here: its volumes are the operator's and were not inspected.
+func TestComposeNonProductionRabbitMQRunsAsItsOwnUser(t *testing.T) {
+	for _, name := range []string{"docker-compose.yml", "docker-compose.geo.yml"} {
+		body, err := os.ReadFile(filepath.Join("..", "..", "docker", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		var compose struct {
+			Services map[string]struct {
+				User    string   `yaml:"user"`
+				CapDrop []string `yaml:"cap_drop"`
+				CapAdd  []string `yaml:"cap_add"`
+			} `yaml:"services"`
+		}
+		if err := yaml.Unmarshal(body, &compose); err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		rabbit, ok := compose.Services["rabbitmq"]
+		if !ok {
+			t.Fatalf("%s has no rabbitmq service", name)
+		}
+		if rabbit.User != "999:999" {
+			t.Errorf("%s rabbitmq user = %q, want \"999:999\" (the image's rabbitmq user, never root)", name, rabbit.User)
+		}
+		if len(rabbit.CapDrop) != 1 || rabbit.CapDrop[0] != "ALL" {
+			t.Errorf("%s rabbitmq cap_drop = %v, want [ALL]", name, rabbit.CapDrop)
+		}
+		if len(rabbit.CapAdd) != 0 {
+			t.Errorf("%s rabbitmq cap_add = %v, want none: a broker that is not root needs no capability", name, rabbit.CapAdd)
+		}
+	}
+}
+
 func TestMakefileNonProductionStackFacade(t *testing.T) {
 	body, err := os.ReadFile(filepath.Join("..", "..", "Makefile"))
 	if err != nil {

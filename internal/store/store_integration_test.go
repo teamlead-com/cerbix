@@ -22,6 +22,7 @@ import (
 	"github.com/teamlead-com/cerbix/internal/prober"
 	"github.com/teamlead-com/cerbix/internal/scheduler"
 	"github.com/teamlead-com/cerbix/internal/store"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 	"github.com/teamlead-com/cerbix/internal/worker"
 )
 
@@ -51,7 +52,7 @@ func testStore(t *testing.T) (*store.Store, context.Context) {
 		t.Fatalf("open: %v", err)
 	}
 	t.Cleanup(st.Close)
-	if err := st.TruncateAll(ctx); err != nil {
+	if err := testdb.TruncateAllDSN(ctx, dsn); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	return st, ctx

@@ -38,6 +38,7 @@ import (
 	"github.com/teamlead-com/cerbix/internal/metrics"
 	"github.com/teamlead-com/cerbix/internal/settings"
 	"github.com/teamlead-com/cerbix/internal/store"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 	"github.com/teamlead-com/cerbix/internal/web"
 )
 
@@ -129,7 +130,7 @@ func newStackConfigured(t *testing.T, agent bool, wrap func(*store.Store) api.St
 		t.Fatalf("open: %v", err)
 	}
 	t.Cleanup(st.Close)
-	if err := st.TruncateAll(ctx); err != nil {
+	if err := testdb.TruncateAllDSN(ctx, probeDSN); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))

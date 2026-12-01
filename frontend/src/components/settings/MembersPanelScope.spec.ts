@@ -260,3 +260,49 @@ describe("MembersPanel · an organization switch (iter-0220)", () => {
     expect(vm(w).inviting).toBe(false);
   });
 });
+
+// iter-0230 (D-0295) E: the audit read now says when it failed (the audit block's line); a failure of a
+// read made for the organization just left is dropped as its answer is.
+describe("MembersPanel · a failed audit read across an organization switch (iter-0230 E)", () => {
+  it("A's audit read rejected after the switch to B shows nothing on B", async () => {
+    const w = await mountPanel();
+    take("GET", MEMBERS, "oA").resolve(ok(A_MEMBERS));
+    await flushPromises();
+    const auditA = take("GET", AUDIT, "oA");
+    await switchTo("oB");
+    await answerLoad("oB", B_MEMBERS, "bob");
+    auditA.reject(new TypeError("Failed to fetch"));
+    await flushPromises();
+    await new Promise((r) => setTimeout(r, 0));
+    await flushPromises();
+    expect(vm(w).auditError, "A's failure is not shown on B").toBe("");
+    expect(w.text()).not.toContain("Could not load the audit log.");
+    expect((vm(w).audit as Obj[]).map((e) => e.org_id)).toEqual(["oB"]);
+  });
+
+  it("A's audit read refused after the switch to B shows nothing on B", async () => {
+    const w = await mountPanel();
+    take("GET", MEMBERS, "oA").resolve(ok(A_MEMBERS));
+    await flushPromises();
+    const auditA = take("GET", AUDIT, "oA");
+    await switchTo("oB");
+    await answerLoad("oB", B_MEMBERS, "bob");
+    auditA.resolve(fail(500, { error: "database unavailable" }));
+    await flushPromises();
+    expect(w.text()).not.toContain("Could not load the audit log.");
+    expect((vm(w).audit as Obj[]).map((e) => e.org_id)).toEqual(["oB"]);
+  });
+
+  it("B's audit failure is cleared by the switch to C", async () => {
+    const w = await mountPanel();
+    await answerLoad("oA", A_MEMBERS, "ada");
+    await switchTo("oB");
+    take("GET", MEMBERS, "oB").resolve(ok(B_MEMBERS));
+    await flushPromises();
+    take("GET", AUDIT, "oB").resolve(fail(500, { error: "database unavailable" }));
+    await flushPromises();
+    expect(w.text()).toContain("Could not load the audit log.");
+    await switchTo("oC");
+    expect(w.text(), "dropped at once with B's rows").not.toContain("Could not load the audit log.");
+  });
+});

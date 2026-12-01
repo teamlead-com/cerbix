@@ -5,6 +5,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // D10 — the deferred, snapshot-gated DROP exists for PostgreSQL < 15.9, whose release notes fix
@@ -35,7 +37,7 @@ func TestGateMaintPreparedParentQuerySurvivesDetachAndDeferredDropOn158(t *testi
 	if version != 150008 {
 		t.Fatalf("this database is PostgreSQL %d, the test wants 15.8 — the last 15.x before the fix", version)
 	}
-	if err := st.TruncateAll(ctx); err != nil {
+	if err := testdb.TruncateAll(ctx, st.pool); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	resetGateLedger(t, st, ctx)

@@ -1018,6 +1018,7 @@ export interface paths {
                         "application/json": components["schemas"]["Organization"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -1026,7 +1027,7 @@ export interface paths {
         post?: never;
         /**
          * Delete an organization (global admin)
-         * @description Permanently deletes the organization and everything it owns — all projects and their subtrees (monitors & history, incidents, SLA, escalation/on-call, channels), memberships, org-level status pages, and org-scoped tokens/webhooks. Irreversible. Global admin only; refused for organizations that own file-provider-managed projects.
+         * @description Permanently deletes the organization and everything it owns — all projects and their subtrees (monitors & history, incidents, SLA, escalation/on-call, channels), memberships, org-level status pages, and org-scoped tokens/webhooks. Irreversible. Global admin only; refused for organizations that own file-provider-managed projects. Writes the instance audit row `org.delete`, which names the organization by slug, name and id (`org <slug> · <name> · id <id>`): the organization's own trail goes with it.
          */
         delete: {
             parameters: {
@@ -1046,6 +1047,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 /** @description The organization owns file-provider-managed projects — remove their files instead. */
@@ -1094,6 +1096,7 @@ export interface paths {
                         "application/json": components["schemas"]["Project"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -1127,6 +1130,7 @@ export interface paths {
                         "application/json": components["schemas"]["Project"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 415: components["responses"]["UnsupportedMediaType"];
@@ -1168,6 +1172,7 @@ export interface paths {
                         "application/json": components["schemas"]["Member"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -1243,6 +1248,7 @@ export interface paths {
                         "application/json": components["schemas"]["AuditEntry"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -1368,6 +1374,7 @@ export interface paths {
                         "application/json": components["schemas"]["ProjectMembers"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -1444,6 +1451,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -1517,6 +1525,7 @@ export interface paths {
                         "application/json": components["schemas"]["Project"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -1545,6 +1554,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 /** @description The project is managed by a file provider — remove its files instead. */
@@ -1671,6 +1681,7 @@ export interface paths {
                         "application/json": components["schemas"]["Monitor"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -1820,6 +1831,7 @@ export interface paths {
                         "application/json": components["schemas"]["ProjectSecret"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -1917,6 +1929,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 /** @description Still referenced by monitor settings (`secret_in_use`, with `count`). */
@@ -2020,6 +2033,7 @@ export interface paths {
                         "application/json": components["schemas"]["ServiceSummary"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -2112,6 +2126,7 @@ export interface paths {
                         "application/json": components["schemas"]["ServiceDetail"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -2137,6 +2152,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 /** @description The service is owned by a file provider (`managed_by_file`) — ownership persists while orphaned, so absence from a bundle is not a release. */
@@ -2265,6 +2281,7 @@ export interface paths {
                         "application/json": components["schemas"]["ServiceGraph"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -2413,6 +2430,7 @@ export interface paths {
                         "application/json": components["schemas"]["ServiceHealthNow"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -2568,6 +2586,7 @@ export interface paths {
                         "application/json": components["schemas"]["ServiceAlerting"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -2663,6 +2682,7 @@ export interface paths {
                         "application/json": components["schemas"]["ServiceAlertingState"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -2922,6 +2942,7 @@ export interface paths {
                         "application/json": components["schemas"]["GatePolicy"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -4014,6 +4035,7 @@ export interface paths {
                         };
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 415: components["responses"]["UnsupportedMediaType"];
@@ -4056,6 +4078,7 @@ export interface paths {
                         "application/json": components["schemas"]["MaintenanceWindow"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -4129,6 +4152,7 @@ export interface paths {
                         "application/json": components["schemas"]["Monitor"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -4153,6 +4177,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -4226,6 +4251,7 @@ export interface paths {
                         "application/json": components["schemas"]["Heartbeat"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -4321,6 +4347,7 @@ export interface paths {
                         "application/json": components["schemas"]["DailyAvailability"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -4368,6 +4395,7 @@ export interface paths {
                         "application/json": components["schemas"]["DailyAvailability"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -4460,6 +4488,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -4509,6 +4538,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 /** @description `preview_required`, `preview_stale` or `preview_approximate`. */
@@ -4680,6 +4710,7 @@ export interface paths {
                         "application/json": components["schemas"]["IncidentListItem"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -4764,6 +4795,7 @@ export interface paths {
                         };
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 415: components["responses"]["UnsupportedMediaType"];
@@ -4808,6 +4840,7 @@ export interface paths {
                         "application/json": components["schemas"]["AuthedIncident"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -4831,7 +4864,7 @@ export interface paths {
         };
         /**
          * Resolve an incident's short reference (project:read)
-         * @description FR-041a D21, the resolver behind the SPA route `/i/:ref`. 404 for a malformed, unknown or invisible reference — one answer for all three, so the endpoint does not confirm existence; 403 when the incident's project is visible but the caller lacks `project:read`.
+         * @description FR-041a D21, the resolver behind the SPA route `/i/:ref`. 404 for a malformed, unknown or invisible reference — one answer for all three, so the endpoint does not confirm existence (a reference with a NUL character or bytes that are not UTF-8 is a malformed one: 404, never 400); 403 when the incident's project is visible but the caller lacks `project:read`.
          */
         get: {
             parameters: {
@@ -4899,6 +4932,7 @@ export interface paths {
                         "application/json": components["schemas"]["PhoneActivity"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -4941,6 +4975,7 @@ export interface paths {
                         "application/json": components["schemas"]["IncidentUpdate"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -5012,6 +5047,7 @@ export interface paths {
                         "application/json": components["schemas"]["Postmortem"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -5085,6 +5121,7 @@ export interface paths {
                         "application/json": components["schemas"]["Incident"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 /** @description The incident is already resolved. */
@@ -5132,6 +5169,7 @@ export interface paths {
                         "application/json": components["schemas"]["EscalationPolicy"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -5233,6 +5271,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -5272,6 +5311,7 @@ export interface paths {
                         "application/json": components["schemas"]["OnCallSchedule"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -5346,6 +5386,7 @@ export interface paths {
                         };
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -5387,6 +5428,7 @@ export interface paths {
                         "application/json": components["schemas"]["OnCallOverride"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -5458,6 +5500,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -5528,6 +5571,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -5567,6 +5611,7 @@ export interface paths {
                         "application/json": components["schemas"]["StatusPage"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -5639,6 +5684,7 @@ export interface paths {
                         "application/json": components["schemas"]["StatusPage"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -5664,6 +5710,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -5733,6 +5780,7 @@ export interface paths {
                         "application/json": components["schemas"]["StatusPageRender"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -5839,6 +5887,7 @@ export interface paths {
                         "application/atom+xml": string;
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -5879,6 +5928,7 @@ export interface paths {
                         "application/json": components["schemas"]["Subscriber"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -5921,6 +5971,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -5960,6 +6011,7 @@ export interface paths {
                         "application/json": components["schemas"]["Component"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -6036,6 +6088,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -6273,6 +6326,7 @@ export interface paths {
                         "application/json": components["schemas"]["Monitor"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 409: components["responses"]["Conflict"];
@@ -6319,6 +6373,7 @@ export interface paths {
                         "application/json": components["schemas"]["Monitor"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 409: components["responses"]["Conflict"];
@@ -6429,6 +6484,7 @@ export interface paths {
                         "application/json": components["schemas"]["StatusPageRender"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -6555,6 +6611,7 @@ export interface paths {
                         "application/atom+xml": string;
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -6660,6 +6717,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -6700,6 +6758,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -6712,7 +6771,7 @@ export interface paths {
         parameters: {
             query?: {
                 status?: "up" | "down";
-                /** @description The check message stored on the heartbeat. A message over 2,000 characters (code points) is stored cut to 2,000 — it is never refused for its length (FR-046 D2). */
+                /** @description The check message stored on the heartbeat. A message over 2,000 characters (code points) is stored cut to 2,000 — it is never refused for its length (FR-046 D2). A message with a NUL character, or bytes that are not UTF-8, cannot be stored and is refused with 400 `a text value contains a NUL character or is not valid UTF-8` before anything is recorded (iter-0230; it was a 503, which told the sender to push the same message again). */
                 msg?: string;
             };
             header?: never;
@@ -6728,7 +6787,7 @@ export interface paths {
             parameters: {
                 query?: {
                     status?: "up" | "down";
-                    /** @description The check message stored on the heartbeat. A message over 2,000 characters (code points) is stored cut to 2,000 — it is never refused for its length (FR-046 D2). */
+                    /** @description The check message stored on the heartbeat. A message over 2,000 characters (code points) is stored cut to 2,000 — it is never refused for its length (FR-046 D2). A message with a NUL character, or bytes that are not UTF-8, cannot be stored and is refused with 400 `a text value contains a NUL character or is not valid UTF-8` before anything is recorded (iter-0230; it was a 503, which told the sender to push the same message again). */
                     msg?: string;
                 };
                 header?: never;
@@ -6753,6 +6812,7 @@ export interface paths {
                         };
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
                 /** @description The result could not be recorded (a store failure, including a deadlock on every run of the write): `{"error": "could not record the result"}`. Nothing was recorded; push again. */
                 503: {
@@ -6801,6 +6861,7 @@ export interface paths {
                         "application/json": components["schemas"]["ApiToken"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -6880,6 +6941,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -6921,7 +6983,7 @@ export interface paths {
         put?: never;
         /**
          * Issue a per-region pull-agent token (global admin). The secret is returned once.
-         * @description An agent authorised by the token names itself on every heartbeat (`POST /api/v1/agent/heartbeat?region=…&agent_id=…`, an agent route outside this document) by an `agent_id` of at most 300 characters (Unicode code points), by default `<host name>/<region>`; a longer one is refused with 400 `agent_id must be at most 300 characters`.
+         * @description Writes the instance audit row `agenttoken.create` (`<name> · region <region> · token <id>`; never the secret or its hash). An agent authorised by the token names itself on every heartbeat (`POST /api/v1/agent/heartbeat?region=…&agent_id=…`, an agent route outside this document) by an `agent_id` of at most 300 characters (Unicode code points), by default `<host name>/<region>`; a longer one is refused with 400 `agent_id must be at most 300 characters`.
          */
         post: {
             parameters: {
@@ -6980,7 +7042,10 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Revoke a pull-agent token (global admin) */
+        /**
+         * Revoke a pull-agent token (global admin)
+         * @description Writes the instance audit row `agenttoken.revoke` (`<name> · region <region> · token <id>`).
+         */
         delete: {
             parameters: {
                 query?: never;
@@ -6999,6 +7064,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -7038,12 +7104,16 @@ export interface paths {
                         "application/json": components["schemas"]["Webhook"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
         };
         put?: never;
-        /** Register a webhook (org admin). A signing secret is generated if omitted and returned once. */
+        /**
+         * Register a webhook (org admin). A signing secret is generated if omitted and returned once.
+         * @description Writes the organization's audit row `webhook.create` (`webhook <id> · <host>[ · project <id>]`): the host only, since a webhook URL's path or query may itself be a credential, and never the signing secret.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -7092,7 +7162,10 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Delete a webhook subscription (org admin) */
+        /**
+         * Delete a webhook subscription (org admin)
+         * @description Writes the organization's audit row `webhook.delete` (`webhook <id> · <host>[ · project <id>]`).
+         */
         delete: {
             parameters: {
                 query?: never;
@@ -7111,6 +7184,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -7180,6 +7254,7 @@ export interface paths {
                         "application/json": components["schemas"]["NotificationChannel"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -7276,6 +7351,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 /** @description Nothing was deleted — the channel is the fallback of the phone channels listed. */
@@ -7475,6 +7551,7 @@ export interface paths {
                         "application/json": components["schemas"]["PhoneDeliveryList"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -7597,6 +7674,7 @@ export interface paths {
                         "application/json": components["schemas"]["PhoneRecipient"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -7639,6 +7717,7 @@ export interface paths {
                         "application/json": components["schemas"]["NotificationChannel"][];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -7714,6 +7793,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -8069,6 +8149,7 @@ export interface paths {
                         "application/json": components["schemas"]["Alerting"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
             };
         };
@@ -8541,6 +8622,7 @@ export interface paths {
                         "application/json": components["schemas"]["PhoneQuotaUsage"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -8586,6 +8668,7 @@ export interface paths {
                         "application/json": components["schemas"]["ProjectTelephonyRead"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -8667,6 +8750,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 /** @description Nothing was removed (`services_without_route`). */
@@ -8720,6 +8804,7 @@ export interface paths {
                         "application/json": components["schemas"]["TelephonyTestSMSResult"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 /** @description Nothing was sent — `telephony_not_configured`, `telephony_disabled`, `no_verified_number`, `encryption_key_missing`, or `quota_exceeded`: the project's monthly SMS quota cannot take it (FR-041c §6.1; the project's scope only; `error` is the sentence to show, with the figures). */
@@ -8788,6 +8873,7 @@ export interface paths {
                         "application/json": components["schemas"]["TelephonyInbound"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 /** @description `telephony_not_configured`: the project has no route key of its own. */
@@ -9022,7 +9108,7 @@ export interface paths {
         };
         /**
          * Instance-level audit entries (global admin)
-         * @description The entries a GLOBAL admin's own actions leave — `user.global_admin`, `user.delete`, file-provider and outbox operations. They carry no organization (`org_id` is empty), which is exactly what separates them from `/organizations/{orgID}/audit`: an org admin must never read the installation's history, so this is a distinct read rather than the org listing with a wider filter. `limit` is clamped server-side (default 100, max 500).
+         * @description The entries that belong to no organization: a GLOBAL admin's own acts — `user.global_admin`, `user.delete`, `org.delete`, `agenttoken.create` and `agenttoken.revoke`, `outbox.replay` and `outbox.replay_all`, `settings.telephony.update`, `telephony.routes.regenerate` — and a person's own account, which is no single organization's: `user.kind_human` and `user.phone.set`, `user.phone.verify`, `user.phone.delete` (a phone number is the person's, used by every organization they are in). They carry no organization (`org_id` is empty), which is exactly what separates them from `/organizations/{orgID}/audit`: an org admin must never read the installation's history, so this is a distinct read rather than the org listing with a wider filter. `limit` is clamped server-side (default 100, max 500).
          */
         get: {
             parameters: {
@@ -9252,6 +9338,7 @@ export interface paths {
                         };
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -9315,7 +9402,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Requeue every dead outbox event (global admin only) */
+        /**
+         * Requeue every dead outbox event (global admin only)
+         * @description Writes the instance audit row `outbox.replay_all` (`<n> events`).
+         */
         post: {
             parameters: {
                 query?: never;
@@ -9356,7 +9446,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Requeue one dead outbox event for delivery (global admin only) */
+        /**
+         * Requeue one dead outbox event for delivery (global admin only)
+         * @description Writes the instance audit row `outbox.replay` (`event <id>`).
+         */
         post: {
             parameters: {
                 query?: never;
@@ -9375,6 +9468,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
@@ -12249,6 +12343,7 @@ export interface components {
             description?: string;
             /** @description At most 120 characters (Unicode code points), as sent; a longer group is refused with 400 `group must be at most 120 characters`. */
             group?: string;
+            /** Format: int32 */
             position?: number;
             /** Format: uuid */
             monitor_id?: string;
@@ -12264,6 +12359,7 @@ export interface components {
             description?: string;
             /** @description At most 120 characters (Unicode code points), as sent; omitted keeps the stored one. A longer group is refused with 400 `group must be at most 120 characters` — unless the stored group is itself longer and this one equals it once the white space at the ends is removed: then the stored group is kept as it is. */
             group?: string;
+            /** Format: int32 */
             position?: number;
             manual_status?: components["schemas"]["ComponentStatus"];
         };

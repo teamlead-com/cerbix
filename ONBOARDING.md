@@ -100,7 +100,7 @@ Everything runs in Docker (Go 1.26). Frontend is **Docker-only** (no host Node);
   migration, add the type to the domain enum + `openapi.yaml`. (ICMP needs `CAP_NET_RAW` /
   `ping_group_range`.)
 - **Add a migration**: `internal/store/migrations/000NN_*.sql` (goose Up/Down, embedded); additive +
-  reversible; add new tables to `TruncateAll`.
+  reversible; add new tables to `TruncateAll` in `internal/testdb/testdb.go`.
 - **Add an API endpoint**: handler in `internal/api/handlers_*.go`, route in `api.go` `Router()`, method
   on the `Store` interface (+ the test fake), authz via `p.Can(...)`, document in `openapi.yaml`.
 - **Rotate the encryption key**: new key → `security.encryption_key`, old key → `security.previous_keys`,

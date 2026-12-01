@@ -566,6 +566,8 @@ func (h *Handler) createAgentToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.logEvent(r, "agent_token_issued", "token_id", created.ID, "name", created.Name, "region", created.Region)
+	// iter-0230 D: a global admin's instance act (org NULL). The token's value and hash stay out.
+	h.audit(r, "", "agenttoken.create", agentTokenAuditTarget(created))
 	// The secret is shown only here — configure it as the agent's pull.token.
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id": created.ID, "name": created.Name, "region": created.Region, "token": plaintext,
@@ -588,12 +590,25 @@ func (h *Handler) revokeAgentToken(w http.ResponseWriter, r *http.Request) {
 	if !h.requireGlobalAdmin(w, r) {
 		return
 	}
-	if err := h.store.RevokeAgentToken(r.Context(), r.PathValue("tokenID")); errors.Is(err, store.ErrNotFound) {
+	id := r.PathValue("tokenID")
+	// The token's name and region, for the audit row, are read before the revoke; the row is
+	// best-effort like every audit write, so a failed read leaves the id alone in it.
+	target := agentTokenAuditTarget(domain.AgentToken{ID: id})
+	if tokens, err := h.store.ListAgentTokens(r.Context()); err == nil {
+		for _, t := range tokens {
+			if t.ID == id {
+				target = agentTokenAuditTarget(t)
+				break
+			}
+		}
+	}
+	if err := h.store.RevokeAgentToken(r.Context(), id); errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	} else if err != nil {
 		h.serverError(w, "revoke_agent_token", err)
 		return
 	}
+	h.audit(r, "", "agenttoken.revoke", target) // iter-0230 D: a global admin's instance act
 	w.WriteHeader(http.StatusNoContent)
 }

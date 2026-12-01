@@ -17,8 +17,14 @@ import (
 func auditIncidentFixture(t *testing.T) (*Store, context.Context, string, string) {
 	t.Helper()
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("create organization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
 	return st, ctx, org.ID, proj.ID
 }
 

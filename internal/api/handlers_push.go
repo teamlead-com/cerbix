@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/teamlead-com/cerbix/internal/store"
 )
@@ -32,6 +34,13 @@ func (h *Handler) pushHeartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	up := r.URL.Query().Get("status") != "down"
 	msg := r.URL.Query().Get("msg")
+	// iter-0230 C5: a message PostgreSQL's text cannot hold is the sender's, refused before the
+	// recorder is asked — as the store's failure it was a 503, which tells the sender to retry a
+	// push that can never be stored.
+	if strings.ContainsRune(msg, 0) || !utf8.ValidString(msg) {
+		writeError(w, http.StatusBadRequest, unstorableTextSentence)
+		return
+	}
 	if msg == "" {
 		if up {
 			msg = "push ok"

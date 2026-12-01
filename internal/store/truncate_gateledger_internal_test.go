@@ -5,6 +5,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // FLAKE-0206 (iter-0207): TruncateAll leaves the gate-decision ledger able to take a decision
@@ -37,7 +39,7 @@ func TestTruncateAllLeavesTodaysGateLedgerPartitionInPlace(t *testing.T) {
 		t.Fatalf("test setup: today's day is still there: %+v", c)
 	}
 
-	if err := st.TruncateAll(ctx); err != nil {
+	if err := testdb.TruncateAll(ctx, st.pool); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	c := gateLookup(t, st, ctx, today)
@@ -45,7 +47,7 @@ func TestTruncateAllLeavesTodaysGateLedgerPartitionInPlace(t *testing.T) {
 		t.Fatalf("after TruncateAll today's ledger day = %+v, want attached and registered", c)
 	}
 	// And it is idempotent: a second TruncateAll with every day in place changes nothing.
-	if err := st.TruncateAll(ctx); err != nil {
+	if err := testdb.TruncateAll(ctx, st.pool); err != nil {
 		t.Fatalf("second truncate: %v", err)
 	}
 	if again := gateLookup(t, st, ctx, today); again.relid != c.relid {

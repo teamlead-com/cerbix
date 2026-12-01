@@ -108,7 +108,13 @@ async function load() {
       unavailable.value = describeFailure(failure(res), { context: "read", fallback: "Could not load the project gate policy." });
       return;
     }
-    policy.value = res.data ?? null;
+    // iter-0230 round 2 (P2-3): a 2xx answer always carries the policy (no policy is a 404); one
+    // without a body is no read, never "no project policy".
+    if (res.data == null) {
+      unavailable.value = "Could not load the project gate policy.";
+      return;
+    }
+    policy.value = res.data;
   } catch {
     if (isCurrent(req)) unavailable.value = "Could not load the project gate policy.";
   } finally {

@@ -1551,7 +1551,8 @@ The paragraph's SET of surfaces and terminal paths is guarded: `check_fr032_drai
 both from the tree — every table whose **effective CHECK admits generation 4**, read from each
 migration's Up half, and every store function that DELETEs from one — and fails if this paragraph
 omits any of them. `TRUNCATE` is scanned as well, with a single allowlisted exclusion: the exact
-`(*Store).TruncateAll` test helper in `internal/store/store.go`. Any other truncate of an effective
+`TruncateAll` test helper in `internal/testdb/testdb.go` (a `*Store` method in
+`internal/store/store.go` until iter-0230). Any other truncate of an effective
 V4 surface is reported, because it is either a terminal path this paragraph must describe or
 operational code discarding V4 work — and "the scan pattern happens not to match it" is not a
 decision (reviewer [392]). Carrying a `protocol_version` constraint is not the same as being able to hold a

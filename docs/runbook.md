@@ -3302,3 +3302,42 @@ incident is now a genuine no-op: the acknowledger and the instant stay the FIRST
 that arrive at the same moment now both answer HTTP 200 — one reports `opened: 1` (or `resolved: 1`)
 and the other `ignored: 1` — where the loser of that race used to answer 500 while the sequential retry
 one millisecond later answered 200.
+
+## Small defects, third round (iter-0230 / D-0295)
+
+**A request value answered 400.** Since iter-0230 an id that is not a UUID, or a text value with a NUL
+character or bytes that are not UTF-8, answers `400` on every route instead of `500`. Each such refusal that
+reached the database is logged at INFO as `api_request_value_refused` with the operation and the SQLSTATE (22P02 from
+`string_to_uuid`, 22021 or 22P05) — never the value. A burst of them is a client sending bad input, not a
+database problem; a 22P02 from any other routine is still a `500` and still worth reading.
+
+**`webhook.toggle` rows written before the upgrade carry the webhook's URL.** From iter-0230 the row's target is
+`webhook <id> · <host>[ · project <id>] → enabled=<bool>`; before, it was the whole URL, whose path or query is
+often the incoming webhook's credential. To find the old rows:
+
+```sql
+SELECT id, org_id, created_at, target
+  FROM audit_logs
+ WHERE action = 'webhook.toggle' AND target LIKE 'http%';
+```
+
+Whether to keep them is the operator's call: they are part of the trail, and an organization deleted since
+took its rows with it. If the URL's credential is still live, rotate it at the receiving service — rewriting
+the row does not undo who has already read it.
+
+**RabbitMQ as a non-root user in production.** The dev and geo compose files run the broker as `999:999` with no
+added capabilities (the image's `rabbitmq` user; its entrypoint used to start as root, and a root
+`rabbitmq-diagnostics` healthcheck that ran before the broker wrote `.erlang.cookie` left it owned by root, after
+which the broker failed with `.erlang.cookie: eacces`). `docker/docker-compose.prod.yml` is unchanged, because its
+volumes are yours. Before making the same change there, check that nothing in the broker volume belongs to
+another user:
+
+```bash
+docker run --rm -v <your_rabbit_volume>:/v:ro alpine find /v ! -user 999 ! -path /v/.wget-hsts
+```
+
+The command skips `.wget-hsts`: the image's base layer leaves that file (wget's HSTS cache from the image build)
+owned by root, Docker copies it into a new volume, and the broker never reads or writes it.
+An empty answer means the change is safe; otherwise `chown -R 999:999` the listed paths with the broker stopped,
+then set `user: "999:999"` on the `rabbitmq` service and drop `*dataCaps` from its `<<:` merge list, as the
+dev compose file does.

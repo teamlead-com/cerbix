@@ -3,6 +3,7 @@ package api_test
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/teamlead-com/cerbix/internal/domain"
@@ -108,10 +109,22 @@ func TestCrossTenantEscalationRefsRejected(t *testing.T) {
 }
 
 func TestOnCallScheduleAPI(t *testing.T) {
-	h := newHandler(seededStore())
-	body := `{"name":"primary","shift_seconds":604800,"anchor_at":"2026-01-05T00:00:00Z","participants":["nc1"]}`
+	fs := seededStore()
+	// A participant is a channel id, which is a UUID (iter-0230 C5: anything else is refused before
+	// the store is asked).
+	const ch = "00000000-0000-4000-8000-0000000000c1"
+	fs.channels[ch] = domain.NotificationChannel{ID: ch, ProjectID: "p1", Type: domain.ChannelWebhook, Name: "ops",
+		Config: map[string]string{"url": "https://hook.example/n"}, Enabled: true}
+	h := newHandler(fs)
+	body := `{"name":"primary","shift_seconds":604800,"anchor_at":"2026-01-05T00:00:00Z","participants":["` + ch + `"]}`
 	if rec := do(h, o1Admin, http.MethodPost, "/api/v1/projects/p1/oncall-schedules", body); rec.Code != http.StatusCreated {
 		t.Fatalf("create schedule = %d, want 201 (%s)", rec.Code, rec.Body.String())
+	}
+	// A participant that is not a channel id at all → 400, named by its position.
+	if rec := do(h, o1Admin, http.MethodPost, "/api/v1/projects/p1/oncall-schedules",
+		`{"name":"y","shift_seconds":604800,"anchor_at":"2026-01-05T00:00:00Z","participants":["`+ch+`","not-a-channel"]}`); rec.Code != http.StatusBadRequest ||
+		!strings.Contains(rec.Body.String(), "participant 2 is not a channel id") {
+		t.Fatalf("participant that is not a channel id = %d %s, want 400 naming participant 2", rec.Code, rec.Body.String())
 	}
 	// Invalid (shift 0) → 400.
 	if rec := do(h, o1Admin, http.MethodPost, "/api/v1/projects/p1/oncall-schedules",

@@ -104,6 +104,7 @@ function resetOrgState() {
   actionError.value = "";
   confirmRemoveId.value = "";
   audit.value = [];
+  auditError.value = "";
   auditLimit.value = AUDIT_STEPS[0];
   showInvite.value = false;
   invite.email = "";
@@ -183,15 +184,20 @@ async function load() {
       params: { path: { orgID: req.org } },
     });
     if (!isCurrent(req)) return;
-    if (res.error) {
-      error.value = "You need org-admin rights to view members.";
+    // iter-0230 (D-0295) E: a refusal is any error answer, one with an empty body included; only a 403
+    // is about rights — any other is said as a rejected read is. Round 2 (P2-3): so is a 2xx answer
+    // without a body, which is no list.
+    if (res.error !== undefined || res.response?.ok === false || res.data === undefined) {
+      error.value = res.response?.status === 403 ? "You need org-admin rights to view members." : "Could not load members.";
       members.value = [];
       return;
     }
+    // A JSON `null` is the API's empty list (a nil slice); only a body-less answer is no list.
     members.value = res.data ?? [];
     if (canManage.value) {
       await loadAudit();
     } else {
+      auditSeq += 1; // an audit read still in flight is no longer this panel's
       audit.value = [];
     }
   } catch {
@@ -207,12 +213,38 @@ async function load() {
 const audit = ref<AuditEntry[]>([]);
 const auditLimit = ref(30);
 const AUDIT_STEPS = [30, 100, 500];
+// iter-0230 (D-0295) E: a failed audit read — rejected, or refused by the server — is said in the audit
+// block, where its empty state would be ("No recorded changes yet." is never said of a log that could not
+// be read). The rows of a narrower window are not kept under it: they are not the window asked for. It
+// never reaches the members' error line, which hides the members it does not concern.
+// Round 2 (P3-3): only the newest audit read is applied — as InstanceAuditPanel's `readSeq` — so an
+// older "Show more" answering after a newer one, refused or not, changes nothing. A 2xx answer without
+// a body (P2-3) is no log either.
+const AUDIT_FAILED = "Could not load the audit log.";
+const auditError = ref("");
+let auditSeq = 0;
 async function loadAudit() {
+  const seq = ++auditSeq;
   const req = beginRequest();
+  const current = () => seq === auditSeq && isCurrent(req);
   if (!req.org) return;
-  const a = await api.GET("/api/v1/organizations/{orgID}/audit", { params: { path: { orgID: req.org }, query: { limit: auditLimit.value } } });
-  if (!isCurrent(req)) return;
-  audit.value = a.data ?? [];
+  auditError.value = "";
+  const failed = () => {
+    audit.value = [];
+    auditError.value = AUDIT_FAILED;
+  };
+  try {
+    const a = await api.GET("/api/v1/organizations/{orgID}/audit", { params: { path: { orgID: req.org }, query: { limit: auditLimit.value } } });
+    if (!current()) return;
+    if (a.error !== undefined || a.response?.ok === false || a.data === undefined) {
+      failed();
+      return;
+    }
+    // A JSON `null` is the API's empty list (a nil slice); only a body-less answer is no list.
+    audit.value = a.data ?? [];
+  } catch {
+    if (current()) failed();
+  }
 }
 // More rows may exist when the response filled the whole window.
 const auditHasMore = computed(() => audit.value.length >= auditLimit.value && auditLimit.value < 500);
@@ -433,6 +465,7 @@ watch(() => ws.orgId, orgChanged);
         :labels="AUDIT_ACTION_LABELS"
         :destructive="DESTRUCTIVE_AUDIT_ACTIONS"
         :has-more="auditHasMore"
+        :empty-text="auditError || undefined"
         @more="moreAudit"
       />
     </div>

@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
@@ -81,10 +82,37 @@ func (s *Store) PreviewComponentConversion(
 	defer tx.Rollback(ctx) //nolint:errcheck // read-only
 
 	plan, err := buildConversionPlanTx(ctx, tx, orgID, componentID, target)
+	if err == nil || errors.Is(err, ErrComponentConversionTarget) {
+		// The reads above hold no lock, so the component can be deleted between them while its page
+		// stays — by DeleteComponent, or by its project's cascade, which takes the bindings the plan
+		// looked up with it. A plan for a component that is gone, or a refusal naming a binding its
+		// deletion took, would answer for a line that no longer exists: it is not found, as if the
+		// first read had not found it either (iter-0230 round 2, D-0295).
+		present, perr := componentPresentTx(ctx, tx, orgID, componentID, "")
+		if perr != nil {
+			return ComponentConversionPlan{}, perr
+		}
+		if !present {
+			return ComponentConversionPlan{}, ErrNotFound
+		}
+	}
 	if err != nil {
 		return ComponentConversionPlan{}, err
 	}
 	return plan, tx.Commit(ctx)
+}
+
+// componentPresentTx reports whether the component still exists in the organization — on pageID
+// when one is given.
+func componentPresentTx(ctx context.Context, tx pgx.Tx, orgID, componentID, pageID string) (bool, error) {
+	var present bool
+	if err := tx.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM components
+		                 WHERE id = $1 AND org_id = $2 AND ($3 = '' OR status_page_id::text = $3))`,
+		componentID, orgID, pageID).Scan(&present); err != nil {
+		return false, fmt.Errorf("store: re-read component: %w", err)
+	}
+	return present, nil
 }
 
 // ConfirmComponentConversion applies a previewed conversion under both CAS tokens.
@@ -119,9 +147,24 @@ func (s *Store) ConfirmComponentConversion(
 		return domain.Component{}, err
 	}
 	var gen int64
+	// No row: the page was deleted after the component was located (its cascade took the component
+	// with it), before or while this lock waited — the component is gone, as if never found.
 	if err := tx.QueryRow(ctx,
-		`SELECT component_generation FROM status_pages WHERE id = $1 FOR UPDATE`, pageID).Scan(&gen); err != nil {
+		`SELECT component_generation FROM status_pages WHERE id = $1 FOR UPDATE`, pageID).Scan(&gen); noRows(err) {
+		return domain.Component{}, ErrNotFound
+	} else if err != nil {
 		return domain.Component{}, fmt.Errorf("store: lock status page: %w", err)
+	}
+	// The page is alive, but the component may not be: deleted after it was located, before this
+	// lock (DeleteComponent and a project's cascade both delete it holding the page, and both bump
+	// the generation). Gone is not found — before the generation comparison, which would otherwise
+	// call it a stale page (409). Under this lock no product path deletes it any more. A live
+	// component goes on to the generation comparison, which still comes before any target refusal
+	// (iter-0230 round 2, D-0295).
+	if present, err := componentPresentTx(ctx, tx, orgID, componentID, pageID); err != nil {
+		return domain.Component{}, err
+	} else if !present {
+		return domain.Component{}, ErrNotFound
 	}
 	if gen != pageGeneration {
 		return domain.Component{}, fmt.Errorf("%w: page generation %d, expected %d",
@@ -149,6 +192,17 @@ func (s *Store) ConfirmComponentConversion(
 		componentID, string(p.Source), nullableID(p.SourceProject),
 		nullableID(p.MonitorID), nullableID(p.ServiceID), p.ManualStatus)
 	updated, err := scanComponent(row)
+	if noRows(err) {
+		// Gone under the page lock — only a removal that never asks for the page can do that; no
+		// product path does. Still "gone meanwhile", not a server error.
+		return domain.Component{}, ErrNotFound
+	}
+	if kind := vanishedConversionBinding(err); kind != "" {
+		// The plan validated the binding, and it was deleted before this UPDATE bound it: the same
+		// refusal the plan gives a binding that is already gone.
+		return domain.Component{}, fmt.Errorf("%w: the %s was deleted while the conversion was confirmed",
+			ErrComponentConversionTarget, kind)
+	}
 	if err != nil {
 		return domain.Component{}, fmt.Errorf("store: apply component conversion: %w", err)
 	}
@@ -202,9 +256,13 @@ func buildConversionPlanTx(
 	}
 	var pageProject *string
 	var gen int64
+	// No row: the page was deleted after the component was read, and its cascade took the
+	// component — gone meanwhile, as if never found.
 	if err := tx.QueryRow(ctx,
 		`SELECT project_id, component_generation FROM status_pages WHERE id = $1`,
-		current.StatusPageID).Scan(&pageProject, &gen); err != nil {
+		current.StatusPageID).Scan(&pageProject, &gen); noRows(err) {
+		return ComponentConversionPlan{}, ErrNotFound
+	} else if err != nil {
 		return ComponentConversionPlan{}, fmt.Errorf("store: read component page: %w", err)
 	}
 
@@ -302,6 +360,23 @@ func bindingProjectTx(ctx context.Context, tx pgx.Tx, table, id, orgID string) (
 		return "", fmt.Errorf("store: resolve conversion binding: %w", err)
 	}
 	return proj, nil
+}
+
+// vanishedConversionBinding names the binding ("monitor" or "service") whose composite key refused
+// the conversion's UPDATE because the row it names was deleted after the plan validated it, or ""
+// for any other error.
+func vanishedConversionBinding(err error) string {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+		return ""
+	}
+	switch pgErr.ConstraintName {
+	case "components_monitor_fkey":
+		return "monitor"
+	case "components_service_fkey":
+		return "service"
+	}
+	return ""
 }
 
 // assertBindingInPageScope refuses in Go what the deferred trigger would refuse at COMMIT, so

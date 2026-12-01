@@ -24,7 +24,9 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   "secret.create": "created a project secret",
   "secret.update": "changed a project secret",
   "secret.delete": "deleted a project secret",
+  "webhook.create": "added an incident webhook",
   "webhook.toggle": "paused or resumed an incident webhook",
+  "webhook.delete": "deleted an incident webhook",
 
   // Projects.
   "project.delete": "deleted a project",
@@ -105,13 +107,15 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   // Phone alerts (FR-041a/b, mock-phone-alerts-b §7b); the regenerate target names the instance, never a key.
   "settings.telephony.update": "changed the telephony settings",
   "telephony.routes.regenerate": "regenerated the inbound phone URLs",
-  // Labelled since iter-0155 although no server path writes them yet (see the guard's log line).
-  "provider.reload": "reloaded a file provider",
-  "provider.disable": "disabled a file provider",
+  // A global admin's operations (iter-0230 D): written since iter-0230, labelled since iter-0155.
   "outbox.replay": "replayed a dead outbox event",
   "outbox.replay_all": "replayed every dead outbox event",
   "agenttoken.create": "issued an agent token",
   "agenttoken.revoke": "revoked an agent token",
+  // Labelled since iter-0155, but no server path writes them: the API has no way to reload or
+  // disable a file provider (see the guard's log line). Kept so an older row would still read.
+  "provider.reload": "reloaded a file provider",
+  "provider.disable": "disabled a file provider",
 };
 
 /**
@@ -124,6 +128,7 @@ export const DESTRUCTIVE_AUDIT_ACTIONS: string[] = [
   "member.revoke_machine_grants",
   "token.delete",
   "secret.delete",
+  "webhook.delete",
   "project.delete",
   "project.telephony.delete",
   "monitor.delete",

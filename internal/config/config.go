@@ -614,6 +614,11 @@ func defaults() *Config {
 // Validate enforces the config contract. Each rule has a single owner here at
 // the infra/bootstrap boundary; business rules live in their own layers.
 func (c *Config) Validate() error {
+	// FIRST, before any rule that quotes a value in its error: a NUL character or bytes that are not
+	// UTF-8 in any text value (textvalues.go, iter-0230 round 2).
+	if err := validateTextValues(c); err != nil {
+		return err
+	}
 	// FR-032 phase B2: the payload that DEFINES generation 4 now exists, so `carrier_enabled` is
 	// an admissible input and this refusal is retired. It is retired rather than deleted from the
 	// record — the contract was VERSIONED and a reader needs to know which build changed the answer,

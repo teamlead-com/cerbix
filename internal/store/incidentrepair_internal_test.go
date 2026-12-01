@@ -279,6 +279,47 @@ func probeDatabaseAt(
 		t.Fatalf("CERBIX_TEST_DATABASE_DSN is not a URL (%q): %v", dsn, err)
 	}
 	name := fmt.Sprintf("cerbix_test_%s_%d_%d", label, os.Getpid(), time.Now().UnixNano())
+	var db *sql.DB
+	// The drop is registered BEFORE the CREATE (iter-0230 F21, D-0295): a stop anywhere after it —
+	// the CREATE's own error included, which may come after the database exists — still drops the
+	// database; DROP … IF EXISTS makes it harmless when nothing was created. The returned closure
+	// drops early, and whichever runs second does nothing.
+	var dropOnce sync.Once
+	drop := func() {
+		dropOnce.Do(func() {
+			if db != nil {
+				_ = db.Close()
+			}
+			// The drop runs under its OWN deadline, terminates any straggling session on the probe
+			// first, and retries once. A leaked probe database still fails the test: leaks must be
+			// visible, not silent.
+			//
+			// The budget is THREE MINUTES, matching `TestDailyStripDaysAreUTCUnderANonUTCSession`'s
+			// probe cleanup, which reached the same conclusion first and wrote down why: `DROP
+			// DATABASE` queues behind the catalog work of every other package creating and migrating
+			// databases during a full run, and a short budget fails the test for a reason that says
+			// nothing about the code under test. This site kept 45 seconds and FR-032's phase B2 —
+			// which adds about five percent to this package's work — turned that into a reproducible
+			// failure: three runs of the new tree, three failures, against two green runs of a parked
+			// baseline on the same host. Polling `pg_stat_activity` through a failing run showed the
+			// drop parked on `IPC/CheckpointDone` for 47 seconds, and the same run's `tzprobe` drop
+			// waiting 47.8 seconds and passing — the same operation, tolerated at one site and not the
+			// other. Requesting an explicit CHECKPOINT first does not help, because that statement
+			// waits for the in-flight checkpoint too and spends the same budget.
+			dctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			var lastErr error
+			for attempt := 0; attempt < 2; attempt++ {
+				_, _ = st.pool.Exec(dctx, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`, name)
+				if _, lastErr = st.pool.Exec(dctx, `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`); lastErr == nil {
+					return
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+			t.Errorf("drop probe database %s: %v", name, lastErr)
+		})
+	}
+	t.Cleanup(drop)
 	if _, err := st.pool.Exec(ctx, `CREATE DATABASE `+name); err != nil {
 		t.Fatalf("create probe database: %v", err)
 	}
@@ -298,9 +339,9 @@ func probeDatabaseAt(
 		defer noticesMu.Unlock()
 		*notices = append(*notices, n.Message)
 	}
-	db := stdlib.OpenDB(*cfg)
-	// Registered before the stops below (D-0294). The returned cleanup closes it first, before its
-	// DROP DATABASE; a second Close of a sql.DB is a no-op.
+	db = stdlib.OpenDB(*cfg)
+	// Registered before the stops below (D-0294), and after the drop, so it runs first; the drop
+	// closes it too, and a second Close of a sql.DB is a no-op.
 	t.Cleanup(func() { _ = db.Close() })
 	goose.SetBaseFS(migrationsFS)
 	if err := goose.SetDialect("postgres"); err != nil {
@@ -309,36 +350,7 @@ func probeDatabaseAt(
 	if err := goose.UpToContext(ctx, db, "migrations", version); err != nil {
 		t.Fatalf("migrate to %d: %v", version, err)
 	}
-	return db, notices, func() {
-		_ = db.Close()
-		// The drop runs under its OWN deadline, terminates any straggling session on the probe
-		// first, and retries once. A leaked probe database still fails the test: leaks must be
-		// visible, not silent.
-		//
-		// The budget is THREE MINUTES, matching `TestDailyStripDaysAreUTCUnderANonUTCSession`'s
-		// probe cleanup, which reached the same conclusion first and wrote down why: `DROP
-		// DATABASE` queues behind the catalog work of every other package creating and migrating
-		// databases during a full run, and a short budget fails the test for a reason that says
-		// nothing about the code under test. This site kept 45 seconds and FR-032's phase B2 —
-		// which adds about five percent to this package's work — turned that into a reproducible
-		// failure: three runs of the new tree, three failures, against two green runs of a parked
-		// baseline on the same host. Polling `pg_stat_activity` through a failing run showed the
-		// drop parked on `IPC/CheckpointDone` for 47 seconds, and the same run's `tzprobe` drop
-		// waiting 47.8 seconds and passing — the same operation, tolerated at one site and not the
-		// other. Requesting an explicit CHECKPOINT first does not help, because that statement
-		// waits for the in-flight checkpoint too and spends the same budget.
-		dctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		defer cancel()
-		var lastErr error
-		for attempt := 0; attempt < 2; attempt++ {
-			_, _ = st.pool.Exec(dctx, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`, name)
-			if _, lastErr = st.pool.Exec(dctx, `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`); lastErr == nil {
-				return
-			}
-			time.Sleep(500 * time.Millisecond)
-		}
-		t.Errorf("drop probe database %s: %v", name, lastErr)
-	}
+	return db, notices, drop
 }
 
 // notesFor counts the repair notes the migration writes, which is how a rerun is checked.

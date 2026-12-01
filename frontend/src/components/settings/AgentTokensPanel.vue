@@ -31,11 +31,15 @@ async function load() {
   error.value = "";
   try {
     const res = await api.GET("/api/v1/agent-tokens", {});
-    if (res.error) {
-      error.value = "You need global-admin rights to manage agent tokens.";
+    // iter-0230 (D-0295) E: a refusal is any error answer, one with an empty body included; only a 403
+    // is about rights — any other is said as a rejected read is. Round 2 (P2-3): so is a 2xx answer
+    // without a body, which is no list.
+    if (res.error !== undefined || res.response?.ok === false || res.data === undefined) {
+      error.value = res.response?.status === 403 ? "You need global-admin rights to manage agent tokens." : "Could not load agent tokens.";
       tokens.value = [];
       return;
     }
+    // A JSON `null` is the API's empty list (a nil slice); only a body-less answer is no list.
     tokens.value = res.data ?? [];
   } catch {
     error.value = "Could not load agent tokens.";

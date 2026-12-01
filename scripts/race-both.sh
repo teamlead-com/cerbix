@@ -10,7 +10,7 @@
 #     and the containers are deleted at the end, so every assertion sees the same SQL semantics
 #     (transactions, locks, constraints, isolation) it sees on a durable server. The store suite
 #     truncates before each test, and TRUNCATE is exactly the statement that pays for durability.
-#   * The databases are named cerbix_test, which is what store.TruncateAll's safety gate requires,
+#   * The databases are named cerbix_test, which is what testdb.TruncateAll's safety gate requires,
 #     and they live on their own ports — the dev `cerbix` database is never involved.
 #   * Every run owns its containers: their names carry this process's id and Docker picks the host
 #     ports, so two runs at once — two worktrees, two sessions — cannot touch each other. With fixed

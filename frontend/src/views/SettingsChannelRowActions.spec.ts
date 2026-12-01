@@ -373,6 +373,33 @@ describe("a row's delete and switch: a rejection, a refusal, and the row while i
     expect(errorUnder(v, "SMS — Admin")).toBe("phone alerts are off for this project");
   });
 
+  // iter-0230 (D-0295) E: the re-read after a row's answer is a re-read of the list on screen. Refused by
+  // the server, it used to take the list's error line, which hides the whole section — rows, their
+  // sentences and all; it now keeps the list and the row's sentence, as a rejected re-read does.
+  it("a refused phone switch keeps the list and the server's sentence when the list's re-read is refused (iter-0230 E)", async () => {
+    const v = await mountOnA([A_SLACK, A_SMS]);
+    await rowSwitch(v, "SMS — Admin").trigger("click");
+    await flushPromises();
+    take("PATCH", CHANNEL, "nc-a-sms").resolve(fail(409, { error: "phone alerts are off for this project", reason: "telephony_disabled" }));
+    await flushPromises();
+    take("GET", CHANNELS, "pA").resolve(fail(500, { error: "database unavailable" }));
+    await settle();
+    expect(errorUnder(v, "SMS — Admin")).toBe("phone alerts are off for this project");
+    expect(v.text(), "the list stays").toContain("alpha-slack");
+  });
+
+  it("a refused text switch keeps the list and its sentence when the list's re-read is refused (iter-0230 E)", async () => {
+    const v = await mountOnA();
+    await rowSwitch(v, "alpha-hook").trigger("click");
+    await flushPromises();
+    take("PATCH", CHANNEL, "nc-a-hook").resolve(fail(409, { error: "alpha-hook cannot be paused now" }));
+    await flushPromises();
+    take("GET", CHANNELS, "pA").resolve(fail(500, { error: "database unavailable" }));
+    await settle();
+    expect(errorUnder(v, "alpha-hook")).toBe("alpha-hook cannot be paused now");
+    expect(v.text(), "the list stays").toContain("alpha-slack");
+  });
+
   it("a row's own delete in flight disables its Delete and switch, and only its own", async () => {
     const v = await mountOnA();
     await rowDelete(v, "alpha-hook").trigger("click");

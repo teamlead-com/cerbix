@@ -140,6 +140,17 @@ func (s *Store) ConvertCompositeToService(
 		return CompositeConversion{}, fmt.Errorf("%w: the composite declares no children",
 			ErrCompositeNotComposite)
 	}
+	// The children are the STORED configuration, not the request: an element PostgreSQL's uuid input
+	// would refuse is a corrupted record, a server error. It must not reach the query below, whose
+	// 22P02 the API answers as a malformed value of the request (400) and whose message quotes the
+	// element; this error names neither (iter-0230 round 2, D-0295).
+	for i, id := range children {
+		if !pgUUIDText(id) {
+			return CompositeConversion{}, fmt.Errorf(
+				"store: composite monitor %s stores a child id that is not a UUID (element %d of %d)",
+				monitorID, i+1, len(children))
+		}
+	}
 	live, regions, err := liveChildrenTx(ctx, tx, projectID, children)
 	if err != nil {
 		return CompositeConversion{}, err

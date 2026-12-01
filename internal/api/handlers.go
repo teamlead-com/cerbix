@@ -167,14 +167,13 @@ func (h *Handler) deleteOrganization(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	orgID := r.PathValue("orgID")
-	if _, err := h.store.GetOrganization(r.Context(), orgID); errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "not found")
-		return
-	} else if err != nil {
-		h.serverError(w, "delete_organization", err)
-		return
+	// Read first: its slug and name go into the audit row (iter-0230 D). A not-found of the read or
+	// of the delete is 404, any other failure of either a server error.
+	org, err := h.store.GetOrganization(r.Context(), orgID)
+	if err == nil {
+		err = h.store.DeleteOrganization(r.Context(), orgID)
 	}
-	switch err := h.store.DeleteOrganization(r.Context(), orgID); {
+	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not found")
 		return
@@ -186,8 +185,9 @@ func (h *Handler) deleteOrganization(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Instance-level audit (org_id NULL) so the row survives the cascade that removes the
-	// org's own audit_logs.
-	h.audit(r, "", "org.delete", orgID)
+	// org's own audit_logs. It names the organization by slug and name as well as by id: once
+	// the organization is gone, its id alone names nothing (iter-0230 D).
+	h.audit(r, "", "org.delete", "org "+org.Slug+" · "+org.Name+" · id "+orgID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -705,6 +705,14 @@ func (h *Handler) serverError(w http.ResponseWriter, op string, err error) {
 		}
 		h.logger.Error("api_value_too_long", attrs...)
 		writeError(w, http.StatusBadRequest, "a value is too long")
+		return
+	}
+	// iter-0230 C (D-0295), the same kind of net: a value PostgreSQL refuses because of what it is —
+	// an id that is not a UUID, a text with a NUL character — came with the request. 400 with a
+	// sentence of its own; the log names the operation and the SQLSTATE, never the value.
+	if sentence, sqlstate, ok := requestValueRefused(err); ok {
+		h.logger.Info("api_request_value_refused", "op", op, "sqlstate", sqlstate)
+		writeError(w, http.StatusBadRequest, sentence)
 		return
 	}
 	h.logger.Error("api_error", "op", op, "error", err.Error())

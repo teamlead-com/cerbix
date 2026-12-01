@@ -13,6 +13,7 @@ import (
 
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/secret"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // FR-041c — migration 00122: the part-(c) phone schema (spec §8 rows marked (c), §4.5, §6.1, §6.3,
@@ -397,7 +398,7 @@ func TestTruncateAllClearsPhoneQuotaAndProjectTelephony(t *testing.T) {
 		domain.PhoneQuotaInstanceScopeID, projectID); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.TruncateAll(ctx); err != nil {
+	if err := testdb.TruncateAll(ctx, st.pool); err != nil {
 		t.Fatal(err)
 	}
 	var blocks, counters int

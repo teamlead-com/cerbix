@@ -14,6 +14,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // Decision-ledger maintenance (func-reliability-gate D10; §7 "Partitions"). These tests run the
@@ -45,7 +47,7 @@ func gateMaintStore(t *testing.T) (*Store, context.Context) {
 		t.Fatalf("open: %v", err)
 	}
 	t.Cleanup(st.Close)
-	if err := st.TruncateAll(ctx); err != nil {
+	if err := testdb.TruncateAll(ctx, st.pool); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 	resetGateLedger(t, st, ctx)
@@ -79,7 +81,7 @@ func resetGateLedger(t *testing.T, st *Store, ctx context.Context) {
 		END $$`); err != nil {
 		t.Fatalf("reset ledger: %v", err)
 	}
-	if err := st.runGateLedgerBootstrap(ctx); err != nil {
+	if err := testdb.RunGateLedgerBootstrap(ctx, st.pool); err != nil {
 		t.Fatalf("re-run bootstrap: %v", err)
 	}
 }

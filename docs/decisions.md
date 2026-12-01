@@ -10931,3 +10931,67 @@ Round 2 (2026-11-29), items 1–8, 11 and 12 of round 1's own list of defects ou
 - `updateComponent`'s request-caused 400 bodies still carry the store's raw text, as the task required.
 - New UI texts in round 2: "No postmortem yet." on the incident page, the audit labels and the organization
   panel's subtitle, without a mock.
+
+## D-0295 — small defects outside the tasks, third round: a page gone during a conversion is 404, `TruncateAll` lives in a test package, a request value is never a 500 and never answered with database text, the audit trail records what it claimed to, every Settings load says when it failed, and the dev broker runs as its own user (iter-0230, 2026-12-01)
+
+**Context.** iter-0229's review left two notes (P3-1, P3-2) and its own list of defects outside the task left
+items 13–23 open. They are taken as one iteration without a spec, by the owner's decision. Details, red lines
+and the full route and handler lists are in [`iter-0230.md`](iterations/iter-0230.md).
+
+**Decision.**
+1. **Conversion races (A).** `PreviewComponentConversion` and `ConfirmComponentConversion` answer
+   `ErrNotFound` (404) for a page or component that vanished between their statements, and the existing
+   `ErrComponentConversionTarget` (400) for a target monitor or service deleted between the plan and the
+   UPDATE. A component deleted from a page that stays is gone, not stale: the confirm checks it under the page
+   lock BEFORE comparing the page generation its deletion bumped, and the preview re-reads it after a plan or a
+   target refusal; for a live component the generation still comes before any target refusal. Product code has
+   no test seam: the tests force each interleaving with PostgreSQL locks from a second connection and wait on
+   `pg_locks` until the conversion is blocked at the intended statement.
+2. **Test-database helper (B).** `TruncateAll`, the ending of leftover backends and the gate-ledger bootstrap
+   move to `internal/testdb`, which imports pgx only, so the store's internal tests use it without a cycle;
+   other packages call `TruncateAllDSN`, so no product API exists for tests. The "name contains test" check is
+   still the first statement, and the `pg_terminate_backend` statement repeats it. A guard fails if non-test
+   code under `internal/` or `cmd/` holds a TRUNCATE statement or `pg_terminate_backend`, or if `cmd/cerbix`
+   depends on `internal/testdb`; the FR-032 § 13.0 scan allowlists the helper and now reads every non-test Go
+   file under `internal/` and `cmd/`.
+3. **Request values (C).** One net in `serverError`: 22P02 from `string_to_uuid`, 22021 and 22P05 answer 400
+   with a fixed sentence and are logged with the SQLSTATE only. It is safe because the store casts only
+   parameters to `uuid` and stored text cannot hold a NUL; a 22P02 from any other routine stays 500. Explicit
+   checks where the database would not refuse or the error was untyped: a component position outside int4, a
+   conversion's binding ids, an on-call participant, a push `msg`. A route that answered 400 or 404 for a
+   malformed id keeps it — the net replaces 500s only. `updateComponent`'s 400s are neutral sentences. A
+   source-driven sweep over every mounted route is the guard (211 after a pattern that dispatches on its
+   wildcards, `GET /api/v1/incidents/{first}/{second}`, was expanded into its four operations); it also fails
+   when an answered 400 is undocumented, or a documented 400 is never answered without a stated reason, and
+   when a mounted route and the `openapi.yaml` operations disagree. The net is for REQUEST values only, so a
+   value the server itself holds is refused where it enters: `Config.Validate` refuses a NUL or non-UTF-8 text
+   in any configuration value at startup, and a composite's stored children are checked before they reach SQL,
+   a malformed one being a server error (500) logged without the value.
+4. **Audit (D).** Agent token issue and revoke and dead-outbox replay go to the instance trail, incident-webhook
+   create and delete to the organization's; `webhook.toggle` uses the same host-only target, because a webhook
+   URL's path or query is often the credential. `org.delete` names slug and name in its target (`audit_logs`
+   has no details column). A person's phone stays in the instance trail: `/me/phone` names no organization
+   and the number is keyed by the user alone. Provider reload and disable are not audited because no code
+   performs them; their labels stay, marked as unwritten. No migration: `audit_logs.action` has no whitelist.
+5. **Settings loads (E).** Every load catches a transport failure and a server refusal (`error` or
+   `response.ok === false`) and writes the tab's existing error line; a 2xx answer without a body is a refused
+   read too; only a 403 speaks of rights; a failed group read hides its form so defaults cannot be saved over
+   stored settings; stale guards are kept and extended with per-load sequences, the members panel's audit
+   read included. The token, webhook and two-factor actions catch the same failures and say them in the
+   existing line, and a webhook toggle's refusal survives the re-read. No element is added.
+6. **Small items (F).** The phone code field is disabled while busy; the incident panel reads the monitor with
+   the timeline and postmortem; `probeDatabaseAt` registers its DROP before CREATE; a guard refuses a store
+   fixture that discards a store error (five fixed). The dev and geo `rabbitmq` services run as `999:999` with no
+   added capability — proven on a fresh volume and on a copy of the existing one; prod is unchanged, its
+   volumes being the operator's.
+7. **Not changed:** `LeaderSession.Release`, `Store.Close` and the scheduler's leadership (FR-049); the order of
+   incident events (FR-048).
+
+**Consequences.**
+- About a thousand request shapes answer 400 instead of 500 (upgrade notes); a client retrying on 5xx stops
+  retrying them. Four conversion requests the store used to accept with an ignored malformed id now answer 400.
+- `webhook.toggle` rows written before the upgrade keep the URL; the runbook has the query.
+- A new table must be added to `TruncateAll` in `internal/testdb/testdb.go`.
+- A configuration file with a NUL or non-UTF-8 text value no longer starts (upgrade notes); the error names
+  the key, never the value.
+- A new compound route pattern must be listed in the sweep's `compoundRoutes`, or the sweep fails.

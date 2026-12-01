@@ -77,7 +77,12 @@ services:
     # Explicit on every invocation: no static default is safe for both a retained
     # 3.12 volume and a volume already upgraded to 4.3 (runbook / D-0157).
     image: ${CERBIX_RABBITMQ_IMAGE:?set CERBIX_RABBITMQ_IMAGE to the broker image matching the persisted volume}
-    <<: [*netCaps, *logging, *dataCaps]
+    # The image's own `rabbitmq` user (999:999 in the 3.12 and 4.3 images), never root, so no capability
+    # is needed (iter-0230, D-0295). As root, a `docker exec` or a healthcheck that ran rabbitmq-diagnostics
+    # before the broker had written its `.erlang.cookie` wrote it as root, and the broker then died on
+    # `.erlang.cookie: eacces`. Every file of a volume this image has run on is already owned by 999.
+    user: "999:999"
+    <<: [*netCaps, *logging]
     hostname: cerbix-rabbit
     environment:
       RABBITMQ_DEFAULT_USER: golang

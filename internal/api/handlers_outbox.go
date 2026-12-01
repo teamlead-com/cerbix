@@ -55,6 +55,7 @@ func (h *Handler) replayDeadOutbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.logger.Info("outbox_dead_replayed", "event_id", id)
+	h.audit(r, "", "outbox.replay", "event "+id) // iter-0230 D: a global admin's instance act
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -69,5 +70,6 @@ func (h *Handler) replayAllDeadOutbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.logger.Info("outbox_dead_replayed_all", "count", n)
+	h.audit(r, "", "outbox.replay_all", strconv.Itoa(n)+" events") // iter-0230 D
 	writeJSON(w, http.StatusOK, map[string]int{"replayed": n})
 }

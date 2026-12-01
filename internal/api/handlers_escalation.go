@@ -148,7 +148,7 @@ func (h *Handler) createOnCallSchedule(w http.ResponseWriter, r *http.Request) {
 	if !textWithin(w, domain.TextFieldName, sc.Name, alerttext.NameMax) { // FR-044
 		return
 	}
-	if err := sc.Validate(); err != nil {
+	if err := validOnCallSchedule(sc); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -173,7 +173,7 @@ func (h *Handler) updateOnCallSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sc.Name, sc.ShiftSeconds, sc.AnchorAt, sc.Participants = name, body.ShiftSeconds, body.AnchorAt, body.Participants
-	if err := sc.Validate(); err != nil {
+	if err := validOnCallSchedule(sc); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

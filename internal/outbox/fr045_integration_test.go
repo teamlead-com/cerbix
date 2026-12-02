@@ -164,7 +164,7 @@ func TestFR045I1I9OnPostgresChannelsAndWebhooks(t *testing.T) {
 
 	edge.setRefuse("ch-b", false)
 	edge.setRefuse("wh-b", false)
-	if err := p.st.ReplayDeadOutbox(p.ctx, down); err != nil {
+	if _, err := p.st.ReplayDeadOutbox(p.ctx, down); err != nil {
 		t.Fatal(err)
 	}
 	if status, _ := fr045UntilSettled(p, down); status != "delivered" {

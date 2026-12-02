@@ -1695,7 +1695,7 @@ func TestAnUndeliveredOpeningIsNeverDroppedForBeingOld(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if err := w.deliver(context.Background(), context.Background(), domain.OutboxEvent{
+	if _, err := w.deliver(context.Background(), context.Background(), domain.OutboxEvent{
 		ID: "e1", Topic: domain.TopicIncidentEvent, Payload: opening,
 	}); err != nil {
 		t.Fatalf("deliver opening: %v", err)

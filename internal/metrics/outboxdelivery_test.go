@@ -29,12 +29,15 @@ func TestOutboxDeliveryFamiliesExportEveryLabelValue(t *testing.T) {
 	reg := New(buildinfo.Info{}, "all")
 	zero := []string{
 		`cerbix_outbox_target_deliveries_total{kind="channel",result="failed"} 0`,
+		`cerbix_outbox_target_deliveries_total{kind="channel",result="held"} 0`,
 		`cerbix_outbox_target_deliveries_total{kind="channel",result="sent"} 0`,
 		`cerbix_outbox_target_deliveries_total{kind="channel",result="skipped"} 0`,
 		`cerbix_outbox_target_deliveries_total{kind="subscriber",result="failed"} 0`,
+		`cerbix_outbox_target_deliveries_total{kind="subscriber",result="held"} 0`,
 		`cerbix_outbox_target_deliveries_total{kind="subscriber",result="sent"} 0`,
 		`cerbix_outbox_target_deliveries_total{kind="subscriber",result="skipped"} 0`,
 		`cerbix_outbox_target_deliveries_total{kind="webhook",result="failed"} 0`,
+		`cerbix_outbox_target_deliveries_total{kind="webhook",result="held"} 0`,
 		`cerbix_outbox_target_deliveries_total{kind="webhook",result="sent"} 0`,
 		`cerbix_outbox_target_deliveries_total{kind="webhook",result="skipped"} 0`,
 		`cerbix_outbox_delivery_record_errors_total{op="read"} 0`,
@@ -56,10 +59,10 @@ func TestOutboxDeliveryFamiliesExportEveryLabelValue(t *testing.T) {
 	reg.RecordOutboxDeliveryRecordError("purge")
 
 	want := append([]string(nil), zero...)
-	want[1] = `cerbix_outbox_target_deliveries_total{kind="channel",result="sent"} 2`
-	want[5] = `cerbix_outbox_target_deliveries_total{kind="subscriber",result="skipped"} 1`
-	want[6] = `cerbix_outbox_target_deliveries_total{kind="webhook",result="failed"} 1`
-	want[10] = `cerbix_outbox_delivery_record_errors_total{op="write"} 1`
+	want[2] = `cerbix_outbox_target_deliveries_total{kind="channel",result="sent"} 2`
+	want[7] = `cerbix_outbox_target_deliveries_total{kind="subscriber",result="skipped"} 1`
+	want[8] = `cerbix_outbox_target_deliveries_total{kind="webhook",result="failed"} 1`
+	want[13] = `cerbix_outbox_delivery_record_errors_total{op="write"} 1`
 	if got := outboxDeliveryLines(t, reg); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("after recording:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}

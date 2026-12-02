@@ -52,12 +52,18 @@ type IncidentEvent struct {
 	Update   *IncidentUpdate `json:"update,omitempty"`
 	// Seq is this incident's lifecycle sequence, and with `Incident.ID` it is the pair a RECEIVER
 	// dedupes and orders on: unique per event, monotonic per incident, and stable across the retries
-	// at-least-once delivery guarantees will happen.
+	// at-least-once delivery guarantees will happen. It lives only in this payload; no column holds it.
 	//
-	// cerbix orders these events in DISPATCH — the outbox will not release one while an earlier event
-	// of the same incident is undelivered — and stops there, because it has to (D-0177). A request
-	// whose worker lost its lease mid-flight can still land, and nothing on this side reaches into a
-	// receiver's queue to reorder it.
+	// cerbix orders an incident's events by it for each target (FR-048, D-0293; ties, and payloads
+	// without one, by creation). The outbox claims an incident's earliest unfinished event first: an
+	// earlier event holds the claim of a later one only while it is pending and either claimed but
+	// not settled, or due (D3). Each target receives the incident's events in seq order: a later event
+	// is held for a target while an earlier unfinished event addresses that target and has no record
+	// of its acceptance there (D1, D2), and is parked dead, naming the dead event that holds it, once
+	// nothing holding it is pending (D5). One replay of any of the incident's dead events releases its
+	// whole dead chain (D6). That is dispatch order within a live lease, and it stops there: a request
+	// whose worker lost its lease mid-flight can still land late, and nothing on this side reaches
+	// into a receiver's queue to reorder it.
 	//
 	// Two different things can be built on this pair, and they are not interchangeable. Keeping the
 	// highest seq applied per incident gives CURRENT STATE that cannot regress — a retry is
@@ -71,4 +77,14 @@ type IncidentEvent struct {
 	// ImpactRaised is present only on an event that reports an impact raise (FR-042 §4.3 step 5, D16):
 	// the from/to pair. Additive and optional, so a receiver that does not know it loses nothing.
 	ImpactRaised *ImpactRaise `json:"impact_raised,omitempty"`
+}
+
+// AddressesSubscribers reports whether the event is one the status-page subscriber fan-out mails
+// (FR-048 D2): every event but an impact rise that does not reach critical, which still goes to the
+// webhooks and is not worth a subscriber's inbox (FR-042 §4.5). It is the one statement of that test:
+// the subscriber fan-out asks it of the event it sends, and the outbox's per-target order asks it of
+// each earlier unfinished event of the incident, decoded from its whole payload, to learn whether that
+// event holds a subscriber back. Webhooks are addressed by every event; no SQL repeats this.
+func (ev IncidentEvent) AddressesSubscribers() bool {
+	return ev.ImpactRaised == nil || ev.ImpactRaised.To == ImpactCritical
 }

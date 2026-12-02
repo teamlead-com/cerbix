@@ -1,0 +1,324 @@
+{
+  "incident_events": [
+    {
+      "event": "event-1",
+      "topic": "incident_event",
+      "claims": [
+        {
+          "event": "event-1",
+          "attempts": 1,
+          "lease_seconds": 10
+        }
+      ],
+      "requests": [
+        {
+          "webhook": "project-b",
+          "method": "POST",
+          "path": "/project-b",
+          "content_type": "application/json",
+          "x_cerbix_event": "incident.opened",
+          "x_cerbix_signature": "valid",
+          "body": "{\"event\":\"incident.opened\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0480\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Payments API is degraded\",\"status\":\"investigating\",\"impact\":\"minor\",\"source\":\"manual\",\"started_at\":\"2026-12-01T09:00:00Z\",\"created_at\":\"2026-12-01T09:00:00Z\",\"updated_at\":\"2026-12-01T09:00:00Z\"},\"seq\":1}"
+        },
+        {
+          "webhook": "org-wide",
+          "method": "POST",
+          "path": "/org-wide",
+          "content_type": "application/json",
+          "x_cerbix_event": "incident.opened",
+          "x_cerbix_signature": "valid",
+          "body": "{\"event\":\"incident.opened\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0480\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Payments API is degraded\",\"status\":\"investigating\",\"impact\":\"minor\",\"source\":\"manual\",\"started_at\":\"2026-12-01T09:00:00Z\",\"created_at\":\"2026-12-01T09:00:00Z\",\"updated_at\":\"2026-12-01T09:00:00Z\"},\"seq\":1}"
+        },
+        {
+          "webhook": "project-a",
+          "method": "POST",
+          "path": "/project-a",
+          "content_type": "application/json",
+          "x_cerbix_event": "incident.opened",
+          "x_cerbix_signature": "valid",
+          "body": "{\"event\":\"incident.opened\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0480\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Payments API is degraded\",\"status\":\"investigating\",\"impact\":\"minor\",\"source\":\"manual\",\"started_at\":\"2026-12-01T09:00:00Z\",\"created_at\":\"2026-12-01T09:00:00Z\",\"updated_at\":\"2026-12-01T09:00:00Z\"},\"seq\":1}"
+        }
+      ],
+      "mails": [
+        {
+          "to": "alice@example.org",
+          "subject": "[investigating] Payments API is degraded",
+          "body": "Incident opened: Payments API is degraded\n\nStatus: investigating\nImpact: minor\n"
+        },
+        {
+          "to": "bob@example.org",
+          "subject": "[investigating] Payments API is degraded",
+          "body": "Incident opened: Payments API is degraded\n\nStatus: investigating\nImpact: minor\n"
+        },
+        {
+          "to": "carol@example.net",
+          "subject": "[investigating] Payments API is degraded",
+          "body": "Incident opened: Payments API is degraded\n\nStatus: investigating\nImpact: minor\n"
+        }
+      ],
+      "status": "delivered",
+      "attempts": 1,
+      "last_error": ""
+    },
+    {
+      "event": "event-2",
+      "topic": "incident_event",
+      "claims": [
+        {
+          "event": "event-2",
+          "attempts": 1,
+          "lease_seconds": 10
+        }
+      ],
+      "requests": [
+        {
+          "webhook": "project-b",
+          "method": "POST",
+          "path": "/project-b",
+          "content_type": "application/json",
+          "x_cerbix_event": "incident.updated",
+          "x_cerbix_signature": "valid",
+          "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0480\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Payments API is degraded\",\"status\":\"identified\",\"impact\":\"minor\",\"source\":\"manual\",\"started_at\":\"2026-12-01T09:00:00Z\",\"created_at\":\"2026-12-01T09:00:00Z\",\"updated_at\":\"2026-12-01T09:10:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f0491\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0480\",\"status\":\"identified\",\"body\":\"The cause is a slow replica.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T09:10:00Z\"},\"seq\":2}"
+        },
+        {
+          "webhook": "org-wide",
+          "method": "POST",
+          "path": "/org-wide",
+          "content_type": "application/json",
+          "x_cerbix_event": "incident.updated",
+          "x_cerbix_signature": "valid",
+          "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0480\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Payments API is degraded\",\"status\":\"identified\",\"impact\":\"minor\",\"source\":\"manual\",\"started_at\":\"2026-12-01T09:00:00Z\",\"created_at\":\"2026-12-01T09:00:00Z\",\"updated_at\":\"2026-12-01T09:10:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f0491\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0480\",\"status\":\"identified\",\"body\":\"The cause is a slow replica.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T09:10:00Z\"},\"seq\":2}"
+        },
+        {
+          "webhook": "project-a",
+          "method": "POST",
+          "path": "/project-a",
+          "content_type": "application/json",
+          "x_cerbix_event": "incident.updated",
+          "x_cerbix_signature": "valid",
+          "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0480\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Payments API is degraded\",\"status\":\"identified\",\"impact\":\"minor\",\"source\":\"manual\",\"started_at\":\"2026-12-01T09:00:00Z\",\"created_at\":\"2026-12-01T09:00:00Z\",\"updated_at\":\"2026-12-01T09:10:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f0491\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0480\",\"status\":\"identified\",\"body\":\"The cause is a slow replica.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T09:10:00Z\"},\"seq\":2}"
+        }
+      ],
+      "mails": [
+        {
+          "to": "alice@example.org",
+          "subject": "[identified] Payments API is degraded",
+          "body": "Incident updated: Payments API is degraded\n\nStatus: identified\nImpact: minor\n\nThe cause is a slow replica.\n"
+        },
+        {
+          "to": "bob@example.org",
+          "subject": "[identified] Payments API is degraded",
+          "body": "Incident updated: Payments API is degraded\n\nStatus: identified\nImpact: minor\n\nThe cause is a slow replica.\n"
+        },
+        {
+          "to": "carol@example.net",
+          "subject": "[identified] Payments API is degraded",
+          "body": "Incident updated: Payments API is degraded\n\nStatus: identified\nImpact: minor\n\nThe cause is a slow replica.\n"
+        }
+      ],
+      "status": "delivered",
+      "attempts": 1,
+      "last_error": ""
+    },
+    {
+      "event": "event-3",
+      "topic": "incident_event",
+      "claims": [
+        {
+          "event": "event-3",
+          "attempts": 1,
+          "lease_seconds": 10
+        }
+      ],
+      "requests": [
+        {
+          "webhook": "project-b",
+          "method": "POST",
+          "path": "/project-b",
+          "content_type": "application/json",
+          "x_cerbix_event": "incident.updated",
+          "x_cerbix_signature": "valid",
+          "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0480\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Payments API is degraded\",\"status\":\"identified\",\"impact\":\"major\",\"source\":\"manual\",\"started_at\":\"2026-12-01T09:00:00Z\",\"created_at\":\"2026-12-01T09:00:00Z\",\"updated_at\":\"2026-12-01T09:20:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f0492\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0480\",\"status\":\"identified\",\"body\":\"Impact raised: minor to major.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T09:20:00Z\"},\"seq\":3,\"impact_raised\":{\"from\":\"minor\",\"to\":\"major\"}}"
+        },
+        {
+          "webhook": "org-wide",
+          "method": "POST",
+          "path": "/org-wide",
+          "content_type": "application/json",
+          "x_cerbix_event": "incident.updated",
+          "x_cerbix_signature": "valid",
+          "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0480\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Payments API is degraded\",\"status\":\"identified\",\"impact\":\"major\",\"source\":\"manual\",\"started_at\":\"2026-12-01T09:00:00Z\",\"created_at\":\"2026-12-01T09:00:00Z\",\"updated_at\":\"2026-12-01T09:20:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f0492\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0480\",\"status\":\"identified\",\"body\":\"Impact raised: minor to major.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T09:20:00Z\"},\"seq\":3,\"impact_raised\":{\"from\":\"minor\",\"to\":\"major\"}}"
+        },
+        {
+          "webhook": "project-a",
+          "method": "POST",
+          "path": "/project-a",
+          "content_type": "application/json",
+          "x_cerbix_event": "incident.updated",
+          "x_cerbix_signature": "valid",
+          "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0480\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Payments API is degraded\",\"status\":\"identified\",\"impact\":\"major\",\"source\":\"manual\",\"started_at\":\"2026-12-01T09:00:00Z\",\"created_at\":\"2026-12-01T09:00:00Z\",\"updated_at\":\"2026-12-01T09:20:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f0492\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0480\",\"status\":\"identified\",\"body\":\"Impact raised: minor to major.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T09:20:00Z\"},\"seq\":3,\"impact_raised\":{\"from\":\"minor\",\"to\":\"major\"}}"
+        }
+      ],
+      "status": "delivered",
+      "attempts": 1,
+      "last_error": ""
+    },
+    {
+      "event": "event-4",
+      "topic": "incident_event",
+      "claims": [
+        {
+          "event": "event-4",
+          "attempts": 1,
+          "lease_seconds": 10
+        }
+      ],
+      "requests": [
+        {
+          "webhook": "project-b",
+          "method": "POST",
+          "path": "/project-b",
+          "content_type": "application/json",
+          "x_cerbix_event": "incident.updated",
+          "x_cerbix_signature": "valid",
+          "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0480\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Payments API is degraded\",\"status\":\"identified\",\"impact\":\"critical\",\"source\":\"manual\",\"started_at\":\"2026-12-01T09:00:00Z\",\"created_at\":\"2026-12-01T09:00:00Z\",\"updated_at\":\"2026-12-01T09:30:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f0493\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0480\",\"status\":\"identified\",\"body\":\"Impact raised: major to critical.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T09:30:00Z\"},\"seq\":4,\"impact_raised\":{\"from\":\"major\",\"to\":\"critical\"}}"
+        },
+        {
+          "webhook": "org-wide",
+          "method": "POST",
+          "path": "/org-wide",
+          "content_type": "application/json",
+          "x_cerbix_event": "incident.updated",
+          "x_cerbix_signature": "valid",
+          "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0480\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Payments API is degraded\",\"status\":\"identified\",\"impact\":\"critical\",\"source\":\"manual\",\"started_at\":\"2026-12-01T09:00:00Z\",\"created_at\":\"2026-12-01T09:00:00Z\",\"updated_at\":\"2026-12-01T09:30:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f0493\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0480\",\"status\":\"identified\",\"body\":\"Impact raised: major to critical.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T09:30:00Z\"},\"seq\":4,\"impact_raised\":{\"from\":\"major\",\"to\":\"critical\"}}"
+        },
+        {
+          "webhook": "project-a",
+          "method": "POST",
+          "path": "/project-a",
+          "content_type": "application/json",
+          "x_cerbix_event": "incident.updated",
+          "x_cerbix_signature": "valid",
+          "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0480\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Payments API is degraded\",\"status\":\"identified\",\"impact\":\"critical\",\"source\":\"manual\",\"started_at\":\"2026-12-01T09:00:00Z\",\"created_at\":\"2026-12-01T09:00:00Z\",\"updated_at\":\"2026-12-01T09:30:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f0493\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0480\",\"status\":\"identified\",\"body\":\"Impact raised: major to critical.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T09:30:00Z\"},\"seq\":4,\"impact_raised\":{\"from\":\"major\",\"to\":\"critical\"}}"
+        }
+      ],
+      "mails": [
+        {
+          "to": "alice@example.org",
+          "subject": "[critical] Payments API is degraded",
+          "body": "Incident impact raised to critical: Payments API is degraded\n\nStatus: identified\nImpact: critical (was major)\n\nImpact raised: major to critical.\n"
+        },
+        {
+          "to": "bob@example.org",
+          "subject": "[critical] Payments API is degraded",
+          "body": "Incident impact raised to critical: Payments API is degraded\n\nStatus: identified\nImpact: critical (was major)\n\nImpact raised: major to critical.\n"
+        },
+        {
+          "to": "carol@example.net",
+          "subject": "[critical] Payments API is degraded",
+          "body": "Incident impact raised to critical: Payments API is degraded\n\nStatus: identified\nImpact: critical (was major)\n\nImpact raised: major to critical.\n"
+        }
+      ],
+      "status": "delivered",
+      "attempts": 1,
+      "last_error": ""
+    },
+    {
+      "event": "event-5",
+      "topic": "incident_event",
+      "claims": [
+        {
+          "event": "event-5",
+          "attempts": 1,
+          "lease_seconds": 10
+        }
+      ],
+      "requests": [
+        {
+          "webhook": "project-b",
+          "method": "POST",
+          "path": "/project-b",
+          "content_type": "application/json",
+          "x_cerbix_event": "incident.resolved",
+          "x_cerbix_signature": "valid",
+          "body": "{\"event\":\"incident.resolved\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0480\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Payments API is degraded\",\"status\":\"resolved\",\"impact\":\"critical\",\"source\":\"manual\",\"started_at\":\"2026-12-01T09:00:00Z\",\"resolved_at\":\"2026-12-01T09:40:00Z\",\"created_at\":\"2026-12-01T09:00:00Z\",\"updated_at\":\"2026-12-01T09:40:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f0494\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0480\",\"status\":\"resolved\",\"body\":\"Fixed.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T09:40:00Z\"},\"seq\":5}"
+        },
+        {
+          "webhook": "org-wide",
+          "method": "POST",
+          "path": "/org-wide",
+          "content_type": "application/json",
+          "x_cerbix_event": "incident.resolved",
+          "x_cerbix_signature": "valid",
+          "body": "{\"event\":\"incident.resolved\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0480\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Payments API is degraded\",\"status\":\"resolved\",\"impact\":\"critical\",\"source\":\"manual\",\"started_at\":\"2026-12-01T09:00:00Z\",\"resolved_at\":\"2026-12-01T09:40:00Z\",\"created_at\":\"2026-12-01T09:00:00Z\",\"updated_at\":\"2026-12-01T09:40:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f0494\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0480\",\"status\":\"resolved\",\"body\":\"Fixed.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T09:40:00Z\"},\"seq\":5}"
+        },
+        {
+          "webhook": "project-a",
+          "method": "POST",
+          "path": "/project-a",
+          "content_type": "application/json",
+          "x_cerbix_event": "incident.resolved",
+          "x_cerbix_signature": "valid",
+          "body": "{\"event\":\"incident.resolved\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0480\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Payments API is degraded\",\"status\":\"resolved\",\"impact\":\"critical\",\"source\":\"manual\",\"started_at\":\"2026-12-01T09:00:00Z\",\"resolved_at\":\"2026-12-01T09:40:00Z\",\"created_at\":\"2026-12-01T09:00:00Z\",\"updated_at\":\"2026-12-01T09:40:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f0494\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0480\",\"status\":\"resolved\",\"body\":\"Fixed.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T09:40:00Z\"},\"seq\":5}"
+        }
+      ],
+      "mails": [
+        {
+          "to": "alice@example.org",
+          "subject": "[resolved] Payments API is degraded",
+          "body": "Incident resolved: Payments API is degraded\n\nStatus: resolved\nImpact: critical\n\nFixed.\n"
+        },
+        {
+          "to": "bob@example.org",
+          "subject": "[resolved] Payments API is degraded",
+          "body": "Incident resolved: Payments API is degraded\n\nStatus: resolved\nImpact: critical\n\nFixed.\n"
+        },
+        {
+          "to": "carol@example.net",
+          "subject": "[resolved] Payments API is degraded",
+          "body": "Incident resolved: Payments API is degraded\n\nStatus: resolved\nImpact: critical\n\nFixed.\n"
+        }
+      ],
+      "status": "delivered",
+      "attempts": 1,
+      "last_error": ""
+    }
+  ],
+  "other_topics": [
+    {
+      "event": "monitor-transition",
+      "topic": "monitor_transition",
+      "claims": [
+        {
+          "event": "monitor-transition",
+          "attempts": 1,
+          "lease_seconds": 10
+        }
+      ],
+      "channel_requests": {
+        "/chan-monitor": 1
+      },
+      "status": "delivered",
+      "attempts": 1,
+      "last_error": ""
+    },
+    {
+      "event": "service-alert",
+      "topic": "service_alert",
+      "claims": [
+        {
+          "event": "service-alert",
+          "attempts": 1,
+          "lease_seconds": 10
+        }
+      ],
+      "channel_requests": {
+        "/chan-service": 1
+      },
+      "status": "delivered",
+      "attempts": 1,
+      "last_error": ""
+    }
+  ],
+  "claimable_after_everything": 0
+}

@@ -10850,6 +10850,154 @@ Round 2 (2026-11-28), the defects this iteration found outside its task:
 - The scheduler can still lose leadership on a slow database until the owner chooses among P's
   options.
 
+## D-0293 — an incident's events are kept in order for each target: a dead predecessor holds the targets that have not accepted it, not the whole incident (FR-048 / NFR-041, iter-0228, 2026-12-01)
+
+**Context.** D-0177 kept an incident's events in order by not claiming an event while an earlier event of the
+same incident was undelivered, "a DEAD predecessor blocks too". FR-045 (D-0289) made delivery per target, but
+the order stayed per event: one webhook that did not answer kept every other webhook and every subscriber from
+the incident's next event for the ten attempts, and then, with the opening dead, until an operator replayed it
+— to the broken webhook, which failed again. The owner ordered the per-target variant on 2026-11-27, after
+rejecting "a dead event stops blocking" as a half-measure. Spec
+[`func-incident-order-per-target.md`](specs/func-incident-order-per-target.md) revision 4 (approved by external
+review pass 3); the report is [`iter-0228.md`](iterations/iter-0228.md).
+
+**Decision.** D-0177's sentence "a dead predecessor blocks" becomes "a dead predecessor **holds the targets that
+have not accepted it**". The order is a property of each receiver:
+1. **The rule (D1, D2).** An `incident_event` is sent to a webhook or a subscriber only when every earlier
+   unfinished event of its incident (pending or dead, D-0177's order `(COALESCE(seq, 0), created_at, id)`) that
+   is addressed to that kind has a record for it. A target for which that does not hold is held, alone. An
+   impact rise below critical addresses no subscriber, by one method of `domain.IncidentEvent`
+   (`AddressesSubscribers`) used by the fan-out and by the hold. A subscriber without a record is held whatever
+   the reason, a failed mail included.
+2. **The claim (D3).** It waits for an attempt, not for a backoff: an earlier event stops it only when it is
+   pending and claimed-and-not-settled or due. `FailOutbox` and the held settling clear `claim_token`, as
+   `ReleaseOutboxClaim` already does; no column.
+3. **A held attempt (D5).** An attempt with an error of its own is a failure as before. One that failed nowhere
+   and held targets is settled in one statement by the current state of the holding events: held (attempts
+   given back, five seconds after the later of now and the earliest backoff end of the pending holding events),
+   parked dead at once, or released. The two `last_error` sentences are exact and in the runbook.
+4. **A replay releases the chain (D6),** and Replay all already did. **D7:** an unreadable subscriber list
+   fails the attempt behind an earlier unfinished event addressed to subscribers. **D8:** one statement reads
+   the event's records and the earlier events; a failed read fails the attempt (FR-045 D9).
+5. **Mixed versions, no migration (D9).** The upgrade from a release without FR-045 stops `all`, `api` and
+   `scheduler` first; the rollback to such a release is preceded by a look at the dead-letter list and the
+   pending incident events. No schema change (I17); 00125 stays FR-049's.
+
+**Addition beyond the spec's text: one advisory lock serialises a replay and a held settling.** The settling
+decides by its statement's snapshot of the holding events, and a replay by its own. A replay that committed
+after the settling's snapshot but before its commit left the holding event pending again and the later event
+parked dead naming it, which breaks D6's promise that any row releases all. Task 1's review found it. Both
+now run in a transaction that first takes `pg_advisory_xact_lock(0x6365726269780005)` (slot 5 of the `cerbix`
+namespace; the single-bigint form cannot collide with the two-int4 `hashtext` locks): shared for the settling,
+so settlings never wait for one another, exclusive for `ReplayDeadOutbox` and `ReplayAllDeadOutbox`. Nothing
+else takes the key and a replay takes row locks only after it, so there is no deadlock edge. The cost is one
+transaction per settling. Tests: `TestAHeldSettlingWaitsForAReplayInFlight`,
+`TestAReplayWaitsForAHeldSettlingInFlight`, `TestTheOutboxReplayLockKeyIsItsOwnSlot`.
+
+**A normal transition the lock does not cover, by design.** `FailOutbox` parking a holding event dead
+concurrently with a replay is not serialised: the replay sets pending what was dead in its snapshot, the
+event that just died stays dead until the next replay, and the held event's next attempt settles by the
+current state. It is a transition, not an inconsistency, and costs one more replay at worst.
+
+**Rulings of the implementers where the spec left a point to judgment.**
+- An earlier event whose payload does not decode is taken to address subscribers (fail closed, like D8);
+  webhooks are held by it anyway.
+- A failed read of the subscriber list is returned as `*subscribe.ListReadError`, text
+  `subscribe: read the subscriber list: <store error>`, so the error of a mixed attempt names both.
+- `held_targets` is the number of targets held at the attempt, each counted once however many events held it.
+- Unspecified log lines: the released outcome logs nothing; a lost token logs `outbox_cas_lost` with
+  `phase=held`; a store error in the settling logs `outbox_settle_held_failed`.
+- `incident_event` has no phone half, so a held summary and a phone error never meet; any error of an attempt
+  is a failure.
+- `condemnDead` acts on `service_alert` only, which is never held; notification channels never ask `Held`.
+- `TestADeadPredecessorHoldsTheIncidentStream` keeps its name (the spec's §6 names it) and states D3.
+
+**Consequences.**
+- An incident's healthy targets receive each event at its first attempt while another target's earlier event
+  retries; the failing target receives the chain in order when it starts accepting.
+- Once an earlier event is dead, later events are parked dead while any target without a record of it exists
+  (also a subscriber whose mail failed, also after the broken webhook was deleted) until one replay releases
+  the chain. The dead-letter list's `last_error` says so and the runbook has the steps.
+- `cerbix_outbox_target_deliveries_total` gains `result="held"`; `cerbix_outbox_dead_total` counts events
+  parked while held; the dead list is "parked as dead", not "exhausted its retries".
+- A held event with an earlier event in a long backoff follows that backoff plus five seconds.
+- Order is dispatch order per target within a lease (D4); arrival, a lease lost mid-send and the subscriber
+  mail outside the delivery budget are as in D-0177 and FR-045 D8.
+- The upgrade from a release without FR-045 is a stop of the outbox owners (CHANGELOG, runbook).
+- `docs/status.md` row AC-0161-8 still says a dead predecessor blocks; this iteration did not edit that file.
+
+**Final review fix wave (seven minors, all fixed).**
+- **READ COMMITTED is pinned.** `SettleHeldOutbox`, `ReplayDeadOutbox` and `ReplayAllDeadOutbox` begin their
+  transaction with `pgx.TxOptions{IsoLevel: pgx.ReadCommitted}`: under a `default_transaction_isolation` of
+  repeatable read the snapshot would be the lock statement's, taken before the wait, and the strand the lock
+  closes would reopen. `TestTheReplayLockHoldsUnderARepeatableReadDefault` runs both interleavings on a pool
+  whose sessions default to repeatable read; red without the pin.
+- **A chain replay is audited with its count.** `ReplayDeadOutbox` returns how many rows it set pending; the
+  `outbox.replay` row is `event <id>` for one and `event <id> (+N of its incident)` for more. The HTTP answer
+  is unchanged (204). `TestADeadOutboxChainReplayIsAuditedWithItsCount`.
+- **Mixed versions (D9).** During a rolling upgrade from a release with FR-045, an `api` of the release before
+  replays the named row alone, without the lock; a later dead event can stay dead behind an opening delivered
+  since, its sentence naming an event that is no longer dead. The runbook says to replay from an upgraded
+  instance or use "Replay all" until every `api`/`all` runs this release, and that replaying the left-over
+  event releases it. Nothing is lost.
+- **The admin page** says rights only for 401/403, says any other refused read (a body-less 2xx included) or a
+  rejected one could not be read and keeps the rows on screen, applies only the newest read, and says a failed
+  replay or "Replay all" in its one error element; a replay answered 404 says the event is no longer dead and
+  reads the list again.
+- **Tests:** the lock-wait helper counts waiters of its own database only and never itself; I16 gains a retry
+  golden (`TestAnIncidentRetryMatchesTheGoldenOfBeforeFR048`, captured on `efd79ce0`); the two-worker test's
+  stop at the claim gives the claim back the lease it spent stopped, so a slow other side never spends E2's
+  delivery budget.
+
+**Round 2 — the independent review's P3 findings (2026-12-01).** The review approved the branch (no P0–P2) and
+listed seven P3s; all are closed (iter-0228, "Round 2"). The decisions among them:
+- **A replay is bounded in time.** `ReplayDeadOutbox` and `ReplayAllDeadOutbox` run in
+  `inBoundedOutboxReplayTx`: inside the READ COMMITTED transaction, before the replay lock is asked for,
+  `SET LOCAL lock_timeout = '5s'` and `SET LOCAL statement_timeout = '15s'`, under a client-side context net of
+  25 s. **Why these values.** A held settling holds the lock shared for one short transaction (milliseconds), so
+  5 s spent waiting for the replay lock, or for a row lock, means something is stuck; the operator is better
+  served by a prompt "try again" than by a request that hangs, and the HTTP server deliberately has no
+  `WriteTimeout`, so nothing else would end it. 15 s covers updating the whole dead-letter list in one
+  statement: measured on throwaway databases (tmpfs, fsync off), `ReplayAllDeadOutbox` over 10,000 dead rows
+  takes 40–70 ms and over 100,000 about 0.7 s in either storage mode — some two hundred times headroom; the
+  commit's flush is outside the bounded statement. The net is longer than 5 s + 15 s so the server speaks first
+  (D-0159: when the client cancel wins, pgx closes the connection). SET takes no snapshot, so the lock's
+  snapshot reasoning is unchanged (`TestTheReplayLockHoldsUnderARepeatableReadDefault` stays green).
+- **What a bound does.** SQLSTATE 55P03 (lock_timeout), 57014 (statement_timeout) or the net's end returns
+  `store.ErrOutboxReplayTimeout`; the transaction is rolled back, the transaction-scoped lock goes with it, and
+  no row changed. Both routes then answer 503 `the replay timed out; nothing was replayed`, log
+  `outbox_replay_timed_out`, and write no audit row — there is no act to record. `openapi.yaml` documents the
+  503 on both routes; the admin page already says "Could not replay the event." / "Could not replay the dead
+  events." for it.
+- **The rollback runs on a context of its own.** The replays and `SettleHeldOutbox` roll back on
+  `context.WithoutCancel(ctx)` bounded by one second (the gate maintenance pattern), so the rollback is sent
+  even when the caller's context is gone and the session returns to the pool idle instead of being closed with
+  its transaction open.
+- **A replay whose request is gone does not commit** (ruling, beyond the finding's text). It returns the
+  caller's error and rolls back: no audit row is written for it, so it must change no row either; and without
+  it pgx's `Commit` on an ended context closes the connection instead of rolling back, which undid the point
+  above. A cancellation landing during the COMMIT round trip itself remains undecidable, as for any commit.
+- **The admin page:** a read clears the error only when no replay or "Replay all" failed after the read began,
+  so an earlier successful re-read no longer wipes a later replay's failure message. No new element or string.
+
+**Round 3 — the repeat review's P3-R2-1 (2026-12-02).** `h.audit` wrote the audit row on the request's context
+after the act had committed, so a client that closed the connection at that moment left a committed act
+(a replay, or any other audited API action) without its row, logged only as `audit_record_failed`.
+- **The audit row is written on a context of its own.** The shared helper `h.audit` — not the two replay
+  handlers — writes on `context.WithTimeout(context.WithoutCancel(r.Context()), auditWriteTimeout)`.
+  `WithoutCancel` keeps the request's values (the principal, the only one the tree keeps there) and drops only
+  its cancellation. It is the only audit write the API makes after a commit: the 32 `h.audit` call sites go
+  through it, and every other `audit_logs` insert in `internal/store` runs inside its act's own transaction.
+- **The bound is 3 s.** One INSERT normally takes milliseconds, so 3 s covers waiting for a pooled connection
+  under load, while bounding how long a response can be held after its act committed — the HTTP server
+  deliberately has no `WriteTimeout`, so nothing else would. Past the bound the write is abandoned and
+  `audit_record_failed` is logged as before; the answer is not changed, because the act stands.
+- **No full atomicity.** The context check before a replay's commit closes the window before the commit (a
+  request gone by then changes nothing); after the commit the row is written detached. The act and its row
+  remain two transactions: an audit write that fails (the database gone, the bound reached) still leaves the
+  act without its row, logged as `audit_record_failed`. Making them one transaction would move every audited
+  action's row into its store call — out of proportion to a P3, and not asked for.
+
 ## D-0294 — small defects outside the tasks, second round: the channel form is locked during any save, status pages and their components are audited, a refused read on the incident pages is an error, a posted note refreshes the incident page in place, a status page's project is in its organization by schema (migration 00124, NOT VALID), and the store tests release what they hold, tell a late claim from an empty queue, survive a leftover backend and catch O's mutants; round 2: status-page handlers answer 500 for a server error and 404 for a page gone meanwhile, the channel rows' actions catch and wait for a save, a rejected incident read keeps the page, every audit action has a label, and tests release raw connections and never truncate from a second store (iter-0229, 2026-11-29)
 
 **Context.** iter-0227 left a review note (P3-1), item 4 of its round-1 list and items 9, 11–13 and 16–19 of

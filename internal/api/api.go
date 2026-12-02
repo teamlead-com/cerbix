@@ -285,7 +285,7 @@ type Store interface {
 	UnlinkMonitorChannel(ctx context.Context, monitorID, channelID string) error
 	ListMonitorChannels(ctx context.Context, monitorID string) ([]domain.NotificationChannel, error)
 	ListDeadOutbox(ctx context.Context, limit int) ([]domain.OutboxEventView, error)
-	ReplayDeadOutbox(ctx context.Context, id string) error
+	ReplayDeadOutbox(ctx context.Context, id string) (int, error)
 	ReplayAllDeadOutbox(ctx context.Context) (int, error)
 	Search(ctx context.Context, q string, limit int, scope store.SearchScope) ([]domain.SearchHit, error)
 	CreateSubscriber(ctx context.Context, sub domain.Subscriber) (domain.Subscriber, error)

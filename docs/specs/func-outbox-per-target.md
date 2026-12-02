@@ -350,7 +350,8 @@ records fails and, by D9, every text fan-out stops until its events die.
 - A separate attempt budget, backoff or dead-letter per target. The event still dies as a whole
   after ten attempts; what changes is who is sent to at each.
 - The causal fence: a dead `incident_event` still holds back the later events of its incident
-  for every target (§10).
+  for every target (§10). Decided by FR-048 / D-0293 (iter-0228): a dead event holds only the targets
+  that have not accepted it.
 - Retrying a failed subscriber mail on its own account, and bringing the subscriber mail under
   the delivery budget (§11, second pass).
 - Treating two spellings of one mailbox as one subscriber.
@@ -383,7 +384,8 @@ Answered by the owner on 2026-11-26; each as recommended.
    clear the records.
 2. **A dead incident event holding back its incident's later events for every target** stays as
    it is and is not part of this spec (§7). Whether it becomes a task of its own is decided
-   after this spec is built.
+   after this spec is built. **Decided by FR-048 / D-0293 (iter-0228):** it became a task of its own,
+   and a dead event holds only the targets that have not accepted it.
 3. **The admin page** does not change. The dead-letter list's API gains `delivered_targets`
    (§4.4); no SPA change and therefore no mock.
 

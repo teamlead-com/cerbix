@@ -70,9 +70,14 @@ func (d *Dispatcher) Deliver(ctx context.Context, ev domain.IncidentEvent) error
 	var errs []error
 	// FR-045 §4.3: with the attempt's recorder in ctx, a webhook that accepted this event at an earlier
 	// attempt is skipped, and each one sent to is told as accepted or failed. Without one, as before.
+	// FR-048 D1: a webhook without a record of every earlier unfinished event of the incident is held —
+	// not sent to, nothing recorded — and asked again at the event's next attempt.
 	rec := domain.DeliveryRecorderFrom(ctx)
 	for _, h := range hooks {
 		if rec != nil && rec.Skip(domain.TargetWebhook, h.ID) {
+			continue
+		}
+		if rec != nil && rec.Held(domain.TargetWebhook, h.ID) {
 			continue
 		}
 		err := d.post(ctx, h, ev.Type, body)

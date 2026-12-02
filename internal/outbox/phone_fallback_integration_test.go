@@ -505,7 +505,7 @@ func TestPhoneFallbackOnPostgresConcurrentWorkersPostOnce(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				errs[i] = p.w.deliver(p.ctx, p.ctx, ev)
+				_, errs[i] = p.w.deliver(p.ctx, p.ctx, ev)
 			}()
 		}
 		close(start)
@@ -530,7 +530,7 @@ func TestPhoneFallbackOnPostgresConcurrentWorkersPostOnce(t *testing.T) {
 		if failed > 1 {
 			t.Fatalf("round %d: both attempts failed: %v", round, errs)
 		}
-		if err := p.w.deliver(p.ctx, p.ctx, ev); err != nil {
+		if _, err := p.w.deliver(p.ctx, p.ctx, ev); err != nil {
 			t.Fatalf("round %d: the retry: %v", round, err)
 		}
 		if n := len(hooks.get("/fb")); n != 1 || len(p.provider.Calls()) != 0 {

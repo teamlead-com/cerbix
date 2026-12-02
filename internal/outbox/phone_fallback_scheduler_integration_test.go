@@ -458,7 +458,7 @@ func TestPhoneFallbackSweepPostsOnceOnPostgres(t *testing.T) {
 						_, errs[1] = other.SweepPhoneFallbacks(p.ctx)
 						return
 					}
-					errs[1] = p.w.deliver(p.ctx, p.ctx, domain.OutboxEvent{ID: e, Topic: domain.TopicMonitorTransition,
+					_, errs[1] = p.w.deliver(p.ctx, p.ctx, domain.OutboxEvent{ID: e, Topic: domain.TopicMonitorTransition,
 						Payload: raw, CreatedAt: time.Now()})
 				}()
 				close(start)

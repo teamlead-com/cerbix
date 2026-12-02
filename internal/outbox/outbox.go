@@ -61,6 +61,13 @@ type Store interface {
 	// dispatchers reach the records through the attempt's domain.DeliveryRecorder.
 	OutboxDeliveredTargets(ctx context.Context, eventID string) (domain.DeliveredTargets, error)
 	RecordOutboxDelivery(ctx context.Context, eventID string, kind domain.DeliveryTargetKind, key string) error
+	// FR-048 D8: for an incident_event, the event's own records and every earlier unfinished event of
+	// its incident with its payload and records, read in one statement immediately before the fan-out
+	// — in place of OutboxDeliveredTargets.
+	OutboxIncidentOrder(ctx context.Context, eventID string) (domain.IncidentOrderRead, error)
+	// FR-048 D5: the settling of an attempt that failed nowhere and held targets, by the holding
+	// events' state at that moment, guarded by the claim token.
+	SettleHeldOutbox(ctx context.Context, id, claimToken string, heldTargets int, holdingIDs []string) (domain.HeldSettlement, error)
 }
 
 // WebhookDeliverer delivers an incident event to a project's webhooks.
@@ -334,7 +341,13 @@ func (w *Worker) process(ctx context.Context, e domain.OutboxEvent, claimedAt ti
 		deliverCtx, cancel = context.WithTimeout(ctx, budget)
 		defer cancel()
 	}
-	err := w.deliver(deliverCtx, ctx, e)
+	held, err := w.deliver(deliverCtx, ctx, e)
+	if err == nil && held.targets > 0 {
+		// FR-048 D5: nothing failed and some targets were held — settled by the holding events'
+		// current state, not as delivered. Any error, held targets or not, is a failure as below.
+		w.settleHeld(ctx, e, held)
+		return
+	}
 	if err == nil {
 		applied, merr := w.store.MarkOutboxDelivered(ctx, e.ID, e.ClaimToken)
 		if merr != nil {
@@ -375,6 +388,30 @@ func (w *Worker) process(ctx context.Context, e domain.OutboxEvent, claimedAt ti
 		w.condemnDead(ctx, e)
 	} else {
 		w.logger.Warn("outbox_delivery_retry", "id", e.ID, "topic", e.Topic, "attempt", e.Attempts, "error", err.Error())
+	}
+}
+
+// settleHeld settles an attempt that failed nowhere and held targets (FR-048 D5), in the one statement
+// guarded by the claim token, on the caller's unbounded context like every settling. The attempt is
+// given back. Held: one outbox_event_held line. Parked dead: outbox_dead with D5's sentence and the
+// attempts as stored, counted in cerbix_outbox_dead_total like any dead event. Released — what held it
+// has ended since the read — no line: the event is due at once. A lost token is a lost CAS, as for the
+// other two settlings.
+func (w *Worker) settleHeld(ctx context.Context, e domain.OutboxEvent, held heldSummary) {
+	s, err := w.store.SettleHeldOutbox(ctx, e.ID, e.ClaimToken, held.targets, held.holding)
+	if err != nil {
+		w.logger.Error("outbox_settle_held_failed", "id", e.ID, "error", err.Error())
+		return
+	}
+	switch s.Outcome {
+	case domain.HeldClaimLost:
+		w.logger.Warn("outbox_cas_lost", "id", e.ID, "phase", "held")
+	case domain.HeldWaiting:
+		w.logger.Info("outbox_event_held", "id", e.ID, "topic", e.Topic, "held_targets", held.targets,
+			"holding_event", s.HoldingEvent)
+	case domain.HeldDead:
+		w.logger.Error("outbox_dead", "id", e.ID, "topic", e.Topic, "attempts", s.Attempts, "error", s.LastError)
+		w.metrics.RecordOutboxDead()
 	}
 }
 
@@ -551,7 +588,22 @@ func (w *Worker) linkPrecedingChanges(ctx context.Context, inc domain.Incident) 
 // budget must still be able to say so. Recording on the bounded context loses the credit for a page
 // that went out, which re-arms nothing and pages the members redundantly, and loses the condemnation
 // for a page that reached nobody, which means the outage is never re-announced (D-0187).
-func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) error {
+func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) (heldSummary, error) {
+	var held heldSummary
+	err := w.deliverTopic(ctx, settleCtx, e, &held)
+	return held, err
+}
+
+// heldSummary is what an attempt's recorder held (FR-048 D5): the number of targets held and the ids of
+// the holding events, in D1's order. Zero for every topic but incident_event.
+type heldSummary struct {
+	targets int
+	holding []string
+}
+
+// deliverTopic is deliver's dispatch by topic; an incident_event's recorder writes what it held into
+// held.
+func (w *Worker) deliverTopic(ctx, settleCtx context.Context, e domain.OutboxEvent, held *heldSummary) error {
 	switch e.Topic {
 	case domain.TopicIncidentCorrelation:
 		// FR-021 §14.3: the impact-graph correlation attempt, on its OWN topic —
@@ -603,7 +655,8 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		if err := json.Unmarshal(e.Payload, &ev); err != nil {
 			return err
 		}
-		// There is NO ordering gate here, and its absence is the design rather than an omission.
+		// There is NO ordering gate on the incident's current sequence here, and its absence is the
+		// design rather than an omission.
 		//
 		// The first version compared this event's sequence with the incident's CURRENT one and
 		// dropped the older. Two things were wrong with it. It dropped an opening that had never been
@@ -613,9 +666,11 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		// call, so two workers could still interleave around it: a check whose answer can change
 		// while the thing it authorises is in flight is not a fence.
 		//
-		// Ordering is enforced where it can be durable: `ClaimDueOutbox` will not release an event
-		// while an earlier event of the same incident is undelivered, and a CLAIMED row is not a
-		// delivered one. Nothing here needs to guess.
+		// Ordering is enforced where it can be durable, per target (FR-048): `ClaimDueOutbox` will
+		// not release an event while an earlier event of the same incident is in an attempt or due
+		// (D3), and the fan-out sends to a target only when that target has a record of every earlier
+		// unfinished event of the incident (D1) — records written only after the target accepted, and
+		// read immediately before the fan-out (D4, D8). Nothing here needs to guess.
 		// Every way the notification can fail lives in `derr`, and none of them reaches the
 		// correlation below: a missing deliverer (review [70]) and a deliverer that errors
 		// (review [64]) are the same kind of event here — the subscriber's problem, not the
@@ -625,10 +680,15 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 			// FR-045 §4.3: the records are read immediately before the fan-out. A failed read is the
 			// notification's error, with no call of the deliverer (D9) — and, like every other one,
 			// it does not skip the change correlation below.
-			if rctx, rerr := w.withRecorder(ctx, settleCtx, e); rerr != nil {
+			//
+			// FR-048: the read is D8's — the event's records and every earlier unfinished event of
+			// the incident with its records — and the recorder holds by D1 and D2; what it held goes
+			// back to process, which settles the attempt by D5.
+			if rctx, rec, rerr := w.withRecorder(ctx, settleCtx, e); rerr != nil {
 				derr = rerr
 			} else {
 				derr = w.webhooks.Deliver(rctx, ev)
+				*held = rec.summary()
 			}
 		}
 		// Change correlation (FR-025 D7) is attempted for the OPENED event whatever the
@@ -733,7 +793,7 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		textErr := w.alongside(ctx, e, func(textCtx context.Context) error {
 			// FR-045 §4.3: the records are read inside the text half, after every gate; a failed read
 			// is this half's failure, and the phone half starts from its own read of the phone channels.
-			rctx, err := w.withRecorder(textCtx, settleCtx, e)
+			rctx, _, err := w.withRecorder(textCtx, settleCtx, e)
 			if err != nil {
 				return err
 			}
@@ -777,7 +837,7 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		msg := domain.BurnEventMessage(a, monitor) // the text half's and the fallback's (FR-041c O1)
 		var phoneErr error
 		textErr := w.alongside(ctx, e, func(textCtx context.Context) error {
-			rctx, err := w.withRecorder(textCtx, settleCtx, e) // FR-045 §4.3, as for a transition
+			rctx, _, err := w.withRecorder(textCtx, settleCtx, e) // FR-045 §4.3, as for a transition
 			if err != nil {
 				return err
 			}
@@ -849,7 +909,7 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 			// FR-045 §4.3: a failed read of the records is the text half's failure, so textRead is
 			// false and the counts are unknown, exactly as when the channel read fails. D6: a
 			// requested channel that has a record counts as resolved and delivered.
-			rctx, terr := w.withRecorder(textCtx, settleCtx, e)
+			rctx, _, terr := w.withRecorder(textCtx, settleCtx, e)
 			if terr != nil {
 				return terr
 			}
@@ -934,7 +994,7 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		if w.notifs == nil {
 			return errors.New("no notification deliverer configured")
 		}
-		rctx, err := w.withRecorder(ctx, settleCtx, e) // FR-045 §4.3: immediately before the fan-out
+		rctx, _, err := w.withRecorder(ctx, settleCtx, e) // FR-045 §4.3: immediately before the fan-out
 		if err != nil {
 			return err
 		}
@@ -951,7 +1011,7 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		if w.notifs == nil {
 			return errors.New("no notification deliverer configured")
 		}
-		rctx, err := w.withRecorder(ctx, settleCtx, e) // FR-045 §4.3: after the silence gate
+		rctx, _, err := w.withRecorder(ctx, settleCtx, e) // FR-045 §4.3: after the silence gate
 		if err != nil {
 			return err
 		}
@@ -989,7 +1049,7 @@ func (w *Worker) deliver(ctx, settleCtx context.Context, e domain.OutboxEvent) e
 		msg := domain.EscalationStepEventMessage(a) // the text half's and the fallback's (FR-041c O1)
 		var phoneErr error
 		textErr := w.alongside(ctx, e, func(textCtx context.Context) error {
-			rctx, err := w.withRecorder(textCtx, settleCtx, e) // FR-045 §4.3, as for a transition
+			rctx, _, err := w.withRecorder(textCtx, settleCtx, e) // FR-045 §4.3, as for a transition
 			if err != nil {
 				return err
 			}

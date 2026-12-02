@@ -16,6 +16,10 @@ type fr045TestRecorder struct {
 	accepted []string // every Accepted, "kind|key"
 	failed   []string // every Failed, the kind
 	skipped  []string // every Skip answered true
+	// FR-048: the targets Held answers true for, and every Held asked ("kind|key").
+	// EarlierUnfinishedAddresses always answers false: D7 is the fan-out's (internal/incidentfanout).
+	holds     map[string]bool
+	heldAsked []string
 }
 
 func newFR045TestRecorder(seed ...string) *fr045TestRecorder {
@@ -66,3 +70,24 @@ func (r *fr045TestRecorder) Failed(kind domain.DeliveryTargetKind) {
 	defer r.mu.Unlock()
 	r.failed = append(r.failed, string(kind))
 }
+
+// hold makes Held answer true for each "kind|key" given (FR-048 D1).
+func (r *fr045TestRecorder) hold(keys ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.holds == nil {
+		r.holds = map[string]bool{}
+	}
+	for _, k := range keys {
+		r.holds[k] = true
+	}
+}
+
+func (r *fr045TestRecorder) Held(kind domain.DeliveryTargetKind, key string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.heldAsked = append(r.heldAsked, string(kind)+"|"+key)
+	return r.holds[string(kind)+"|"+key]
+}
+
+func (r *fr045TestRecorder) EarlierUnfinishedAddresses(domain.DeliveryTargetKind) bool { return false }

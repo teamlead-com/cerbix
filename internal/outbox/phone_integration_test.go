@@ -36,6 +36,7 @@ type phoneDB struct {
 	ctx      context.Context
 	st       *store.Store
 	conn     *pgx.Conn
+	dsn      string // the test's own database
 	project  string
 	actor    store.AuditActor
 	provider *telephony.FakeProvider
@@ -109,7 +110,7 @@ func newPhoneDB(t *testing.T) *phoneDB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &phoneDB{t: t, ctx: ctx, st: st, conn: conn, project: proj.ID,
+	p := &phoneDB{t: t, ctx: ctx, st: st, conn: conn, dsn: dsn, project: proj.ID,
 		actor:    store.AuditActor{ViaToken: true, Label: "token:phone-test"},
 		provider: telephony.NewFakeProvider(), metrics: &countingPhoneMetrics{}}
 	p.telephony(true, domain.TelephonyProviderTwilio)

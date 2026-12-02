@@ -4953,8 +4953,10 @@ paths:
       tags: [admin]
       summary: List dead-lettered outbox events (global admin only)
       description: >
-        Outbound events (incident webhooks, monitor-transition notifications) that
-        exhausted their delivery retries. System-wide; requires a global admin.
+        Outbound events (incident webhooks, monitor-transition notifications) parked as dead:
+        either they exhausted their delivery retries, or (FR-048) they were parked while held
+        by a dead earlier event of the same incident, in which case they show no attempts and
+        their `last_error` names the holding event. System-wide; requires a global admin.
       parameters:
         - in: query
           name: limit
@@ -4972,7 +4974,10 @@ paths:
     post:
       tags: [admin]
       summary: Requeue every dead outbox event (global admin only)
-      description: Writes the instance audit row `outbox.replay_all` (`<n> events`).
+      description: >
+        Writes the instance audit row `outbox.replay_all` (`<n> events`). The replay is bounded in
+        time (FR-048, D-0293): if it cannot take the replay lock within 5 s, or its statement runs
+        past 15 s, it answers 503, changes no row and writes no audit row.
       responses:
         '200':
           description: Number of events requeued.
@@ -4982,6 +4987,11 @@ paths:
                 type: object
                 properties: { replayed: { type: integer } }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '503':
+          description: 'The replay timed out (`the replay timed out; nothing was replayed`): no row changed, no audit row.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
   /api/v1/admin/outbox/dead/{eventID}/replay:
     parameters:
@@ -4992,12 +5002,25 @@ paths:
     post:
       tags: [admin]
       summary: Requeue one dead outbox event for delivery (global admin only)
-      description: Writes the instance audit row `outbox.replay` (`event <id>`).
+      description: >
+        For an `incident_event` whose payload names an incident it also replays every other dead
+        event of that incident (the earliest goes first; each is sent only to the targets that have
+        not accepted it). A dead event of any other topic, or an `incident_event` with no incident
+        id, is replayed alone. Writes the instance audit row `outbox.replay`: `event <id>` when the
+        named event alone was replayed, `event <id> (+N of its incident)` when N other dead events
+        of its incident were replayed with it. The replay is bounded in time (FR-048, D-0293): if it
+        cannot take the replay lock within 5 s, or its statement runs past 15 s, it answers 503,
+        changes no row and writes no audit row.
       responses:
         '204': { description: Requeued. }
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '503':
+          description: 'The replay timed out (`the replay timed out; nothing was replayed`): no row changed, no audit row.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
 components:
   securitySchemes:
@@ -8606,7 +8629,14 @@ components:
                  escalation_step, subscriber_confirm, incident_correlation, service_alert]
         status: { type: string, enum: [pending, pending_fenced, delivered, dead] }
         attempts: { type: integer }
-        last_error: { type: string }
+        last_error:
+          type: string
+          description: >
+            The last failure, or (FR-048) why the event waits. An event held by earlier unfinished
+            events of its incident carries `held: targets waiting: <N>; earliest event holding them:
+            <id> (seq <S>)`; one parked dead while held carries `held: targets waiting: <N>; dead
+            event holding them: <id> (seq <S>) — replay it` (`seq 0` when the payload carries none).
+            A held event spends no attempt.
         payload: { type: object, description: 'Raw event payload (topic-specific).' }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }

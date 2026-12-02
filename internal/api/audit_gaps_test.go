@@ -105,6 +105,37 @@ func TestDeadOutboxReplayIsAudited(t *testing.T) {
 	}
 }
 
+// TestADeadOutboxChainReplayIsAuditedWithItsCount: FR-048 D6 — the replay of one dead incident event
+// requeues the incident's other dead events too, and the audit row says so: `event <id>` when the
+// replay set the named row alone pending, `event <id> (+N of its incident)` when it set N more.
+func TestADeadOutboxChainReplayIsAuditedWithItsCount(t *testing.T) {
+	fs := seededStore()
+	inc := func(id, incident string) domain.OutboxEventView {
+		return domain.OutboxEventView{ID: id, Topic: "incident_event", Payload: json.RawMessage(`{"incident":{"id":"` + incident + `"}}`)}
+	}
+	fs.deadOutbox = map[string]domain.OutboxEventView{
+		"e-1": inc("e-1", "inc-a"), "e-2": inc("e-2", "inc-a"), "e-3": inc("e-3", "inc-a"),
+		"e-4": inc("e-4", "inc-b"),
+		"m-1": {ID: "m-1", Topic: "monitor_transition", Payload: json.RawMessage(`{"incident":{"id":"inc-a"}}`)},
+	}
+	h := newHandler(fs)
+	if rec := do(h, globalAdmin, http.MethodPost, "/api/v1/admin/outbox/dead/e-2/replay", ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("replay = %d %s", rec.Code, rec.Body.String())
+	}
+	if got := lastAudit(t, fs, "chain replay"); got.Action != "outbox.replay" || got.Target != "event e-2 (+2 of its incident)" {
+		t.Fatalf("chain replay audit row = %q %q, want outbox.replay %q", got.Action, got.Target, "event e-2 (+2 of its incident)")
+	}
+	if rec := do(h, globalAdmin, http.MethodPost, "/api/v1/admin/outbox/dead/e-4/replay", ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("replay = %d %s", rec.Code, rec.Body.String())
+	}
+	if got := lastAudit(t, fs, "lone replay"); got.Action != "outbox.replay" || got.Target != "event e-4" {
+		t.Fatalf("lone replay audit row = %q %q, want outbox.replay %q", got.Action, got.Target, "event e-4")
+	}
+	if _, left := fs.deadOutbox["m-1"]; !left {
+		t.Fatal("a replay of an incident's event requeued a row of another topic")
+	}
+}
+
 // TestIncidentWebhookCreateAndDeleteAreAudited: creating and deleting an incident webhook is the
 // organization's act, in its trail like the toggle, naming the webhook by id and host — never the
 // signing secret, and never the URL's path or query.

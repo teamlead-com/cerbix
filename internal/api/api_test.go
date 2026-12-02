@@ -220,6 +220,7 @@ type fakeStore struct {
 	channels         map[string]domain.NotificationChannel
 	monLinks         map[string][]string // monitor id -> channel ids
 	deadOutbox       map[string]domain.OutboxEventView
+	replayDeadErr    error // ReplayDeadOutbox and ReplayAllDeadOutbox answer it when set
 	searchHits       []domain.SearchHit
 	subscribers      map[string]domain.Subscriber // keyed by confirm token
 	outboxEvents     []struct {
@@ -2484,15 +2485,44 @@ func (f *fakeStore) ListDeadOutbox(_ context.Context, limit int) ([]domain.Outbo
 	return out, nil
 }
 
-func (f *fakeStore) ReplayDeadOutbox(_ context.Context, id string) error {
-	if _, ok := f.deadOutbox[id]; !ok {
-		return store.ErrNotFound
+// ReplayDeadOutbox requeues the named dead event and, as the store does (FR-048 D6), every other dead
+// incident_event naming the same non-empty incident; it returns how many it requeued.
+func (f *fakeStore) ReplayDeadOutbox(_ context.Context, id string) (int, error) {
+	if f.replayDeadErr != nil {
+		return 0, f.replayDeadErr
 	}
+	named, ok := f.deadOutbox[id]
+	if !ok {
+		return 0, store.ErrNotFound
+	}
+	incidentOf := func(e domain.OutboxEventView) string {
+		var p struct {
+			Incident struct {
+				ID string `json:"id"`
+			} `json:"incident"`
+		}
+		if e.Topic != "incident_event" || json.Unmarshal(e.Payload, &p) != nil {
+			return ""
+		}
+		return p.Incident.ID
+	}
+	n := 1
 	delete(f.deadOutbox, id) // requeued
-	return nil
+	if inc := incidentOf(named); inc != "" {
+		for other, e := range f.deadOutbox {
+			if incidentOf(e) == inc {
+				delete(f.deadOutbox, other)
+				n++
+			}
+		}
+	}
+	return n, nil
 }
 
 func (f *fakeStore) ReplayAllDeadOutbox(_ context.Context) (int, error) {
+	if f.replayDeadErr != nil {
+		return 0, f.replayDeadErr
+	}
 	n := len(f.deadOutbox)
 	f.deadOutbox = map[string]domain.OutboxEventView{}
 	return n, nil

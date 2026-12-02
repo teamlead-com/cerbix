@@ -607,8 +607,11 @@ func TestAnIncidentsEventsAreClaimedInOrder(t *testing.T) {
 	}
 }
 
-// A DEAD predecessor blocks its stream rather than releasing it. The alternative is delivering a
-// resolution whose opening was parked for an operator: an ending to an announcement nobody received.
+// FR-048 D3 (func-incident-order-per-target), amending D-0177: a DEAD earlier event no longer stops
+// the claim of a later one. The order is kept for each target at delivery (D1): a target that never
+// accepted the dead opening is held until the replay, and the targets that did accept it receive the
+// resolution. The claim waits only for an attempt — an earlier event that is due or claimed and not
+// settled — never for a backoff and never for a dead row.
 func TestADeadPredecessorHoldsTheIncidentStream(t *testing.T) {
 	st, ctx := outboxTestStore(t)
 	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
@@ -622,9 +625,10 @@ func TestADeadPredecessorHoldsTheIncidentStream(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
-	// The opening is parked as dead, which is the state an operator is meant to see and replay.
+	// The opening is parked as dead, with the token its last claim left on it: the state an operator
+	// is meant to see and replay.
 	if _, err := st.pool.Exec(ctx, `
-		UPDATE outbox_events SET status = 'dead'
+		UPDATE outbox_events SET status = 'dead', attempts = 10, claim_token = gen_random_uuid()
 		 WHERE topic = $1 AND (payload->>'event') = $2`,
 		domain.TopicIncidentEvent, domain.EventIncidentOpened); err != nil {
 		t.Fatalf("park the opening: %v", err)
@@ -634,11 +638,24 @@ func TestADeadPredecessorHoldsTheIncidentStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
+	var lifecycle []domain.IncidentEvent
 	for _, e := range claimed {
-		if e.Topic == domain.TopicIncidentEvent {
-			t.Fatal("the resolution was released past a DEAD opening: an ending to an announcement " +
-				"nobody received")
+		if e.Topic != domain.TopicIncidentEvent {
+			continue
 		}
+		var ev domain.IncidentEvent
+		if err := json.Unmarshal(e.Payload, &ev); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		lifecycle = append(lifecycle, ev)
+	}
+	if len(lifecycle) != 1 || lifecycle[0].Type != domain.EventIncidentResolved {
+		t.Fatalf("claimed %v of the incident, want the resolution alone: a dead earlier event does not "+
+			"stop the claim (D3); the hold for the targets that never accepted it is the delivery's (D1)",
+			lifecycle)
+	}
+	if lifecycle[0].Incident.ID != inc.ID {
+		t.Fatalf("claimed an event of incident %s, want %s", lifecycle[0].Incident.ID, inc.ID)
 	}
 }
 

@@ -11,8 +11,9 @@ import "maps"
 var (
 	// outboxTargetKinds are domain.DeliveryTargetKind's three values.
 	outboxTargetKinds = []string{"channel", "subscriber", "webhook"}
-	// outboxTargetResults: sent (accepted, record written or not), skipped (it had a record), failed.
-	outboxTargetResults = []string{"failed", "sent", "skipped"}
+	// outboxTargetResults: sent (accepted, record written or not), skipped (it had a record), failed,
+	// held (FR-048 D1: an earlier unfinished event of its incident has no record for it).
+	outboxTargetResults = []string{"failed", "held", "sent", "skipped"}
 	// outboxRecordOps: the read of an event's records before a fan-out, the write of one record.
 	outboxRecordOps = []string{"read", "write"}
 )
@@ -65,7 +66,7 @@ func (o outboxDeliveryMetrics) snapshot() outboxDeliveryMetrics {
 
 // write emits both families with every series, zero included, in a fixed order.
 func (o outboxDeliveryMetrics) write(w *prometheusWriter) {
-	w.println("# HELP cerbix_outbox_target_deliveries_total Text targets of outbox events by kind and what the attempt did with each: sent (accepted), skipped (already recorded as having it), failed (FR-045).")
+	w.println("# HELP cerbix_outbox_target_deliveries_total Text targets of outbox events by kind and what the attempt did with each: sent (accepted), skipped (already recorded as having it), failed (FR-045), held (not sent: it has not accepted an earlier unfinished event of the same incident, FR-048).")
 	w.println("# TYPE cerbix_outbox_target_deliveries_total counter")
 	for _, kind := range outboxTargetKinds {
 		for _, result := range outboxTargetResults {

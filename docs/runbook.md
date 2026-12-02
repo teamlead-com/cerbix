@@ -1810,16 +1810,226 @@ refusing the records, and retries may again reach targets that already have the 
 ### Upgrading and rolling back
 
 - **Migration 00123** creates `outbox_deliveries`. Nothing else in the schema changes.
-- **Upgrade the outbox-delivering roles together:** `all`, `api` and `scheduler`. A process without this
+- **Stop the outbox owners, upgrade them together:** `all`, `api` and `scheduler`. A process without this
   change neither reads nor writes records. While both kinds deliver, an event the old process retries is
   sent to everyone again, as before; an event delivered in part by either kind and retried by the other
-  is sent to everyone again. Nothing is lost in any of these.
+  is sent to everyone again. Nothing is lost in any of these. Since FR-048 the upgrade **from a release
+  without FR-045** is a stop, not a rolling upgrade: an old and a new worker side by side can put an
+  incident's events out of order (see "Upgrading from a release without FR-045" in the FR-048 section;
+  for replays during a rolling upgrade from a release with FR-045, see "Replays during a rolling upgrade
+  from a release with FR-045" there).
 - **Events pending or dead at the upgrade have no records:** each is sent to every target once more at its
   next attempt or replay.
 - **Rolling back:** bring the binaries of `all`, `api` and `scheduler` back **first**, and only then apply
   the Down migration (`DROP TABLE IF EXISTS outbox_deliveries`). With the table dropped under a running
   process of this release, every read of records fails and every text fan-out stops — no channel,
   webhook or subscriber is sent anything — until its events die.
+  A rollback to a release without FR-045 also re-sends an incident's pending and dead events to every
+  target, those that received its later events included: check the dead-letter list and the pending
+  incident events first (FR-048 section, "Rolling back").
+
+## Outbox: an incident's events in order for each target (FR-048 / NFR-041)
+
+Since iter-0228 the outbox keeps an incident's events in order **for each target**, not for all of them
+together. The contract is [`func-incident-order-per-target.md`](specs/func-incident-order-per-target.md)
+(D-0293, which amends D-0177). The order exists so that no receiver is told an ending before its
+beginning; before this change one webhook that did not answer also kept every other webhook and every
+subscriber of the incident from the next event.
+
+### The rule, and what a held event is
+
+An incident event is sent to a target (an incident webhook, a status-page subscriber) only when every
+**earlier unfinished** event of the same incident, pending or dead, has a record for that target in
+`outbox_deliveries` — that is, the target accepted it. A delivered earlier event imposes nothing. A
+target for which the rule does not hold is **held** at this attempt: it is not sent to, nothing is
+recorded, and it is tried again at the event's next attempt. Everyone else receives the event at once.
+
+An event with held targets and no error of its own is a **held event**:
+
+- it stays pending, its attempts are **given back** (a held event has failed nowhere and spends no
+  attempt) and its claim token is cleared;
+- it is tried again after each attempt of the event that holds it, never sooner than five seconds, so it
+  ends when that event does;
+- if every event that held it has been delivered or deleted since, it stays pending, due at once, with an
+  empty `last_error`;
+- if no holding event is still pending and one is dead, it is parked **dead at once**.
+
+An event that has an error of its own — a webhook that fails the later event itself, a subscriber list
+that cannot be read behind an earlier unfinished event addressed to subscribers, the earlier events'
+records that cannot be read — is a failure as before: the attempt is spent, with backoff, dead at ten.
+
+A later event of an incident is not claimed while an earlier event of it is claimed and not settled or is
+due; one in its backoff, one held and waiting, and a dead one do not stop the claim — the rule above
+decides at delivery.
+
+### The `last_error` of a held event
+
+Exactly, with `<N>` the number of targets held at that attempt, `<id>` the earliest (by `seq`, then
+`created_at`, then id) of the events that hold them and that are still not delivered, and `seq 0` when the
+payload carries none:
+
+| State of the event | `last_error` |
+| --- | --- |
+| held, waiting for the event that holds it | `held: targets waiting: <N>; earliest event holding them: <id> (seq <S>)` |
+| parked dead because the event that holds it is dead | `held: targets waiting: <N>; dead event holding them: <id> (seq <S>) — replay it` |
+
+The sentence names an event that is unfinished when the settling runs, never one that was delivered
+since the attempt read it. A held event shows its attempts as they were before the claim.
+
+### Reading the dead-letter list
+
+`GET /api/v1/admin/outbox/dead` (Admin → Outbox) lists events **parked as dead**: either an event that
+failed ten times, or an event parked while held. Read `last_error`:
+
+- A text beginning `held: targets waiting:` and ending `— replay it` is not a delivery failure of this
+  event. It was parked because the event named in it is dead, and some target that never accepted that
+  event is still owed it. Find the named `<id>` in the same list: that is the event to fix.
+- Any other text is that event's own failure, as before.
+
+An incident's chain, in the order it must be delivered:
+
+```sql
+SELECT id, status, attempts, left(last_error, 120) AS last_error,
+       COALESCE((payload ->> 'seq')::bigint, 0) AS seq, created_at
+  FROM outbox_events
+ WHERE topic = 'incident_event'
+   AND payload -> 'incident' ->> 'id' = '<incident id>'
+   AND status <> 'delivered'
+ ORDER BY COALESCE((payload ->> 'seq')::bigint, 0), created_at, id;
+```
+
+### One replay releases the incident's chain
+
+Replaying a dead `incident_event` (`POST /api/v1/admin/outbox/dead/{eventID}/replay`) sets pending
+**every dead event of that incident**, not only the one named; "Replay all" does so too. You need no
+id: any row of the incident releases the whole chain. The earliest is claimed first, and the rest follow
+target by target, each going only to the targets without a record (FR-045). A dead event of another
+topic, and a dead incident event whose payload names no incident, is replayed alone. Dead events of
+other incidents are not touched. After a replay the admin page reads its list again, since other rows
+may have left it; if that read fails, the page says "Could not load the dead-letter queue." and keeps the
+rows it showed, and a replay that fails says so in the same place. A replay answered 404 — the event was
+released meanwhile, by another replay of its incident — says "The event is no longer in the dead-letter
+queue." and reads the list again.
+
+The audit row (`outbox.replay`, the instance trail) records what the replay did: `event <id>` when it set
+the named row alone pending, `event <id> (+N of its incident)` when it set `N` more of its incident
+pending too. "Replay all" writes `outbox.replay_all` with the number of events. The row is written after
+the replay committed, on a context of its own bounded by 3 seconds, so a client that closes the connection
+right after the replay does not lose it. The replay and its row are still two transactions: if the audit
+write itself fails (the database gone, the bound reached), the replay stands without its row and the log
+has `audit_record_failed` with the action — every audited action of the API behaves so.
+
+A replay and a held settling are serialised by one transaction-scoped advisory lock (slot 5 of the
+`cerbix` namespace, `0x6365726269780005`: shared for the settling, exclusive for both replays), so a
+replay never leaves a later event stranded dead behind an event that is pending again. You do not act on
+it; it shows in `pg_locks` for the length of a statement. Those transactions run at READ COMMITTED
+whatever the server's or the database's `default_transaction_isolation` says: the guarantee needs each
+statement's snapshot to be taken after the lock is granted, which REPEATABLE READ would not do.
+
+**A replay is bounded in time.** A replay or "Replay all" that cannot take that lock, or a row's lock,
+within 5 seconds, or whose statement runs past 15 seconds, answers 503 `the replay timed out; nothing was
+replayed`: no event changed, no audit row is written, and the log has `outbox_replay_timed_out`. The page
+says "Could not replay the event." (or "the dead events"). Try again; if it keeps timing out, look in
+`pg_stat_activity` for a session holding a lock on `outbox_events` or `idle in transaction`. A replay whose
+request was cancelled changes nothing either.
+
+### Why later events keep being parked after a broken webhook is deleted
+
+Once an incident's earlier event is dead, every later event of the incident is parked dead as long as
+**one target exists that never accepted it** — a webhook added since, a subscriber whose mail for it
+failed (only an acceptance is recorded) — even after the webhook that killed the earlier event has been
+deleted. The dead event is still owed a replay. **The replay ends it:** it delivers the chain in order
+and leaves nothing dead. Replaying is the instance administrator's action, as for every dead event.
+While an earlier event waits for its backoff, a target without a record of it waits for that backoff
+too, up to an hour; only a target that already accepted the earlier event receives the later one at once.
+
+### What to do, in order
+
+1. Look at the dead-letter list (Admin → Outbox, or the query above). Read each `last_error`.
+2. Find the event whose own failure started it: the earliest of the incident's rows that does not begin
+   `held:`; a row ending `— replay it` names it as well.
+3. Fix its cause: the webhook's URL or the receiver behind it, or delete or disable the webhook if it is
+   not wanted any more (a deleted or disabled webhook is no longer a target, and an event held by it alone
+   is delivered at its next attempt).
+4. Replay any row of that incident. The whole chain is pending again, due at once.
+5. Check that nothing of the incident is left: the query above returns no dead row, and
+   `cerbix_outbox_dead_total` stops rising.
+
+### Metrics and logs
+
+- `cerbix_outbox_target_deliveries_total{kind,result="held"}` counts targets held at an attempt, by
+  `kind` `webhook` or `subscriber` (the `channel` series stays 0: notification channels are never
+  held). Every series is exported from the start, at 0. A target held at several attempts is counted at
+  each.
+- `cerbix_outbox_dead_total` counts every event parked as dead, an event parked while held included. Its
+  help text no longer says the event exhausted its retries.
+- `outbox_delivery_held` (debug) — one per held target: `id`, `topic`, `kind`, `key`; a subscriber's key
+  is the hash, never the address.
+- `outbox_event_held` (info) — once per attempt settled as held: `id`, `topic`, `held_targets`,
+  `holding_event` (the id the settling named). None for an attempt that failed, none for one whose
+  holding events were all delivered since.
+- `outbox_dead` (error) — an event parked while held: `id`, `topic`, `attempts` (as stored), `error` (the
+  `— replay it` sentence).
+- `outbox_cas_lost` with `phase=held` — the claim token no longer matched at the settling; nothing was
+  changed.
+- `outbox_settle_held_failed` (error) — the settling could not be written; the row stays as the claim
+  left it until its lease ends.
+- A failed read of the earlier events is counted and logged as a failed read of the records:
+  `cerbix_outbox_delivery_record_errors_total{op="read"}`, `outbox_delivery_records_unread`, and the
+  event's `last_error` reads `outbox: read delivery records: …`; nothing is sent.
+- A failed read of the subscriber list behind an earlier unfinished event addressed to subscribers fails
+  the attempt, and `last_error` reads `subscribe: read the subscriber list: …`; without such an earlier
+  event it is logged as `subscriber_email_failed`, as before.
+
+The lines name a target by kind and key only. An earlier event parked dead by a failing attempt at the
+moment a replay runs is a normal transition, not an error: the replay releases what was dead in its
+snapshot, and the held event's next attempt settles by the current state.
+
+### Upgrading from a release without FR-045: stop the outbox owners first
+
+**This is a step.** A worker of a release **without FR-045** (v0.3.x) writes no records and re-sends a
+retried event to every target. Whenever it retries an opening after a new worker has sent the resolution
+to the targets that had accepted the opening, those targets receive the opening again after the
+resolution — events out of order, for as long as the two kinds of worker run side by side, at every retry
+the old one takes. So, when upgrading from a release without FR-045, follow the procedure of "Stop the
+outbox owners before migrating across 00088" above:
+
+1. Stop `all`, `api` and `scheduler`. `worker` (prober) and `agent` keep running.
+2. Wait for those processes to exit.
+3. `cerbix migrate` with the new binary, start the new `scheduler`, then `api` (or `all`).
+
+Skipping the stop loses no event and corrupts nothing; what it can do is reorder an incident's events for
+a target, at each retry the old worker takes. A worker of `main` before this change (with FR-045) claims
+by the old, stricter rule and leaves its claim token on a row it failed, which then blocks the incident's
+later events until its next claim: a delay, as before this change, and no disorder.
+
+### Replays during a rolling upgrade from a release with FR-045
+
+An `api` (or `all`) process of the release before this one replays the named row **alone**, without the
+incident's chain and without the replay lock. Replaying a dead opening there leaves the incident's later
+dead events dead; once the opening is delivered, their `— replay it` sentence names an event that is no
+longer dead. Until every `api` and `all` process runs this release, replay from an instance that already
+runs it, or use "Replay all", which releases every dead event in either release. A later event left dead
+behind an event that has been delivered since is released by replaying it: nothing is lost, and it goes
+only to the targets without a record.
+
+### Rolling back
+
+A rollback to a release without FR-045, **even with every process stopped first**: an incident event
+still pending or dead is re-sent by the old worker to every target, those that already received the
+incident's later events included. **Before such a rollback look at the dead-letter list and at the
+pending incident events:**
+
+```sql
+SELECT payload -> 'incident' ->> 'id' AS incident, id, status, attempts,
+       COALESCE((payload ->> 'seq')::bigint, 0) AS seq, left(last_error, 100) AS last_error
+  FROM outbox_events
+ WHERE topic = 'incident_event' AND status IN ('pending', 'pending_fenced', 'dead')
+ ORDER BY incident, seq, created_at, id;
+```
+
+An empty answer means nothing of an incident will be sent again. Otherwise let the pending events be
+delivered, and replay or delete the dead ones deliberately, before rolling back.
 
 ## Monitor recovery threshold (FR-043 / NFR-036)
 
@@ -2747,8 +2957,10 @@ rule label: this surface is reachable by anyone who can create a service.
 | `cerbix_service_alert_lag_seconds{signal}` (gauge) | How far behind the stalest verdict of that pass was. |
 
 **Incident webhook ordering, and where it stops.** cerbix orders an incident's lifecycle events in
-DISPATCH: the outbox will not release an event while an earlier event of the same incident is
-undelivered, and the worker calls the deliverer in that order (D-0177). It does NOT promise the order
+DISPATCH, for each target: the claim does not release an event while an earlier event of the same
+incident is claimed and not settled or due, and the delivery sends the event to a target only when that
+target accepted every earlier unfinished event of the incident (D-0177, amended by D-0293; "Outbox: an
+incident's events in order for each target"). It does NOT promise the order
 they ARRIVE in. Delivery is at-least-once and a receiver is a remote system: a request whose worker
 lost its lease mid-flight can still land, and a retry can land twice. Every payload therefore carries
 `incident.id` and `seq` — unique per event, monotonic per incident, stable across retries. Payloads

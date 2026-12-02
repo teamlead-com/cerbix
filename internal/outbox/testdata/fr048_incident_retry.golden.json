@@ -1,0 +1,261 @@
+{
+  "incident_events": [
+    {
+      "event": "event-1",
+      "topic": "incident_event",
+      "attempts": [
+        {
+          "claims": [
+            {
+              "event": "event-1",
+              "attempts": 1,
+              "lease_seconds": 10
+            }
+          ],
+          "requests": [
+            {
+              "webhook": "project-b",
+              "method": "POST",
+              "path": "/project-b",
+              "content_type": "application/json",
+              "x_cerbix_event": "incident.opened",
+              "x_cerbix_signature": "valid",
+              "body": "{\"event\":\"incident.opened\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0482\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Checkout is failing\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"manual\",\"started_at\":\"2026-12-01T10:00:00Z\",\"created_at\":\"2026-12-01T10:00:00Z\",\"updated_at\":\"2026-12-01T10:00:00Z\"},\"seq\":1}",
+              "answered": 200
+            },
+            {
+              "webhook": "org-wide",
+              "method": "POST",
+              "path": "/org-wide",
+              "content_type": "application/json",
+              "x_cerbix_event": "incident.opened",
+              "x_cerbix_signature": "valid",
+              "body": "{\"event\":\"incident.opened\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0482\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Checkout is failing\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"manual\",\"started_at\":\"2026-12-01T10:00:00Z\",\"created_at\":\"2026-12-01T10:00:00Z\",\"updated_at\":\"2026-12-01T10:00:00Z\"},\"seq\":1}",
+              "answered": 200
+            },
+            {
+              "webhook": "project-a",
+              "method": "POST",
+              "path": "/project-a",
+              "content_type": "application/json",
+              "x_cerbix_event": "incident.opened",
+              "x_cerbix_signature": "valid",
+              "body": "{\"event\":\"incident.opened\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0482\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Checkout is failing\",\"status\":\"investigating\",\"impact\":\"major\",\"source\":\"manual\",\"started_at\":\"2026-12-01T10:00:00Z\",\"created_at\":\"2026-12-01T10:00:00Z\",\"updated_at\":\"2026-12-01T10:00:00Z\"},\"seq\":1}",
+              "answered": 200
+            }
+          ],
+          "mails": [
+            {
+              "to": "alice@example.org",
+              "subject": "[investigating] Checkout is failing",
+              "body": "Incident opened: Checkout is failing\n\nStatus: investigating\nImpact: major\n"
+            },
+            {
+              "to": "bob@example.org",
+              "subject": "[investigating] Checkout is failing",
+              "body": "Incident opened: Checkout is failing\n\nStatus: investigating\nImpact: major\n"
+            },
+            {
+              "to": "carol@example.net",
+              "subject": "[investigating] Checkout is failing",
+              "body": "Incident opened: Checkout is failing\n\nStatus: investigating\nImpact: major\n"
+            }
+          ],
+          "records": [
+            "subscriber alice@example.org",
+            "subscriber bob@example.org",
+            "subscriber carol@example.net",
+            "webhook org-wide",
+            "webhook project-a",
+            "webhook project-b"
+          ],
+          "status": "delivered",
+          "attempts": 1,
+          "last_error": ""
+        }
+      ]
+    },
+    {
+      "event": "event-2",
+      "topic": "incident_event",
+      "attempts": [
+        {
+          "claims": [
+            {
+              "event": "event-2",
+              "attempts": 1,
+              "lease_seconds": 10
+            }
+          ],
+          "requests": [
+            {
+              "webhook": "project-b",
+              "method": "POST",
+              "path": "/project-b",
+              "content_type": "application/json",
+              "x_cerbix_event": "incident.updated",
+              "x_cerbix_signature": "valid",
+              "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0482\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Checkout is failing\",\"status\":\"identified\",\"impact\":\"major\",\"source\":\"manual\",\"started_at\":\"2026-12-01T10:00:00Z\",\"created_at\":\"2026-12-01T10:00:00Z\",\"updated_at\":\"2026-12-01T10:10:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f04a1\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0482\",\"status\":\"identified\",\"body\":\"A bad deploy; rolling back.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T10:10:00Z\"},\"seq\":2}",
+              "answered": 200
+            },
+            {
+              "webhook": "org-wide",
+              "method": "POST",
+              "path": "/org-wide",
+              "content_type": "application/json",
+              "x_cerbix_event": "incident.updated",
+              "x_cerbix_signature": "valid",
+              "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0482\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Checkout is failing\",\"status\":\"identified\",\"impact\":\"major\",\"source\":\"manual\",\"started_at\":\"2026-12-01T10:00:00Z\",\"created_at\":\"2026-12-01T10:00:00Z\",\"updated_at\":\"2026-12-01T10:10:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f04a1\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0482\",\"status\":\"identified\",\"body\":\"A bad deploy; rolling back.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T10:10:00Z\"},\"seq\":2}",
+              "answered": 200
+            },
+            {
+              "webhook": "project-a",
+              "method": "POST",
+              "path": "/project-a",
+              "content_type": "application/json",
+              "x_cerbix_event": "incident.updated",
+              "x_cerbix_signature": "valid",
+              "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0482\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Checkout is failing\",\"status\":\"identified\",\"impact\":\"major\",\"source\":\"manual\",\"started_at\":\"2026-12-01T10:00:00Z\",\"created_at\":\"2026-12-01T10:00:00Z\",\"updated_at\":\"2026-12-01T10:10:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f04a1\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0482\",\"status\":\"identified\",\"body\":\"A bad deploy; rolling back.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T10:10:00Z\"},\"seq\":2}",
+              "answered": 500
+            }
+          ],
+          "mails": [
+            {
+              "to": "alice@example.org",
+              "subject": "[identified] Checkout is failing",
+              "body": "Incident updated: Checkout is failing\n\nStatus: identified\nImpact: major\n\nA bad deploy; rolling back.\n"
+            },
+            {
+              "to": "bob@example.org",
+              "subject": "[identified] Checkout is failing",
+              "body": "Incident updated: Checkout is failing\n\nStatus: identified\nImpact: major\n\nA bad deploy; rolling back.\n"
+            },
+            {
+              "to": "carol@example.net",
+              "subject": "[identified] Checkout is failing",
+              "body": "Incident updated: Checkout is failing\n\nStatus: identified\nImpact: major\n\nA bad deploy; rolling back.\n"
+            }
+          ],
+          "records": [
+            "subscriber alice@example.org",
+            "subscriber bob@example.org",
+            "subscriber carol@example.net",
+            "webhook org-wide",
+            "webhook project-b"
+          ],
+          "status": "pending_fenced",
+          "attempts": 1,
+          "last_error": "webhook project-a: non-2xx status 500"
+        },
+        {
+          "claims": [
+            {
+              "event": "event-2",
+              "attempts": 2,
+              "lease_seconds": 20
+            }
+          ],
+          "requests": [
+            {
+              "webhook": "project-a",
+              "method": "POST",
+              "path": "/project-a",
+              "content_type": "application/json",
+              "x_cerbix_event": "incident.updated",
+              "x_cerbix_signature": "valid",
+              "body": "{\"event\":\"incident.updated\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0482\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Checkout is failing\",\"status\":\"identified\",\"impact\":\"major\",\"source\":\"manual\",\"started_at\":\"2026-12-01T10:00:00Z\",\"created_at\":\"2026-12-01T10:00:00Z\",\"updated_at\":\"2026-12-01T10:10:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f04a1\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0482\",\"status\":\"identified\",\"body\":\"A bad deploy; rolling back.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T10:10:00Z\"},\"seq\":2}",
+              "answered": 200
+            }
+          ],
+          "records": [
+            "subscriber alice@example.org",
+            "subscriber bob@example.org",
+            "subscriber carol@example.net",
+            "webhook org-wide",
+            "webhook project-a",
+            "webhook project-b"
+          ],
+          "status": "delivered",
+          "attempts": 2,
+          "last_error": ""
+        }
+      ]
+    },
+    {
+      "event": "event-3",
+      "topic": "incident_event",
+      "attempts": [
+        {
+          "claims": [
+            {
+              "event": "event-3",
+              "attempts": 1,
+              "lease_seconds": 10
+            }
+          ],
+          "requests": [
+            {
+              "webhook": "project-b",
+              "method": "POST",
+              "path": "/project-b",
+              "content_type": "application/json",
+              "x_cerbix_event": "incident.resolved",
+              "x_cerbix_signature": "valid",
+              "body": "{\"event\":\"incident.resolved\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0482\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Checkout is failing\",\"status\":\"resolved\",\"impact\":\"major\",\"source\":\"manual\",\"started_at\":\"2026-12-01T10:00:00Z\",\"resolved_at\":\"2026-12-01T10:30:00Z\",\"created_at\":\"2026-12-01T10:00:00Z\",\"updated_at\":\"2026-12-01T10:30:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f04a2\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0482\",\"status\":\"resolved\",\"body\":\"Rolled back.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T10:30:00Z\"},\"seq\":3}",
+              "answered": 200
+            },
+            {
+              "webhook": "org-wide",
+              "method": "POST",
+              "path": "/org-wide",
+              "content_type": "application/json",
+              "x_cerbix_event": "incident.resolved",
+              "x_cerbix_signature": "valid",
+              "body": "{\"event\":\"incident.resolved\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0482\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Checkout is failing\",\"status\":\"resolved\",\"impact\":\"major\",\"source\":\"manual\",\"started_at\":\"2026-12-01T10:00:00Z\",\"resolved_at\":\"2026-12-01T10:30:00Z\",\"created_at\":\"2026-12-01T10:00:00Z\",\"updated_at\":\"2026-12-01T10:30:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f04a2\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0482\",\"status\":\"resolved\",\"body\":\"Rolled back.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T10:30:00Z\"},\"seq\":3}",
+              "answered": 200
+            },
+            {
+              "webhook": "project-a",
+              "method": "POST",
+              "path": "/project-a",
+              "content_type": "application/json",
+              "x_cerbix_event": "incident.resolved",
+              "x_cerbix_signature": "valid",
+              "body": "{\"event\":\"incident.resolved\",\"incident\":{\"id\":\"00000000-0000-0000-0000-0000000f0482\",\"project_id\":\"\u003cproject\u003e\",\"title\":\"Checkout is failing\",\"status\":\"resolved\",\"impact\":\"major\",\"source\":\"manual\",\"started_at\":\"2026-12-01T10:00:00Z\",\"resolved_at\":\"2026-12-01T10:30:00Z\",\"created_at\":\"2026-12-01T10:00:00Z\",\"updated_at\":\"2026-12-01T10:30:00Z\"},\"update\":{\"id\":\"00000000-0000-0000-0000-0000000f04a2\",\"incident_id\":\"00000000-0000-0000-0000-0000000f0482\",\"status\":\"resolved\",\"body\":\"Rolled back.\",\"author\":\"ops\",\"created_at\":\"2026-12-01T10:30:00Z\"},\"seq\":3}",
+              "answered": 200
+            }
+          ],
+          "mails": [
+            {
+              "to": "alice@example.org",
+              "subject": "[resolved] Checkout is failing",
+              "body": "Incident resolved: Checkout is failing\n\nStatus: resolved\nImpact: major\n\nRolled back.\n"
+            },
+            {
+              "to": "bob@example.org",
+              "subject": "[resolved] Checkout is failing",
+              "body": "Incident resolved: Checkout is failing\n\nStatus: resolved\nImpact: major\n\nRolled back.\n"
+            },
+            {
+              "to": "carol@example.net",
+              "subject": "[resolved] Checkout is failing",
+              "body": "Incident resolved: Checkout is failing\n\nStatus: resolved\nImpact: major\n\nRolled back.\n"
+            }
+          ],
+          "records": [
+            "subscriber alice@example.org",
+            "subscriber bob@example.org",
+            "subscriber carol@example.net",
+            "webhook org-wide",
+            "webhook project-a",
+            "webhook project-b"
+          ],
+          "status": "delivered",
+          "attempts": 1,
+          "last_error": ""
+        }
+      ]
+    }
+  ],
+  "claimable_after_everything": 0
+}

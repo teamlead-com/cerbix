@@ -16,6 +16,11 @@ type fr045TestRecorder struct {
 	accepted []string // every Accepted, "kind|key"
 	failed   []string // every Failed, the kind
 	skipped  []string // every Skip answered true
+	// FR-048: the notification channels are never held (only an incident_event's webhooks and
+	// subscribers are), so these stay empty; Held is still logged, so a test could tell it was asked.
+	holds        map[string]bool
+	heldAsked    []string
+	earlierKinds map[domain.DeliveryTargetKind]bool
 }
 
 func newFR045TestRecorder(seed ...string) *fr045TestRecorder {
@@ -65,4 +70,17 @@ func (r *fr045TestRecorder) Failed(kind domain.DeliveryTargetKind) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.failed = append(r.failed, string(kind))
+}
+
+func (r *fr045TestRecorder) Held(kind domain.DeliveryTargetKind, key string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.heldAsked = append(r.heldAsked, string(kind)+"|"+key)
+	return r.holds[string(kind)+"|"+key]
+}
+
+func (r *fr045TestRecorder) EarlierUnfinishedAddresses(kind domain.DeliveryTargetKind) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.earlierKinds[kind]
 }

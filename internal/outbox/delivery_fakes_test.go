@@ -3,6 +3,8 @@ package outbox
 import (
 	"context"
 	"errors"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -46,6 +48,12 @@ type deliveryFake struct {
 	writeBlocks bool
 	writeDelay  time.Duration
 	writeHook   func(ctx context.Context, eventID string, kind domain.DeliveryTargetKind, key string) error
+
+	// FR-048: D8's earlier unfinished events per event id, and D5's settlings with their answer.
+	earlier     map[string][]domain.EarlierIncidentEvent
+	heldSettles []string
+	heldAnswer  domain.HeldSettlement
+	heldErr     error
 }
 
 func (f *deliveryFake) OutboxDeliveredTargets(ctx context.Context, eventID string) (domain.DeliveredTargets, error) {
@@ -65,6 +73,47 @@ func (f *deliveryFake) OutboxDeliveredTargets(ctx context.Context, eventID strin
 		}
 	}
 	return out, nil
+}
+
+// OutboxIncidentOrder is D8's read over the same records (FR-048): it is logged in recordReads and
+// honours readErr exactly as OutboxDeliveredTargets does, answers the event's own records, and the
+// earlier unfinished events a test seeded with seedEarlier (none by default).
+func (f *deliveryFake) OutboxIncidentOrder(ctx context.Context, eventID string) (domain.IncidentOrderRead, error) {
+	own, err := f.OutboxDeliveredTargets(ctx, eventID)
+	if err != nil {
+		return domain.IncidentOrderRead{}, err
+	}
+	f.recMu.Lock()
+	defer f.recMu.Unlock()
+	return domain.IncidentOrderRead{Own: own, Earlier: append([]domain.EarlierIncidentEvent(nil), f.earlier[eventID]...)}, nil
+}
+
+// seedEarlier sets the earlier unfinished events D8's read answers for eventID.
+func (f *deliveryFake) seedEarlier(eventID string, earlier ...domain.EarlierIncidentEvent) {
+	f.recMu.Lock()
+	defer f.recMu.Unlock()
+	if f.earlier == nil {
+		f.earlier = map[string][]domain.EarlierIncidentEvent{}
+	}
+	f.earlier[eventID] = earlier
+}
+
+// SettleHeldOutbox is D5's settling (FR-048): every call logged as "id|held|holding,…", answering
+// heldAnswer (HeldWaiting by default) or heldErr.
+func (f *deliveryFake) SettleHeldOutbox(ctx context.Context, id, _ string, heldTargets int, holdingIDs []string) (domain.HeldSettlement, error) {
+	f.recMu.Lock()
+	defer f.recMu.Unlock()
+	f.heldSettles = append(f.heldSettles, id+"|"+strconv.Itoa(heldTargets)+"|"+strings.Join(holdingIDs, ","))
+	if err := ctx.Err(); err != nil {
+		return domain.HeldSettlement{}, err
+	}
+	if f.heldErr != nil {
+		return domain.HeldSettlement{}, f.heldErr
+	}
+	if f.heldAnswer.Outcome == "" {
+		return domain.HeldSettlement{Outcome: domain.HeldWaiting}, nil
+	}
+	return f.heldAnswer, nil
 }
 
 func (f *deliveryFake) RecordOutboxDelivery(ctx context.Context, eventID string, kind domain.DeliveryTargetKind, key string) error {

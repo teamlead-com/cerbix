@@ -2,6 +2,8 @@ package api_test
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"slices"
@@ -12,6 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/teamlead-com/cerbix/internal/domain"
+	"github.com/teamlead-com/cerbix/internal/store"
 )
 
 func TestDeadOutboxAdminOnly(t *testing.T) {
@@ -73,6 +76,45 @@ func TestDeadOutboxReplay(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &got)
 	if got.Replayed != 2 || len(fs.deadOutbox) != 0 {
 		t.Fatalf("replay-all count = %d, remaining = %d, want 2/0", got.Replayed, len(fs.deadOutbox))
+	}
+}
+
+// TestAReplayThatTimedOutAnswers503AndWritesNoAuditRow: FR-048, D-0293 — a replay the store ended by
+// its time bound (store.ErrOutboxReplayTimeout) answers 503 with the documented sentence on both
+// routes, changes nothing and writes no audit row; any other store failure stays a 500.
+func TestAReplayThatTimedOutAnswers503AndWritesNoAuditRow(t *testing.T) {
+	for _, tc := range []struct{ name, path string }{
+		{"one event", "/api/v1/admin/outbox/dead/e1/replay"},
+		{"every event", "/api/v1/admin/outbox/dead/replay-all"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := seededStore()
+			fs.deadOutbox["e1"] = domain.OutboxEventView{ID: "e1", Topic: domain.TopicIncidentEvent, Status: "dead"}
+			fs.replayDeadErr = fmt.Errorf("store: replay dead outbox: %w: lock timeout", store.ErrOutboxReplayTimeout)
+			h := newHandler(fs)
+			n := len(fs.audit)
+			rec := do(h, globalAdmin, http.MethodPost, tc.path, "")
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("replay that timed out = %d %s, want 503", rec.Code, rec.Body.String())
+			}
+			if got, want := strings.TrimSpace(rec.Body.String()), `{"error":"the replay timed out; nothing was replayed"}`; got != want {
+				t.Fatalf("replay that timed out body = %s, want %s", got, want)
+			}
+			if len(fs.audit) != n {
+				t.Fatalf("a replay that timed out wrote an audit row: %+v", fs.audit[0])
+			}
+			if _, still := fs.deadOutbox["e1"]; !still {
+				t.Fatal("a replay that timed out requeued the event")
+			}
+
+			fs.replayDeadErr = errors.New("store: replay dead outbox: boom")
+			if rec := do(h, globalAdmin, http.MethodPost, tc.path, ""); rec.Code != http.StatusInternalServerError {
+				t.Fatalf("replay that failed otherwise = %d %s, want 500", rec.Code, rec.Body.String())
+			}
+			if len(fs.audit) != n {
+				t.Fatalf("a failed replay wrote an audit row: %+v", fs.audit[0])
+			}
+		})
 	}
 }
 

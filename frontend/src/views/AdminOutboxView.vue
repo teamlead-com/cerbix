@@ -14,24 +14,72 @@ const busy = ref<Record<string, boolean>>({});
 const replayingAll = ref(false);
 const expanded = ref<Record<string, boolean>>({});
 
+// What the page says when a read or a replay fails (FR-048 final review), in the one error element.
+// Only a 401 or 403 is about rights; any other refused read — an error answer, or a 2xx without a body,
+// which is no list (a JSON `null` is the API's empty list) — or a rejected one could not be read.
+const RIGHTS = "You need global-admin rights to view the dead-letter queue.";
+const LOAD_FAILED = "Could not load the dead-letter queue.";
+const REPLAY_FAILED = "Could not replay the event.";
+const REPLAY_GONE = "The event is no longer in the dead-letter queue.";
+const REPLAY_ALL_FAILED = "Could not replay the dead events.";
+
+type Answer = { error?: unknown; data?: unknown; response?: { ok?: boolean; status?: number } };
+const refused = (res: Answer) => res.error !== undefined || res.response?.ok === false;
+
+// Only the newest read is applied — two quick replays each read the list again, and the older answer
+// must not replace the newer one.
+let readSeq = 0;
+// A replay that fails while a read is in flight is news that read cannot have: its success must not
+// wipe the message. failSeq counts such failures; a read clears the error only if none came since it began.
+let failSeq = 0;
+function replayFailed(message: string) {
+  failSeq++;
+  error.value = message;
+}
 async function load() {
+  const seq = ++readSeq;
+  const failsAtStart = failSeq;
+  const current = () => seq === readSeq;
   loading.value = true;
-  error.value = "";
-  const res = await api.GET("/api/v1/admin/outbox/dead", { params: { query: { limit: 200 } } });
-  if (res.error) {
-    error.value = "You need global-admin rights to view the dead-letter queue.";
-    events.value = [];
-  } else {
+  try {
+    const res = await api.GET("/api/v1/admin/outbox/dead", { params: { query: { limit: 200 } } });
+    if (!current()) return;
+    if (refused(res) || res.data === undefined) {
+      const status = res.response?.status;
+      if (status === 401 || status === 403) {
+        error.value = RIGHTS;
+        events.value = [];
+      } else {
+        // A failed re-read keeps the rows already on screen: they are the last list read.
+        error.value = LOAD_FAILED;
+      }
+      return;
+    }
+    if (failSeq === failsAtStart) error.value = "";
     events.value = res.data ?? [];
+  } catch {
+    if (current()) error.value = LOAD_FAILED;
+  } finally {
+    if (current()) loading.value = false;
   }
-  loading.value = false;
 }
 
 async function replay(id: string) {
   busy.value[id] = true;
   try {
     const res = await api.POST("/api/v1/admin/outbox/dead/{eventID}/replay", { params: { path: { eventID: id } } });
-    if (!res.error) events.value = events.value.filter((e) => e.id !== id);
+    if (!refused(res)) {
+      // A replay of an incident's event releases the incident's other dead events too (FR-048).
+      await load();
+    } else if (res.response?.status === 404) {
+      // Released meanwhile — by another replay of its incident, or another administrator.
+      await load();
+      if (!error.value) error.value = REPLAY_GONE;
+    } else {
+      replayFailed(REPLAY_FAILED);
+    }
+  } catch {
+    replayFailed(REPLAY_FAILED);
   } finally {
     busy.value[id] = false;
   }
@@ -42,7 +90,10 @@ async function replayAll() {
   replayingAll.value = true;
   try {
     const res = await api.POST("/api/v1/admin/outbox/dead/replay-all");
-    if (!res.error) await load();
+    if (refused(res)) replayFailed(REPLAY_ALL_FAILED);
+    else await load();
+  } catch {
+    replayFailed(REPLAY_ALL_FAILED);
   } finally {
     replayingAll.value = false;
   }
@@ -68,7 +119,7 @@ onMounted(load);
       <div class="mb-5 flex items-end justify-between gap-4">
         <div>
           <h1 class="text-[21px] font-semibold tracking-tight">Dead-letter queue</h1>
-          <p class="mt-[3px] text-[13px] text-ink-3">Outbound webhook and notification deliveries that exhausted their retries. Replay requeues them for delivery.</p>
+          <p class="mt-[3px] text-[13px] text-ink-3">Outbound webhook and notification deliveries parked as dead. Replay requeues them for delivery; replaying one event of an incident requeues the incident's other dead events too.</p>
         </div>
         <button
           v-if="events.length"
@@ -79,9 +130,10 @@ onMounted(load);
         >{{ replayingAll ? "Replaying…" : `Replay all (${events.length})` }}</button>
       </div>
 
-      <div v-if="error" class="rounded border border-border bg-surface p-4 text-[13px] text-ink-3 shadow-card">{{ error }}</div>
+      <div v-if="error" class="mb-4 rounded border border-border bg-surface p-4 text-[13px] text-ink-3 shadow-card">{{ error }}</div>
 
-      <section v-else class="overflow-hidden rounded border border-border bg-surface shadow-card">
+      <!-- The rows stay under a failed re-read or replay; only a read that never produced a list hides them. -->
+      <section v-if="!error || events.length" class="overflow-hidden rounded border border-border bg-surface shadow-card">
         <table class="w-full text-[13px]">
           <thead>
             <tr class="text-[10.5px] uppercase tracking-[0.06em] text-ink-3">

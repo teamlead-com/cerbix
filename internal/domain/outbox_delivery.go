@@ -49,9 +49,10 @@ func SubscriberTargetKey(address string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// DeliveryRecorder is one attempt's view of an outbox event's records (FR-045 §4.3). The outbox
-// worker puts it in the context a text fan-out runs on; the fan-out loops use these four operations
-// and no other.
+// DeliveryRecorder is one attempt's view of an outbox event's records (FR-045 §4.3) and, for an
+// incident_event, of the records of every earlier unfinished event of its incident (FR-048 D1, D8). The
+// outbox worker puts it in the context a text fan-out runs on; the fan-out loops use these six
+// operations and no other.
 type DeliveryRecorder interface {
 	// Skip, for a loop about to send: true when the target has a record. A true answer is counted
 	// as skipped and logged at debug level, naming the target by kind and key only.
@@ -64,6 +65,16 @@ type DeliveryRecorder interface {
 	Accepted(kind DeliveryTargetKind, key string)
 	// Failed tells the recorder a send to a target of the kind failed: it is counted as failed.
 	Failed(kind DeliveryTargetKind)
+	// Held, for a loop about to send, asked after Skip (FR-048 D1, D2): true when an earlier unfinished
+	// event of the incident that addresses targets of the kind has no record for this target — the
+	// target is not sent to at this attempt and nothing is recorded for it. A true answer is counted as
+	// held and logged at debug level, naming the target by kind and key only. Always false for an event
+	// that is not an incident_event, and for one without earlier unfinished events.
+	Held(kind DeliveryTargetKind, key string) bool
+	// EarlierUnfinishedAddresses is the bare question, with no count and no log line, as HasRecord is
+	// to Skip: whether an earlier unfinished event of the incident addresses targets of the kind (D2) —
+	// asked when the list of those targets cannot be read (D7).
+	EarlierUnfinishedAddresses(kind DeliveryTargetKind) bool
 }
 
 type deliveryRecorderKey struct{}

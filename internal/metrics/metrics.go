@@ -496,7 +496,8 @@ func (r *Registry) RecordOutboxDelivered() {
 	r.outboxDelivered++
 }
 
-// RecordOutboxDead counts an outbox event parked as dead after exhausting retries.
+// RecordOutboxDead counts an outbox event parked as dead: its attempts spent, or held behind a dead
+// earlier event of its incident (FR-048 D5).
 func (r *Registry) RecordOutboxDead() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1158,7 +1159,7 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 	out.println("# TYPE cerbix_outbox_delivered_total counter")
 	out.printf("cerbix_outbox_delivered_total %d\n", outboxDelivered)
 
-	out.println("# HELP cerbix_outbox_dead_total Total outbox events parked as dead after exhausting retries.")
+	out.println("# HELP cerbix_outbox_dead_total Total outbox events parked as dead, each in the dead-letter list until an operator replays it.")
 	out.println("# TYPE cerbix_outbox_dead_total counter")
 	out.printf("cerbix_outbox_dead_total %d\n", outboxDead)
 

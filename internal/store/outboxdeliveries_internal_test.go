@@ -189,7 +189,7 @@ func TestAReplayKeepsTheRecords(t *testing.T) {
 	mustRecordOutboxDelivery(t, st, two, domain.TargetSubscriber, domain.SubscriberTargetKey("a@x.org"))
 	mustRecordOutboxDelivery(t, st, three, domain.TargetChannel, "c3")
 
-	if err := st.ReplayDeadOutbox(ctx, one); err != nil {
+	if _, err := st.ReplayDeadOutbox(ctx, one); err != nil {
 		t.Fatalf("replay one: %v", err)
 	}
 	if n := countOutboxDeliveries(t, st, one); n != 1 {

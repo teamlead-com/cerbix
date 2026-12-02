@@ -6,6 +6,7 @@ package incidentfanout
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 
 	"github.com/teamlead-com/cerbix/internal/domain"
@@ -26,12 +27,22 @@ func New(hooks *webhook.Dispatcher, subs *subscribe.Notifier, logger *slog.Logge
 	return Fanout{hooks: hooks, subs: subs, logger: logger}
 }
 
-// Deliver posts the event to the webhooks, then mails the subscribers. Only the webhooks' error is
-// returned: a subscriber mail that failed is logged and does not fail the event.
+// Deliver posts the event to the webhooks, then mails the subscribers. The webhooks' error is returned:
+// a subscriber mail that failed is logged and does not fail the event.
+//
+// FR-048 D7: a subscriber list that cannot be read fails the event too — joined with the webhooks'
+// error, if any — when an earlier unfinished event of the incident addresses subscribers: the
+// subscribers that would have been held are then unknown, and marking the event delivered would lose
+// it for them. Otherwise it is logged, as before.
 func (f Fanout) Deliver(ctx context.Context, ev domain.IncidentEvent) error {
 	err := f.hooks.Deliver(ctx, ev)
 	if f.subs != nil {
 		if e := f.subs.Deliver(ctx, ev); e != nil {
+			var unread *subscribe.ListReadError
+			if rec := domain.DeliveryRecorderFrom(ctx); errors.As(e, &unread) && rec != nil &&
+				rec.EarlierUnfinishedAddresses(domain.TargetSubscriber) {
+				return errors.Join(err, e)
+			}
 			f.logger.Warn("subscriber_email_failed", "error", e.Error())
 		}
 	}

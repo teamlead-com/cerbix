@@ -43,12 +43,12 @@ func TestDeadOutboxListAndReplay(t *testing.T) {
 	}
 
 	// Replaying a non-dead (pending) id is a no-op → ErrNotFound.
-	if err := st.ReplayDeadOutbox(ctx, pending); !errors.Is(err, ErrNotFound) {
+	if _, err := st.ReplayDeadOutbox(ctx, pending); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("replay pending err = %v, want ErrNotFound", err)
 	}
 
 	// Replaying a dead event resets it to a fresh pending row.
-	if err := st.ReplayDeadOutbox(ctx, dead1); err != nil {
+	if _, err := st.ReplayDeadOutbox(ctx, dead1); err != nil {
 		t.Fatalf("replay dead1: %v", err)
 	}
 	var status string
@@ -92,7 +92,7 @@ func TestReplayRestoresTheFencedClass(t *testing.T) {
 		RETURNING id`, domain.TopicIncidentEvent).Scan(&id); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	if err := st.ReplayDeadOutbox(ctx, id); err != nil {
+	if _, err := st.ReplayDeadOutbox(ctx, id); err != nil {
 		t.Fatalf("replay: %v", err)
 	}
 	var status string

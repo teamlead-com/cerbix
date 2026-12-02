@@ -156,7 +156,7 @@ flowchart LR
 | `notify` | Delivery of transitions/alerts to channels (webhook/Slack/Telegram/email). Follows no redirect, names a failure without its URL, and builds every mail through `mailer.BuildMessage` (D-0280). Bounds every finished text by its channel's limit before it is sent (D-0287). |
 | `alerttext` | The limits of FR-044 in one place, and the functions that clean and cut a name written into an outbound text, cut a value a machine door supplies, and bound a finished text per channel. A leaf package: standard library only (D-0287). |
 | `webhook` | Outbound incident webhooks (signed). Follows no redirect; a failure never quotes the URL (D-0280). |
-| `outbox` | Transactional outbox: durable event delivery with retry/backoff/dead-letter, `SKIP LOCKED`. One record per event and text target that accepted it (`outbox_deliveries`); a retry or a replay goes only to the targets without one (D-0289). |
+| `outbox` | Transactional outbox: durable event delivery with retry/backoff/dead-letter, `SKIP LOCKED`. One record per event and text target that accepted it (`outbox_deliveries`); a retry or a replay goes only to the targets without one (D-0289). An incident's events are ordered for each target: a target is sent an event only when it accepted every earlier unfinished event of the incident, and one replay releases the incident's dead chain (D-0293). |
 | `incidentfanout` | The deliverer of an `incident_event`: the incident webhooks, then the status-page subscribers; only the webhooks' error fails the event (moved out of `cli`, D-0289). |
 | `settings` | Instance settings (branding/auth-policy/alerting/monitor-defaults/mail) — atomic snapshot, resolver DB→config→defaults. |
 | `secret` | AES-256-GCM keyring (encrypt/decrypt, rotation). |
@@ -349,6 +349,19 @@ delivered even if it was disabled or deleted since. A failed read sends to no te
 attempt; a record is written within one second and a failed write fails nothing. The phone half keeps its
 own records in `phone_deliveries`, unchanged. An event whose every target accepts at the first attempt is
 sent byte for byte as before; delivery stays at-least-once per target (D-0289; operations in the runbook).
+
+**An incident's events in order for each target (FR-048 / NFR-041, iter-0228).** D-0177 kept the order by
+not claiming an event while an earlier event of the incident was undelivered, a dead one included, which
+made one failing webhook silence every other target. The claim now waits only for an attempt (an earlier
+event pending and claimed-and-not-settled, or due), and the delivery keeps the order for each target: the
+worker reads the earlier unfinished events with their records in one statement (`OutboxIncidentOrder`),
+and the fan-outs send an event to a webhook or a subscriber only when it has a record of each earlier event
+addressed to its kind; otherwise it is held, alone. An attempt that failed nowhere and held targets is
+settled by the current state of the holding events in one statement (`SettleHeldOutbox`): held (the attempt
+given back), parked dead at once, or released. One replay of a dead incident event releases the incident's
+whole dead chain; a replay and a held settling are serialised by an advisory lock, and a replay is bounded in
+time (5 s for a lock, 15 s for its statement; past that it answers 503 and changes nothing). No migration;
+the upgrade from a release without FR-045 stops the outbox owners first (D-0293; runbook).
 
 **Services (FR-021, phase 1).** A `Service` is the unit whose reliability is *explicitly
 declared*, and it sits BESIDE monitors rather than above them: a monitor may contribute to

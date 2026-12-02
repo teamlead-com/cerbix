@@ -59,6 +59,10 @@ func (recorderStub) Skip(DeliveryTargetKind, string) bool      { return false }
 func (recorderStub) HasRecord(DeliveryTargetKind, string) bool { return false }
 func (recorderStub) Accepted(DeliveryTargetKind, string)       {}
 func (recorderStub) Failed(DeliveryTargetKind)                 {}
+func (recorderStub) Held(DeliveryTargetKind, string) bool      { return false }
+func (recorderStub) EarlierUnfinishedAddresses(DeliveryTargetKind) bool {
+	return false
+}
 
 func TestDeliveryRecorderInContext(t *testing.T) {
 	if r := DeliveryRecorderFrom(context.Background()); r != nil {

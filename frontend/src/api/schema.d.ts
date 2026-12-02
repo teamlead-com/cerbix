@@ -9360,7 +9360,7 @@ export interface paths {
         };
         /**
          * List dead-lettered outbox events (global admin only)
-         * @description Outbound events (incident webhooks, monitor-transition notifications) that exhausted their delivery retries. System-wide; requires a global admin.
+         * @description Outbound events (incident webhooks, monitor-transition notifications) parked as dead: either they exhausted their delivery retries, or (FR-048) they were parked while held by a dead earlier event of the same incident, in which case they show no attempts and their `last_error` names the holding event. System-wide; requires a global admin.
          */
         get: {
             parameters: {
@@ -9404,7 +9404,7 @@ export interface paths {
         put?: never;
         /**
          * Requeue every dead outbox event (global admin only)
-         * @description Writes the instance audit row `outbox.replay_all` (`<n> events`).
+         * @description Writes the instance audit row `outbox.replay_all` (`<n> events`). The replay is bounded in time (FR-048, D-0293): if it cannot take the replay lock within 5 s, or its statement runs past 15 s, it answers 503, changes no row and writes no audit row.
          */
         post: {
             parameters: {
@@ -9427,6 +9427,15 @@ export interface paths {
                     };
                 };
                 403: components["responses"]["Forbidden"];
+                /** @description The replay timed out (`the replay timed out; nothing was replayed`): no row changed, no audit row. */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -9448,7 +9457,7 @@ export interface paths {
         put?: never;
         /**
          * Requeue one dead outbox event for delivery (global admin only)
-         * @description Writes the instance audit row `outbox.replay` (`event <id>`).
+         * @description For an `incident_event` whose payload names an incident it also replays every other dead event of that incident (the earliest goes first; each is sent only to the targets that have not accepted it). A dead event of any other topic, or an `incident_event` with no incident id, is replayed alone. Writes the instance audit row `outbox.replay`: `event <id>` when the named event alone was replayed, `event <id> (+N of its incident)` when N other dead events of its incident were replayed with it. The replay is bounded in time (FR-048, D-0293): if it cannot take the replay lock within 5 s, or its statement runs past 15 s, it answers 503, changes no row and writes no audit row.
          */
         post: {
             parameters: {
@@ -9471,6 +9480,15 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
+                /** @description The replay timed out (`the replay timed out; nothing was replayed`): no row changed, no audit row. */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -12706,6 +12724,7 @@ export interface components {
             /** @enum {string} */
             status?: "pending" | "pending_fenced" | "delivered" | "dead";
             attempts?: number;
+            /** @description The last failure, or (FR-048) why the event waits. An event held by earlier unfinished events of its incident carries `held: targets waiting: <N>; earliest event holding them: <id> (seq <S>)`; one parked dead while held carries `held: targets waiting: <N>; dead event holding them: <id> (seq <S>) — replay it` (`seq 0` when the payload carries none). A held event spends no attempt. */
             last_error?: string;
             /** @description Raw event payload (topic-specific). */
             payload?: Record<string, never>;

@@ -160,6 +160,47 @@ func (q *fr045Queue) ReleaseOutboxClaim(ctx context.Context, id, token string) (
 	return true, nil
 }
 
+// SettleHeldOutbox is D5's settling over the rows in memory (FR-048): with the token held, the
+// attempt is given back and the row is pending again when a holding row is still pending or claimed,
+// dead when none is and one is dead, and pending with an empty last error when all are delivered or
+// gone. A stale token loses the CAS.
+func (q *fr045Queue) SettleHeldOutbox(ctx context.Context, id, token string, held int, holding []string) (domain.HeldSettlement, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.HeldSettlement{}, err
+	}
+	q.qmu.Lock()
+	defer q.qmu.Unlock()
+	r, ok := q.owns(id, token)
+	if !ok {
+		return domain.HeldSettlement{Outcome: domain.HeldClaimLost}, nil
+	}
+	r.attempts--
+	pending, dead := "", ""
+	for _, h := range holding {
+		hr := q.rows[h]
+		switch {
+		case hr == nil:
+		case (hr.status == "pending" || hr.status == "claimed") && pending == "":
+			pending = h
+		case hr.status == "dead" && dead == "":
+			dead = h
+		}
+	}
+	switch {
+	case pending != "":
+		r.status = "pending"
+		r.lastErr = fmt.Sprintf("held: targets waiting: %d; earliest event holding them: %s (seq 0)", held, pending)
+		return domain.HeldSettlement{Outcome: domain.HeldWaiting, Attempts: r.attempts, LastError: r.lastErr, HoldingEvent: pending}, nil
+	case dead != "":
+		r.status = "dead"
+		r.lastErr = fmt.Sprintf("held: targets waiting: %d; dead event holding them: %s (seq 0) — replay it", held, dead)
+		return domain.HeldSettlement{Outcome: domain.HeldDead, Attempts: r.attempts, LastError: r.lastErr, HoldingEvent: dead}, nil
+	default:
+		r.status, r.lastErr = "pending", ""
+		return domain.HeldSettlement{Outcome: domain.HeldReleased, Attempts: r.attempts}, nil
+	}
+}
+
 // RecordOutboxDelivery is the fake's write, timed.
 func (q *fr045Queue) RecordOutboxDelivery(ctx context.Context, eventID string, kind domain.DeliveryTargetKind, key string) error {
 	start := time.Now()

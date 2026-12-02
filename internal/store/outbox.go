@@ -81,19 +81,28 @@ func (s *Store) ClaimDueOutbox(ctx context.Context, limit int) ([]domain.OutboxE
 		      FROM outbox_events o
 		     WHERE (o.status = 'pending' OR (o.status = 'pending_fenced' AND o.topic = ANY($2)))
 		       AND o.next_attempt_at <= now()
-		       -- D-0177's CAUSAL half, and the only durable half there is. A successor is not handed
-		       -- out while an EARLIER event of the same incident is undelivered, so one batch cannot
-		       -- carry both ends of a lifecycle and two workers cannot race them. A CLAIMED row is
-		       -- not a delivered one, so a claim in flight keeps blocking until it succeeds.
+		       -- D-0177's CAUSAL half, as FR-048 D3 narrows it: the claim waits for an earlier event's
+		       -- ATTEMPT, never for its backoff. A later incident_event is not handed out while an
+		       -- earlier event of the same incident is pending (either waiting status) and either
+		       -- CLAIMED AND NOT SETTLED (claim_token set: an attempt in flight, a worker that stopped)
+		       -- or DUE (new, replayed, released, a backoff run out). So one batch never carries two
+		       -- events of one incident, and while the earlier one is due two concurrent claims never
+		       -- take a later one beside it: a row another session is claiming is still due in this
+		       -- session's snapshot.
 		       --
-		       -- A DEAD predecessor blocks too, deliberately: releasing past it delivers a resolution
-		       -- whose opening was parked for an operator, an ending to an announcement nobody
-		       -- received. The stream waits for the replay, and the dead row is already the thing an
-		       -- operator looks at.
+		       -- An earlier event in its backoff, one held and waiting (D5) and a DEAD one do not stop
+		       -- the claim: FailOutbox and the held settling clear the token, and the order is kept for
+		       -- each target at delivery (D1), where a target that never accepted the earlier event is
+		       -- held until it does — or, for a dead one, until the replay.
+		       --
+		       -- status <> 'delivered' stays, redundant beside the IN list, so that the partial index
+		       -- of migration 00087 serves the sub-query.
 		       AND NOT EXISTS (
 		           SELECT 1 FROM outbox_events pr
 		            WHERE pr.topic = 'incident_event' AND o.topic = 'incident_event'
 		              AND pr.status <> 'delivered'
+		              AND pr.status IN ('pending', 'pending_fenced')
+		              AND (pr.claim_token IS NOT NULL OR pr.next_attempt_at <= now())
 		              AND pr.id <> o.id
 		              AND pr.payload -> 'incident' ->> 'id' = o.payload -> 'incident' ->> 'id'
 		              -- (sequence, created_at, id) as one order. A row written by a producer that
@@ -150,8 +159,9 @@ func (s *Store) ClaimDueOutbox(ctx context.Context, limit int) ([]domain.OutboxE
 	//
 	// It is NOT what keeps an incident's lifecycle in order any more, and it never fully was. The
 	// causal NOT EXISTS in the claim above will not release an event while an earlier event of the
-	// same incident is undelivered, so the two ends of one incident cannot be in a batch together for
-	// this sort to get wrong (D-0177). The delivery-time sequence gate that used to be the other half
+	// same incident is due or claimed and not settled (FR-048 D3), so the two ends of one incident
+	// cannot be in a batch together for this sort to get wrong (D-0177), and the order for each
+	// target is kept at delivery (D1). The delivery-time sequence gate that used to be the other half
 	// of the answer is DELETED: it compared against a sequence that could change while the call it
 	// authorised was in flight, and it dropped openings nobody had received.
 	sort.Slice(out, func(i, j int) bool {
@@ -275,28 +285,92 @@ func (s *Store) ListDeadOutbox(ctx context.Context, limit int) ([]domain.OutboxE
 // ReplayDeadOutbox requeues a single dead event: it resets to pending with a
 // cleared attempt count so the worker delivers it again. ErrNotFound if there is
 // no dead event with that id.
-func (s *Store) ReplayDeadOutbox(ctx context.Context, id string) error {
+//
+// FR-048 D6: when that row is an incident_event whose payload names an incident — a non-empty
+// `incident.id` — the same statement also requeues every other dead incident_event of that incident,
+// so any row of the incident releases its whole dead chain and none is replayed ahead of the one that
+// holds it (the claim takes the earliest first, D3; delivery keeps the order for each target, D1). A
+// dead row of another topic, or an incident_event naming no incident, is replayed alone. "The same
+// incident" is the claim's: equal `payload -> 'incident' ->> 'id'`.
+//
+// It returns how many rows it set pending — the named row and the rest of its chain — so that what
+// the caller reports (the audit row) is what the replay did, not only the id it was given.
+//
+// It is bounded in time (D-0293): see inBoundedOutboxReplayTx. ErrOutboxReplayTimeout when a bound
+// ended it, having changed no row.
+func (s *Store) ReplayDeadOutbox(ctx context.Context, id string) (int, error) {
+	var n int64
+	err := s.inBoundedOutboxReplayTx(ctx, "replay dead outbox", func(tctx context.Context, tx pgx.Tx) (err error) {
+		n, err = replayDeadOutboxTx(tctx, tx, id)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		return 0, ErrNotFound
+	}
+	return int(n), nil
+}
+
+// replayDeadOutboxTx is ReplayDeadOutbox's work inside tx: the replay lock, then the one statement.
+// It returns the number of rows set pending.
+func replayDeadOutboxTx(ctx context.Context, tx pgx.Tx, id string) (int64, error) {
+	if err := lockOutboxReplay(ctx, tx, false); err != nil {
+		return 0, fmt.Errorf("store: replay dead outbox: %w", err)
+	}
 	// The claimable class is restored from the IMMUTABLE fenced column — a fenced
 	// row replays as 'pending_fenced', never legacy 'pending' (the demotion CHECK
 	// would reject that anyway; this is the write that stays inside the contract).
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE outbox_events
+	//
+	// `chain` is the named row's incident, only when the named row is a dead incident_event naming
+	// one; otherwise it is empty and `e.id = $1` alone can match. The named row is matched in every
+	// case, so ErrNotFound still means exactly "no dead event with that id".
+	tag, err := tx.Exec(ctx, `
+		WITH chain AS (
+		    SELECT n.payload -> 'incident' ->> 'id' AS incident_id
+		      FROM outbox_events n
+		     WHERE n.id = $1 AND n.status = 'dead' AND n.topic = 'incident_event'
+		       AND COALESCE(n.payload -> 'incident' ->> 'id', '') <> ''
+		)
+		UPDATE outbox_events e
 		   SET status = CASE WHEN fenced THEN 'pending_fenced' ELSE 'pending' END,
 		       attempts = 0, next_attempt_at = now(), last_error = '', updated_at = now()
-		 WHERE id = $1 AND status = 'dead'`, id)
+		 WHERE e.status = 'dead'
+		   AND (e.id = $1
+		        OR (e.topic = 'incident_event'
+		            AND e.payload -> 'incident' ->> 'id' = (SELECT incident_id FROM chain)))`, id)
 	if err != nil {
-		return fmt.Errorf("store: replay dead outbox: %w", err)
+		return 0, fmt.Errorf("store: replay dead outbox: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return tag.RowsAffected(), nil
 }
 
 // ReplayAllDeadOutbox requeues every dead event and returns how many were reset.
+//
+// It takes the replay lock first, as ReplayDeadOutbox does (FR-048 D5/D6), so an event a held
+// settling is parking dead right now is in the set this replay releases.
+//
+// It is bounded in time as ReplayDeadOutbox is (D-0293): see inBoundedOutboxReplayTx.
 func (s *Store) ReplayAllDeadOutbox(ctx context.Context) (int, error) {
+	var n int64
+	err := s.inBoundedOutboxReplayTx(ctx, "replay all dead outbox", func(tctx context.Context, tx pgx.Tx) (err error) {
+		n, err = replayAllDeadOutboxTx(tctx, tx)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}
+
+// replayAllDeadOutboxTx is ReplayAllDeadOutbox's work inside tx: the replay lock, then the statement.
+func replayAllDeadOutboxTx(ctx context.Context, tx pgx.Tx) (int64, error) {
+	if err := lockOutboxReplay(ctx, tx, false); err != nil {
+		return 0, fmt.Errorf("store: replay all dead outbox: %w", err)
+	}
 	// Same class restoration as ReplayDeadOutbox, for every dead row at once.
-	tag, err := s.pool.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		UPDATE outbox_events
 		   SET status = CASE WHEN fenced THEN 'pending_fenced' ELSE 'pending' END,
 		       attempts = 0, next_attempt_at = now(), last_error = '', updated_at = now()
@@ -304,13 +378,17 @@ func (s *Store) ReplayAllDeadOutbox(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("store: replay all dead outbox: %w", err)
 	}
-	return int(tag.RowsAffected()), nil
+	return tag.RowsAffected(), nil
 }
 
 // FailOutbox records a failed delivery attempt. The row stays pending (it becomes
 // due again at its leased next_attempt_at) until attempts reaches maxAttempts, at
 // which point it is parked as dead for operator inspection. attempts was already
 // incremented by ClaimDueOutbox.
+//
+// The claim token is cleared (FR-048 D3): a row that failed and waits for its backoff must not look
+// like one being delivered now, or it would stop the claim of its incident's later events for the
+// whole backoff. A stale worker's settling with the old token still matches nothing.
 func (s *Store) FailOutbox(ctx context.Context, id, claimToken, lastErr string, maxAttempts int) (bool, error) {
 	// Same claimToken CAS as MarkOutboxDelivered: a stale worker's failure must not
 	// regress a row another worker already delivered (or re-claimed).
@@ -320,6 +398,7 @@ func (s *Store) FailOutbox(ctx context.Context, id, claimToken, lastErr string, 
 		                      WHEN fenced THEN 'pending_fenced'
 		                      ELSE 'pending' END,
 		        last_error = $3,
+		        claim_token = NULL,
 		        updated_at = now()
 		  WHERE id = $1 AND claim_token = $2`,
 		id, claimToken, lastErr, maxAttempts)
@@ -374,4 +453,323 @@ func (s *Store) RecordOutboxDelivery(ctx context.Context, eventID string, kind d
 		return nil
 	}
 	return fmt.Errorf("store: record outbox delivery: %w", err)
+}
+
+// OutboxIncidentOrder is FR-048 D8's read, taken immediately before an incident_event's fan-out:
+// the event's own records and, for every earlier unfinished incident_event of the same incident in D1's
+// order `(COALESCE(seq, 0), created_at, id)`, its id, status, created_at, payload and records.
+//
+// ONE statement, so one snapshot: the event's row and the earlier rows are a UNION ALL, and the
+// records are LEFT JOINed to it, so an event without earlier events and an earlier event without
+// records both come back. "Unfinished" is `status <> 'delivered'` — pending in either class, or dead —
+// which is also the partial index of 00087; "the same incident" is the claim's, equal
+// `payload -> 'incident' ->> 'id'`; `seq` lives only in the payload (`payload ->> 'seq'`), 0 when it
+// carries none. An event that is not an incident_event reads its own records and nothing earlier; an
+// event without a row reads as empty sets.
+func (s *Store) OutboxIncidentOrder(ctx context.Context, eventID string) (domain.IncidentOrderRead, error) {
+	rows, err := s.pool.Query(ctx, `
+		WITH me AS (
+		    SELECT id, topic, payload -> 'incident' ->> 'id' AS incident_id,
+		           COALESCE((payload ->> 'seq')::bigint, 0) AS seq, created_at
+		      FROM outbox_events
+		     WHERE id = $1
+		), events AS (
+		    SELECT true AS own, me.id, ''::text AS status, me.created_at, NULL::jsonb AS payload,
+		           me.seq
+		      FROM me
+		    UNION ALL
+		    SELECT false, pr.id, pr.status, pr.created_at, pr.payload,
+		           COALESCE((pr.payload ->> 'seq')::bigint, 0)
+		      FROM me
+		      JOIN outbox_events pr
+		        ON pr.topic = 'incident_event' AND me.topic = 'incident_event'
+		       AND pr.status <> 'delivered'
+		       AND pr.id <> me.id
+		       AND pr.payload -> 'incident' ->> 'id' = me.incident_id
+		       AND (COALESCE((pr.payload ->> 'seq')::bigint, 0), pr.created_at, pr.id)
+		         < (me.seq, me.created_at, me.id)
+		)
+		SELECT ev.own, ev.id::text, ev.status, ev.created_at, ev.payload, ev.seq, d.target_kind, d.target_key
+		  FROM events ev
+		  LEFT JOIN outbox_deliveries d ON d.outbox_event_id = ev.id
+		 ORDER BY ev.own DESC, ev.seq, ev.created_at, ev.id`, eventID)
+	if err != nil {
+		return domain.IncidentOrderRead{}, fmt.Errorf("store: outbox incident order: %w", err)
+	}
+	defer rows.Close()
+	out := domain.IncidentOrderRead{Own: domain.DeliveredTargets{}}
+	for rows.Next() {
+		var (
+			own       bool
+			id        string
+			status    string
+			createdAt time.Time
+			payload   []byte
+			seq       int64
+			kind, key *string
+		)
+		if err := rows.Scan(&own, &id, &status, &createdAt, &payload, &seq, &kind, &key); err != nil {
+			return domain.IncidentOrderRead{}, fmt.Errorf("store: scan outbox incident order: %w", err)
+		}
+		recs := out.Own
+		if !own {
+			// Rows of one earlier event are adjacent: the ORDER BY's keys end in its id.
+			if n := len(out.Earlier); n == 0 || out.Earlier[n-1].ID != id {
+				out.Earlier = append(out.Earlier, domain.EarlierIncidentEvent{
+					ID: id, Status: status, CreatedAt: createdAt, Seq: seq, Payload: payload,
+					Delivered: domain.DeliveredTargets{},
+				})
+			}
+			recs = out.Earlier[len(out.Earlier)-1].Delivered
+		}
+		if kind != nil && key != nil {
+			recs.Add(domain.DeliveryTargetKind(*kind), *key)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return domain.IncidentOrderRead{}, fmt.Errorf("store: iterate outbox incident order: %w", err)
+	}
+	return out, nil
+}
+
+// SettleHeldOutbox is FR-048 D5's settling of an attempt that failed nowhere and held targets: the
+// claim of event id, guarded by claimToken, given the number of targets held and the ids of the
+// holding events (the earlier unfinished events that held at least one target).
+//
+// ONE statement, deciding by the holding events' state at that moment, not at the read: it gives the
+// attempt back (`attempts - 1`), clears the token, keeps the status's class, and
+//   - at least one holding event pending (either class): HeldWaiting — stays pending, due five seconds
+//     after the latest of now() and the earliest backoff end among the pending holding events, where a
+//     claimed and not settled one counts as now() (its next_attempt_at is a lease, not a backoff);
+//   - none pending, at least one dead: HeldDead — parked dead at once;
+//   - every one delivered, or gone: HeldReleased — stays pending, due at once, last_error empty.
+//
+// The id named in the sentence is the earliest, by D1's order, of the holding events whose status is
+// not 'delivered' at the settling (for HeldDead, the earliest dead one), with its payload `seq`, 0 when
+// it carries none. A token that no longer matches changes nothing and answers HeldClaimLost.
+func (s *Store) SettleHeldOutbox(ctx context.Context, id, claimToken string, heldTargets int, holdingIDs []string) (domain.HeldSettlement, error) {
+	tx, err := s.pool.BeginTx(ctx, outboxReplayTxOptions)
+	if err != nil {
+		return domain.HeldSettlement{}, fmt.Errorf("store: settle held outbox: begin: %w", err)
+	}
+	defer rollbackDetached(ctx, tx)
+	out, err := settleHeldOutboxTx(ctx, tx, id, claimToken, heldTargets, holdingIDs)
+	if err != nil {
+		return domain.HeldSettlement{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.HeldSettlement{}, fmt.Errorf("store: settle held outbox: commit: %w", err)
+	}
+	return out, nil
+}
+
+// settleHeldOutboxTx is SettleHeldOutbox's work inside tx: the replay lock, shared, then the one
+// statement that settles.
+func settleHeldOutboxTx(ctx context.Context, tx pgx.Tx, id, claimToken string, heldTargets int, holdingIDs []string) (domain.HeldSettlement, error) {
+	if err := lockOutboxReplay(ctx, tx, true); err != nil {
+		return domain.HeldSettlement{}, fmt.Errorf("store: settle held outbox: %w", err)
+	}
+	if holdingIDs == nil {
+		holdingIDs = []string{}
+	}
+	var (
+		out     domain.HeldSettlement
+		outcome string
+		named   *string
+		seq     *int64
+	)
+	err := tx.QueryRow(ctx, `
+		WITH holding AS (
+		    SELECT h.id, h.status, h.claim_token, h.next_attempt_at, h.created_at,
+		           COALESCE((h.payload ->> 'seq')::bigint, 0) AS seq
+		      FROM outbox_events h
+		     WHERE h.id = ANY($4::uuid[]) AND h.status <> 'delivered'
+		), verdict AS (
+		    SELECT EXISTS (SELECT 1 FROM holding WHERE status IN ('pending', 'pending_fenced')) AS any_pending,
+		           EXISTS (SELECT 1 FROM holding WHERE status = 'dead') AS any_dead,
+		           (SELECT min(CASE WHEN claim_token IS NOT NULL THEN now() ELSE next_attempt_at END)
+		              FROM holding WHERE status IN ('pending', 'pending_fenced')) AS earliest_end
+		), named AS (
+		    SELECT id, seq FROM holding ORDER BY seq, created_at, id LIMIT 1
+		), decided AS (
+		    SELECT v.any_pending, v.any_dead, v.earliest_end, n.id AS named_id, n.seq AS named_seq,
+		           CASE WHEN v.any_pending THEN 'held' WHEN v.any_dead THEN 'dead' ELSE 'released' END AS outcome
+		      FROM verdict v LEFT JOIN named n ON true
+		)
+		UPDATE outbox_events e
+		   SET attempts = greatest(e.attempts - 1, 0),
+		       claim_token = NULL,
+		       status = CASE WHEN d.outcome = 'dead' THEN 'dead' ELSE e.status END,
+		       next_attempt_at = CASE d.outcome
+		                             WHEN 'held' THEN greatest(now(), d.earliest_end) + interval '5 seconds'
+		                             WHEN 'released' THEN now()
+		                             ELSE e.next_attempt_at END,
+		       last_error = CASE d.outcome
+		                        WHEN 'held' THEN format('held: targets waiting: %s; earliest event holding them: %s (seq %s)',
+		                                                $3::int, d.named_id, d.named_seq)
+		                        WHEN 'dead' THEN format('held: targets waiting: %s; dead event holding them: %s (seq %s) — replay it',
+		                                                $3::int, d.named_id, d.named_seq)
+		                        ELSE '' END,
+		       updated_at = now()
+		  FROM decided d
+		 WHERE e.id = $1 AND e.claim_token = $2 AND e.status IN ('pending', 'pending_fenced')
+		 RETURNING d.outcome, e.attempts, e.last_error,
+		           CASE WHEN d.outcome = 'released' THEN NULL ELSE d.named_id::text END,
+		           CASE WHEN d.outcome = 'released' THEN NULL ELSE d.named_seq END`,
+		id, claimToken, heldTargets, holdingIDs).Scan(&outcome, &out.Attempts, &out.LastError, &named, &seq)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.HeldSettlement{Outcome: domain.HeldClaimLost}, nil
+	}
+	if err != nil {
+		return domain.HeldSettlement{}, fmt.Errorf("store: settle held outbox: %w", err)
+	}
+	out.Outcome = domain.HeldOutcome(outcome)
+	if named != nil {
+		out.HoldingEvent = *named
+	}
+	if seq != nil {
+		out.HoldingSeq = *seq
+	}
+	return out, nil
+}
+
+// outboxReplayLockKey is the advisory-lock key that serialises a replay of dead outbox events against
+// a held settling (FR-048 D5/D6): slot 5 of the "cerbix" + slot namespace (slot 1 scheduler
+// leadership, 2 migrations, 3 gate maintenance, 4 audit retention). One fixed key for the whole
+// outbox, taken per transaction; TestTheOutboxReplayLockKeyIsItsOwnSlot keeps it distinct.
+const outboxReplayLockKey int64 = 0x6365726269780005
+
+// ErrOutboxReplayTimeout says a replay of dead outbox events was ended by its time bound (D-0293): it
+// could not take the replay lock or a row lock within outboxReplayLockTimeout, a statement ran past
+// outboxReplayStatementTimeout, or the client net outboxReplayClientNet ran out. The transaction was
+// rolled back — the replay lock is transaction-scoped and went with it — and no row changed.
+var ErrOutboxReplayTimeout = errors.New("store: the outbox replay timed out")
+
+// The bounds of a replay of dead outbox events (FR-048, D-0293). Package variables only so tests can
+// shorten them; production is 5 s, 15 s and 25 s.
+//
+// The limit chosen: inside the replay's transaction, BEFORE the replay lock is asked for,
+// `SET LOCAL lock_timeout = '5s'` and `SET LOCAL statement_timeout = '15s'`; the server speaks first.
+// A held settling holds the replay lock shared for one short transaction (milliseconds), so 5 s of
+// waiting for that lock, or for a row lock, means something is stuck, and the operator is better
+// served by a prompt "try again" than by a request that hangs — the HTTP server deliberately has no
+// WriteTimeout (internal/httpsrv/server.go), so nothing else would end it. 15 s covers updating the
+// whole dead-letter list in one statement. The client-side net is 25 s, longer than 5 s + 15 s, so the
+// server's error always arrives first: when the client cancel wins, pgx closes the connection (the
+// D-0159 reasoning in deadlinetx.go's header).
+var (
+	outboxReplayLockTimeout      = 5 * time.Second
+	outboxReplayStatementTimeout = 15 * time.Second
+	outboxReplayClientNet        = 25 * time.Second
+)
+
+// outboxReplayBeforeCommit is a test seam, nil in production: called with the replay's transaction
+// after its statement and before its commit.
+var outboxReplayBeforeCommit func(ctx context.Context, tx pgx.Tx)
+
+// inBoundedOutboxReplayTx runs fn — a replay's lock and statement — in one READ COMMITTED transaction
+// bounded as the variables above say. The SET LOCALs come before fn takes the replay lock; SET takes no
+// snapshot, so lockOutboxReplay's reasoning (each statement's snapshot after the lock) is unchanged.
+//
+// A bound that ends it — lock_timeout (55P03), statement_timeout (57014) or the client net — answers
+// ErrOutboxReplayTimeout. A caller whose context has ended gets its own error, never the sentinel, and
+// no commit is sent for it: the context check before the commit closes the window BEFORE the commit,
+// so a replay whose request is gone by then changes no row (and the handler writes no audit row). AFTER
+// the commit the handler writes the audit row on a context of its own (api's audit helper: detached
+// from the request's cancellation, bounded by auditWriteTimeout), so a request that leaves right after
+// the commit is still audited. The act and its audit row are two transactions, not one: a failure of
+// the audit write itself — the database gone, the bound reached — still leaves a committed replay
+// without its row, logged as audit_record_failed. The rollback runs on a context of its own
+// (rollbackDetached), so it is sent even then.
+func (s *Store) inBoundedOutboxReplayTx(ctx context.Context, op string, fn func(context.Context, pgx.Tx) error) error {
+	tctx, cancel := context.WithTimeout(ctx, outboxReplayClientNet)
+	defer cancel()
+	tx, err := s.pool.BeginTx(tctx, outboxReplayTxOptions)
+	if err != nil {
+		return outboxReplayTimeoutOr(ctx, tctx, fmt.Errorf("store: %s: begin: %w", op, err))
+	}
+	defer rollbackDetached(ctx, tx)
+	if _, err := tx.Exec(tctx, fmt.Sprintf(`SET LOCAL lock_timeout = '%dms'; SET LOCAL statement_timeout = '%dms'`,
+		outboxReplayLockTimeout.Milliseconds(), outboxReplayStatementTimeout.Milliseconds())); err != nil {
+		return outboxReplayTimeoutOr(ctx, tctx, fmt.Errorf("store: %s: bounds: %w", op, err))
+	}
+	if err := fn(tctx, tx); err != nil {
+		return outboxReplayTimeoutOr(ctx, tctx, err)
+	}
+	if outboxReplayBeforeCommit != nil {
+		outboxReplayBeforeCommit(tctx, tx)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("store: %s: %w", op, err)
+	}
+	if err := tx.Commit(tctx); err != nil {
+		return outboxReplayTimeoutOr(ctx, tctx, fmt.Errorf("store: %s: commit: %w", op, err))
+	}
+	return nil
+}
+
+// outboxReplayTimeoutOr wraps err in ErrOutboxReplayTimeout when a replay bound ended the work: the
+// server's lock or statement bound, or the client net (tctx over while the caller's ctx lives). A
+// caller's ended context is the caller's error, returned as it is.
+func outboxReplayTimeoutOr(ctx, tctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return err
+	}
+	if code := pgErrCode(err); code == "55P03" || code == "57014" || tctx.Err() != nil {
+		return fmt.Errorf("%w: %w", ErrOutboxReplayTimeout, err)
+	}
+	return err
+}
+
+// rollbackDetached rolls tx back on a context independent of ctx's cancellation and bounded by one
+// second, so the rollback is sent even when the caller's context is gone (the pattern of the gate
+// maintenance pass). After a commit it is a no-op (pgx.ErrTxClosed, ignored); a deferred rollback has
+// no one to report any other failure to, and a failed one makes pgx close the connection, which ends
+// the session and its transaction with it.
+func rollbackDetached(ctx context.Context, tx pgx.Tx) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	_ = tx.Rollback(rctx)
+}
+
+// outboxReplayTxOptions begins every transaction that takes the outbox replay lock: READ COMMITTED,
+// whatever the session's default, so each statement's snapshot is taken after the lock is granted
+// (see lockOutboxReplay).
+var outboxReplayTxOptions = pgx.TxOptions{IsoLevel: pgx.ReadCommitted}
+
+// lockOutboxReplay takes the outbox replay lock for the rest of tx: shared for a held settling,
+// exclusive for a replay.
+//
+// Why it exists. A held settling decides by the holding events' state in its statement's snapshot,
+// and a replay releases the dead rows in ITS statement's snapshot. Without an order between them, a
+// replay that commits after a settling's snapshot was taken — but before the settling commits — sees
+// the held event still pending and does not release it, while the settling sees the holding event
+// still dead and parks the held event dead naming it. The holding event is then pending again and the
+// held event is stranded dead behind it, its sentence naming an id that is no longer dead: exactly
+// what D6's "any row of the incident releases all of them" says cannot happen. A row lock on the
+// holding events does not close it, because the replay's snapshot can still miss a row a settling is
+// parking dead.
+//
+// With the lock taken BEFORE the statement in the same READ COMMITTED transaction, each statement's
+// snapshot is taken after the other side committed: a settling waits for a replay in flight and then
+// sees the holding event pending (held, not dead); a replay waits for settlings in flight and then
+// sees the event they parked dead and releases it with the chain. Settlings share the lock and never
+// wait for one another; a replay is an operator's action and rare. Nothing else takes this key, so it
+// adds no lock-order edge: a replay acquires row locks only after it, a settling only the event's.
+//
+// READ COMMITTED is pinned, not assumed: every transaction that takes this lock begins with
+// outboxReplayTxOptions. Under REPEATABLE READ — a server's or a database's
+// `default_transaction_isolation` can make it every transaction's level — the snapshot is the
+// transaction's first statement's, which is the lock statement itself, taken BEFORE the wait; the
+// statement after the lock would then decide by the state from before the other side committed, and
+// the strand above reopens (TestTheReplayLockHoldsUnderARepeatableReadDefault).
+func lockOutboxReplay(ctx context.Context, tx pgx.Tx, shared bool) error {
+	q := `SELECT pg_advisory_xact_lock($1)`
+	if shared {
+		q = `SELECT pg_advisory_xact_lock_shared($1)`
+	}
+	if _, err := tx.Exec(ctx, q, outboxReplayLockKey); err != nil {
+		return fmt.Errorf("outbox replay lock: %w", err)
+	}
+	return nil
 }

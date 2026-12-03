@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -32,6 +33,12 @@ type fakeApplier struct {
 	countsErr  error // injected: FileProviderCounts failure
 	countsMgd  int
 	countsOrph int
+	// FR-049: the pool queries a reconcile makes, counted, and the holder kind of every long-lived
+	// election — a reconcile that stopped for a lost leadership makes no further pool query.
+	projectsCalls atomic.Int32
+	countsCalls   atomic.Int32
+	holdersMu     sync.Mutex
+	holders       []store.LeaderHolder
 }
 
 func (f *fakeApplier) sess() *fakeSession {
@@ -40,45 +47,125 @@ func (f *fakeApplier) sess() *fakeSession {
 	}
 	return f.session
 }
-func (f *fakeApplier) TryBecomeLeaderSession(context.Context, int64) (LeaderSession, bool, error) {
+
+// TryBecomeLongLivedLeader is the provider's election since FR-049.
+func (f *fakeApplier) TryBecomeLongLivedLeader(_ context.Context, _ int64, holder store.LeaderHolder) (LeaderSession, bool, error) {
+	f.holdersMu.Lock()
+	f.holders = append(f.holders, holder)
+	f.holdersMu.Unlock()
 	return f.sess(), true, nil
 }
+
 func (f *fakeApplier) FileProviderProjects(_ context.Context, _ string) ([]store.TenantRef, error) {
+	f.projectsCalls.Add(1)
 	if f.ownedErr != nil {
 		return nil, f.ownedErr
 	}
 	return f.owned, nil
 }
 func (f *fakeApplier) FileProviderCounts(_ context.Context, _ string) (int, int, error) {
+	f.countsCalls.Add(1)
 	if f.countsErr != nil {
 		return 0, 0, f.countsErr
 	}
 	return f.countsMgd, f.countsOrph, nil
 }
 
+// fencedCall is one call a reconcile made on its session: an apply (with the project and how many
+// monitors it carried — 0 for the apply that removes a project whose bundle is gone), an attempt
+// record or an attempt record by path.
+type fencedCall struct {
+	kind     string // "apply", "attempt", "attempt_by_path"
+	project  string
+	monitors int
+}
+
 // fakeSession is a fenced-apply stand-in that records the mutating calls + attempts.
+//
+// FR-049: it keeps the real session's Lost() rule — sticky, first cause kept. A call `refuse` picks
+// answers store.ErrLeadershipLost and marks the session lost for `epoch`, a Check that answers false
+// or an error marks it `check_failed`, and lockClosed stands in for the local test of the lock
+// connection. A lost session refuses every later fenced call without doing it, as the real one does.
 type fakeSession struct {
 	calls          []applyCall
 	attempts       int
 	attemptsByPath int
 	noChange       bool   // when true, every apply reports NoChange (steady-state no-op)
 	applyErrProj   string // when non-empty, ApplyFileManagedBundle fails for this project
+
+	fenced     []fencedCall // every fenced call in order, refused ones included
+	refuse     func(fencedCall) bool
+	lockClosed func() bool
+	checkHeld  func() (bool, error)
+	checkCalls atomic.Int32
+
+	lostMu     sync.Mutex
+	lostReason string
 }
 
-func (s *fakeSession) Check(context.Context) (bool, error) { return true, nil }
-func (s *fakeSession) Release()                            {}
+func (s *fakeSession) markLost(reason string) {
+	s.lostMu.Lock()
+	defer s.lostMu.Unlock()
+	if s.lostReason == "" {
+		s.lostReason = reason
+	}
+}
+
+func (s *fakeSession) Lost() (string, bool) {
+	if s.lockClosed != nil && s.lockClosed() {
+		s.markLost(store.LeadershipLostLockConnectionClosed)
+	}
+	s.lostMu.Lock()
+	defer s.lostMu.Unlock()
+	return s.lostReason, s.lostReason != ""
+}
+
+// fence records the call and answers ErrLeadershipLost when the session is lost or `refuse` picks it.
+func (s *fakeSession) fence(c fencedCall) error {
+	s.fenced = append(s.fenced, c)
+	if _, lost := s.Lost(); lost {
+		return fmt.Errorf("store: fenced call: %w", store.ErrLeadershipLost)
+	}
+	if s.refuse != nil && s.refuse(c) {
+		s.markLost(store.LeadershipLostEpoch)
+		return fmt.Errorf("store: fenced call: %w", store.ErrLeadershipLost)
+	}
+	return nil
+}
+
+func (s *fakeSession) Check(context.Context) (bool, error) {
+	s.checkCalls.Add(1)
+	if s.checkHeld == nil {
+		return true, nil
+	}
+	held, err := s.checkHeld()
+	if err != nil || !held {
+		s.markLost(store.LeadershipLostCheckFailed)
+	}
+	return held, err
+}
+func (s *fakeSession) Release() {}
 func (s *fakeSession) ApplyFileManagedBundle(_ context.Context, _ string, dp *fileprovider.DesiredProject, path string, _ time.Duration, _ int, allowAbsence bool) (store.ApplyResult, error) {
+	if err := s.fence(fencedCall{kind: "apply", project: dp.Project, monitors: len(dp.Monitors)}); err != nil {
+		return store.ApplyResult{}, err
+	}
 	s.calls = append(s.calls, applyCall{dp.Organization, dp.Project, len(dp.Monitors), path, allowAbsence})
 	if s.applyErrProj != "" && dp.Project == s.applyErrProj {
 		return store.ApplyResult{}, store.ErrBundleTenantNotFound
 	}
 	return store.ApplyResult{Organization: dp.Organization, Project: dp.Project, NoChange: s.noChange}, nil
 }
-func (s *fakeSession) RecordBundleAttempt(_ context.Context, _, _, _, _, _, _ string) error {
+func (s *fakeSession) RecordBundleAttempt(_ context.Context, _, _, proj, _, _, _ string) error {
+	if err := s.fence(fencedCall{kind: "attempt", project: proj}); err != nil {
+		return err
+	}
 	s.attempts++
 	return nil
 }
 func (s *fakeSession) RecordBundleAttemptByPath(_ context.Context, _, _, _, _ string) error {
+	if err := s.fence(fencedCall{kind: "attempt_by_path"}); err != nil {
+		return err
+	}
 	s.attemptsByPath++
 	return nil
 }
@@ -97,9 +184,29 @@ func testProvider(dir string, applier Applier) *Provider {
 	return New("platform", cfg, applier, slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 
+// write puts body at dir/name whole: it writes a temporary file whose name starts with a dot —
+// which the scan and the fingerprint both skip — and renames it over name. A poll or a reconcile
+// running beside the test sees the file as it was or as it is now, never empty or half-written,
+// as os.WriteFile (which truncates first) would let it.
 func write(t *testing.T, dir, name, body string) {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+	dst := filepath.Join(dir, name)
+	f, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".tmp-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := f.Name()
+	if _, err := f.WriteString(body); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
 		t.Fatal(err)
 	}
 }

@@ -23,28 +23,33 @@ import (
 // advisoryLockKey is the well-known key for scheduler leadership.
 const advisoryLockKey int64 = 0x6365726269780001 // "cerbix" + slot 1
 
-// Store is the persistence surface the scheduler needs.
-// LeaderSession is a held leadership whose fenced work runs on the lock-owning connection,
-// so losing the lock aborts an in-flight batch instead of letting it commit behind the new
-// leader. Implemented by *store.LeaderSession.
+// LeaderSession is a held long-lived leadership (FR-049 D1/D2). The advisory lock lives on a
+// lock connection that carries no budgeted work; the fenced work runs on a work connection, in
+// transactions that each open with the leader's epoch, so a deposed leader's transaction cannot
+// commit once a successor holds its epoch. Implemented by *store.LeaderSession.
 type LeaderSession interface {
 	Check(ctx context.Context) (bool, error)
 	Release()
-	// RunServiceSlice works the service-reliability queue until the deadline, on the
-	// lock-owning connection. It reports whether it found anything to do.
+	// Lost reports, sticky, whether the session is known to be lost and the first cause: a
+	// fenced call refused for a moved epoch, the lock connection closed (a local test, no
+	// statement), or a failed Check (D5). It costs no round trip, so lead asks it at the start
+	// of every tick and after each fenced call.
+	Lost() (reason string, lost bool)
+	// RunServiceSlice works the service-reliability queue until the deadline, in fenced
+	// transactions. It reports whether it found anything to do.
 	RunServiceSlice(ctx context.Context, deadline time.Time) (bool, error)
-	// EvaluateServiceAlerts and EvaluateServiceBurnAlerts run the two FR-021 §16 alert slices on
-	// that same connection. They belong here rather than on Store because an evaluation writes
-	// the arming state that silences OTHER monitors' alerts and publishes pages: a deposed leader
-	// committing one behind its successor could tell people an alert ended while the real leader
-	// keeps it firing.
+	// EvaluateServiceAlerts and EvaluateServiceBurnAlerts run the two FR-021 §16 alert slices,
+	// each in one fenced transaction. They belong here rather than on Store because an
+	// evaluation writes the arming state that silences OTHER monitors' alerts and publishes
+	// pages: a deposed leader committing one behind its successor could tell people an alert
+	// ended while the real leader keeps it firing.
 	EvaluateServiceAlerts(ctx context.Context, cadence time.Duration) (store.ServiceAlertEvaluation, error)
 	EvaluateServiceBurnAlerts(ctx context.Context, cadence time.Duration) (store.ServiceBurnEvaluation, error)
 }
 
 // StoreAdapter widens *store.Store to the Store interface.
 //
-// It exists for one narrow reason: TryBecomeLeaderSession returns the CONCRETE
+// It exists for one narrow reason: TryBecomeLongLivedLeader returns the CONCRETE
 // *store.LeaderSession, and Go has no return-type covariance, so the concrete type does not
 // satisfy an interface method returning the LeaderSession interface. Embedding forwards
 // every other method untouched and the explicit one below performs the widening — the same
@@ -54,9 +59,9 @@ type StoreAdapter struct{ *store.Store }
 // NewStoreAdapter wraps a *store.Store for the scheduler.
 func NewStoreAdapter(st *store.Store) Store { return StoreAdapter{Store: st} }
 
-// TryBecomeLeaderSession widens the concrete session to the interface.
-func (a StoreAdapter) TryBecomeLeaderSession(ctx context.Context, key int64) (LeaderSession, bool, error) {
-	ls, ok, err := a.Store.TryBecomeLeaderSession(ctx, key)
+// TryBecomeLongLivedLeader widens the concrete session to the interface.
+func (a StoreAdapter) TryBecomeLongLivedLeader(ctx context.Context, key int64, holder store.LeaderHolder) (LeaderSession, bool, error) {
+	ls, ok, err := a.Store.TryBecomeLongLivedLeader(ctx, key, holder)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
@@ -73,12 +78,13 @@ type Store interface {
 	MaterializeExecutionConfigs(ctx context.Context, monitorIDs []string, carrierByRegion map[string]int) ([]store.MaterializedExecution, error)
 	StalePushMonitors(ctx context.Context) ([]domain.Monitor, error)
 	RecordDeadmanResult(ctx context.Context, monitorID string, revision int64, cutoff time.Time) (store.ResultOutcome, error)
-	// TryBecomeLeaderSession elects on a PINNED connection and hands back a session whose
-	// fenced work runs on that same connection. It replaced TryBecomeLeader, which let
-	// writes use the pool: a deposed leader could then still commit a pooled transaction
-	// after a successor existed, and the 5s watchdog only narrowed that window rather than
-	// closing it (FR-021 §10.7).
-	TryBecomeLeaderSession(ctx context.Context, key int64) (LeaderSession, bool, error)
+	// TryBecomeLongLivedLeader elects a long-lived holder (FR-049 D1/D2): the advisory lock on a
+	// lock connection that carries no budgeted work, and an epoch that fences every transaction
+	// of the session's work connection. A statement refused for its budget then costs a work
+	// connection, never the leadership — the single-connection session it replaced lost its lock
+	// whenever a slice's client deadline closed the socket (iter-0227 § P). The scheduler elects
+	// as store.LeaderHolderScheduler.
+	TryBecomeLongLivedLeader(ctx context.Context, key int64, holder store.LeaderHolder) (LeaderSession, bool, error)
 	RollupDailyAvailability(ctx context.Context, from, to time.Time) error
 	EnsureHeartbeatPartitions(ctx context.Context, ahead int) error
 	// FR-032 phase B2 (D-0237). The expected-run ledger's three leader-side statements.
@@ -229,6 +235,9 @@ type ServiceStatsSink interface {
 	SetServiceWedged(wedged bool, reason string)
 	SetServiceFactMaintenance(ok bool, nowUnix int64)
 	ClearServiceReliabilityStats()
+	// RecordServiceSlice counts one slice by outcome: worked, empty, budget (refused for its
+	// budget — FR-049 D4, logged at WARN, not an error) or error. A slice refused for a lost
+	// leadership and a slice cut short by the leader's own stop have no outcome.
 	RecordServiceSlice(outcome string)
 	// The §16.6b evaluator families. Counters come from what a slice DID, the pass gauges from
 	// each successful pass, the stats from the out-of-band sample.
@@ -1314,7 +1323,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		session, ok, err := s.store.TryBecomeLeaderSession(ctx, s.leaderKey)
+		session, ok, err := s.store.TryBecomeLongLivedLeader(ctx, s.leaderKey, store.LeaderHolderScheduler)
 		if err != nil {
 			s.logger.Error("leader_election_failed", "error", err.Error())
 			if !sleep(ctx, s.retry) {
@@ -1477,25 +1486,36 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 			// (spec §12). A zero lastRefresh makes the tick's refresh guard fire immediately.
 			lastRefresh = time.Time{}
 		case now := <-ticker.C:
-			// Anti-split-brain watchdog: verify we still hold the lock before doing
-			// any leader work this tick. On loss (connection died, Postgres blip)
-			// step down immediately so we stop dispatching against a lock we no
-			// longer own; the caller re-contends.
+			// FR-049 D5: a session already known to be lost — a fenced call refused for a moved
+			// epoch, or a lock connection that reports itself closed — ends the leadership at the
+			// start of the tick, before any store call, without waiting for the next Check.
+			if session != nil {
+				if reason, lost := session.Lost(); lost {
+					s.leadershipLost(reason, nil)
+					return true
+				}
+			}
+			// Anti-split-brain watchdog: verify we still hold the lock — and, for this long-lived
+			// session, that the row of its key still carries its epoch — before doing any leader
+			// work this tick. On loss step down immediately so we stop dispatching against a lock
+			// we no longer own; the caller re-contends.
 			if session != nil && (lastLeaderChk.IsZero() || now.Sub(lastLeaderChk) >= leaderCheckEvery) {
 				lastLeaderChk = now
 				held, err := session.Check(ctx)
-				if err != nil {
-					s.logger.Error("scheduler_leadership_check_failed", "error", err.Error())
-					return true
-				}
-				if !held {
-					s.logger.Warn("scheduler_leadership_lost")
+				if err != nil || !held {
+					// The session keeps the FIRST cause (a lock connection found closed before
+					// this Check is still that); a session that recorded none is check_failed.
+					reason, lost := session.Lost()
+					if !lost {
+						reason = store.LeadershipLostCheckFailed
+					}
+					s.leadershipLost(reason, err)
 					return true
 				}
 			}
 			// Service reliability: durable repair ranges FIRST, then forward
-			// materialization, on the LOCK-OWNING connection, in slices short enough
-			// that dispatch is serviced between them.
+			// materialization, in fenced transactions on the session's work connection, in
+			// slices short enough that dispatch is serviced between them.
 			// An empty queue costs one claim query and backs off to the next sub-tick, so
 			// an installation with no services pays effectively nothing.
 			if session != nil && now.Sub(lastServiceSlice) >= serviceSliceEvery {
@@ -1509,21 +1529,36 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 					started := time.Now()
 					worked, err := session.RunServiceSlice(ctx, started.Add(slice))
 					spent += time.Since(started)
-					if s.serviceMetrics != nil {
-						switch {
-						case err != nil:
-							s.serviceMetrics.RecordServiceSlice("error")
-						case worked:
-							s.serviceMetrics.RecordServiceSlice("worked")
-						default:
-							s.serviceMetrics.RecordServiceSlice("empty")
-						}
+					// D5: a lost leadership is neither a slice outcome nor an error — no
+					// service_slice_* event, no counter — and ends the tick before any further
+					// store call.
+					if reason, lost := sessionLost(session, err); lost {
+						s.leadershipLost(reason, nil)
+						return true
 					}
 					if err != nil {
-						s.logger.Error("service_slice_failed", "error", err.Error())
+						// D4: a stop first. The store's predicate cannot tell the slice's own
+						// deadline from the leader's, so the leader's context is tested BEFORE it.
+						// An ended context is silent and ends the tick at once: the steps after the
+						// slice would each start on it and each log a failure that is none.
+						if ctx.Err() != nil {
+							return false
+						}
+						if store.IsSliceBudgetRefusal(err) {
+							s.recordServiceSlice("budget")
+							s.logger.Warn("service_slice_budget", "error", err.Error())
+						} else {
+							s.recordServiceSlice("error")
+							s.logger.Error("service_slice_failed", "error", err.Error())
+						}
+						// After a budget refusal, as after an error, the cycle stops for this
+						// sub-tick.
 						break
 					}
-					if !worked {
+					if worked {
+						s.recordServiceSlice("worked")
+					} else {
+						s.recordServiceSlice("empty")
 						break
 					}
 				}
@@ -1620,13 +1655,21 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 			// state that silences other people's alerts, and a deposed leader must not.
 			if session != nil && (lastServiceAlert.IsZero() || now.Sub(lastServiceAlert) >= serviceAlertEvery) {
 				lastServiceAlert = now
+				var ev store.ServiceAlertEvaluation
+				var err error
 				withTimeout(ctx, subCadenceTimeout, func(c context.Context) {
-					ev, err := session.EvaluateServiceAlerts(c, serviceAlertEvery)
-					if err != nil {
-						s.recordServiceAlertArmError(string(domain.ServiceSignalHealth), serviceAlertEvery)
-						s.logger.Error("service_alert_eval_failed", "error", err.Error())
-						return
-					}
+					ev, err = session.EvaluateServiceAlerts(c, serviceAlertEvery)
+				})
+				// D5, outside the timeout closure: an evaluation refused for a lost leadership is no
+				// evaluation error, no readiness error and no error counter, and the tick ends here.
+				if reason, lost := sessionLost(session, err); lost {
+					s.leadershipLost(reason, nil)
+					return true
+				}
+				if err != nil {
+					s.recordServiceAlertArmError(string(domain.ServiceSignalHealth), serviceAlertEvery)
+					s.logger.Error("service_alert_eval_failed", "error", err.Error())
+				} else {
 					// The live arm's unit is the SERVICE: `Evaluated` are the ones that got a
 					// verdict, `Errors` the ones whose evaluation dis-armed them, and `withheld` the
 					// onsets it refused to announce for want of a recipient.
@@ -1647,17 +1690,23 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 							"incidents_raised", ev.IncidentsRaised,
 							"lag_seconds", int(ev.Lag.Seconds()))
 					}
-				})
+				}
 			}
 			if session != nil && (lastServiceBurn.IsZero() || now.Sub(lastServiceBurn) >= serviceBurnEvery) {
 				lastServiceBurn = now
+				var ev store.ServiceBurnEvaluation
+				var err error
 				withTimeout(ctx, subCadenceTimeout, func(c context.Context) {
-					ev, err := session.EvaluateServiceBurnAlerts(c, serviceBurnEvery)
-					if err != nil {
-						s.recordServiceAlertArmError(string(domain.ServiceSignalBurn), serviceBurnEvery)
-						s.logger.Error("service_burn_eval_failed", "error", err.Error())
-						return
-					}
+					ev, err = session.EvaluateServiceBurnAlerts(c, serviceBurnEvery)
+				})
+				if reason, lost := sessionLost(session, err); lost {
+					s.leadershipLost(reason, nil)
+					return true
+				}
+				if err != nil {
+					s.recordServiceAlertArmError(string(domain.ServiceSignalBurn), serviceBurnEvery)
+					s.logger.Error("service_burn_eval_failed", "error", err.Error())
+				} else {
 					// The burn arm's unit is the RULE (`Rules` is every rule that got a verdict,
 					// `Holds` the subset that could not be quoted), except for `Errors`, which the
 					// evaluator counts per TARGET because a target that cannot be read dis-arms all
@@ -1674,7 +1723,7 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 							"holds", ev.Holds, "errors", ev.Errors,
 							"lag_seconds", int(ev.Lag.Seconds()))
 					}
-				})
+				}
 			}
 			if lastReport.IsZero() || now.Sub(lastReport) >= reportEvery {
 				lastReport = now
@@ -2833,4 +2882,36 @@ func (s *Scheduler) publishPending(ctx context.Context, st publishState) map[str
 func serviceAlertPassWorthLogging(ev store.ServiceAlertEvaluation, cadence time.Duration) bool {
 	return ev.Onsets > 0 || ev.Closes > 0 || ev.Errors > 0 || len(ev.Withheld) > 0 ||
 		ev.Lag > cadence || ev.IncidentsRaised > 0
+}
+
+// sessionLost is the step-down test lead makes directly after each of its fenced calls (FR-049
+// D5): the session's own sticky verdict, or the call's answer itself — a store.ErrLeadershipLost
+// is a moved epoch even before anything else is known.
+func sessionLost(session LeaderSession, err error) (string, bool) {
+	if reason, lost := session.Lost(); lost {
+		return reason, true
+	}
+	if errors.Is(err, store.ErrLeadershipLost) {
+		return store.LeadershipLostEpoch, true
+	}
+	return "", false
+}
+
+// leadershipLost logs the ONE leadership-lost event of FR-049 D5, at WARN, with its reason and —
+// for a Check that answered an error — that error. It replaces scheduler_leadership_check_failed
+// (ERROR): a check that cannot answer on a slow database is the case FR-049 is about, not an
+// error of the program, and `reason` says which of the three causes it was.
+func (s *Scheduler) leadershipLost(reason string, err error) {
+	if err != nil {
+		s.logger.Warn("scheduler_leadership_lost", "reason", reason, "error", err.Error())
+		return
+	}
+	s.logger.Warn("scheduler_leadership_lost", "reason", reason)
+}
+
+// recordServiceSlice counts one slice outcome (worked, empty, budget, error) when a sink is wired.
+func (s *Scheduler) recordServiceSlice(outcome string) {
+	if s.serviceMetrics != nil {
+		s.serviceMetrics.RecordServiceSlice(outcome)
+	}
 }

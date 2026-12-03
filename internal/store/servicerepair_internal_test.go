@@ -720,22 +720,38 @@ func TestRepairTimeoutIsAReleaseAfterProgressAndAFaultOnAFreshBucket(t *testing.
 	}
 }
 
-// lock_timeout (55P03) is deliberately not folded into the slice budget: shrinking or releasing does
-// not help a lock wait, and the retry backoff is its answer.
-func TestRepairLockTimeoutKeepsTheFailurePath(t *testing.T) {
+// FR-049 D4: inside a slice the lock bound is the slice's remainder, so a lock wait that ends
+// (55P03) is the slice ending — the same rule as 57014. After progress the range is released at its
+// cursor with no attempt and no backoff, and the slice answers no error; on the first batch of one
+// bucket it is failed, as D-0267 records, and the answer still carries the server's error.
+// (The former TestRepairLockTimeoutKeepsTheFailurePath stated the opposite.)
+func TestRepairLockTimeoutIsAReleaseAfterProgressAndAFaultOnAFreshBucket(t *testing.T) {
 	st, ctx, rid, base := lateRepairRange(t)
 	bucketWriteTrigger(t, st, ctx, fmt.Sprintf(
 		`IF NEW.bucket_start >= '%s'::timestamptz THEN RAISE EXCEPTION 'iter0198 forced lock timeout' USING ERRCODE = '55P03'; END IF`,
 		base.Add(time.Minute).Format(time.RFC3339)))
-	// A refused claim or closing fail write (lifecycleWriteBound) is run again from the durable
-	// cursor on a fresh session (budgetLeader); the 55P03 is never budget-shaped, so it is the verdict.
+	// A refused claim (lifecycleWriteBound) is run again on a fresh session (budgetLeader). Slice 0's
+	// closing release is not: a retry would open a fresh slice on the refusing bucket and count the
+	// fault that slice 1 exists to show. Slice 1's closing fail write is run again from the same
+	// cursor, which meets the same refusing bucket again.
 	leader := electBudgetLeader(t, st, ctx)
+
+	first := base.Add(time.Minute)
+	if _, err := leader.repairSlice(ctx, 250*time.Millisecond, claimRefusals, nil); err != nil {
+		t.Errorf("slice 0: a lock timeout after progress must release, got %v", err)
+	}
+	if cursor, attempts := repairRangeState(t, st, ctx, rid); !cursor.Equal(first) || attempts != 0 {
+		t.Fatalf("slice 0: cursor=%s attempts=%d, want %s and 0 — a lock timeout after progress is the slice ending", cursor, attempts, first)
+	}
 
 	_, err := leader.repairSlice(ctx, 250*time.Millisecond, claimOrLifecycleRefusals, nil)
 	if pgErrCode(err) != "55P03" {
-		t.Errorf("slice error = %v, want the 55P03", err)
+		t.Errorf("slice 1: a fresh bucket refused by its lock bound must fail with the 55P03, got %v", err)
 	}
-	if _, attempts := repairRangeState(t, st, ctx, rid); attempts != 1 {
-		t.Fatalf("attempts=%d, want 1: a lock timeout is a range failure", attempts)
+	if IsSliceBudgetRefusal(err) {
+		t.Errorf("slice 1: a slice in which the store failed the range reads as a budget refusal: %v", err)
+	}
+	if cursor, attempts := repairRangeState(t, st, ctx, rid); !cursor.Equal(first) || attempts != 1 {
+		t.Fatalf("slice 1: cursor=%s attempts=%d, want %s and 1", cursor, attempts, first)
 	}
 }

@@ -1044,6 +1044,16 @@ a reuse**:
 Passing the existing `check()` callback into the computation is **not** fencing and does not
 satisfy this requirement.
 
+*Amended (FR-049 / D-0296, iter-0231):* the shared connection is replaced. A client deadline that
+closed it took the lock with it, so a merely slow database deposed the leader (iter-0227 § P). The
+leader now holds the lock on a **lock connection** that runs no budgeted statement, and every
+service-fact batch, repair claim and service alert evaluation runs on a separate **work connection**,
+inside a transaction whose first statement after its `SET LOCAL` bounds reads the leader's epoch in
+`leader_epochs` `FOR SHARE`. A successor's election increments that epoch and waits for the share
+lock, so a deposed leader still cannot commit — by the epoch, not by sharing the lock's connection —
+and a slice refused for its budget costs a work connection, never the leadership. Batches stay
+serialized: the work connection is one. Contract: [`func-leader-epoch-fence.md`](func-leader-epoch-fence.md).
+
 ### 10.8 Durable work is a set of RANGES, not "the current job"
 
 ```
@@ -1318,7 +1328,7 @@ raisable without a code change, because these are what keep the leader's dispatc
 | `recompute_budget_per_cycle` | 2s | 10s | TOTAL service-work wall clock per leader cycle, spent in slices |
 | batch `statement_timeout` | remaining slice budget | — | re-derived before every statement; there is no separate static ceiling, because any value above `max_dispatch_delay` is unreachable and would only imply a second contract |
 | batch `lock_timeout` | min(3s, remaining slice budget) | — | likewise capped by the remainder, so a lock wait cannot outlive the slice |
-| `max_concurrent_batches` | 1 | 1 | §10.7 fences on the lock-owning connection, so batches are serialized by construction |
+| `max_concurrent_batches` | 1 | 1 | §10.7 fences on the lock-owning connection, so batches are serialized by construction (since FR-049 / D-0296: on the leader's one work connection under the epoch fence, [`func-leader-epoch-fence.md`](func-leader-epoch-fence.md)) |
 | retry backoff | 5s floor, ×2, cap 5m | cap 15m | on range error |
 | `min_decidable_coverage` | **0.95, fixed in phase 1** | not operator-settable | below this a window is `partial` (§11.2) |
 | `max_provenance_causes` | 8 per cause class | 32 | bounded member sets in §10.3, with an overflow count |
@@ -3219,7 +3229,9 @@ dispatch. Phase 5 uses the shape the reliability slices already use:
 - ONE coherent snapshot per slice with a CONSTANT statement count within it, maintenance spans kept
   PER PROJECT (a project-wide span covers every member handed to the evaluator);
 - the leader's lock-owning connection is fenced; `evaluated_at`/`config_generation` CAS means a
-  deposed or late evaluator cannot overwrite newer state;
+  deposed or late evaluator cannot overwrite newer state; *amended (FR-049 / D-0296):* the evaluations
+  run on the leader's work connection under the epoch fence of [`func-leader-epoch-fence.md`](func-leader-epoch-fence.md), and their instant is the clock of
+  the fence statement, which takes the snapshot;
 - telemetry: last success, lag, backlog, per-outcome counts — so a stalled evaluator is visible as
   lag rather than as an absence of alerts, which is indistinguishable from "nothing is wrong";
 - zero alerting services costs one bounded query.
@@ -3534,6 +3546,9 @@ signal trails the watermark and could not have carried outage paging on its own.
     against an independent oracle over arbitrary sub-bucket breakpoints (§10.8);
 21. every service-fact batch transaction runs on the leader's lock-owning connection, so a
     deposed leader cannot commit — the existing `check()` callback does not satisfy this;
+    *amended (FR-049 / D-0296):* the transaction runs on the leader's work connection and is fenced
+    by the leader's epoch, checked first in the transaction ([`func-leader-epoch-fence.md`](func-leader-epoch-fence.md)); a deposed leader still cannot
+    commit;
 22. maintenance `archive` never rewrites sealed past and never requires raw data; a create or
     `annul` intersecting sealed time is a retroactive repair carrying a **persisted preview
     token** whose confirm is a CAS over the project's maintenance generation and the
@@ -3853,13 +3868,13 @@ both are reproducible, and neither is ever inferred at read time.
 | **One historical agent batch of thousands of rows landing after a seal** | Recorded as aggregated per `(service, bucket, monitor)` with counts and bounded examples, not one retained row per event (§10.4), and the batch takes `(service_id, bucket_start)` keys in ascending order so two overlapping batches cannot deadlock (§15.4). |
 | **Late heartbeat arriving after seal** | Still recorded as raw data, with a late-arrival record. *Amended (D-0267 / iter-0198):* the sealed fact is then corrected by an automatic, audited `late_data` repair over every sealed bucket the observation reaches — up to the monitor's next observation (§10.4, case 3) — the original "the sealed fact does not change" described a design the implementation left in iter-0125. The grace is `late_arrival_grace` alone — never `result.allowed_skew`, which bounds a fast worker clock and says nothing about arrival lateness. |
 | **Recompute changes the budget by 80%** | Not blocked — a correction that large usually means the previous number was wrong — but never silent: leader-only, audited, with the affected range and before/after availability (§10.6). |
-| **Leader failover mid-recompute** | Batches are bounded (§10.10) and each commits its own bucket range, so a failover loses at most the in-flight batch; the successor resumes from the durable cursor (§10.8). Fencing is the ownership migration of §10.7 — not a reuse of `LeaderSession`, which r1 claimed and which is false about this codebase. |
-| **Two replicas attempting recompute** | Only the elected leader computes (§10.7). The election mechanism stays the existing advisory lock; what changes is that lock ownership and the writing connection become the same thing. |
+| **Leader failover mid-recompute** | Batches are bounded (§10.10) and each commits its own bucket range, so a failover loses at most the in-flight batch; the successor resumes from the durable cursor (§10.8). Fencing is the ownership migration of §10.7 — not a reuse of `LeaderSession`, which r1 claimed and which is false about this codebase. *Amended (FR-049 / D-0296):* the fence is the leader's epoch on a work connection, not the lock's own connection (§10.7). |
+| **Two replicas attempting recompute** | Only the elected leader computes (§10.7). The election mechanism stays the existing advisory lock; what changes is that lock ownership and the writing connection become the same thing. *Amended (FR-049 / D-0296):* they are two connections again, and the leader's epoch is the fence (§10.7). |
 | **Revision requested at `12:00:30`** | `effective_at = ceil_to_bucket(12:00:30) = 12:01:00` (§6.4). A bucket never has two epochs. |
 | **Two writes at `12:00:10` and `12:00:40`** | Both target `12:01:00`; the later wins under the per-service lock and the earlier becomes `superseded_before_effect`, retained for audit, referenced by no fact, its ranges cancelled in the same transaction (§6.5). |
 | **New epoch arrives while an older backfill is half done** | The new epoch enqueues its own disjoint range; the unfinished historical range is NOT cancelled (§10.8). r2 superseded it and stalled `sealed_through` at the hole forever. |
 | **Missed `NOTIFY`** | Durable ranges plus mandatory periodic resync (§10.8): latency, never a lost recompute. |
-| **Scheduler loses the lock mid-batch** | The batch runs on the lock-owning connection, so it aborts (§10.7). A pooled write would have committed behind the new leader. |
+| **Scheduler loses the lock mid-batch** | The batch runs on the lock-owning connection, so it aborts (§10.7). A pooled write would have committed behind the new leader. *Amended (FR-049 / D-0296):* the batch runs on the work connection; the successor's election waits for it to end, and the deposed leader's next transaction finds its epoch moved and is refused (§10.7). |
 | **Service or project deleted mid-work** | Ranges are cancelled inside the deleting transaction, and every cascade is project-scoped (§16). |
 
 ### 20.5 Maintenance

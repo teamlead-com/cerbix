@@ -728,12 +728,12 @@ type acquirer func(call *ast.CallExpr) (what string, ok bool)
 // acquired connection, a transaction, or rows (each keeps its connection until released). The
 // arity tells the pgx method from a namesake (url.URL.Query has no arguments).
 var heldAcquisitions = map[string]func(args int) bool{
-	"TryBecomeLeaderSession": func(int) bool { return true },
-	"TryBecomeLeader":        func(int) bool { return true },
-	"Acquire":                func(n int) bool { return n == 1 },
-	"Begin":                  func(n int) bool { return n == 1 },
-	"BeginTx":                func(n int) bool { return n == 2 },
-	"Query":                  func(n int) bool { return n >= 2 },
+	"TryBecomeLeaderSession":   func(int) bool { return true },
+	"TryBecomeLongLivedLeader": func(int) bool { return true },
+	"Acquire":                  func(n int) bool { return n == 1 },
+	"Begin":                    func(n int) bool { return n == 1 },
+	"BeginTx":                  func(n int) bool { return n == 2 },
+	"Query":                    func(n int) bool { return n >= 2 },
 }
 
 func pooledAcquisition(call *ast.CallExpr) (string, bool) {
@@ -1082,9 +1082,6 @@ func releasesNow(s ast.Stmt, name string) bool {
 	c, ok := call.(*ast.CallExpr)
 	if !ok {
 		return false
-	}
-	if fn, ok := c.Fun.(*ast.Ident); ok && fn.Name == name {
-		return true // the resource is itself the release func (TryBecomeLeader)
 	}
 	sel, ok := c.Fun.(*ast.SelectorExpr)
 	if !ok {

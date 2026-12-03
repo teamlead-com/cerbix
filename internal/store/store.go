@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -70,23 +72,24 @@ func isDeadlockError(err error) bool {
 // Enforce a floor and set lifetimes/health-check so dead connections are pruned.
 //
 // The floor alone is NOT enough once Monitoring-as-Code file providers are in play:
-// each configured file provider elects its own leader and pins ONE connection for the
-// leader's whole life (fencing, see LeaderSession). With up to maxConfiguredFileProviders
+// each configured file provider elects its own leader and pins its LOCK connection for the
+// leader's whole life (FR-049 D1, see LeaderSession). With up to maxConfiguredFileProviders
 // (64) providers, that many pinned conns would exhaust a floor-sized pool and block both
-// further leader acquisition AND the reconcile pool queries (FileProviderProjects/Counts)
-// — a subsystem deadlock. So Open sizes MaxConns to fit every leader pin plus reconcile
-// and app headroom; see RequiredMaxConns.
+// further leader acquisition AND the reconciles — their fenced work connections and their
+// pool queries (FileProviderProjects/Counts) — a subsystem deadlock. So Open sizes MaxConns
+// to fit every lock pin plus reconcile and app headroom; see RequiredMaxConns.
 const (
 	poolMinConns          = 2
 	poolMaxConnsFloor     = 12
 	poolMaxConnLifetime   = time.Hour
 	poolMaxConnIdleTime   = 30 * time.Minute
 	poolHealthCheckPeriod = time.Minute
-	// poolPinnedAppBaseline covers the connections that OTHER subsystems pin for the whole
-	// process lifetime, independent of file providers: the scheduler's leadership advisory
-	// lock and the Confirm/Config/Pull LISTEN notifiers. Like file-provider leaders these
-	// are checked out for life, so they must be reserved on top of the leader pins.
-	poolPinnedAppBaseline = 4
+	// poolPinnedAppBaseline covers the connections that OTHER subsystems hold for the whole
+	// process lifetime, independent of file providers: the scheduler's lock connection and its
+	// work connection, kept between its fenced calls (FR-049 D1), and the Confirm/Config/Pull
+	// LISTEN notifiers. Like file-provider lock connections these are checked out for life, so
+	// they must be reserved on top of them.
+	poolPinnedAppBaseline = 5
 	// poolQueryHeadroom is a small extra reserve for ordinary, short-lived pooled query
 	// traffic (API reads, ingest, metrics) so it is not starved by the pinned connections
 	// and the concurrent reconcile queries. Kept small on purpose.
@@ -103,10 +106,11 @@ type openConfig struct {
 type Option func(*openConfig)
 
 // WithFileProviderPool tells Open that up to fileProviders Monitoring-as-Code file
-// providers will run in this process, each pinning ONE leader connection for its whole
-// life (fencing, see LeaderSession). reconcileConcurrency is the process-wide cap on
-// concurrent reconciles, whose pool queries must not be starved by those pinned leaders.
-// Open sizes MaxConns to fit all of them plus an app baseline (see requiredMaxConns).
+// providers will run in this process, each pinning ONE lock connection for its whole
+// life (FR-049 D1, see LeaderSession). reconcileConcurrency is the process-wide cap on
+// concurrent reconciles, whose work connections and pool queries must not be starved by those
+// pinned leaders. Open sizes MaxConns to fit all of them plus an app baseline (see
+// RequiredMaxConns).
 func WithFileProviderPool(fileProviders, reconcileConcurrency int) Option {
 	return func(o *openConfig) {
 		o.fileProviderCount = fileProviders
@@ -115,15 +119,20 @@ func WithFileProviderPool(fileProviders, reconcileConcurrency int) Option {
 }
 
 // RequiredMaxConns is the minimum pool MaxConns that lets every file-provider leader pin
-// its connection for life while reconcile queries and the rest of the app still acquire
-// connections. It sums the connections that are pinned or in-flight concurrently:
+// its lock connection for life while the reconciles and the rest of the app still acquire
+// connections (FR-049 D1). It sums the connections that are pinned or in flight concurrently:
 //
-//	fileProviders        — one pinned leader conn each (fencing, LeaderSession)
-//	reconcileConcurrency  — concurrent reconcile pool queries (FileProviderProjects/Counts)
-//	poolPinnedAppBaseline — scheduler lock + Confirm/Config/Pull LISTEN pins (pinned for life)
-//	poolQueryHeadroom     — small reserve for ordinary short-lived query traffic
+//	fileProviders               — one pinned lock connection each (LeaderSession)
+//	2 × min(fileProviders, rc)  — the reconciles that can run at once, the smaller of the provider
+//	                              count and the reconcile concurrency, each counted twice: its
+//	                              per-call fenced work connection and its pool queries
+//	                              (FileProviderProjects/Counts), though it holds one at a time
+//	poolPinnedAppBaseline       — the scheduler's lock and work connections + Confirm/Config/Pull
+//	                              LISTEN pins (held for life)
+//	poolQueryHeadroom           — small reserve for ordinary short-lived query traffic
 //
-// The result is never below poolMaxConnsFloor.
+// The result is never below poolMaxConnsFloor: without a file provider it is 7, so the floor, and a
+// process started with pool_max_conns=12 still starts.
 func RequiredMaxConns(fileProviders, reconcileConcurrency int) int32 {
 	if fileProviders < 0 {
 		fileProviders = 0
@@ -131,7 +140,11 @@ func RequiredMaxConns(fileProviders, reconcileConcurrency int) int32 {
 	if reconcileConcurrency < 0 {
 		reconcileConcurrency = 0
 	}
-	need := fileProviders + reconcileConcurrency + poolPinnedAppBaseline + poolQueryHeadroom
+	concurrent := reconcileConcurrency
+	if fileProviders < concurrent {
+		concurrent = fileProviders
+	}
+	need := fileProviders + 2*concurrent + poolPinnedAppBaseline + poolQueryHeadroom
 	if need < poolMaxConnsFloor {
 		need = poolMaxConnsFloor
 	}
@@ -233,6 +246,38 @@ type Store struct {
 	// regression can count the runs and hold the first one at a forced interleaving. Always nil in
 	// production.
 	deadlockAttempt func(attempt int)
+	// shared is the store's FR-049 state (storeShared). It sits behind a pointer so that a Store
+	// value stays copyable — a test copies one to swap its pool — and every copy shares it.
+	shared *storeShared
+}
+
+// storeShared is the state of a Store that must not be copied (FR-049).
+type storeShared struct {
+	// keepaliveWarned records which lock-connection keepalive settings the server refused as
+	// unsupported and were logged (D3): leader_keepalive_unsupported is logged once per process and
+	// setting. It lives on the store — which the scheduler and every file provider of a process
+	// share — and keepaliveMu guards it for their concurrent acquisitions.
+	keepaliveMu     sync.Mutex
+	keepaliveWarned map[string]bool
+	// leaderHooks are TEST-ONLY seams of the leadership code (leadership.go); nil in production.
+	leaderHooks atomic.Pointer[leaderTestHooks]
+	// fenceCount numbers the fence statements for leaderHooks.beforeFence.
+	fenceCount atomic.Int64
+	// closeOnce makes Close run once however often it is called (D6).
+	closeOnce sync.Once
+}
+
+// storeSharedInit guards only the lazy creation of storeShared for a Store built without Open (a
+// test's literal). Open creates it eagerly.
+var storeSharedInit sync.Mutex
+
+func (s *Store) sh() *storeShared {
+	storeSharedInit.Lock()
+	defer storeSharedInit.Unlock()
+	if s.shared == nil {
+		s.shared = &storeShared{}
+	}
+	return s.shared
 }
 
 // WithExpectedRunPolicy sets the ledger's retention window and per-monitor gap cap. An
@@ -377,7 +422,7 @@ func Open(ctx context.Context, dsn string, opts ...Option) (*Store, error) {
 	// fail fast on an explicit cap that is too small: silently keeping it would deadlock the
 	// file-provider subsystem (pinned leaders exhaust the pool, reconcile queries never run).
 	if dsnSetsMaxConns(dsn) && cfg.MaxConns < want {
-		return nil, fmt.Errorf("store: pool_max_conns=%d is too small for %d file provider(s): need at least %d connections (one pinned leader conn per provider plus reconcile/app headroom)", cfg.MaxConns, oc.fileProviderCount, want)
+		return nil, fmt.Errorf("store: pool_max_conns=%d is too small for %d file provider(s): need at least %d connections (one pinned lock connection per provider plus reconcile/app headroom)", cfg.MaxConns, oc.fileProviderCount, want)
 	}
 	if cfg.MaxConns < want {
 		cfg.MaxConns = want
@@ -396,7 +441,7 @@ func Open(ctx context.Context, dsn string, opts ...Option) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("store: ping: %w", err)
 	}
-	s := &Store{pool: pool}
+	s := &Store{pool: pool, shared: &storeShared{}}
 	if err := s.detectTimescale(ctx); err != nil {
 		pool.Close()
 		return nil, err
@@ -429,9 +474,31 @@ func (s *Store) Ping(ctx context.Context) error {
 	return s.pool.Ping(ctx)
 }
 
-// Close releases the pool.
+// storeCloseBound is how long Close waits for the pool (FR-049 D6).
+const storeCloseBound = 10 * time.Second
+
+// Close releases the pool. It runs once however often it is called, and returns within 10 s: when
+// that bound fires — for whatever the pool is waiting on, an acquired connection, one under
+// construction or a connection's own close — it logs store_close_timeout at WARN with the pool's
+// counts and returns, and the pool goes on closing in the background. It does not close a leader
+// session its holder never released: that stays the holder's.
 func (s *Store) Close() {
-	s.pool.Close()
+	s.sh().closeOnce.Do(func() {
+		done := make(chan struct{})
+		go func() {
+			s.pool.Close()
+			close(done)
+		}()
+		timer := time.NewTimer(storeCloseBound)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			stat := s.pool.Stat()
+			s.log().Warn("store_close_timeout",
+				"acquired", stat.AcquiredConns(), "constructing", stat.ConstructingConns(), "total", stat.TotalConns())
+		}
+	})
 }
 
 func noRows(err error) bool {

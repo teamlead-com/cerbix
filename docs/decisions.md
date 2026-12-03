@@ -11143,3 +11143,294 @@ and the full route and handler lists are in [`iter-0230.md`](iterations/iter-023
 - A configuration file with a NUL or non-UTF-8 text value no longer starts (upgrade notes); the error names
   the key, never the value.
 - A new compound route pattern must be listed in the sweep's `compoundRoutes`, or the sweep fails.
+
+## D-0296 — the long-lived leaders hold their advisory lock on a connection of their own and fence their work by an epoch, so a slow database costs a slice and not the leadership; a budget refusal is a WARN with its own outcome, a deposed leader steps down in the tick it learns it, and versions are never mixed across the change (FR-049 / NFR-042, iter-0231, 2026-12-01)
+
+**Context.** [`func-leader-epoch-fence.md`](specs/func-leader-epoch-fence.md), revision 6, approved by the
+external review on 2026-12-01 (sixth pass, 0/0/0/0); the owner ordered variant B + D + E of iter-0227 § P on
+2026-12-01 and confirmed the author's further choices (§10). The scheduler's leader ran its fenced work — the
+service slice, the repair claim, the service alert and burn evaluations — on `ls.conn`, the one connection that
+held its advisory lock, under D-0159's budget, whose client deadline is the budget plus 25 ms. pgx's default
+deadline handler closes the socket when that deadline fires before the server's `statement_timeout` answers,
+and the lock went with the socket. iter-0227 § P (D-0292 item 15) reproduced it:
+- the real scheduler, 120 s at 0.05 CPU: on TimescaleDB 3 leaderships acquired and 2 lost, with no lock holder
+  in 32 of 239 samples; on plain PostgreSQL none lost; unthrottled none lost in either mode;
+- 100 empty slices on the leader's connection: 7 connections lost on TimescaleDB, 2 on plain;
+- a fixed server-side delay in front of the claim, connections lost per 20 slices: 0 at 0 and 10 ms, 18
+  (TimescaleDB) and 14 (plain) at 20 ms, 20 of 20 from 30 ms in both modes.
+
+Each loss meant about 10 s without a leader, a deposed node dispatching for up to 5 s until its next check
+(`scheduler_leadership_check_failed`), and every refusal logged at ERROR and counted as `error`, though it was
+a budget refusal. The system failed at the moment the database was under load. The spec's §3 is the contract
+and is not repeated; this record keeps what was decided. Evidence is in
+[`iter-0231.md`](iterations/iter-0231.md).
+
+**Decision** — variant B (two connections, an epoch fence), D (step down at once) and E (a budget refusal at
+WARN).
+1. **D1 — two connections for the long-lived holders**, the scheduler and each file provider. The **lock
+   connection** takes the advisory lock, writes the epoch once, answers `Check` and runs the unlock; no
+   statement under a work budget runs on it, and it never returns to the pool. The **work connection** carries
+   every fenced transaction and no session state; the scheduler keeps one between calls, a file provider takes
+   one per call (reconciles are capped process-wide, so the pool grows by the concurrency, not by the provider
+   count). A lost work connection never affects the leadership. The pass-scoped holders, gate-ledger
+   maintenance and audit retention, keep `TryBecomeLeaderSession` on one connection, unchanged. The pool's
+   `RequiredMaxConns` becomes `file_providers + 2 × min(file_providers, reconcile concurrency) + 5 + 2`, floor
+   12: 12 without a provider (the sum is 7, so `pool_max_conns=12` still starts), 30 for 15 providers instead
+   of 25, 79 for 64.
+2. **D2 — the epoch is the fence.** Migration 00125 adds `leader_epochs (lock_key bigint PRIMARY KEY, epoch
+   bigint NOT NULL, acquired_at timestamptz NOT NULL DEFAULT now())`. An acquisition takes the lock, sets the
+   session bounds and keepalive, and increments its key's epoch in autocommit; any failure after the lock
+   unlocks on a best effort and closes the lock connection, so no holder is returned without an epoch. Every
+   fenced transaction is opened by one private method that sets its `SET LOCAL` bounds and then runs
+   `SELECT statement_timestamp() FROM leader_epochs WHERE lock_key = $1 AND epoch = $2 FOR SHARE`. A
+   successor's increment waits for that share lock. No row, 40001 (REPEATABLE READ) or 42P01 on that
+   statement is `ErrLeadershipLost` and marks the session lost. So once a successor holds its epoch no
+   transaction of an earlier epoch commits. The opening's client deadline has two phases — the caller's server
+   bound itself until the bounds are in force, then plus the tolerance for the fence statement — so D-0159's
+   flat claim bound does not move. The fence statement's clock is the evaluations' instant, as the snapshot's
+   first statement was before. The two attempt records become fenced transactions.
+3. **D3 — every fenced transaction is bounded on the server**: `statement_timeout`, `lock_timeout` and
+   `idle_in_transaction_session_timeout` in one round trip: for a slice the envelope's two, as before, and 5 s;
+   for an evaluation what is left of the caller's deadline less the tolerance, at most 30 s, for both, and
+   5 s; for an apply 20 s, 10 s and 30 s; for an attempt record 5 s, 3 s and 30 s. The lock connection carries `tcp_keepalives_idle` 5 s,
+   `tcp_keepalives_interval` 2 s, `tcp_keepalives_count` 3 and `tcp_user_timeout` 10 s, each its own `SET`; a
+   setting refused as unsupported (22023) logs `leader_keepalive_unsupported` once per process and setting and
+   does not fail the acquisition. A successor waits at most the predecessor's longest statement bound plus its
+   idle bound (35 s scheduler, 50 s file provider) plus one retry.
+4. **D4 — a budget refusal is not an error.** `IsSliceBudgetRefusal` in the store: `errSliceBudget`, 57014,
+   55P03, and a slice's client deadline while the leader's context is alive. Logged as `service_slice_budget`
+   at WARN and counted as `cerbix_service_slices_total{outcome="budget"}`. A range the store failed, a failing
+   batch whose reason is not its budget, and any other failure stay `service_slice_failed` at ERROR and
+   `outcome="error"` (markers `errRepairRangeFailed`, `errRepairBatchFailed`). `ErrLeadershipLost` writes
+   nothing more and is neither. A stop — the caller's context ended — writes no closing record, answers an
+   error, and is silent in `lead`.
+5. **D5 — stepping down at once.** `Lost()` is true once a fenced call answered `ErrLeadershipLost`
+   (`epoch`), the lock connection reports itself closed (`lock_connection_closed`) or `Check` failed
+   (`check_failed`). `lead` tests it at every tick and after each of its three fenced calls and returns before
+   any further store call; the file provider's reconcile and loop do the same. `scheduler_leadership_lost` and
+   `file_provider_leadership_lost` at WARN carry the `reason`; `scheduler_leadership_check_failed` (ERROR) is
+   retired. `Check` stays at 5 s, is bounded at 2 s, and for a long-lived session also reads its epoch row.
+6. **D6 — release and close.** `Release` is idempotent and bounded at 3 s; it unlocks and always closes the
+   lock connection, returns the scheduler's work connection only when idle outside a transaction, and never
+   touches `leader_epochs`. `Store.Close` runs once and returns within 10 s, logging `store_close_timeout` at
+   WARN. The unused `TryBecomeLeader` is removed.
+7. **D7 — no mixed versions.** The fence is one-way: a new leader deposed by an old node is not fenced,
+   because the old node writes no epoch, for the scheduler's key and every file provider's key alike. Upgrade:
+   stop every `all`, `scheduler` and `api` before the first new node starts. Rollback: stop every new instance
+   of those roles, replace the binary of every worker that has a DSN (it would migrate the table back), run the
+   Down migration of 00125, start the old nodes. A Down run against the rule makes a new leader step down at
+   its next fenced call or check and never lead again.
+
+**Replaces** the single-connection fence of D-0159 ("Ownership is a migration, not a reuse": lock ownership
+and the writing connection become the same thing; every service-fact batch on the lock-owning connection) and
+of D-0168 (the alerting evaluator's slices on the leader's fenced connection). The guarantee they gave is kept
+by the epoch — no transaction of a deposed leader commits after its successor holds the lock — without
+sharing the connection. D-0159's bounds do not move: the client deadline stays `deadline +
+schedulingTolerance` and still closes the socket, now the work connection's. The file provider's
+leader-fenced apply (FR-017) moves to the same two connections.
+
+**Amends** D-0267's rule for the repair. There, a `statement_timeout` (57014) after progress or on a batch
+larger than one bucket was the slice ending — a release at the cursor without a counted failure — and
+`lock_timeout` (55P03) kept the retry path. 57014 alone is no longer the slice ending: inside a slice the lock
+bound is the remaining budget, so 55P03 and the batch's own client deadline (while the repair's context is
+alive) are the same ending and are released the same way. A batch refused before a statement releases in every
+state, as before; a first batch of one bucket refused in flight still fails the range, the limitation D-0267
+records. `isStatementTimeout`, and so `DecideGate`, keep 57014 alone. **Amends** D-0135: its watchdog's event
+`scheduler_leadership_check_failed` and its constructor `TryBecomeLeader` are retired; the 5 s check stays.
+
+**Rejected.**
+- **A — a cancel-request deadline handler** on the fenced leader calls, with a detached, bounded rollback. It
+  keeps one connection and changes nothing on a healthy database, but a call can then outlive its budget by
+  the server's cancel latency, which loosens D-0159's flat bound; and the lock still dies with any other loss
+  of that connection.
+- **C — a larger `schedulingTolerance`.** It only moves the threshold.
+- **Fencing the leader's pool writes here** — dispatch, the expectation ledger, reminders, escalations,
+  purges, about 45 store calls and their idempotency rules. It is its own spec, FR-050, written after this one
+  is built. Between nodes that both have this change the exposure shrinks: a slow database no longer deposes
+  a leader, and a deposed one learns it at its next fenced call, about a second, instead of at its next check.
+- **Splitting the pass-scoped holders.** Their session lives one pass, the gate ledger's proved release is
+  built on the single connection, and `DETACH PARTITION CONCURRENTLY` cannot run in a transaction.
+- **A pinned work connection per file provider**: 64 providers would exhaust the pool (review pass 1).
+- **Deriving the bounds again before every statement** of an evaluation, an apply or an attempt record, as
+  the slice's envelope does (§10 item 12): one more round trip for every evaluation and a second deadline rule
+  in the apply body the pool shares, to save a work connection, which costs a reconnect and no leadership.
+- **Schema-qualifying `leader_epochs`** (§10 item 13): no table of the store is qualified, so qualifying one
+  would break exactly an installation whose `search_path` is not `public`.
+- **Allowing mixed versions** across the change: a new leader deposed by an old one would not be fenced.
+
+**Consequences.**
+- A slow database costs the leader a refused slice — a work connection at worst — and not its leadership; a
+  budget refusal is WARN and `outcome="budget"`, so `increase(cerbix_service_slices_total{outcome="error"}…)`
+  no longer fires on a merely slow database.
+- An alert on `scheduler_leadership_check_failed` must move to `scheduler_leadership_lost` (CHANGELOG, Read
+  before upgrading; runbook).
+- The pool's required size grows with the number of file providers; a `pool_max_conns` set at the old
+  requirement on a role with file providers no longer starts.
+- Every upgrade and rollback across this change stops every `all`, `scheduler` and `api` process, as FR-048
+  D9 already requires for an upgrade from a release without FR-045; a rollback also replaces the binary of
+  every worker that has a DSN before the Down migration.
+- A leader that vanished loses its lock within about 11 s on a Linux server reached directly; behind a proxy
+  or a session-mode pooler the keepalive guards only the server's side of the proxy (runbook).
+- An empty `RunServiceRepairSlice` costs two counted statements (the fence statement and the claim) and an
+  empty `RunServiceSlice` five in two transactions; the bounds take one round trip instead of two.
+- `leader_epochs` is not truncated between tests; an epoch grows across tests as across restarts. The row
+  shows the last epoch issued, not who holds the lock, and is never edited by hand (runbook).
+- The leader's pool writes stay unfenced until FR-050.
+
+### Deviations found in implementation
+
+Each names the spec's wording, what was built and why. The evidence is in
+[`iter-0231.md`](iterations/iter-0231.md).
+
+1. **`Lost()` answers `(reason string, lost bool)`.** §4.1 and §4.2 say the session and both holders'
+   `LeaderSession` interfaces "gain `Lost()`", read as a flag. The leadership-lost events must carry the first
+   cause (D5), so the one call returns both; the reasons are the store's constants `LeadershipLostEpoch`,
+   `LeadershipLostLockConnectionClosed` and `LeadershipLostCheckFailed`.
+2. **The increment's 2 s bound is the session bound of D5, and a blocked increment answers 57014.** D3 gives
+   the successor's increment "a 2 s `lock_timeout`". No separate `SET` is sent: the increment runs after the
+   one bounds statement of D5 (`statement_timeout` and `lock_timeout` 2 s on the lock connection), so its lock
+   wait is bounded at 2 s as stated. With both bounds equal, PostgreSQL ends that wait with 57014, not 55P03.
+   The acquisition fails, unlocks and closes exactly as D2 requires, and every acquisition statement after the
+   lock has a client deadline of 2 s plus the tolerance. The test accepts either code.
+3. **The scheduler's `Store` and the provider's `Applier` replace `TryBecomeLeaderSession` with
+   `TryBecomeLongLivedLeader(ctx, key, holder)`** instead of gaining it beside it (§4.2 "gain the new
+   constructor"). Nothing in either package calls the old one any more, and keeping it would be dead surface
+   every fake must implement; the pass-scoped holders reach `TryBecomeLeaderSession` inside the store. The
+   holder kind (`LeaderHolderScheduler`, `LeaderHolderFileProvider`) stays a parameter, so a fake proves each
+   holder elects as its own kind.
+4. **A pass-scoped session refuses fenced work.** The spec leaves `TryBecomeLeaderSession` "unchanged in
+   behaviour" and says nothing of a fenced call on it. Such a call is refused without a statement
+   (`errPassScopedFencedWork`) instead of running on the lock's own connection, which I2 forbids; no product
+   caller makes one.
+5. **A pass-scoped `Release` is idempotent too** (a second call used to panic) and otherwise unchanged — the
+   same statements on `context.Background()`, without the 3 s bound, which D6 states for the connections of a
+   long-lived session (I11: same statements, same answers).
+6. **`Release` closes the socket of a work connection still inside a fenced transaction for both holders, and
+   only the socket.** D6 names the scheduler's work connection; a file provider's per-call connection in
+   flight at a release is closed the same way. The pooled connection belongs to the goroutine that runs the
+   transaction, so `Release` never touches it: `takeWork` records the connection's `net.Conn` while it still
+   owns it alone, and `Release` closes those sockets outside the session's mutex. The transaction's own end
+   (`endWork`) then takes the connection out of the pool and closes it, because the session is released —
+   whatever the driver reports, since a socket closed after the transaction's last answer still reads as open
+   and idle to it. A connection taken for a session released meanwhile goes straight back to the pool: it is
+   always reusable there (round 3). The scheduler's idle kept connection is handed back by `Release` itself, as D6 states (corrected in round 2;
+   before it `Release` read the pooled connections of other goroutines and a released session's connection
+   could return to the pool with a closed socket).
+7. **A stop is tested before every closing record**, not only before a batch's error is classified (D4): also
+   before the release outside the slice and before the completion, so no closing record is ever sent on an
+   ended context; the answer wraps the context's error.
+8. **The pool's deadline envelope** (`DecideGate`, the maintenance preview, the pool's repair entry) also sends
+   its statement and lock bounds in one round trip, as the fenced envelope does (§4.1 states it for the
+   fenced one): the same SQL in one message.
+9. **The store's new shared state sits behind a pointer** (`storeShared`: the keepalive events already logged
+   and their mutex, the close-once, the test hooks). §4.1 puts that state "on `Store`"; it is, but behind a
+   pointer, because an existing test outside §4.3 copies a `Store` value and a mutex held by value fails
+   `go vet` (copylocks). `Open` creates it; a package-level mutex guards only its lazy creation for `Store`
+   literals built by tests.
+10. **Test seams in product code.** `leaderTestHooks` on `storeShared`, nil in production, rewrite an
+    acquisition or opening statement (to force 22023, a failing increment, a lost lock answer, a failing
+    bounds statement), run in front of each fence statement and receive its clock. The spec's tests of I6, I9,
+    I17, I18 and D2 cannot force those answers from outside a running statement.
+11. **`leaderSessionForTest` stays the pass-scoped helper**, and a sibling, `longLivedLeaderForTest`, serves
+    the fenced suites. §4.3 says the helper "follows"; the gate-ledger and audit-retention suites use it with
+    the proved release and must pass unchanged (I11), so it is read as "the helper family follows".
+12. **`Check` of a released long-lived session answers false with an error** (`check_failed`); the spec does
+    not say.
+13. **The provider also stops when `Lost()` turned true after a fenced call that did not answer
+    `ErrLeadershipLost`, and tests `Lost()` before its owned-set pool query.** D5 names "the first
+    `ErrLeadershipLost`"; a session already known lost, by a closed lock connection, sends nothing further
+    either. Symmetrically the scheduler steps down on `errors.Is(err, ErrLeadershipLost)` beside `Lost()`
+    (reason `epoch`), so an answer that arrived before the session was marked still ends the tick.
+14. **An evaluation ended by the leader's own shutdown still logs `service_alert_eval_failed` or
+    `service_burn_eval_failed`, as before.** D4's silence on a stop is stated for the slice only and was built
+    for the slice only; a lost leadership is silent for both evaluations (D5).
+15. **I1's red is 15 of 20 slices in the store and 4–5 acquisitions in 30 s for the real scheduler, not 20 of
+    20.** §6 states 20 of 20 on `1840985f`, a number from iter-0227's own construction, which left no
+    mechanism in the tree. The store test puts a TCP proxy in front of the leader's connections that adds
+    30 ms to every message the client sends during the slice: on the old code the first five slices kept the
+    lock and every slice from the sixth lost it (`begin claim: conn closed`). The scheduler's test delays every
+    server-to-client chunk by 30 ms for 30 s: the old scheduler made 4 (TimescaleDB) and 5 (plain)
+    acquisitions with 3 and 4 re-contentions. A `pg_sleep` inside the claim does not reproduce the defect: the
+    claim's own `statement_timeout` answers 57014 before the client deadline and the socket survives. The
+    scheduler's test also requires at least one `service_slice_budget`, so the run is proved to have hit the
+    budget.
+16. **Some tests §6 lists as red were green on the old code**, because the spec's statement about the old
+    behaviour does not hold: the I7 frozen-predecessor test (the old work died with its lock connection, so
+    nothing outlived it; the test now guards the new idle bound),
+    `TestAClaimWhoseBoundsStatementDoesNotAnswerEndsWithinItsFlatBound` (the old claim also ended at its bound
+    plus the tolerance), `TestOpenWithTheFloorAndNoFileProviderStarts` (the floor already started), and three
+    classification tests of I8 whose old answers already had the class the spec states. Each is kept as a
+    regression guard.
+17. **`TestFR044NoMigrationAndSchemaUnchanged`**, outside §4.3's list, went red on migration 00125 ("newer than
+    00122 and is not a later feature's"). One line registers 00125 with the one table it owns
+    (`leader_epochs`), as 00123 and 00124 did; the test's assertion is not loosened. The spec should have
+    listed it.
+18. **`errSliceBudget` is not exercised at the scheduler's level** (I8 lists it): it is unexported in the store,
+    so `lead`'s test covers 57014, 55P03 and the client deadline, and the store's predicate test owns
+    `errSliceBudget`.
+
+### Round 2 — the external code review (2026-12-02)
+
+Three findings, closed on the branch; the evidence — red runs, mutations, repetitions — is in
+[`iter-0231.md`](iterations/iter-0231.md) § Round 2.
+
+1. **P1-1 — the work connections of a released session.** `Release` iterated `inUse` and called
+   `c.Conn().PgConn().Conn().Close()` on `*pgxpool.Conn` values that other goroutines owned: a data race on the
+   pool's own state (`c.res`, written by the owner's `Release` or `Hijack`) and a nil dereference when the
+   owner had handed the connection back first. And `endWork` asked the connection alone whether it was
+   reusable: when a transaction's `Commit` or `Rollback` had read the server's answer and `Release` then closed
+   the socket, the driver still reported the connection open, idle and outside a transaction, and `endWork`
+   released a dead socket into the pool, where the next query met it (`use of closed network connection`).
+   Fixed in `leadership.go`: `inUse` is `map[*pgxpool.Conn]net.Conn`, filled in `takeWork` by the owning
+   goroutine; `Release` copies the sockets under the mutex and closes only them outside it; `endWork` decides
+   `reusable := !released && connReusable(c)` under the mutex, so every connection of a released session is
+   closed; `takeWork`, finding the session released, hands the connection back only when reusable. The same
+   rule covers the third path that hands a work connection back, the rollback of an opening whose fence
+   statement found the epoch moved. Deviation 6 above is corrected to this. Tests:
+   `TestReleaseConcurrentWithEndingTransactionsAndCheckIsRaceFree` (both holders, 40 repetitions each, under
+   `-race`), `TestAWorkConnectionReleaseClosedAfterItsAnswerNeverReturnsToThePool` (Commit and Rollback, both
+   holders, and the scheduler with a kept work connection) and
+   `TestAMovedEpochOpeningOfAReleasedSessionReturnsNoConnectionToThePool`, placed by one more test seam,
+   `leaderTestHooks.afterTxEnd` (nil in production; deviation 10's family), which runs after a fenced
+   transaction's end answered and before `endWork`.
+2. **P2-1 — `TestASlowClaimCostsTheSliceNotTheLeadership` did not prove it reached the mechanism.** It now
+   records the work connection's backend in one slice without the delay, requires at least one budget refusal
+   among the 20 delayed slices and that backend gone, and the 21st slice to commit on a backend that is
+   neither the lock's nor that first one. With `schedulingTolerance` mutated to 5 s the old form stayed green
+   and the new one fails.
+3. **P3-1 — `TestFencedWorkHasOneDoorInTheSource` let a work connection be taken without the fence.** It now
+   refuses any reference to `takeWork` outside `openFenced` and any `Exec`, `Query`, `QueryRow`, `Begin`,
+   `BeginTx`, `SendBatch` or `CopyFrom` inside `takeWork`, `endWork` and `closeWork`; two mutations prove
+   each rule red, and the old guard green under both.
+
+No migration, no new log line or metric, no change visible outside the store: the defects lived only on this
+unmerged branch, so the fix of round 2 (`0785a683`) did not change `CHANGELOG.md`. A later commit changed it
+for another reason: `e776147d` added to FR-048's note on replaying during a rolling upgrade that an upgrade
+across migration 00125 stops every `all`, `scheduler` and `api` process, so the note applies only where that
+stop was skipped.
+
+### Round 3 — the external code review's second pass (2026-12-02)
+
+The review of the branch at `e776147d` reported one P2 and one P3 and left one mutation of the store green. All
+are closed in [`iter-0231.md`](iterations/iter-0231.md) § Round 3. No migration, no product change but the one
+below, no new log line or metric.
+
+1. **P2-1 — a flaky holder test.** `TestReconcileStopsAtTheFirstFencedCallRefusedForAMovedEpoch` armed its
+   refusal and then changed the directory piece by piece under a loop that polls it every 5 ms, so a reconcile
+   could scan a missing or truncated file. Decided: a test that changes what a running loop reads prepares
+   the new state whole before the loop may act on it — the file provider's test holds the only reconcile slot
+   (`WithReconcileLimiter`) while it changes the directory, writes every file as a dot-file renamed into place
+   (the shared `write` helper does so for every test of the package), and arms the refusal after the last
+   change. A count that depends on when a test stops a running loop is read on the loop's own goroutine at a
+   fixed point instead (`TestLeadClassifiesASliceFailure`, at the snapshot reload).
+2. **The released branch of `takeWork` asks no `connReusable`.** The reviewer's mutation "unconditional
+   `c.Release()`" stayed green because the check could not be false there: a kept connection passed it a few
+   lines above, with no statement since and out of the reach of `Release`, which reads only `work` and `inUse`;
+   a fresh one is what pgxpool v5.10.0's `Acquire` hands out — a new connection, or an idle one whose ping, if
+   any, answered, a failed ping destroying it inside `Acquire` (`pgxpool/pool.go:624-645`). Were it ever
+   closed, busy or in a transaction, `pgxpool.(*Conn).Release` would destroy it itself (`pgxpool/conn.go:32-37`).
+   No test can tell the two forms apart, so the mutation is now the code, with a comment saying why. Deviation 6
+   is amended to match.
+3. **P3-1 — two statements of these documents.** The report's commit table had a row "the commit after it" for
+   `cfcd050e` and no row for `04612ec2` and `e776147d`; all three are named by hash now. "`CHANGELOG.md` is unchanged" was true of round 2's fix (`0785a683`) but
+   not of the branch: `e776147d` changed `CHANGELOG.md` afterwards; both places say so now.

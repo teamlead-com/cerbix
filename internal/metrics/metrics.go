@@ -865,7 +865,10 @@ func (r *Registry) RecordServiceUnrecomputableRejection() {
 }
 
 // RecordServiceSlice counts one leader service-reliability slice by outcome. Bounded label
-// set: worked, empty, error.
+// set: worked, empty, budget, error. `budget` is a slice refused for its budget — a server
+// statement or lock timeout, or the slice's own client deadline (FR-049 D4) — which the leader
+// logs at WARN and which is not an error; `error` is any other failure. A slice refused for a
+// lost leadership, and one cut short by the leader's own stop, are counted under no outcome.
 func (r *Registry) RecordServiceSlice(outcome string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

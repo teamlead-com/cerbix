@@ -579,6 +579,8 @@ func TestServiceReliabilityGauges(t *testing.T) {
 	reg.RecordServiceSlice("worked")
 	reg.RecordServiceSlice("worked")
 	reg.RecordServiceSlice("error")
+	// FR-049 D4: a slice refused for its budget is its own outcome, apart from errors.
+	reg.RecordServiceSlice("budget")
 	reg.RecordServiceRepairOutcome("complete", "maintenance")
 	reg.RecordServiceRepairOutcome("unrecomputable", "admin")
 	reg.RecordServiceUnrecomputableRejection()
@@ -592,6 +594,7 @@ func TestServiceReliabilityGauges(t *testing.T) {
 		`cerbix_service_watermark_lag_seconds 90.250`,
 		`cerbix_service_slices_total{outcome="worked"} 2`,
 		`cerbix_service_slices_total{outcome="error"} 1`,
+		`cerbix_service_slices_total{outcome="budget"} 1`,
 		`cerbix_service_epoch_fanout_total 2`,
 		`cerbix_service_repair_outcomes_total{outcome="complete",reason="maintenance"} 1`,
 		`cerbix_service_repair_outcomes_total{outcome="unrecomputable",reason="admin"} 1`,

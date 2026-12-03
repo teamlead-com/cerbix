@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"sync"
 	"testing"
 	"time"
 
@@ -491,32 +490,33 @@ func TestLeadershipMutualExclusion(t *testing.T) {
 	// Each won leadership is released in a Cleanup registered at once (iter-0229 F): a stop while
 	// one is held would otherwise keep its connection out of the pool, and the store's Close would
 	// wait for it until the package timeout.
-	release1, check1, ok1, err := st.TryBecomeLeader(ctx, key)
+	// FR-049: the scheduler's session constructor. Release is idempotent, so the Cleanup may run
+	// after the test released early.
+	s1, ok1, err := st.TryBecomeLongLivedLeader(ctx, key, store.LeaderHolderScheduler)
 	if err != nil || !ok1 {
 		t.Fatalf("first acquire: ok=%v err=%v", ok1, err)
 	}
-	var released1 sync.Once
-	t.Cleanup(func() { released1.Do(release1) })
+	t.Cleanup(s1.Release)
 	// The leader's liveness check reports the lock is still held.
-	if held, err := check1(ctx); err != nil || !held {
+	if held, err := s1.Check(ctx); err != nil || !held {
 		t.Fatalf("check while held: held=%v err=%v, want true", held, err)
 	}
 	// A second attempt on the same key must fail while held.
-	release2, _, ok2, err := st.TryBecomeLeader(ctx, key)
+	s2, ok2, err := st.TryBecomeLongLivedLeader(ctx, key, store.LeaderHolderScheduler)
 	if err != nil {
 		t.Fatalf("second acquire err: %v", err)
 	}
 	if ok2 {
-		release2()
+		s2.Release()
 		t.Fatal("second acquire should fail while lock held")
 	}
-	released1.Do(release1)
+	s1.Release()
 	// After release, it can be acquired again.
-	release3, _, ok3, err := st.TryBecomeLeader(ctx, key)
+	s3, ok3, err := st.TryBecomeLongLivedLeader(ctx, key, store.LeaderHolderScheduler)
 	if err != nil || !ok3 {
 		t.Fatalf("re-acquire after release: ok=%v err=%v", ok3, err)
 	}
-	release3()
+	s3.Release()
 }
 
 func TestCheckingPipelineEndToEnd(t *testing.T) {

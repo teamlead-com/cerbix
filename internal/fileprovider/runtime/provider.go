@@ -7,6 +7,7 @@ package runtime
 import (
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
@@ -24,21 +25,30 @@ import (
 
 // Applier is the store surface the reconcile loop needs (implemented by *store.Store). The
 // mutating apply is NOT here — it lives on LeaderSession so it can be fenced by the leader's
-// connection (spec §17). The read-only lookups may use the pool: a stale read only feeds a
+// epoch (spec §17, FR-049 D2). The read-only lookups may use the pool: a stale read only feeds a
 // destructive decision whose apply is itself fenced.
 type Applier interface {
-	TryBecomeLeaderSession(ctx context.Context, key int64) (LeaderSession, bool, error)
+	// TryBecomeLongLivedLeader elects a long-lived holder (FR-049 D1/D2): the advisory lock on a
+	// lock connection that carries no budgeted work, and an epoch that fences every transaction
+	// the session opens on a work connection it takes per call. The provider elects as
+	// store.LeaderHolderFileProvider.
+	TryBecomeLongLivedLeader(ctx context.Context, key int64, holder store.LeaderHolder) (LeaderSession, bool, error)
 	FileProviderProjects(ctx context.Context, providerID string) ([]store.TenantRef, error)
 	FileProviderCounts(ctx context.Context, providerID string) (managed, orphaned int, err error)
 }
 
-// LeaderSession is a held leadership whose mutating operations run on the lock-owning
-// connection, so a lost lock aborts them (fencing). Implemented by *store.LeaderSession.
-// RecordBundleAttempt lives here (not on Applier) so a former leader cannot overwrite a new
-// leader's applied diagnostics with a stale rejection (spec §17).
+// LeaderSession is a held leadership whose mutating operations run in fenced transactions: each
+// opens with the leader's epoch, so a deposed leader's apply cannot commit once a successor holds
+// its epoch (FR-049 D2). Implemented by *store.LeaderSession. RecordBundleAttempt lives here (not
+// on Applier) so a former leader cannot overwrite a new leader's applied diagnostics with a stale
+// rejection (spec §17).
 type LeaderSession interface {
 	Check(ctx context.Context) (bool, error)
 	Release()
+	// Lost reports, sticky, whether the session is known to be lost and the first cause: a fenced
+	// call refused for a moved epoch, the lock connection closed (a local test, no statement), or
+	// a failed Check (FR-049 D5). It costs no round trip.
+	Lost() (reason string, lost bool)
 	ApplyFileManagedBundle(ctx context.Context, providerID string, desired *fileprovider.DesiredProject, sourcePath string, orphanGrace time.Duration, maxManaged int, allowAbsence bool) (store.ApplyResult, error)
 	RecordBundleAttempt(ctx context.Context, providerID, orgSlug, projSlug, sourcePath, status, lastErr string) error
 	RecordBundleAttemptByPath(ctx context.Context, providerID, sourcePath, status, lastErr string) error
@@ -220,24 +230,49 @@ func (p *Provider) warnThrottled(key, msg string, kv ...any) {
 }
 
 // persistAttempt records a bindable rejection on the bundle's diagnostics row (best-effort),
-// through the LEADER's fenced connection so a former leader cannot clobber a new leader's
-// applied state with a stale error (spec §17).
-func (p *Provider) persistAttempt(ctx context.Context, session LeaderSession, org, proj, path, status, reason string) {
-	if err := session.RecordBundleAttempt(ctx, p.name, org, proj, path, status, reason); err != nil {
+// in a fenced transaction of the LEADER's session so a former leader cannot clobber a new
+// leader's applied state with a stale error (spec §17).
+//
+// Best-effort for every failure but one: a lost leadership (FR-049 D5) is handed up as lost=true,
+// with no file_provider_attempt_persist_failed, and the reconcile stops there.
+func (p *Provider) persistAttempt(ctx context.Context, session LeaderSession, org, proj, path, status, reason string) (lost bool) {
+	err := session.RecordBundleAttempt(ctx, p.name, org, proj, path, status, reason)
+	if leadershipGone(session, err) {
+		return true
+	}
+	if err != nil {
 		p.warnThrottled(org+"/"+proj, "file_provider_attempt_persist_failed", "error", err.Error())
 	}
+	return false
 }
 
 // persistAttemptByPath marks a KNOWN-path bundle rejected when its file can no longer be bound to
 // a tenant (a decode/scope/scan failure at a path a bundle was previously applied from). Best-
 // effort and fenced; a path with no existing bundle row is a no-op (stays process-local, §9.1).
-func (p *Provider) persistAttemptByPath(ctx context.Context, session LeaderSession, path, reason string) {
+// A lost leadership is handed up exactly as by persistAttempt.
+func (p *Provider) persistAttemptByPath(ctx context.Context, session LeaderSession, path, reason string) (lost bool) {
 	if path == "" {
-		return
+		return false
 	}
-	if err := session.RecordBundleAttemptByPath(ctx, p.name, path, "rejected", reason); err != nil {
+	err := session.RecordBundleAttemptByPath(ctx, p.name, path, "rejected", reason)
+	if leadershipGone(session, err) {
+		return true
+	}
+	if err != nil {
 		p.warnThrottled(path, "file_provider_attempt_persist_failed", "error", err.Error())
 	}
+	return false
+}
+
+// leadershipGone is the test a reconcile makes after each fenced call (FR-049 D5): the call
+// answered store.ErrLeadershipLost, or the session already knows it is lost. Either way nothing
+// more of this leadership may be sent — no bundle, no attempt record, no pool query.
+func leadershipGone(session LeaderSession, err error) bool {
+	if errors.Is(err, store.ErrLeadershipLost) {
+		return true
+	}
+	_, lost := session.Lost()
+	return lost
 }
 
 // WithMetrics attaches an observability sink (nil-safe).
@@ -288,6 +323,11 @@ type ReconcileReport struct {
 	Orphaned  int // whole-project disappearances processed
 	Degraded  bool
 	LastError string // bounded reason of the last rejection this scan (for diagnostics)
+
+	// leadershipLost: the reconcile stopped because the session is lost (FR-049 D5). Such a
+	// report is not a result of the scan — it publishes no metrics and no reconcile counter, and
+	// the loop leaves.
+	leadershipLost bool
 }
 
 // Run elects leadership for this provider and, while leader, runs the watch/reconcile loop.
@@ -296,7 +336,7 @@ type ReconcileReport struct {
 func (p *Provider) Run(ctx context.Context) {
 	backoff := time.Second
 	for ctx.Err() == nil {
-		session, ok, err := p.applier.TryBecomeLeaderSession(ctx, p.leaderKey)
+		session, ok, err := p.applier.TryBecomeLongLivedLeader(ctx, p.leaderKey, store.LeaderHolderFileProvider)
 		if err != nil {
 			p.logger.Error("file_provider_leader_error", "error", err.Error())
 			if !sleepCtx(ctx, backoff) {
@@ -322,7 +362,11 @@ func (p *Provider) Run(ctx context.Context) {
 
 // leaderLoop runs while this process holds leadership: an initial reconcile, then reconciles
 // on a debounced directory change, on the mandatory periodic resync (a lost/coalesced event
-// must not stall progress), and steps down if the advisory lock is lost.
+// must not stall progress), and steps down if the leadership is lost.
+//
+// FR-049 D5: the session's Lost() is tested after the first reconcile, after every later one, on
+// the check tick and on the poll tick, so a lock connection that closed, or an epoch a fenced call
+// found moved, ends the leadership at once instead of at the next Check.
 func (p *Provider) leaderLoop(ctx context.Context, session LeaderSession) {
 	// Sample the fingerprint BEFORE reconciling, not after: a file written WHILE a reconcile
 	// runs must still be seen. Sampling after would fold the mid-reconcile change into lastFP,
@@ -330,7 +374,9 @@ func (p *Provider) leaderLoop(ctx context.Context, session LeaderSession) {
 	// requires a change during reconcile to trigger another rescan). Sampling before means at
 	// worst one redundant no-op reconcile, never a missed change.
 	lastFP := p.fingerprint()
-	p.reconcile(ctx, session)
+	if p.leftAfter(session, p.reconcile(ctx, session)) {
+		return
+	}
 
 	resyncT := time.NewTicker(p.resync)
 	defer resyncT.Stop()
@@ -348,16 +394,30 @@ func (p *Provider) leaderLoop(ctx context.Context, session LeaderSession) {
 		case <-ctx.Done():
 			return
 		case <-checkT.C:
+			if p.leftAfter(session, ReconcileReport{}) {
+				return
+			}
 			if held, err := session.Check(ctx); err != nil || !held {
-				p.logger.Warn("file_provider_leadership_lost")
+				// The session keeps the FIRST cause; one that recorded none is check_failed.
+				reason, lost := session.Lost()
+				if !lost {
+					reason = store.LeadershipLostCheckFailed
+				}
+				p.leadershipLost(reason, err)
 				return
 			}
 		case <-resyncT.C:
-			fp := p.fingerprint()     // sample before (see leader-loop entry): don't absorb a mid-reconcile change
-			p.reconcile(ctx, session) // mandatory resync (§11): the lost-notification recovery path
+			fp := p.fingerprint()            // sample before (see leader-loop entry): don't absorb a mid-reconcile change
+			rep := p.reconcile(ctx, session) // mandatory resync (§11): the lost-notification recovery path
+			if p.leftAfter(session, rep) {
+				return
+			}
 			lastFP = fp
 			dirty = false
 		case <-pollT.C:
+			if p.leftAfter(session, ReconcileReport{}) {
+				return
+			}
 			// Poll-based watch: fingerprint the directory (name+size+mtime, no content read);
 			// a change arms the debounce, and the coalesced rescan fires once it settles. This
 			// is a single dirty bit, not an unbounded event queue (§17 backpressure).
@@ -369,11 +429,36 @@ func (p *Provider) leaderLoop(ctx context.Context, session LeaderSession) {
 			if dirty && !time.Now().Before(debounceUntil) {
 				dirty = false
 				fp := p.fingerprint() // sample before (see leader-loop entry): don't absorb a mid-reconcile change
-				p.reconcile(ctx, session)
+				if p.leftAfter(session, p.reconcile(ctx, session)) {
+					return
+				}
 				lastFP = fp
 			}
 		}
 	}
+}
+
+// leftAfter reports whether the leadership is lost — the session says so, or the reconcile just
+// stopped for it — and then logs the one file_provider_leadership_lost event.
+func (p *Provider) leftAfter(session LeaderSession, rep ReconcileReport) bool {
+	reason, lost := session.Lost()
+	if !lost && rep.leadershipLost {
+		reason, lost = store.LeadershipLostEpoch, true
+	}
+	if lost {
+		p.leadershipLost(reason, nil)
+	}
+	return lost
+}
+
+// leadershipLost logs the provider's leadership-lost event at WARN with its reason and, for a
+// Check that answered an error, the error (FR-049 D5).
+func (p *Provider) leadershipLost(reason string, err error) {
+	if err != nil {
+		p.logger.Warn("file_provider_leadership_lost", "reason", reason, "error", err.Error())
+		return
+	}
+	p.logger.Warn("file_provider_leadership_lost", "reason", reason)
 }
 
 // reconcile performs one full bounded scan → group → apply, honoring last-known-good and the
@@ -389,9 +474,25 @@ func (p *Provider) reconcile(ctx context.Context, session LeaderSession) Reconci
 			return ReconcileReport{}
 		}
 	}
+	// FR-049 D5: a reconcile that waited for its slot may find its session lost by then; it then
+	// sends nothing at all.
+	if _, lost := session.Lost(); lost {
+		return ReconcileReport{leadershipLost: true}
+	}
 	start := time.Now()
 	rep := p.reconcileInner(ctx, session)
+	if rep.leadershipLost {
+		// No metrics and no reconcile counter: the scan did not finish, and the counts query is a
+		// pool query a lost leadership no longer sends.
+		return rep
+	}
 	p.publishMetrics(ctx, rep, time.Since(start).Seconds())
+	return rep
+}
+
+// stopped marks a report as ended by a lost leadership (FR-049 D5).
+func stopped(rep ReconcileReport) ReconcileReport {
+	rep.leadershipLost = true
 	return rep
 }
 
@@ -430,7 +531,9 @@ func (p *Provider) reconcileInner(ctx context.Context, session LeaderSession) Re
 		rep.LastError = string(se.Err.Reason)
 		p.warnThrottled(se.RelPath, "file_provider_file_rejected", "path", se.RelPath, "reason", string(se.Err.Reason))
 		// A scan-level rejection at a previously-applied path marks that known bundle rejected.
-		p.persistAttemptByPath(ctx, session, se.RelPath, string(se.Err.Reason))
+		if p.persistAttemptByPath(ctx, session, se.RelPath, string(se.Err.Reason)) {
+			return stopped(rep)
+		}
 	}
 	grp := fileprovider.GroupBundles(cands, p.scope)
 	for _, se := range grp.Errors {
@@ -439,7 +542,9 @@ func (p *Provider) reconcileInner(ctx context.Context, session LeaderSession) Re
 		p.warnThrottled(se.RelPath, "file_provider_bundle_rejected", "path", se.RelPath, "reason", string(se.Err.Reason))
 		// A decode/scope failure at a known path marks that known LKG bundle rejected (§9.1);
 		// a duplicate is also persisted per-tenant by the Frozen loop below.
-		p.persistAttemptByPath(ctx, session, se.RelPath, string(se.Err.Reason))
+		if p.persistAttemptByPath(ctx, session, se.RelPath, string(se.Err.Reason)) {
+			return stopped(rep)
+		}
 	}
 	// Persist tenant-bound (frozen) rejections to diagnostics so a frozen project SHOWS as
 	// rejected, not silently process-local (§15) — with its ACTUAL reason (duplicate, or a
@@ -448,7 +553,9 @@ func (p *Provider) reconcileInner(ctx context.Context, session LeaderSession) Re
 	// log-only (documented limitation).
 	for key, reason := range grp.Frozen {
 		if org, proj, ok := splitTenantKey(key); ok {
-			p.persistAttempt(ctx, session, org, proj, grp.Paths[key], "rejected", string(reason))
+			if p.persistAttempt(ctx, session, org, proj, grp.Paths[key], "rejected", string(reason)) {
+				return stopped(rep)
+			}
 		}
 	}
 
@@ -475,11 +582,18 @@ func (p *Provider) reconcileInner(ctx context.Context, session LeaderSession) Re
 			rep.Rejected++
 			rep.LastError = "max_monitors_per_bundle"
 			p.warnThrottled(key, "file_provider_bundle_rejected", "org", dp.Organization, "project", dp.Project, "reason", "max_monitors_per_bundle")
-			p.persistAttempt(ctx, session, dp.Organization, dp.Project, grp.Paths[key], "rejected", "max_monitors_per_bundle")
+			if p.persistAttempt(ctx, session, dp.Organization, dp.Project, grp.Paths[key], "rejected", "max_monitors_per_bundle") {
+				return stopped(rep)
+			}
 			continue
 		}
 		presentKeys[key] = true
 		res, aerr := session.ApplyFileManagedBundle(ctx, p.name, dp, grp.Paths[key], p.orphanGrace, p.limits.MaxManagedMonitors, allowAbsence)
+		// A lost leadership is no apply failure: no file_provider_apply_failed, no attempt
+		// record, nothing further of this reconcile (FR-049 D5).
+		if leadershipGone(session, aerr) {
+			return stopped(rep)
+		}
 		if aerr != nil {
 			// Present but did NOT cleanly apply (e.g. tenant not found): the path is left OUT of
 			// cleanlyApplied, so a prior tenant whose last-known-good path is this file is frozen
@@ -492,7 +606,9 @@ func (p *Provider) reconcileInner(ctx context.Context, session LeaderSession) Re
 				status = "rejected"
 			}
 			p.warnThrottled(key, "file_provider_apply_failed", "org", dp.Organization, "project", dp.Project, "reason", reason)
-			p.persistAttempt(ctx, session, dp.Organization, dp.Project, grp.Paths[key], status, reason)
+			if p.persistAttempt(ctx, session, dp.Organization, dp.Project, grp.Paths[key], status, reason) {
+				return stopped(rep)
+			}
 			continue
 		}
 		// Cleanly applied (a no-op counts): this path re-established its bundle, so absence for a
@@ -510,6 +626,10 @@ func (p *Provider) reconcileInner(ctx context.Context, session LeaderSession) Re
 	// Whole-project disappearance: an owned project absent from the valid snapshot is orphaned
 	// by applying an empty desired — but ONLY when absence is trusted this scan (computed above).
 	if allowAbsence {
+		// The owned-set lookup is a pool query: a session lost by now sends none.
+		if _, lost := session.Lost(); lost {
+			return stopped(rep)
+		}
 		owned, oerr := p.applier.FileProviderProjects(ctx, p.name)
 		if oerr != nil {
 			// A failed owned-set lookup is NOT a clean reconcile: degrade so last_success does
@@ -547,7 +667,12 @@ func (p *Provider) reconcileInner(ctx context.Context, session LeaderSession) Re
 				continue
 			}
 			empty := &fileprovider.DesiredProject{Organization: t.Organization, Project: t.Project, Monitors: map[string]fileprovider.DesiredMonitor{}}
-			if _, aerr := session.ApplyFileManagedBundle(ctx, p.name, empty, "", p.orphanGrace, p.limits.MaxManagedMonitors, true); aerr != nil {
+			_, aerr := session.ApplyFileManagedBundle(ctx, p.name, empty, "", p.orphanGrace, p.limits.MaxManagedMonitors, true)
+			// A lost leadership is no orphan failure either (FR-049 D5).
+			if leadershipGone(session, aerr) {
+				return stopped(rep)
+			}
+			if aerr != nil {
 				// An orphan apply that failed is a real reconcile failure, not a clean scan.
 				rep.Rejected++
 				rep.Degraded = true
@@ -718,7 +843,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 }
 
 // storeApplier adapts *store.Store to the Applier interface. It is needed because
-// *store.Store.TryBecomeLeaderSession returns the concrete *store.LeaderSession, which Go
+// *store.Store.TryBecomeLongLivedLeader returns the concrete *store.LeaderSession, which Go
 // will not treat as satisfying an interface method that returns the LeaderSession interface
 // (no return-type covariance); the adapter performs the widening.
 type storeApplier struct{ st *store.Store }
@@ -726,8 +851,8 @@ type storeApplier struct{ st *store.Store }
 // NewStoreApplier wraps a *store.Store as the reconcile-loop Applier.
 func NewStoreApplier(st *store.Store) Applier { return storeApplier{st: st} }
 
-func (a storeApplier) TryBecomeLeaderSession(ctx context.Context, key int64) (LeaderSession, bool, error) {
-	ls, ok, err := a.st.TryBecomeLeaderSession(ctx, key)
+func (a storeApplier) TryBecomeLongLivedLeader(ctx context.Context, key int64, holder store.LeaderHolder) (LeaderSession, bool, error) {
+	ls, ok, err := a.st.TryBecomeLongLivedLeader(ctx, key, holder)
 	if err != nil || !ok {
 		return nil, ok, err
 	}

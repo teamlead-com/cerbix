@@ -24,6 +24,10 @@ import (
 // own limit.
 const applyBundleTimeout = 60 * time.Second
 
+// attemptRecordTimeout bounds a leader's attempt record (FR-049 D3): its statement bound plus the
+// tolerance.
+const attemptRecordTimeout = attemptStatementBound + schedulingTolerance
+
 // ErrBundleTenantNotFound means the bundle's organization/project slug pair does not resolve
 // to an existing tenant. The file provider never creates tenants (spec §5); the caller keeps
 // last-known-good and records the rejection.
@@ -69,6 +73,15 @@ func (s *Store) ApplyFileManagedBundle(ctx context.Context, providerID string, d
 		return ApplyResult{}, fmt.Errorf("store: begin apply bundle: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// Bound the whole transaction: a stuck statement or lock must not wedge the reconcile loop
+	// (spec §17). SET LOCAL is tx-scoped. Whoever opens the transaction sets its bounds: this pool
+	// variant here, the leader's through its fenced opening (FR-049 D3); the shared body sets none.
+	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '20s'`); err != nil {
+		return ApplyResult{}, fmt.Errorf("store: set statement_timeout: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '10s'`); err != nil {
+		return ApplyResult{}, fmt.Errorf("store: set lock_timeout: %w", err)
+	}
 	res, err := s.applyBundleTx(ctx, tx, providerID, desired, sourcePath, orphanGrace, maxManaged, allowAbsence)
 	if err != nil {
 		return ApplyResult{}, err
@@ -79,13 +92,15 @@ func (s *Store) ApplyFileManagedBundle(ctx context.Context, providerID string, d
 	return res, nil
 }
 
-// ApplyFileManagedBundle runs the reconcile on the LEADER's pinned connection, so a lost
-// advisory lock (connection death) also aborts this transaction — a former leader can never
-// commit after losing leadership (fencing, spec §17).
+// ApplyFileManagedBundle runs the reconcile in a FENCED transaction of the leader's session (FR-049):
+// its fence statement holds the leader's epoch row, so a successor's acquisition waits for the
+// apply in flight and a former leader's next apply is refused — a former leader can never commit
+// after losing leadership (fencing, spec §17). The transaction is bounded 20 s / 10 s with an idle
+// bound of 30 s, set by the fenced opening; the call has 60 s.
 func (ls *LeaderSession) ApplyFileManagedBundle(ctx context.Context, providerID string, desired *fileprovider.DesiredProject, sourcePath string, orphanGrace time.Duration, maxManaged int, allowAbsence bool) (ApplyResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, applyBundleTimeout)
 	defer cancel()
-	tx, err := ls.conn.Begin(ctx)
+	tx, _, err := ls.openFenced(ctx, fileOpening(ctx, applyStatementBound, applyLockBound))
 	if err != nil {
 		return ApplyResult{}, fmt.Errorf("store: begin apply bundle (leader): %w", err)
 	}
@@ -106,14 +121,7 @@ func (ls *LeaderSession) ApplyFileManagedBundle(ctx context.Context, providerID 
 // with the D-0142 config-write contract, dependency edges, provenance, monotonic generation,
 // and the scheduler NOTIFY — atomic, deterministic-ordered, per-project fault-isolated.
 func (s *Store) applyBundleTx(ctx context.Context, tx pgx.Tx, providerID string, desired *fileprovider.DesiredProject, sourcePath string, orphanGrace time.Duration, maxManaged int, allowAbsence bool) (ApplyResult, error) {
-	// Bound the whole transaction: a stuck statement or lock must not wedge the reconcile loop
-	// (spec §17). SET LOCAL is tx-scoped.
-	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '20s'`); err != nil {
-		return ApplyResult{}, fmt.Errorf("store: set statement_timeout: %w", err)
-	}
-	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '10s'`); err != nil {
-		return ApplyResult{}, fmt.Errorf("store: set lock_timeout: %w", err)
-	}
+	// The transaction's bounds (20 s / 10 s) are set by whoever opened it, before this body.
 
 	// Serialize ALL applies for this provider so the max_managed_monitors quota check below is
 	// authoritative — two concurrent applies (e.g. during a failover window) can't both read
@@ -649,16 +657,41 @@ func recordBundleAttemptByPath(ctx context.Context, q rowExecer, providerID, sou
 	return nil
 }
 
-// RecordBundleAttemptByPath (leader-fenced) marks a known-path bundle rejected without insert.
+// RecordBundleAttemptByPath (leader-fenced) marks a known-path bundle rejected without insert, in a
+// fenced transaction of its own (FR-049).
 func (ls *LeaderSession) RecordBundleAttemptByPath(ctx context.Context, providerID, sourcePath, status, lastErr string) error {
-	return recordBundleAttemptByPath(ctx, ls.conn, providerID, sourcePath, status, lastErr)
+	return ls.attemptTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		return recordBundleAttemptByPath(ctx, tx, providerID, sourcePath, status, lastErr)
+	})
 }
 
-// RecordBundleAttempt persists a rejection on the LEADER's fenced connection, so a former leader
-// that has lost the advisory lock (connection death) cannot overwrite a new leader's applied
-// diagnostics with a stale error (§17). Runs on the same pinned conn the apply tx used.
+// RecordBundleAttempt persists a rejection in a FENCED transaction of the leader's session, so a
+// former leader cannot overwrite a new leader's applied diagnostics with a stale error (§17): its
+// next record is refused with ErrLeadershipLost (FR-049).
 func (ls *LeaderSession) RecordBundleAttempt(ctx context.Context, providerID, orgSlug, projSlug, sourcePath, status, lastErr string) error {
-	return recordBundleAttempt(ctx, ls.conn, providerID, orgSlug, projSlug, sourcePath, status, lastErr)
+	return ls.attemptTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		return recordBundleAttempt(ctx, tx, providerID, orgSlug, projSlug, sourcePath, status, lastErr)
+	})
+}
+
+// attemptTx runs one attempt record in its own fenced transaction (FR-049 D2, D3): bounds of 5 s,
+// 3 s and an idle bound of 30 s, a client deadline of 5 s plus the tolerance. A single statement in
+// autocommit before, it is now a transaction like all fenced work.
+func (ls *LeaderSession) attemptTx(ctx context.Context, body func(context.Context, pgx.Tx) error) error {
+	ctx, cancel := context.WithTimeout(ctx, attemptRecordTimeout)
+	defer cancel()
+	tx, _, err := ls.openFenced(ctx, fileOpening(ctx, attemptStatementBound, attemptLockBound))
+	if err != nil {
+		return fmt.Errorf("store: begin bundle attempt (leader): %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	if err := body(ctx, tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("store: commit bundle attempt (leader): %w", err)
+	}
+	return nil
 }
 
 // FileProviderDiagnostic is one bundle's tenant-safe status for the diagnostics API

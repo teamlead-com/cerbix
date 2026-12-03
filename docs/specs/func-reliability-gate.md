@@ -326,6 +326,12 @@ removal begins at once, provided ≥ 500 ms remain before t = 27 s, otherwise th
 cleanup. The cleanup deadline is the ABSOLUTE `min(now + 3 s, passStart + 30 s)`, never `now + 3 s`
 after a late work return.
 
+*Note (FR-049 / D-0296, iter-0231):* gate maintenance keeps this single-connection fence unchanged — a
+pass-scoped holder, still on `TryBecomeLeaderSession`. The shape it was modelled on has moved for the
+long-lived holders: the scheduler's leader (its service slices, `RunServiceRepairSlice` included, and
+its service evaluations) and the file provider's apply now hold the lock on a lock connection and work
+on a separate work connection fenced by an epoch in `leader_epochs`; see [`func-leader-epoch-fence.md`](func-leader-epoch-fence.md).
+
 **Session settings never leave the session** (review round 9 P1-1). `DETACH … CONCURRENTLY` and
 `FINALIZE` run autocommit, so their `lock_timeout` and `statement_timeout` are session-level `SET`s —
 `SET LOCAL` is unavailable outside a transaction — while the transactional steps (create, attach, drop)

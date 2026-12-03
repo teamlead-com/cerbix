@@ -56,7 +56,7 @@ func TestAClaimPastItsDeadlineIsABudgetRefusal(t *testing.T) {
 
 	// The fenced entry the scheduler calls hands the refusal on, so its caller counts and logs it as
 	// a failed slice, never as an empty queue.
-	ls, won, err := leaderSessionForTest(t, st, ctx, time.Now().UnixNano())
+	ls, won, err := longLivedLeaderForTest(t, st, ctx, time.Now().UnixNano(), LeaderHolderScheduler)
 	if err != nil || !won {
 		t.Fatalf("leader session: %v ok=%v", err, won)
 	}
@@ -72,7 +72,8 @@ func TestAClaimPastItsDeadlineIsABudgetRefusal(t *testing.T) {
 }
 
 // The other half of the distinction: an empty queue claimed within its deadline is still no work
-// and no error — the scheduler's "empty" — and not a refusal.
+// and no error — the scheduler's "empty" — and not a refusal: on the pool, and through a fenced
+// opening (FR-049).
 func TestAnEmptyQueueWithinTheDeadlineIsNoWorkAndNoError(t *testing.T) {
 	st, ctx := declStore(t)
 	var ok bool
@@ -83,5 +84,17 @@ func TestAnEmptyQueueWithinTheDeadlineIsNoWorkAndNoError(t *testing.T) {
 	})
 	if err != nil || ok {
 		t.Fatalf("an empty queue: ok=%v err=%v, want no work and no error", ok, err)
+	}
+	ls, won, err := longLivedLeaderForTest(t, st, ctx, time.Now().UnixNano(), LeaderHolderScheduler)
+	if err != nil || !won {
+		t.Fatalf("leader session: %v ok=%v", err, won)
+	}
+	err = untilWithinBudget(t, ctx, lifecycleWriteBound, func(ctx context.Context) error {
+		var err error
+		ok, err = ls.RunServiceRepairSlice(ctx, time.Now().Add(lifecycleWriteBound))
+		return err
+	})
+	if err != nil || ok {
+		t.Fatalf("an empty queue through a fenced opening: ok=%v err=%v, want no work and no error", ok, err)
 	}
 }

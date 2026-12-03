@@ -736,18 +736,31 @@ func lockAlertConfigRowsTx(ctx context.Context, tx pgx.Tx, serviceIDs []string, 
 }
 
 // alertConn is what an evaluator needs from the thing it runs on: the ability to open its OWN
-// snapshot transaction. Both a pool and a single pooled CONNECTION satisfy it, which is the whole
-// point — the leader passes its LOCK-OWNING connection (§16.7), so losing the lock kills the
-// in-flight evaluation instead of letting a deposed leader commit episodes and outbox rows behind
-// its successor. A generation/lease CAS cannot cover that on its own: the episode and the outbox
-// row are written BEFORE the latch upsert, so a stale evaluator would have already published.
+// snapshot transaction. A pool, a single pooled connection and a leader session's fencedDB satisfy
+// it. The leader passes its fencedDB (§16.7, FR-049): the snapshot is then a fenced transaction
+// whose fence statement holds the leader's epoch row, so a successor's acquisition waits for the
+// evaluation in flight and a deposed leader's next evaluation is refused — instead of a deposed
+// leader committing episodes and outbox rows behind its successor. A generation/lease CAS cannot
+// cover that on its own: the episode and the outbox row are written BEFORE the latch upsert, so a
+// stale evaluator would have already published.
 type alertConn interface {
 	BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
 }
 
 // beginAlertSnapshot opens the evaluator's transaction: one instant for the whole slice, and
 // read-write because the verdicts are written under the same snapshot that produced them.
+//
+// On a leader session the opening is fenced, at REPEATABLE READ, with the bounds of D3: the fence
+// statement is the statement that takes the snapshot, and its clock is the instant — read as UTC —
+// so no clock statement of the evaluation's own is sent (FR-049 D2, I18).
 func (s *Store) beginAlertSnapshot(ctx context.Context, db alertConn) (pgx.Tx, time.Time, error) {
+	if w, ok := db.(fencedDB); ok {
+		tx, asOf, err := w.ls.openFenced(ctx, w.snapshot)
+		if err != nil {
+			return nil, time.Time{}, fmt.Errorf("store: begin alert snapshot: %w", err)
+		}
+		return tx, asOf.UTC(), nil
+	}
 	tx, err := db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("store: begin alert snapshot: %w", err)

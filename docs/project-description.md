@@ -44,7 +44,12 @@ One binary `cerbix` with roles selected by `--role` (detailed diagrams and seque
   streams them to the browser over SSE (`GET /api/v1/events`, D-0056). Multi-replica realtime
   would front the bus with Redis pub/sub (not yet needed).
 - **scheduler** — single active instance via Postgres advisory lock; min-heap by
-  `next_run`; publishes jobs to `checks.jobs`.
+  `next_run`; publishes jobs to `checks.jobs`. The leader holds the lock on a **lock connection**
+  that runs no budgeted work, and does its fenced work — service slices, repairs, service alert
+  evaluations — on a separate **work connection**. Each election increments the leader's epoch in
+  `leader_epochs`, and every fenced transaction checks that epoch first, so no transaction of a
+  deposed leader commits once its successor holds the lock, and a slow database costs a refused
+  slice, not the leadership (FR-049, D-0296).
 - **worker** — stateless, N replicas; executes probes with timeouts; publishes
   `checks.results`.
 
@@ -156,7 +161,8 @@ are referenced by immutable slugs; the provider never provisions tenants. Owners
 monitor, so file-managed and UI/API-managed monitors coexist in one project (file-managed ones
 are read-only in the UI/API — `409 managed_by_file`). Reconciliation is transactional per
 ProjectBundle, tenant-scoped, last-known-good preserving, no-op idempotent, HA-elected through a
-PostgreSQL advisory lock (leader-fenced apply), and never hard-deletes history — a removed file
+PostgreSQL advisory lock (leader-fenced apply: the lock on a connection of its own, each apply on a
+work connection fenced by the leader's epoch, FR-049), and never hard-deletes history — a removed file
 orphans then disables after a grace period, and re-adding it restores the same DB id + push
 token. A committed config change wakes the scheduler via `monitor_config_changed`. Operators get
 a tenant-safe diagnostics API (`GET /api/v1/admin/file-providers` → `{bundles, providers}`), a

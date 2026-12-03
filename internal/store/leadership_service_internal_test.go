@@ -10,13 +10,10 @@ import (
 	"time"
 )
 
-// The fence, demonstrated rather than asserted: a leader that has lost its connection must
-// not be able to commit service work.
-//
-// Closing the session's connection releases the session-scoped advisory lock AND aborts
-// anything in flight on it, together. A pooled write has no such property — it would commit
-// happily after another node had already taken over — which is exactly why the scheduler's
-// election had to move onto a pinned connection instead of keeping a `check()` callback.
+// The fenced slice end to end on a long-lived session (FR-049): it commits its work, a second
+// contender is refused while the first holds the key, and a release makes the key contendable
+// again. That a deposed leader cannot commit behind its successor is proved by the epoch fence's
+// own tests (leaderfence_internal_test.go).
 func TestFencedRepairSliceCannotCommitAfterLosingTheLock(t *testing.T) {
 	st, ctx := declStore(t)
 	f := adoptedService(t, st, ctx)
@@ -53,7 +50,7 @@ func TestFencedRepairSliceCannotCommitAfterLosingTheLock(t *testing.T) {
 			session = nil
 		}
 		key = time.Now().UnixNano()
-		s, ok, err := st.TryBecomeLeaderSession(ctx, key)
+		s, ok, err := st.TryBecomeLongLivedLeader(ctx, key, LeaderHolderScheduler)
 		if err != nil || !ok {
 			t.Fatalf("elect: %v ok=%v", err, ok)
 		}
@@ -87,7 +84,7 @@ func TestFencedRepairSliceCannotCommitAfterLosingTheLock(t *testing.T) {
 	// blocked by a lock nobody holds.
 	session.Release()
 	session = nil
-	next, ok, err := st.TryBecomeLeaderSession(ctx, key)
+	next, ok, err := st.TryBecomeLongLivedLeader(ctx, key, LeaderHolderScheduler)
 	if err != nil || !ok {
 		t.Fatalf("re-election after release: %v ok=%v", err, ok)
 	}
@@ -95,48 +92,61 @@ func TestFencedRepairSliceCannotCommitAfterLosingTheLock(t *testing.T) {
 }
 
 // The slice reports "nothing to do" on an empty queue, so an installation with no services
-// costs one claim query per sub-tick and no more.
+// costs two statements per sub-tick and no more (FR-049 I12).
 //
-// "One claim query" is counted, not timed: every statement the claim sends through its deadline
-// envelope passes deadlineTxStatementHook, and an empty-queue slice sends exactly one. The claim's
-// own budget (lifecycleWriteBound, 100 ms of HOST clock from the claim's start) is the product's
-// cadence guard, not this test's subject: on a host too loaded to fit BEGIN, the claim and COMMIT in
-// it, the claim refuses (errSliceBudget, its client net, or the server's statement_timeout), as it is
-// built to. Such an attempt proves nothing either way, so it is run again on a fresh session (a
-// refusal by the client net closes the session's connection) — but only when the refusal is real:
-// budget-shaped AND at least the budget late. A refusal inside the budget, an answer of work, or a
-// second statement fails at once.
+// Counted, not timed: every statement a fenced transaction sends through its deadline envelope
+// passes deadlineTxStatementHook, the fence statement included and the SET LOCAL bounds not. An
+// empty RunServiceRepairSlice is two — the fence statement and the claim. An empty RunServiceSlice
+// on an installation without services is five, in two transactions: the repair's two, then the
+// forward pass's fence statement, its clock and its claim of a due service. The claim's own budget
+// (lifecycleWriteBound, 100 ms of HOST clock from the claim's start) is the product's cadence
+// guard, not this test's subject: on a host too loaded to fit the claim in it, the claim refuses (a
+// budget refusal) as it is built to. Such an attempt proves nothing either way, so it is run again —
+// but only when the refusal is real: budget-shaped AND at least the budget late. A refusal inside
+// the budget, an answer of work, or a statement too many fails at once.
 func TestFencedSliceOnAnEmptyQueueIsCheap(t *testing.T) {
 	st, ctx := declStore(t)
 	var statements atomic.Int32
 	deadlineTxStatementHook = func() { statements.Add(1) }
 	t.Cleanup(func() { deadlineTxStatementHook = nil })
 
-	// A key per attempt: the backend of a session whose connection the client net closed can hold
-	// the old key a while longer, until the server notices the closed socket.
-	key := time.Now().UnixNano() + 1
-	err := untilWithinBudget(t, ctx, lifecycleWriteBound, func(ctx context.Context) error {
-		key++
-		session, ok, err := st.TryBecomeLeaderSession(ctx, key)
-		if err != nil || !ok {
-			t.Fatalf("elect: %v ok=%v", err, ok)
+	for _, tc := range []struct {
+		name string
+		want int32
+		run  func(ctx context.Context, ls *LeaderSession) (bool, error)
+	}{
+		{"RunServiceRepairSlice", 2, func(ctx context.Context, ls *LeaderSession) (bool, error) {
+			return ls.RunServiceRepairSlice(ctx, time.Now().Add(time.Second))
+		}},
+		{"RunServiceSlice", 5, func(ctx context.Context, ls *LeaderSession) (bool, error) {
+			return ls.RunServiceSlice(ctx, time.Now().Add(time.Second))
+		}},
+	} {
+		// A key per attempt keeps the attempts independent of each other.
+		key := time.Now().UnixNano() + 1
+		err := untilWithinBudget(t, ctx, lifecycleWriteBound, func(ctx context.Context) error {
+			key++
+			session, ok, err := st.TryBecomeLongLivedLeader(ctx, key, LeaderHolderScheduler)
+			if err != nil || !ok {
+				t.Fatalf("%s: elect: %v ok=%v", tc.name, err, ok)
+			}
+			defer session.Release()
+			statements.Store(0)
+			worked, sliceErr := tc.run(ctx, session)
+			if worked {
+				t.Fatalf("%s: the slice claimed work from an empty queue (err %v)", tc.name, sliceErr)
+			}
+			if n := statements.Load(); n > tc.want {
+				t.Fatalf("%s: an empty-queue slice sent %d statements, want %d", tc.name, n, tc.want)
+			}
+			return sliceErr
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
 		}
-		defer session.Release()
-		statements.Store(0)
-		worked, sliceErr := session.RunServiceRepairSlice(ctx, time.Now().Add(time.Second))
-		if worked {
-			t.Fatalf("the slice claimed work from an empty queue (err %v)", sliceErr)
+		if n := statements.Load(); n != tc.want {
+			t.Fatalf("%s: an empty-queue slice sent %d statements, want exactly %d", tc.name, n, tc.want)
 		}
-		if n := statements.Load(); n > 1 {
-			t.Fatalf("an empty-queue slice sent %d statements, want one claim query", n)
-		}
-		return sliceErr
-	})
-	if err != nil {
-		t.Fatalf("slice: %v", err)
-	}
-	if n := statements.Load(); n != 1 {
-		t.Fatalf("an empty-queue slice sent %d statements, want exactly one claim query", n)
 	}
 }
 
@@ -319,9 +329,11 @@ const (
 
 // sliceRefusalIsOurs applies rule to one slice's answer. statements is the number of statements
 // the slice sent through its deadline envelopes (deadlineTxStatementHook): a claim sends at most
-// one, so an answer of no work after at most one statement is the claim's, never the forward pass's.
+// two — its fence statement and the claim (FR-049) — so an answer of no work after at most two
+// statements is the claim's, never the forward pass's, whose own fence statement and clock come
+// after the claim's two.
 func sliceRefusalIsOurs(rule sliceRule, worked bool, statements int32, err error) bool {
-	claim := !worked && statements <= 1
+	claim := !worked && statements <= 2
 	switch rule {
 	case claimRefusals:
 		return claim
@@ -349,13 +361,13 @@ func countSliceStatements(t *testing.T) *atomic.Int32 {
 }
 
 // budgetLeader is a leader session for a test that runs fenced slices under rule-based retries. A
-// refused slice may have lost its session — the client net closes the connection, and with it the
-// advisory lock — so every retry runs on a freshly elected session, under a fresh key: the backend
-// of a closed connection can hold the old key a while longer.
+// refused slice costs its work connection, never the leadership (FR-049); every retry still runs on
+// a freshly elected session, under a fresh key, so each attempt starts from the same state.
 type budgetLeader struct {
 	t          *testing.T
 	st         *Store
 	ls         *LeaderSession
+	key        int64
 	statements *atomic.Int32
 }
 
@@ -378,7 +390,8 @@ func (b *budgetLeader) elect(ctx context.Context) error {
 		b.ls.Release()
 		b.ls = nil
 	}
-	ls, ok, err := b.st.TryBecomeLeaderSession(ctx, time.Now().UnixNano())
+	b.key = time.Now().UnixNano()
+	ls, ok, err := b.st.TryBecomeLongLivedLeader(ctx, b.key, LeaderHolderScheduler)
 	if err != nil {
 		return err
 	}

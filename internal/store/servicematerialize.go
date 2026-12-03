@@ -581,12 +581,11 @@ func (s *Store) AdvanceServiceMaterializationOn(ctx context.Context, db dbConn, 
 	ctx, cancel := context.WithDeadline(ctx, deadline.Add(schedulingTolerance))
 	defer cancel()
 
-	rawTx, err := db.Begin(ctx)
+	tx, err := beginEnvelope(ctx, db, deadline, advanceCommitReserve, ctx)
 	if err != nil {
 		return false, fmt.Errorf("store: begin advance: %w", err)
 	}
-	defer rawTx.Rollback(ctx) //nolint:errcheck // no-op after commit
-	tx := newDeadlineTx(rawTx, deadline, advanceCommitReserve)
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
 	// `now` comes from the DB, like every other instant in this subsystem: the seal decision
 	// downstream compares against it, and two clocks would let a fast node seal a bucket a

@@ -103,9 +103,20 @@ type fakeStore struct {
 	sessionPurges int32
 	flowPurges    int32
 	listCalls     int32 // ListEnabledMonitors invocations (snapshot reloads)
+	// onList, when set, runs on the leader's goroutine at each snapshot reload, before it answers.
+	onList func()
 	// checkHeld, when set, is what the leadership watchdog check() returns; nil
 	// means "still leader" (true, nil).
 	checkHeld func() (bool, error)
+	// FR-049. lockClosed, when set, is the local test of the lock connection the session's Lost()
+	// makes; sliceFn, when set, is the body of RunServiceSlice; holders records the holder kind of
+	// every long-lived election; the counters record the Lost(), Check() and Release() calls.
+	lockClosed func() bool
+	sliceFn    func(ctx context.Context, deadline time.Time) (bool, error)
+	holders    []store.LeaderHolder
+	lostCalls  int32
+	checkCalls int32
+	releases   int32
 	// statsFn, when set, backs ServiceReliabilityStats — it must honor ctx like the real
 	// query does.
 	statsFn     func(context.Context) (metrics.ServiceReliabilityStat, error)
@@ -177,6 +188,9 @@ func (s staticCredentialRegions) LiveCanaryJobRegions(context.Context) (map[stri
 
 func (f *fakeStore) ListEnabledMonitors(context.Context) ([]domain.Monitor, error) {
 	atomic.AddInt32(&f.listCalls, 1)
+	if f.onList != nil {
+		f.onList()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]domain.Monitor(nil), f.monitors...), nil
@@ -278,49 +292,101 @@ func (f *fakeStore) RecordDeadmanResult(_ context.Context, monitorID string, _ i
 	return store.ResultOutcome{Applied: true, Prev: domain.StatusUp, Cur: domain.StatusDown}, nil
 }
 
-// fakeLeaderSession stands in for the pinned-connection session. Its RunServiceSlice
-// reports "nothing to do", which is what an installation with no services looks like — and
-// what the scheduler tests are about.
-type fakeLeaderSession struct{ owner *fakeStore }
+// fakeLeaderSession stands in for the long-lived leader session (FR-049). Its RunServiceSlice
+// reports "nothing to do" unless the owner scripts it, which is what an installation with no
+// services looks like — and what most scheduler tests are about.
+//
+// It keeps the real session's Lost() rule: sticky, first cause kept. A fenced call that answers
+// store.ErrLeadershipLost marks it lost for `epoch`, a Check that answers false or an error marks it
+// lost for `check_failed`, and the owner's lockClosed hook stands in for the local test of the lock
+// connection (`lock_connection_closed`). A fake that answered ErrLeadershipLost while Lost() stayed
+// false would let a scheduler that never reads Lost() pass.
+type fakeLeaderSession struct {
+	owner *fakeStore
 
-func (s fakeLeaderSession) Check(context.Context) (bool, error) {
-	if s.owner.checkHeld != nil {
-		return s.owner.checkHeld()
-	}
-	return true, nil
+	mu         sync.Mutex
+	lostReason string
 }
-func (s fakeLeaderSession) Release() {}
-func (s fakeLeaderSession) RunServiceSlice(context.Context, time.Time) (bool, error) {
+
+func (s *fakeLeaderSession) markLost(reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lostReason == "" {
+		s.lostReason = reason
+	}
+}
+
+// Lost answers the session's sticky verdict, asking the owner's lockClosed hook first the way the
+// real session tests its lock connection's IsClosed.
+func (s *fakeLeaderSession) Lost() (string, bool) {
+	atomic.AddInt32(&s.owner.lostCalls, 1)
+	if s.owner.lockClosed != nil && s.owner.lockClosed() {
+		s.markLost(store.LeadershipLostLockConnectionClosed)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lostReason, s.lostReason != ""
+}
+
+func (s *fakeLeaderSession) fenced(err error) error {
+	if errors.Is(err, store.ErrLeadershipLost) {
+		s.markLost(store.LeadershipLostEpoch)
+	}
+	return err
+}
+
+func (s *fakeLeaderSession) Check(context.Context) (bool, error) {
+	atomic.AddInt32(&s.owner.checkCalls, 1)
+	held, err := true, error(nil)
+	if s.owner.checkHeld != nil {
+		held, err = s.owner.checkHeld()
+	}
+	if err != nil || !held {
+		s.markLost(store.LeadershipLostCheckFailed)
+	}
+	return held, err
+}
+func (s *fakeLeaderSession) Release() { atomic.AddInt32(&s.owner.releases, 1) }
+func (s *fakeLeaderSession) RunServiceSlice(ctx context.Context, deadline time.Time) (bool, error) {
 	atomic.AddInt32(&s.owner.serviceSlices, 1)
+	if s.owner.sliceFn != nil {
+		worked, err := s.owner.sliceFn(ctx, deadline)
+		return worked, s.fenced(err)
+	}
 	return false, nil
 }
 
 // The two alert arms hang off the SESSION, not the store: that is where the real ones live, so a
 // scheduler that went back to calling pool-backed evaluators would not compile.
-func (s fakeLeaderSession) EvaluateServiceAlerts(_ context.Context, cadence time.Duration) (store.ServiceAlertEvaluation, error) {
+func (s *fakeLeaderSession) EvaluateServiceAlerts(_ context.Context, cadence time.Duration) (store.ServiceAlertEvaluation, error) {
 	atomic.AddInt32(&s.owner.alertCalls, 1)
 	atomic.StoreInt64(&s.owner.alertCadence, int64(cadence))
 	if s.owner.alertErr != nil {
-		return store.ServiceAlertEvaluation{}, s.owner.alertErr
+		return store.ServiceAlertEvaluation{}, s.fenced(s.owner.alertErr)
 	}
 	return s.owner.alertEval, nil
 }
 
-func (s fakeLeaderSession) EvaluateServiceBurnAlerts(_ context.Context, cadence time.Duration) (store.ServiceBurnEvaluation, error) {
+func (s *fakeLeaderSession) EvaluateServiceBurnAlerts(_ context.Context, cadence time.Duration) (store.ServiceBurnEvaluation, error) {
 	atomic.AddInt32(&s.owner.burnCalls, 1)
 	atomic.StoreInt64(&s.owner.burnCadns, int64(cadence))
 	if s.owner.burnErr != nil {
-		return store.ServiceBurnEvaluation{}, s.owner.burnErr
+		return store.ServiceBurnEvaluation{}, s.fenced(s.owner.burnErr)
 	}
 	return s.owner.burnEval, nil
 }
 
-func (f *fakeStore) TryBecomeLeaderSession(_ context.Context, _ int64) (LeaderSession, bool, error) {
+// TryBecomeLongLivedLeader is the scheduler's election since FR-049. It records the holder kind it
+// was asked for, so a test can tell the scheduler elects as the scheduler.
+func (f *fakeStore) TryBecomeLongLivedLeader(_ context.Context, _ int64, holder store.LeaderHolder) (LeaderSession, bool, error) {
 	atomic.AddInt32(&f.elections, 1)
+	f.mu.Lock()
+	f.holders = append(f.holders, holder)
+	f.mu.Unlock()
 	if !f.leader {
 		return nil, false, nil
 	}
-	return fakeLeaderSession{owner: f}, true, nil
+	return &fakeLeaderSession{owner: f}, true, nil
 }
 
 func (f *fakeStore) RollupDailyAvailability(_ context.Context, _, _ time.Time) error { return nil }
@@ -1206,8 +1272,9 @@ func TestOldBackfillLagIsNotWedged(t *testing.T) {
 
 // recordingServiceSink captures the sampler's calls in order, for lifecycle assertions.
 type recordingServiceSink struct {
-	mu     sync.Mutex
-	events []string
+	mu            sync.Mutex
+	events        []string
+	sliceOutcomes []string
 }
 
 func (r *recordingServiceSink) log(e string) {
@@ -1225,7 +1292,20 @@ func (r *recordingServiceSink) ClearServiceReliabilityStats() { r.log("clear") }
 func (r *recordingServiceSink) SetServiceFactMaintenance(ok bool, _ int64) {
 	r.log(fmt.Sprintf("maint=%v", ok))
 }
-func (r *recordingServiceSink) RecordServiceSlice(string) {}
+
+// RecordServiceSlice is recorded APART from the event sequence: the lifecycle tests read `events`
+// for the sampler's order, and the slice outcomes of FR-049 D4 are read through slices().
+func (r *recordingServiceSink) RecordServiceSlice(outcome string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sliceOutcomes = append(r.sliceOutcomes, outcome)
+}
+
+func (r *recordingServiceSink) slices() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.sliceOutcomes...)
+}
 
 // The §16.6b families are deliberately NOT logged into the event sequence: these tests pin the
 // reliability sampler's ORDER of verdicts, and an alerting sample riding the same loop must not

@@ -56,11 +56,11 @@ type RepairRange struct {
 // ErrRangeSuperseded is returned when a batch finds the world moved under it.
 var ErrRangeSuperseded = errors.New("store: repair range superseded")
 
-// dbConn is the shape both a pool and a single pinned connection satisfy. Repair work is
-// written against it rather than against the pool, because the leader must run its batches
-// on the connection that OWNS the advisory lock: if that connection dies the lock is
-// released by Postgres and the in-flight transaction is aborted with it, so a deposed leader
-// cannot commit behind its successor. A pooled write has no such property — it would commit
+// dbConn is the shape a pool, a single connection and a leader session's fencedDB satisfy. Repair
+// work is written against it rather than against the pool, because the leader must run its batches
+// FENCED (FR-049): on a session's fencedDB every transaction begins through the session's fenced
+// opening (beginEnvelope), whose fence statement refuses a deposed leader's epoch, so a deposed
+// leader cannot commit behind its successor. A pooled write has no such property — it would commit
 // happily after another node had already taken over.
 type dbConn interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
@@ -211,16 +211,17 @@ func (s *Store) claimRepairRangeBounded(ctx context.Context, db dbConn, deadline
 		// would go on to the forward pass with a repair backlog pending). iter-0229 F, D-0294.
 		return RepairRange{}, false, fmt.Errorf("store: claim repair range: %w", errSliceBudget)
 	}
+	// On a leader session the opening is fenced (FR-049 D2): taking the work connection, the Begin
+	// and the bounds run under claimBy itself, the fence statement a tolerance later.
 	beginCtx, cancelBegin := context.WithDeadline(ctx, claimBy)
-	rawTx, err := db.Begin(beginCtx)
+	tx, err := beginEnvelope(ctx, db, claimBy, 0, beginCtx)
 	cancelBegin()
 	if err != nil {
 		return RepairRange{}, false, fmt.Errorf("store: begin claim: %w", err)
 	}
 	ctx, cancel := context.WithDeadline(ctx, claimBy.Add(schedulingTolerance))
 	defer cancel()
-	defer rawTx.Rollback(ctx) //nolint:errcheck // no-op after commit
-	tx := newDeadlineTx(rawTx, claimBy, 0)
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
 	var r RepairRange
 	var reason string
@@ -282,7 +283,7 @@ func (s *Store) runRepairRangeOn(ctx context.Context, db dbConn, r RepairRange, 
 	// several small transactions growing to it — on a database where that fixed cost is high the
 	// slice commits fewer buckets than a 60-bucket opening would have (iter-0198 re-review #4).
 	batch := minRepairBatch
-	// progressed records whether this slice has already committed a batch. A timeout AFTER that
+	// progressed records whether this slice has already committed a batch. A refusal AFTER that
 	// met the slice's tail, not a fresh budget — the bucket in hand may well fit the next slice.
 	progressed := false
 	cursor := r.Cursor
@@ -297,6 +298,9 @@ func (s *Store) runRepairRangeOn(ctx context.Context, db dbConn, r RepairRange, 
 		// ~250ms, and §10.10 bounds the sum.
 		remaining := time.Until(deadline) - lifecycleReserve
 		if remaining <= 0 {
+			if err := repairStopped(ctx); err != nil {
+				return err
+			}
 			// Out of slice. The cursor is durable, so the next claim resumes rather than
 			// restarts — that is the whole reason work is a table and not a goroutine.
 			return s.releaseRepairRange(ctx, db, r.ID, cursor, r.Reason, nil, policy.writeDeadline(deadline))
@@ -308,43 +312,108 @@ func (s *Store) runRepairRangeOn(ctx context.Context, db dbConn, r RepairRange, 
 		}
 		started := time.Now()
 		err := s.runRepairBatch(ctx, db, r, cursor, end, remaining)
-		if isStatementTimeout(err) && (progressed || batch > minRepairBatch) {
-			// The server's statement_timeout is derived from the slice's REMAINDER. Once this
-			// slice has committed work, or the batch has grown past one bucket, a timeout means
-			// what was left ran out — the slice ending, not the range failing; counting it would
-			// back the range off for up to five minutes after every slice that made progress.
-			// A single bucket that times out in this call's FIRST batch is still classified as the
-			// §10.10 fault. That is NOT proof the bucket had a full slice: the claim and a short
-			// scheduler-cycle remainder can already have spent part of it, so a healthy bucket can
-			// be counted here — a known limitation tracked as BUG-0198-R (D-0267).
-			err = errSliceBudget
+		if err == nil {
+			spent := time.Since(started)
+			batch = adaptRepairBatch(batch, spent, remaining)
+			cursor = end
+			progressed = true
+			continue
 		}
+		// FR-049 D4, in this order. A lost leadership writes nothing more and outranks every other
+		// answer: no closing record, no failure — the range's lease gives it to the successor.
+		if errors.Is(err, ErrLeadershipLost) {
+			return err
+		}
+		// A stop: the caller's context ended. The closing record would be sent on a context that
+		// cannot carry it, so none is written; the range stays running for its lease, and the
+		// answer wraps the context's error — never nil. Tested BEFORE the batch's error is
+		// classified: the batch's client deadline is a budget refusal only while this context lives.
+		if stop := repairStopped(ctx); stop != nil {
+			return fmt.Errorf("%w (the batch answered: %v)", stop, err)
+		}
+		writeBy := policy.writeDeadline(deadline)
 		switch {
 		case errors.Is(err, errSliceBudget):
-			// The slice's budget, not the range's health: release at the cursor already
-			// held so the very next slice resumes exactly there.
-			return s.releaseRepairRange(ctx, db, r.ID, cursor, r.Reason, nil, policy.writeDeadline(deadline))
+			// Refused BEFORE a statement: the envelope found no time left and sent nothing, so
+			// nothing is known about the bucket. Released at the cursor already held, in every
+			// state — the first batch of one bucket included — so the next slice resumes there.
+			return s.releaseRepairRange(ctx, db, r.ID, cursor, r.Reason, nil, writeBy)
+		case refusedInFlight(err) && (progressed || batch > minRepairBatch):
+			// Refused IN FLIGHT — 57014, 55P03 or the batch's own client deadline. The server's
+			// bounds are derived from the slice's REMAINDER (and inside a slice the lock bound is
+			// that remainder too), so once this slice has committed work, or the batch has grown
+			// past one bucket, the refusal means what was left ran out — the slice ending, not the
+			// range failing; counting it would back the range off for up to five minutes after
+			// every slice that made progress. Released the same way.
+			return s.releaseRepairRange(ctx, db, r.ID, cursor, r.Reason, nil, writeBy)
 		case errors.Is(err, ErrRangeSuperseded):
 			// The declared inputs moved. Re-enqueue what is left rather than finishing on a
 			// stale reading: two batches of one range must not commit under two different
-			// "current" maintenance declarations.
-			return s.releaseRepairRange(ctx, db, r.ID, cursor, r.Reason, err, policy.writeDeadline(deadline))
+			// "current" maintenance declarations. Released like a range out of budget, never an
+			// error by itself.
+			return s.releaseRepairRange(ctx, db, r.ID, cursor, r.Reason, err, writeBy)
 		case errors.Is(err, ErrEvidenceGone):
 			// TERMINAL, not a retry: the evidence is destroyed, and every retry would hit
 			// the same wall while the range sat in the queue looking like progress-to-be.
 			// The `error` state is the honest surface — the sealed facts stay as the record
 			// of what was measured, and an operator can see WHY the range will not run.
-			return s.markRepairRangeUnrecomputable(ctx, db, r.ID, cursor, r.Reason, err, policy.writeDeadline(deadline))
-		case err != nil:
-			return s.failRepairRange(ctx, db, r, cursor, err, policy.writeDeadline(deadline))
+			return s.markRepairRangeUnrecomputable(ctx, db, r.ID, cursor, r.Reason, err, writeBy)
+		default:
+			// Any other error — and a single bucket refused in flight in this call's FIRST batch,
+			// still classified as the §10.10 fault. That is NOT proof the bucket had a full slice:
+			// the claim and a short scheduler-cycle remainder can already have spent part of it, so a
+			// healthy bucket can be counted here — a known limitation tracked as BUG-0198-R (D-0267).
+			return s.failRepairRange(ctx, db, r, cursor, err, writeBy)
 		}
-
-		spent := time.Since(started)
-		batch = adaptRepairBatch(batch, spent, remaining)
-		cursor = end
-		progressed = true
+	}
+	if err := repairStopped(ctx); err != nil {
+		return err
 	}
 	return s.completeRepairRange(ctx, db, r.ID, cursor, r.Reason, policy.writeDeadline(deadline))
+}
+
+// repairStopped is the stop of D4: the context the repair was called with has ended — cancelled or
+// expired. Its answer wraps the context's own error.
+func repairStopped(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("store: repair range stopped by its caller: %w", err)
+	}
+	return nil
+}
+
+// refusedInFlight is a batch refused for its budget IN FLIGHT (D4): SQLSTATE 57014 or 55P03 — tested
+// with isStatementBudgetError — or the batch's own client deadline. The caller has already ruled out
+// a stop, so a context deadline here is the batch's, not the caller's.
+func refusedInFlight(err error) bool {
+	return isStatementBudgetError(err) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// errRepairRangeFailed marks a slice answer whose range the store failed — failRepairRange or
+// markRepairRangeUnrecomputable changed its row. The answer still carries its cause, so the server's
+// error stays readable in the chain; IsSliceBudgetRefusal answers false for it (D4).
+var errRepairRangeFailed = errors.New("store: the repair range was failed")
+
+// errRepairBatchFailed marks the answer of a closing record that could not be written after a batch
+// that failed for a reason other than its budget: the answer carries the write's error under its
+// prefix and the batch's, and IsSliceBudgetRefusal answers false for it (D4).
+var errRepairBatchFailed = errors.New("store: the repair batch failed")
+
+// repairMarked is a cause with a marker beside it in the chain. Its text is the cause's.
+type repairMarked struct{ cause, marker error }
+
+func (e *repairMarked) Error() string   { return e.cause.Error() }
+func (e *repairMarked) Unwrap() []error { return []error{e.cause, e.marker} }
+
+// closingRecordRefused is the answer of a failing batch's closing record — the failure or the
+// unrecomputable mark — that could not be written (D4): the write's own error under the function's
+// prefix, as today. After a batch whose reason is not its budget it also carries the batch's error
+// and errRepairBatchFailed, so a real failure is never taken for a budget refusal. A lost leadership
+// is answered alone.
+func closingRecordRefused(prefix string, werr, cause error) error {
+	if errors.Is(werr, ErrLeadershipLost) || refusedInFlight(cause) {
+		return fmt.Errorf("%s: %w", prefix, werr)
+	}
+	return fmt.Errorf("%s: %w; the range was being closed for: %w: %w", prefix, werr, errRepairBatchFailed, cause)
 }
 
 // lifecycleReserve is the slice time the repair loop keeps back for its CLOSING lifecycle
@@ -382,18 +451,19 @@ func adaptRepairBatch(batch int, spent, budget time.Duration) int {
 // that transaction.
 //
 // TX-LOCAL is the load-bearing word. An earlier version set session-level timeouts, and on
-// the leader path `db` IS the lock-owning connection: the session then carried this batch's
+// the leader path `db` WAS the lock-owning connection: the session then carried this batch's
 // 250ms into everything that ran on it afterwards — the leadership Check, the advisory
-// unlock, and (because Release does not reset session parameters and ignores the unlock
-// error) potentially a pooled connection handed to the next caller while still holding the
+// unlock, and potentially a pooled connection handed to the next caller while still holding the
 // scheduler's lock. SET LOCAL dies with the transaction, so the session after the batch is
-// the session before it. The values are re-derived from the REMAINING budget on every batch,
+// the session before it — which is also what lets a leader's work connection go back to the pool
+// (FR-049 D1). The values are re-derived from the REMAINING budget on every batch,
 // per D-0159 — a bound set once at slice start would let the last batch inherit the first
 // batch's generosity.
 func (s *Store) runRepairBatch(ctx context.Context, db dbConn, r RepairRange, from, to time.Time, budget time.Duration) error {
 	// The client context is a NET one scheduling tolerance behind the budget — never the
-	// mechanism, because a client cancel that beats the server closes the connection, and on
-	// the leader path that connection owns the advisory lock. The mechanism is deadlineTx:
+	// mechanism, because a client cancel that beats the server closes the connection (on the
+	// leader path the work connection: a reconnect, never the leadership — FR-049). The mechanism
+	// is deadlineTx:
 	// the remainder is checked before EVERY statement and the server bounds are re-derived
 	// as it shrinks, so a bound set once for the whole batch cannot let consecutive
 	// statements accumulate past the slice (§10.10).
@@ -401,12 +471,11 @@ func (s *Store) runRepairBatch(ctx context.Context, db dbConn, r RepairRange, fr
 	ctx, cancel := context.WithDeadline(ctx, deadline.Add(schedulingTolerance))
 	defer cancel()
 
-	rawTx, err := db.Begin(ctx)
+	tx, err := beginEnvelope(ctx, db, deadline, advanceCommitReserve, ctx)
 	if err != nil {
 		return fmt.Errorf("store: begin repair batch: %w", err)
 	}
-	defer rawTx.Rollback(ctx) //nolint:errcheck // no-op after commit
-	tx := newDeadlineTx(rawTx, deadline, advanceCommitReserve)
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
 	// The tenant before the buckets: a recomputed sealed bucket's audit row asks for the organization
 	// (lock_order.go).
@@ -544,18 +613,23 @@ func (s *Store) completeRepairRange(ctx context.Context, db dbConn, id string, c
 // a range nobody retries is a hole in a watermark defined by contiguity.
 // markRepairRangeUnrecomputable parks a range whose evidence no longer exists. Unlike a
 // failure it does not schedule a retry: retrying cannot bring deleted heartbeats back.
+//
+// Both answer, per D4: the cause marked errRepairRangeFailed when the write changed the row; the
+// cause alone when it changed none (the range is gone with its service); and closingRecordRefused
+// when the write itself failed.
 func (s *Store) markRepairRangeUnrecomputable(ctx context.Context, db dbConn, id string, cursor time.Time, reason RepairReason, cause error, writeBy time.Time) error {
 	rows, err := boundedLifecycleExec(ctx, db, writeBy,
 		`UPDATE service_repair_ranges
 		    SET state = 'error', cursor_at = $2, last_error = $3, updated_at = now()
 		  WHERE id = $1`, id, cursor, cause.Error())
 	if err != nil {
-		return fmt.Errorf("store: mark range unrecomputable: %w", err)
+		return closingRecordRefused("store: mark range unrecomputable", err, cause)
 	}
-	if rows > 0 {
-		s.recordRepairOutcome("unrecomputable", string(reason))
+	if rows == 0 {
+		return cause
 	}
-	return cause
+	s.recordRepairOutcome("unrecomputable", string(reason))
+	return &repairMarked{cause: cause, marker: errRepairRangeFailed}
 }
 
 func (s *Store) failRepairRange(ctx context.Context, db dbConn, r RepairRange, cursor time.Time, cause error, writeBy time.Time) error {
@@ -566,12 +640,13 @@ func (s *Store) failRepairRange(ctx context.Context, db dbConn, r RepairRange, c
 		        next_attempt_at = now() + $3::interval, last_error = $4, updated_at = now()
 		  WHERE id = $1`, r.ID, cursor, backoff.String(), cause.Error())
 	if err != nil {
-		return fmt.Errorf("store: fail repair range: %w", err)
+		return closingRecordRefused("store: fail repair range", err, cause)
 	}
-	if rows > 0 {
-		s.recordRepairOutcome("failed", string(r.Reason))
+	if rows == 0 {
+		return cause
 	}
-	return cause
+	s.recordRepairOutcome("failed", string(r.Reason))
+	return &repairMarked{cause: cause, marker: errRepairRangeFailed}
 }
 
 // repairBackoff is 5s doubling to a 5m cap (§10.10).

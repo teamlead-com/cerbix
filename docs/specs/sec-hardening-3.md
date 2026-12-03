@@ -716,7 +716,7 @@ front of it.
     `internal/outbox/outbox.go:25`), until the event dead-letters.
   - The same holds for the webhooks of one incident event, and for that event's status-page
     subscribers. The incident fan-out returns the webhooks' error and only logs the subscribers'
-    (`internal/cli/cli.go:1164-1171`), so a redirecting webhook makes every retry mail the
+    (`internal/incidentfanout/incidentfanout.go:31-38`, moved there from `internal/cli` by FR-045), so a redirecting webhook makes every retry mail the
     subscribers again.
   - This is today's behaviour for any failing channel; A adds redirects to the failures. The runbook
     says so, and says to fix the URL or disable the channel. Per-channel delivery state is out of
@@ -1051,7 +1051,7 @@ One message builder in `internal/mailer` serves both senders, so neither concate
       - `subscribe.Deliver` keeps sending to the remaining recipients and returns only the first
         error (`internal/subscribe/subscribe.go:49-54`);
       - the incident fan-out logs that error as `subscriber_email_failed` and does not fail the event
-        (`internal/cli/cli.go:1164-1171`).
+        (`internal/incidentfanout/incidentfanout.go:31-38`, moved there from `internal/cli` by FR-045).
 
       Revision 3 said that the event failed and the outbox re-mailed every valid subscriber. That
       was wrong, and it is corrected here; the behaviour the owner confirmed is unchanged. The

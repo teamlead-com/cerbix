@@ -489,6 +489,13 @@ apply at a time, elected with a provider-specific PostgreSQL session advisory lo
 same-session liveness check. Loss/error of the held lock stops apply before re-contention;
 the pattern follows scheduler anti-split-brain leadership but uses distinct keys.
 
+*Amended (FR-049 / D-0296, iter-0231):* the apply no longer runs on the connection that holds the
+lock. The leader holds the lock on a lock connection of its own, and each apply and attempt record
+runs on a work connection taken from the pool per call, in a transaction that first checks the
+leader's epoch in `leader_epochs`; the liveness check also reads that epoch, and a lost epoch, a
+closed lock connection or a failed check stops the reconcile at once
+(`file_provider_leadership_lost`). Contract: [`func-leader-epoch-fence.md`](func-leader-epoch-fence.md).
+
 All candidates for one provider MUST see equivalent directory content. Advisory locking
 prevents concurrent apply but cannot distinguish a stale local directory from a desired
 new one; deployments therefore use a shared read-only volume, identical ConfigMap, or
@@ -650,7 +657,8 @@ the previously committed valid state remains the runtime contract.
   advances generation/provenance or scheduler notification.
 - A provider leadership loss cancels parsing/planning/apply context; commit is authoritative
   only if the transaction completed while leadership was still confirmed by the
-  implementation's fencing/lock discipline.
+  implementation's fencing/lock discipline. *Amended (FR-049 / D-0296):* that discipline is the
+  leader's epoch, checked first in every apply transaction ([`func-leader-epoch-fence.md`](func-leader-epoch-fence.md)).
 - Resource-limit violation rejects the affected file/bundle with a bounded diagnostic and
   never truncates or partially accepts it.
 

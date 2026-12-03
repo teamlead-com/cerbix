@@ -341,6 +341,7 @@ const fr044LastMigration = 122
 var fr044LaterMigrations = map[int64]string{
 	123: "outbox_deliveries", // FR-045 (iter-0224)
 	124: "status_pages",      // iter-0229 (D-0294): one constraint, status_pages_project_org_fkey
+	125: "leader_epochs",     // FR-049 (iter-0231, D-0296): the epoch fence of the long-lived leaders
 }
 
 // fr044LineOfTable reports whether a schemaFingerprint line is one of table's own: its column

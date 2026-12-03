@@ -2,50 +2,52 @@ package store
 
 import "testing"
 
-// TestRequiredMaxConns proves the pool is always sized to fit one pinned leader
-// connection per configured file provider PLUS reconcile and app headroom, and never
-// drops below the floor — so no provider starves on pool.Acquire and reconcile queries
-// still get a connection.
+// TestRequiredMaxConns states FR-049 D1's formula: one lock connection per file provider, twice the
+// reconciles that can run at once (the smaller of the provider count and the reconcile concurrency:
+// a reconcile's pool queries and its per-call work connection are counted apart), a baseline of 5
+// (the scheduler's lock and work connections, three listeners) and the headroom of 2 — never below
+// the floor of 12.
 func TestRequiredMaxConns(t *testing.T) {
 	const reconcile = 4 // matches cli.maxConcurrentReconciles
 	cases := []struct {
 		name      string
 		providers int
+		want      int
 	}{
-		{"none", 0},
-		{"one", 1},
-		{"floor-boundary", poolMaxConnsFloor},
-		{"max-configured", 64}, // config.maxConfiguredFileProviders
+		{"none", 0, 12},            // 0 + 0 + 5 + 2 = 7 → the floor
+		{"one", 1, 12},             // 1 + 2 + 7 = 10 → the floor
+		{"three", 3, 16},           // 3 + 6 + 7
+		{"fifteen", 15, 30},        // 15 + 8 + 7
+		{"max-configured", 64, 79}, // config.maxConfiguredFileProviders: 64 + 8 + 7
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := int(RequiredMaxConns(tc.providers, reconcile))
-			// Must fit every leader pin plus the reconcile-query headroom.
-			if want := tc.providers + reconcile; got < want {
-				t.Errorf("RequiredMaxConns(%d,%d)=%d, want >= providers+headroom=%d",
-					tc.providers, reconcile, got, want)
-			}
-			// Must never regress below the floor.
-			if got < poolMaxConnsFloor {
-				t.Errorf("RequiredMaxConns(%d,%d)=%d, want >= floor %d",
-					tc.providers, reconcile, got, poolMaxConnsFloor)
+			if got := int(RequiredMaxConns(tc.providers, reconcile)); got != tc.want {
+				t.Errorf("RequiredMaxConns(%d,%d)=%d, want %d", tc.providers, reconcile, got, tc.want)
 			}
 		})
 	}
+	if poolPinnedAppBaseline != 5 {
+		t.Fatalf("poolPinnedAppBaseline=%d, want 5: the scheduler's lock and work connections and three listeners", poolPinnedAppBaseline)
+	}
 }
 
-// TestRequiredMaxConnsFitsMaxProviders is the concrete regression for the deadlock: at the
-// configured maximum of 64 file providers, every leader can pin a conn AND reconcile
-// queries + the pinned-app baseline + query headroom still have connections left.
+// TestRequiredMaxConnsFitsMaxProviders is the concrete regression for the deadlock, with 0, 1, 3
+// and the configured maximum of 64 file providers: every leader pins its lock connection AND every
+// concurrent reconcile has its work connection and its pool queries AND the app baseline and the
+// query headroom still have connections left.
 func TestRequiredMaxConnsFitsMaxProviders(t *testing.T) {
-	const (
-		maxProviders = 64 // config.maxConfiguredFileProviders
-		reconcile    = 4  // cli.maxConcurrentReconciles
-	)
-	got := int(RequiredMaxConns(maxProviders, reconcile))
-	if leftAfterPins := got - maxProviders; leftAfterPins < reconcile+poolPinnedAppBaseline+poolQueryHeadroom {
-		t.Fatalf("RequiredMaxConns=%d leaves only %d conns after %d leader pins; need >= reconcile(%d)+pinnedBaseline(%d)+queryHeadroom(%d)",
-			got, leftAfterPins, maxProviders, reconcile, poolPinnedAppBaseline, poolQueryHeadroom)
+	const reconcile = 4 // cli.maxConcurrentReconciles
+	for _, providers := range []int{0, 1, 3, 64} {
+		got := int(RequiredMaxConns(providers, reconcile))
+		concurrent := providers
+		if concurrent > reconcile {
+			concurrent = reconcile
+		}
+		if left := got - providers; left < 2*concurrent+poolPinnedAppBaseline+poolQueryHeadroom {
+			t.Fatalf("RequiredMaxConns(%d,%d)=%d leaves only %d conns after the lock pins; need >= 2×reconciles(%d)+pinnedBaseline(%d)+queryHeadroom(%d)",
+				providers, reconcile, got, left, concurrent, poolPinnedAppBaseline, poolQueryHeadroom)
+		}
 	}
 }
 

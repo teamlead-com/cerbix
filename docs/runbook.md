@@ -719,6 +719,10 @@ content (shared read-only volume, identical ConfigMap, or identical git-sync che
 replica per provider applies at a time (a PostgreSQL advisory lock, distinct per provider);
 the lock prevents concurrent apply but cannot tell a stale local directory from a fresh one,
 so divergent content across replicas is an operator error. Alert if replicas disagree.
+Since iter-0231 the provider's leader holds its lock on a connection of its own and fences every
+apply and attempt record by an epoch in `leader_epochs`; a deposed leader logs
+`file_provider_leadership_lost` (see "Leadership: the lock connection and the epoch fence", which also
+gives the pool's required size per provider count).
 
 **Alerting (fleet-level):** local follower readiness cannot prove an active provider leader.
 Alert on `time() - cerbix_file_provider_last_success_timestamp_seconds{provider=...}` exceeding
@@ -1703,6 +1707,210 @@ over 1024 bytes, the server logs one warning `oidc_issuer_too_long issuer_bytes=
 refuses the start or the save. The remedy is a shorter issuer: fix it in Settings → Authentication (which overrides
 the YAML once saved) or at the identity provider.
 
+## Leadership: the lock connection and the epoch fence (FR-049 / NFR-042)
+
+Since iter-0231 a slow database costs the scheduler's leader a slice, not its leadership. The contract is
+[`func-leader-epoch-fence.md`](specs/func-leader-epoch-fence.md) (D-0296). Before it, the leader held its
+advisory lock on the same connection that ran its budgeted work — the service slice, the repair claim, the
+service alert and burn evaluations. When the slice's client deadline fired before the server answered, the
+driver closed that connection and the lock went with it: about 10 s without a leader, the deposed node
+dispatching for up to 5 s more, and every such refusal logged at ERROR.
+
+The two **long-lived** leaders — the scheduler, and each Monitoring-as-Code file provider — now hold two
+connections:
+
+- **The lock connection** takes the advisory lock, writes the epoch once, answers the liveness check every
+  5 s and runs the unlock. No budgeted statement runs on it. It never goes back to the pool: a release
+  closes it.
+- **The work connection** carries every fenced transaction. The scheduler keeps one between calls; a file
+  provider takes one from the pool for each fenced call and gives it back. A work connection closed by a
+  client deadline, or by anything else, costs a reconnect and never the leadership. When a leader releases
+  its session — it steps down or shuts down — a work connection still inside a transaction has its socket
+  closed and never goes back to the pool, also when its transaction answered just before; only the
+  scheduler's idle work connection does. The pool opens a new one when it needs it.
+- **The epoch is the fence.** Every acquisition increments the row of its lock key in `leader_epochs` and
+  the session keeps the number. Every fenced transaction sets its server-side bounds (`statement_timeout`,
+  `lock_timeout`, `idle_in_transaction_session_timeout`, as `SET LOCAL`) and then reads that row with
+  `FOR SHARE`, asking for its own epoch. A successor's increment waits for that share lock, so once a
+  successor holds its epoch no transaction of an earlier epoch commits; the predecessor's next transaction
+  finds the epoch moved and the predecessor steps down in that tick.
+
+The pass-scoped holders — gate-ledger maintenance and audit retention — are unchanged: one connection per
+pass, no epoch, no row in `leader_epochs`. The leader's other writes (dispatch, the expectation ledger,
+reminders, escalations, purges) still go through the pool and are not fenced by the epoch; a deposed
+scheduler now learns of its loss at its next fenced call, about a second, or at its next check, 5 s.
+
+### `leader_epochs`
+
+One row per lock key that a long-lived leader has ever held (migration 00125):
+
+| Column | Meaning |
+| --- | --- |
+| `lock_key` | The advisory lock key. The scheduler's is `7162256549404475393` (`0x6365726269780001`, slot 1 of the `"cerbix" + slot` namespace); a file provider's begins with `46` in hex and is derived from the provider's name. |
+| `epoch` | The **last epoch issued** for the key. It grows by one at every acquisition, never at a release. |
+| `acquired_at` | When that epoch was issued. |
+
+**The row does not say who holds the lock.** A leader that stopped, crashed or stepped down leaves its row
+as it was, and the epoch moves only when the next leader is elected. The holder is the backend that has the
+advisory lock in `pg_locks`. PostgreSQL stores a lock taken with one `bigint` key as two 32-bit halves —
+`classid` the high half and `objid` the low half, both as `oid` — with `objsubid = 1` (a lock taken with two
+`int4` keys has `objsubid = 2`). Advisory locks belong to one database, so the queries read the current one:
+
+```sql
+-- every long-lived leader key, its last epoch, and the backend that holds it now (none: an empty pid)
+SELECT e.lock_key, to_hex(e.lock_key) AS key_hex, e.epoch, e.acquired_at,
+       l.pid, a.client_addr, a.application_name, a.backend_start, a.state, a.state_change
+  FROM leader_epochs e
+  LEFT JOIN pg_locks l
+         ON l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+        AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+        AND l.classid  = ((e.lock_key >> 32) & 4294967295)::oid
+        AND l.objid    = (e.lock_key & 4294967295)::oid
+  LEFT JOIN pg_stat_activity a ON a.pid = l.pid
+ ORDER BY e.lock_key;
+
+-- the holder of any one advisory key, with or without a row (here the scheduler's)
+SELECT l.pid, a.client_addr, a.application_name, a.backend_start, a.state, a.state_change
+  FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+ WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+   AND l.classid  = ((7162256549404475393::bigint >> 32) & 4294967295)::oid
+   AND l.objid    = (7162256549404475393::bigint & 4294967295)::oid;
+```
+
+The `& 4294967295` keeps the halves right for a negative key too. The backend found is the leader's lock
+connection: `client_addr` names the node, and its `state` is usually `idle`, between two checks.
+
+**Never edit `leader_epochs` by hand.** Lowering an epoch, or deleting a row while a leader runs, can let a
+deposed leader's transaction pass the fence; raising one deposes the current leader. Nothing needs it: a
+release leaves the row alone, the next acquisition moves it, and a leader whose row no longer carries its
+epoch steps down at its next check.
+
+### The pool's required size, and `max_connections`
+
+Each long-lived leader pins its lock connection for the whole leadership, and its fenced work takes a second
+connection, so the pool's required size (`RequiredMaxConns`, checked at start) grew:
+
+```
+required = file_providers + 2 × min(file_providers, 4) + 5 + 2      never below 12
+```
+
+- `file_providers` — one lock connection each. Only the roles `api` and `all` run file providers; a process
+  of the role `scheduler`, `worker` or `agent` counts 0.
+- `2 × min(file_providers, 4)` — a reconcile's work connection and its pool queries, for every reconcile
+  that can run at once (the process-wide reconcile concurrency is 4).
+- `5` — the scheduler's lock connection, its work connection and three listeners.
+- `2` — headroom for short queries.
+
+| File providers | Before iter-0231 | From iter-0231 |
+| --- | --- | --- |
+| 0 | 12 (floor) | 12 (floor; the sum is 7) |
+| 1 | 12 (floor) | 12 (floor; the sum is 10) |
+| 3 | 13 | 16 |
+| 15 | 25 | 30 |
+| 64 | 74 | 79 |
+
+The start-up line `db_pool_sized` logs the pool's `actual` size, the `required_min` and both inputs of the
+formula, `file_providers` and `reconcile_concurrency`, so the minimum can be recomputed from the line. A
+`pool_max_conns` in the DSN below the required number stops the start with `db_connect_failed`
+(`store: pool_max_conns=<n> is too small for <k> file provider(s): need at least <m> connections …`): **an installation that set
+`pool_max_conns` to the old requirement and runs file providers must raise it before the upgrade.** A
+process without file providers keeps starting with `pool_max_conns=12`.
+
+The server's `max_connections` must hold the sum of the pools of every process that has a DSN (each up to
+the required size above, or the `pool_max_conns` you set if larger), plus `superuser_reserved_connections`,
+a one-off `cerbix migrate`, and whatever else uses the server. Keep a little more: a work connection that a
+client deadline closed leaves its backend on the server until the server notices, at the latest when the
+statement it ran reaches its own bound, while the pool already opens a replacement.
+
+### Logs and metrics
+
+- `scheduler_leadership_lost` (WARN; keys `reason`, and `error` only for a check that answered an error) —
+  the scheduler's leader steps down. `reason` says why:
+  - `epoch` — a fenced call found the epoch moved: another node was elected, or `leader_epochs` was dropped;
+  - `lock_connection_closed` — the lock connection reports itself closed;
+  - `check_failed` — the 5 s check answered that the lock or the epoch is no longer this node's, or could
+    not answer within its 2 s bound; for a check that answered an error, `error` carries it.
+
+  `scheduler_leader_lost_recontending` follows, as before. A slice or evaluation refused for a lost
+  leadership logs nothing else: no `service_slice_*`, no `service_alert_eval_failed` or
+  `service_burn_eval_failed`, no counter and no readiness error.
+- **`scheduler_leadership_check_failed` is gone.** It was logged at ERROR when the check failed. A failed
+  check is now `scheduler_leadership_lost` at WARN with `reason=check_failed`: **move any log alert on the
+  old name to `scheduler_leadership_lost`.** A check that cannot answer on a slow database is the case
+  FR-049 is about, not a program error. To page on a fleet without a leader, keep alerting on
+  `cerbix_scheduler_leader` (exactly one `1` across the fleet), not on this line.
+- `file_provider_leadership_lost` (WARN; keys `provider`, `reason`, and `error` only for a check that
+  answered an error) — a file provider's leader steps down, for the same three reasons. A reconcile cut by it logs no apply or attempt failure, publishes no metrics and leaves the
+  provider to the next leader.
+- `service_slice_budget` (WARN; key `error`, the store's answer) — a service slice was refused for its time
+  budget: the slice's statement or
+  lock timeout, or its own client deadline, a work connection not acquired in time included. Counted as
+  `cerbix_service_slices_total{outcome="budget"}`. The next slice resumes the work; a repair range is
+  released at its cursor without a counted failure. `service_slice_failed` (ERROR) and `outcome="error"`
+  stay for every other failure, a repair range the store failed included. A lost leadership counts no
+  slice outcome.
+- `leader_keepalive_unsupported` (WARN; keys `setting`, `error`) — the database server refused one of the
+  lock connection's four TCP settings as unsupported on its platform (SQLSTATE 22023). Logged once per
+  process and setting, whichever leader met it first. The leader still leads (below).
+- `store_close_timeout` (WARN; keys `acquired`, `constructing`, `total`, the pool's connection counts) — at
+  shutdown the pool did not finish closing within 10 s. Shutdown goes on, and the pool's close
+  continues in the background. Seen at every shutdown, it points at a connection that a holder never
+  released, or at a server that does not answer.
+
+### A leader that vanished: keepalive on the lock connection
+
+A leader cut off without a FIN (a host that lost power, a network partition) keeps its advisory lock until
+the database server gives the peer up. The lock connection is therefore set, once at acquisition, to
+`tcp_keepalives_idle` 5 s, `tcp_keepalives_interval` 2 s, `tcp_keepalives_count` 3 and `tcp_user_timeout`
+10 s: on a Linux server reached directly, a vanished leader loses its lock within about 11 s, and the next
+leader is elected at the next retry (10 s for the scheduler, 1 s for a file provider).
+
+- **A server without `tcp_user_timeout`** (it exists on Linux only) logs `leader_keepalive_unsupported`
+  for it once and relies on the other three. They give up an idle peer in about the same 11 s, and the
+  lock connection is idle between its checks; what `tcp_user_timeout` adds is a bound while data the server
+  sent is still unacknowledged, which without it falls back to the operating system's retransmission limit.
+  A server that refuses all four still gets a leader, with four such lines.
+- **On a Unix-socket connection** the settings have no effect; a process that dies there is seen by the
+  server at once.
+- **Behind a proxy or a session-mode pooler** the settings guard only the server's side of the proxy: the
+  server sees the proxy, which stays up. A cerbix node that vanishes in front of the proxy is found by the
+  proxy's own client-side timeouts and keepalives, and until then the proxy keeps the server session — and
+  the advisory lock — open. Set those to a comparable bound. (A transaction-mode pooler cannot carry a
+  session advisory lock at all.)
+
+A successor's epoch increment waits at most 2 s for a predecessor's open fenced transaction (the lock
+connection's session bound; PostgreSQL then answers 57014, not 55P03, because the statement and lock
+bounds are equal); the election fails, releases the lock and is tried again at the retry cadence. How long
+a successor waits in all is bounded on the server: a
+predecessor frozen between two statements is ended at the idle bound (5 s for the scheduler's slices and
+evaluations, 30 s for a file provider's apply); one frozen or cut off inside a statement, at that
+statement's bound plus the idle bound — at most 35 s for the scheduler and 50 s for a file provider — plus
+one retry.
+
+### Upgrading and rolling back
+
+**Mixed versions are not allowed** (D7 of the spec). An old and a new node contend for the same advisory
+locks, so there is one leader at a time, but the fence is one-way: a new leader deposed by an old one is
+not fenced, because the old node writes no epoch. This holds for the scheduler's key and for every file
+provider's key, and file providers run in the role `api`.
+
+- **Upgrade:** stop every instance of the roles `all`, `scheduler` and `api` before the first new node
+  starts. Then migrate (migration 00125 creates `leader_epochs`) and start the new nodes. Workers and
+  agents do not contend for a lock.
+- **Rollback:**
+  1. stop every new instance of the roles `all`, `scheduler` and `api`;
+  2. replace the binary of every `worker` that has a database DSN (a core worker): every role with a DSN
+     migrates at start, so a new binary left there would create the table again at its next restart.
+     Workers without a DSN and agents are not concerned;
+  3. run the Down migration of 00125 (it drops `leader_epochs`);
+  4. start the old nodes.
+- **If the Down migration is run while a new node leads,** against the rule: its next fenced call finds the
+  table gone, or its next check does within 5 s, and it steps down and releases the lock. Every later
+  election by a new node fails at the epoch increment and releases the lock, so an old node can take it;
+  the new node logs `leader_election_failed` (scheduler, ERROR) or `file_provider_leader_error` (file
+  provider, ERROR) at every retry until it is stopped.
+
 ## Outbox: one delivery per target (FR-045 / NFR-038)
 
 Since iter-0224 the outbox records each text target that accepted an event, and a retry or a replay of
@@ -2012,6 +2220,11 @@ longer dead. Until every `api` and `all` process runs this release, replay from 
 runs it, or use "Replay all", which releases every dead event in either release. A later event left dead
 behind an event that has been delivered since is released by replaying it: nothing is lost, and it goes
 only to the targets without a record.
+
+The release that carries FR-048 also carries migration 00125 (FR-049), and an upgrade across it is a
+stop of every `all`, `scheduler` and `api` process, not a rolling upgrade ("Upgrading and rolling back"
+under "Leadership: the lock connection and the epoch fence"). After that stop no old `api` runs beside a
+new one, so this section applies only where the stop was skipped.
 
 ### Rolling back
 
@@ -2842,7 +3055,7 @@ leader clears its gauges on step-down, so exactly one process describes the clus
 | --- | --- | --- |
 | `cerbix_service_repair_ranges{state}` (gauge) | Sampled queue depth for `pending`, `running` and the terminal `error` state, each an index-backed probe SATURATING at 1000 (a value of 1000 means "at least"). `complete`/`superseded` are never rescanned — they are outcome counters below. | `error` > 0 is TERMINAL parking (evidence gone / unrecomputable): inspect `last_error` in `service_repair_ranges`; the range will never retry itself. Growing `pending` with idle workers → check the leader's slice loop logs (`service_slice_failed`). |
 | `cerbix_service_watermark_lag_seconds` (gauge, zero-clamped) | Worst sealed-watermark lag across declared services. Steady state ≈ late-arrival grace + one tick. A NEW service backfilling history legitimately shows a large, shrinking value. | Sustained growth (not a shrinking backfill) means the materializer is not progressing: check leader logs, DB locks, the repair queue. |
-| `cerbix_service_slices_total{outcome}` (counter) | Leader slices by `worked`/`empty`/`error`. | A stream of `error` outcomes names its cause in `service_slice_failed` log lines. |
+| `cerbix_service_slices_total{outcome}` (counter) | Leader slices by `worked`/`empty`/`budget`/`error`. `budget` (since iter-0231, FR-049): the slice was refused for its time budget — a statement or lock timeout inside the slice, or its own client deadline — and the next slice resumes the work. A lost leadership counts no outcome. | A stream of `budget` outcomes is a database too slow for the slice budget, logged as `service_slice_budget` at WARN: read it with `cerbix_service_watermark_lag_seconds` and the database's load; the leadership is not at stake (see "Leadership: the lock connection and the epoch fence"). A stream of `error` outcomes names its cause in `service_slice_failed` log lines. |
 | `cerbix_service_repair_outcomes_total{outcome,reason}` (counter) | Range lifecycle outcomes, attributed by the range reason (`declaration`/`epoch`/`late_data`/`maintenance`/`admin`/`backfill`) — the reason is what tells a repair from a recompute. | Rising `failed` = a persistent fault under backoff; `unrecomputable` = evidence destroyed (see wedged). |
 | `cerbix_service_unrecomputable_rejections_total` (counter) | The §21 rejection counter: MUTATIONS refused at preview/confirm because their range is unrecomputable (`ErrUnrecomputableRange`). Distinct from a repair range parking on evidence loss, which shows in the outcomes counter as `unrecomputable`. | Rising rejections mean operators keep asking for restatements retention already ate — check the raw retention window. |
 | `cerbix_service_epoch_fanout_total` (counter) | Evaluation epochs CREATED (fan-out of execution-changing writes). | Unbounded growth without monitor edits indicates a writer re-declaring in a loop. |
@@ -3055,7 +3268,12 @@ UPDATE incidents SET status = 'resolved', resolved_at = now(), updated_at = now(
 - `cerbix_service_alert_backlog > 0 for 30m` — ticket: work that never drains at a fixed slice
   cap of 50 means the installation outgrew one leader's cadence.
 - `cerbix_service_repair_ranges{state="error"} > 0 for 15m` — ticket.
-- `increase(cerbix_service_slices_total{outcome="error"}[15m]) > 10` — ticket.
+- `increase(cerbix_service_slices_total{outcome="error"}[15m]) > 10` — ticket. Since iter-0231 a slice refused
+  for its time budget counts as `budget`, not `error`, so this rule no longer fires on a merely slow
+  database.
+- `sum(rate(cerbix_service_slices_total{outcome="budget"}[15m])) / sum(rate(cerbix_service_slices_total[15m])) > 0.5 for 30m` —
+  ticket: most slices meet their budget's end, so the database is too slow for the service work; pair it
+  with the watermark lag below before acting.
 - `cerbix_service_watermark_lag_seconds > 3600 AND its 1h trend is not decreasing` — ticket:
   a growing lag with no backfill in flight is a stuck materializer.
 - `cerbix_service_fact_maintenance_failing == 1 AND time() - cerbix_service_fact_maintenance_last_success_timestamp_seconds > 1800` —

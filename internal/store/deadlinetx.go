@@ -25,8 +25,8 @@ import (
 //     statements reuse the bound and pay nothing.
 //   - the client context deadline is a NET behind all of this, never the mechanism: set to
 //     the same instant as the server bounds it races them, and when the client cancel wins
-//     pgx closes the connection — on the leader path, the connection that owns the advisory
-//     lock. The server must always speak first.
+//     pgx closes the connection. On the leader path that is the session's work connection,
+//     which costs a reconnect and never the leadership (FR-049); the server still speaks first.
 //
 // The reserve is time kept back for the caller's persistence and commit: work stops while
 // there is still enough budget to write down what happened.
@@ -44,7 +44,9 @@ type deadlineTx struct {
 
 // deadlineTxStatementHook is a test seam, nil in production. It counts application statements
 // after their deadline bounds have been established; the SET LOCAL implementation detail is not
-// included. Fixed-statement-count regressions use it to prove bounded set-wise paths.
+// included. A fenced opening's fence statement IS counted (FR-049 I12: an empty fenced repair slice
+// is two statements, the fence statement and the claim). Fixed-statement-count regressions use it
+// to prove bounded set-wise paths.
 var deadlineTxStatementHook func()
 
 func recordDeadlineTxStatement() {
@@ -77,13 +79,11 @@ func (d *deadlineTx) ensureBounds(ctx context.Context) error {
 	if d.lastBoundMS != 0 && d.lastBoundMS <= ms+boundedDriftMS {
 		return nil
 	}
-	for _, stmt := range []string{
-		fmt.Sprintf("SET LOCAL statement_timeout = %d", ms),
-		fmt.Sprintf("SET LOCAL lock_timeout = %d", min64(ms, repairLockTimeout.Milliseconds())),
-	} {
-		if _, err := d.Tx.Exec(ctx, stmt); err != nil {
-			return fmt.Errorf("store: derive statement bounds: %w", err)
-		}
+	// The pair in ONE round trip (FR-049 D3): one string, two SET LOCAL statements, sent as one
+	// simple-protocol message.
+	if _, err := d.Tx.Exec(ctx, fmt.Sprintf("SET LOCAL statement_timeout = %d; SET LOCAL lock_timeout = %d",
+		ms, min64(ms, repairLockTimeout.Milliseconds()))); err != nil {
+		return fmt.Errorf("store: derive statement bounds: %w", err)
 	}
 	d.lastBoundMS = ms
 	return nil
@@ -182,12 +182,11 @@ func boundedLifecycleExec(ctx context.Context, db dbConn, deadline time.Time, sq
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline.Add(schedulingTolerance))
 	defer cancel()
-	rawTx, err := db.Begin(ctx)
+	tx, err := beginEnvelope(ctx, db, deadline, 0, ctx)
 	if err != nil {
 		return 0, fmt.Errorf("store: begin lifecycle write: %w", err)
 	}
-	defer rawTx.Rollback(ctx) //nolint:errcheck // no-op after commit
-	tx := newDeadlineTx(rawTx, deadline, 0)
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 	tag, err := tx.Exec(ctx, sql, args...)
 	if err != nil {
 		return 0, err

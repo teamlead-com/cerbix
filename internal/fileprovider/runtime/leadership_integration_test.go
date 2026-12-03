@@ -12,7 +12,8 @@ import (
 
 // TestProviderLeadershipFailover proves §12 anti-split-brain for a provider's advisory lock:
 // at most one holder at a time, and after the holder releases another candidate acquires
-// (failover). DB-gated: skips without CERBIX_TEST_DATABASE_DSN.
+// (failover). It elects through the long-lived constructor the provider uses since FR-049.
+// DB-gated: skips without CERBIX_TEST_DATABASE_DSN.
 func TestProviderLeadershipFailover(t *testing.T) {
 	dsn := os.Getenv("CERBIX_TEST_DATABASE_DSN")
 	if dsn == "" {
@@ -34,14 +35,14 @@ func TestProviderLeadershipFailover(t *testing.T) {
 	// Candidate A wins. The store closes with a defer, so A's release is a defer too, once-only so
 	// that the test can still release A early: a stop while A is held would otherwise keep its
 	// connection out of the pool, and st.Close would wait for it until the package timeout.
-	sA, okA, err := st.TryBecomeLeaderSession(ctx, key)
+	sA, okA, err := st.TryBecomeLongLivedLeader(ctx, key, store.LeaderHolderFileProvider)
 	if err != nil || !okA {
 		t.Fatalf("candidate A must acquire: ok=%v err=%v", okA, err)
 	}
 	var releasedA sync.Once
 	defer releasedA.Do(sA.Release)
 	// Candidate B is excluded while A holds.
-	sB, okB, err := st.TryBecomeLeaderSession(ctx, key)
+	sB, okB, err := st.TryBecomeLongLivedLeader(ctx, key, store.LeaderHolderFileProvider)
 	if err != nil {
 		t.Fatalf("candidate B error: %v", err)
 	}
@@ -53,7 +54,7 @@ func TestProviderLeadershipFailover(t *testing.T) {
 	releasedA.Do(sA.Release)
 	acquired := false
 	for i := 0; i < 50; i++ {
-		s2, ok, _ := st.TryBecomeLeaderSession(ctx, key)
+		s2, ok, _ := st.TryBecomeLongLivedLeader(ctx, key, store.LeaderHolderFileProvider)
 		if ok {
 			acquired = true
 			s2.Release()

@@ -60,7 +60,7 @@ compatibility delta from the native parser's silent exit `0`.
 |---|---|---|---|---|
 | `all` | Everything in one process: scheduler + worker + ingest + API/SPA + outbox. | `inproc` (channel) | yes | no |
 | `api` | HTTP: REST + SSE + SPA serving; the check-result consumer (→ heartbeats/statuses/incidents); outbox delivery. | AMQP | yes | yes |
-| `scheduler` | Leader scheduler (Postgres advisory lock): publishes due jobs; rollup/retention; renotify; burn-eval; SLA reports; region-worker-alert; escalation-advance; gate-ledger partition maintenance (FR-024, on its own fenced advisory session); change-group retention (FR-025, daily, whole groups under the identity lock). | AMQP | yes | yes |
+| `scheduler` | Leader scheduler (Postgres advisory lock on a lock connection of its own; fenced work on a separate work connection under an epoch fence, FR-049): publishes due jobs; rollup/retention; renotify; burn-eval; SLA reports; region-worker-alert; escalation-advance; gate-ledger partition maintenance (FR-024, on its own fenced advisory session); change-group retention (FR-025, daily, whole groups under the identity lock). | AMQP | yes | yes |
 | `worker` | Prober pool: pulls jobs, executes the probe with a timeout, publishes the result. Stateless. | AMQP | no | yes |
 | `agent` | HTTP pull prober for geos without a broker: pulls its region's jobs over HTTPS, probes, posts results. DB-less, broker-less. | HTTP-pull | no | no |
 
@@ -145,7 +145,7 @@ flowchart LR
 | `store` | pgx + goose migrations; repositories; encryption of secret fields. |
 | `domain` | Models and invariants (`Validate()`), rules without I/O. |
 | `dispatch` | `Dispatcher` interface + `inproc`/`amqp` implementations. |
-| `scheduler` | Leader (advisory lock), min-heap `next_run`, job publishing; rollup, retention, renotify, burn-eval, SLA reports; the gate ledger's partition maintenance under its own session lock (FR-024); the daily purge of change groups by whole identity (FR-025). **The tick RESERVES before it publishes** (FR-032 phase F): the expected-run window and its minted job identity are committed BEFORE the job reaches a transport, and a third statement records what the transport did. A job is never published for a window the ledger has not already recorded, so an instant is either recorded or the schedule never passed it — the ordering that makes a fabricated "no run happened here" unreachable. A reserve that fails publishes nothing and moves nothing. |
+| `scheduler` | Leader (advisory lock, two connections and an epoch fence — see the leadership paragraph below), min-heap `next_run`, job publishing; rollup, retention, renotify, burn-eval, SLA reports; the gate ledger's partition maintenance under its own session lock (FR-024); the daily purge of change groups by whole identity (FR-025). **The tick RESERVES before it publishes** (FR-032 phase F): the expected-run window and its minted job identity are committed BEFORE the job reaches a transport, and a third statement records what the transport did. A job is never published for a window the ledger has not already recorded, so an instant is either recorded or the schedule never passed it — the ordering that makes a fabricated "no run happened here" unreachable. A reserve that fails publishes nothing and moves nothing. |
 | `worker` | Goroutine pool, probe execution with `context.WithTimeout`. |
 | `prober` | `Prober` registry by monitor type + conditions engine; SSRF guard. The PostgreSQL probe applies `sslmode` itself and builds its connection from the monitor alone, never from the `PG*` environment (D-0280). |
 | `ingest` | The CHECK-RESULT consumer — heartbeats, status flip (atomic), auto-incidents, transitions into the outbox. The package name is historical: cerbix ingests its OWN probe results and no external telemetry, which is why the product is not an observability backend. |
@@ -165,6 +165,27 @@ flowchart LR
 | `totp` | RFC 6238 (2FA). |
 | `metrics`/`logging`/`buildinfo` | Prometheus (`cerbix_*`), slog JSON, build info. |
 | `web` | `embed.FS` with the built SPA. |
+
+**Leadership: two connections and an epoch fence (FR-049 / NFR-042, iter-0231).** The scheduler's
+leader and each Monitoring-as-Code file provider's leader are long-lived holders of a PostgreSQL
+session advisory lock, and each holds two connections. The **lock connection** takes the lock, writes
+the epoch once, answers the 5 s liveness check (bounded at 2 s) and runs the unlock; no budgeted
+statement runs on it, it carries TCP keepalive settings so the server gives up a vanished leader in
+about 11 s, and a release closes it instead of returning it to the pool. The **work connection** carries
+every fenced transaction — the service slice and repair claim, the service alert and burn evaluations, a
+file apply and its attempt records; the scheduler keeps one between calls, a file provider takes one
+per call. Every acquisition increments its key's row in `leader_epochs` (migration 00125), and every
+fenced transaction sets its `SET LOCAL` statement, lock and idle bounds and then reads that row
+`FOR SHARE` at its own epoch: a successor's increment waits for the share lock, so once a successor
+holds its epoch no transaction of an earlier epoch commits, and a predecessor that finds its epoch
+moved steps down in that tick. Before this, the lock and the budgeted work shared one connection
+(D-0159, D-0168), so a client deadline that closed the socket took the leadership with it; now a
+refused slice costs a work connection and is a budget refusal (WARN, `outcome="budget"`), not an error.
+The pass-scoped holders — gate-ledger maintenance and audit retention — keep one connection per pass.
+The leader's pool writes (dispatch, the expectation ledger, reminders, escalations, purges) are still
+not fenced by the epoch. Mixed versions are not allowed: every `all`, `scheduler` and `api` process
+stops before the first new one starts, and a rollback stops the new ones first (D-0296; the runbook
+has the order and the pool's required size, which grows with the number of file providers).
 
 **Monitor recovery threshold (FR-043 / NFR-036, iter-0214).** A monitor's status has hysteresis
 in both directions. `failure_threshold` makes it wait for N failed checks before `down`;
@@ -666,7 +687,7 @@ The reference point is company conventions (Go services `example-svc`), plus les
 | **goose (embedded)** | Versioned SQL migrations inside the binary; `cerbix migrate` and auto-apply at startup. | DB schema. |
 | **RabbitMQ (`amqp091-go`)** | Existing cluster in the company infrastructure; durable queues, prefetch = backpressure; horizontal worker scaling. | Regional/versioned `checks.jobs.*` plus shared `checks.results` transport between scheduler↔worker↔api. |
 | **`Dispatcher` (inproc\|amqp)** | An abstraction so that dev/tests don't require a broker. | Dev — `inproc`; prod — RabbitMQ. |
-| **Postgres advisory lock (leader election)** | No etcd in the stack; cheap, no new dependencies; survives leader failure. | The single active scheduler. |
+| **Postgres advisory lock (leader election) + epoch fence** | No etcd in the stack; cheap, no new dependencies; survives leader failure. The lock alone fences nothing once the work runs on another connection, so every acquisition by a long-lived leader also increments a row of `leader_epochs`, and every fenced transaction checks it first (FR-049, D-0296). | The single active scheduler; one active applier per Monitoring-as-Code file provider. |
 | **OIDC: `coreos/go-oidc` + `x/oauth2`** | Keycloak already exists; standard OIDC (Authorization Code + PKCE), ID-token/JWKS validation. | AuthN; authorization lives in the DB (own role model Global/Org/Project). |
 | **Transactional outbox** | Guaranteed delivery of notifications/webhooks without dual-write; `SKIP LOCKED` — safe on N replicas. | Reliable notifications and incident webhooks. |
 | **AES-256-GCM keyring (`secret`)** | Channel/webhook/OIDC/SMTP secrets, monitor config secrets, TOTP secrets, and push tokens (blind-indexed for lookup) must not be stored in plaintext; rotation support (`cerbix reencrypt`). | At-rest secret encryption. |
@@ -779,7 +800,10 @@ flowchart TB
   `checks.results`, outbox delivery). Grows with RPS/number of viewers. As realtime grows —
   insert Redis pub/sub between replicas.
 - **scheduler-tier** — run 2 instances for HA; one is active (advisory lock), the second
-  takes over when the leader fails. Not scaled by count (there is one leader).
+  takes over when the leader fails. Not scaled by count (there is one leader). A slow database
+  costs the leader a refused slice, not its leadership (FR-049); a leader that vanished loses its
+  lock within about 11 s on a Linux database server reached without a proxy (keepalive on the lock
+  connection).
 - **worker-tier** — M stateless replicas, **grow horizontally with load**; prefetch on the queue
   provides backpressure and even distribution. No DB required.
 - **PostgreSQL 15+ is required. Repository images use PostgreSQL 16.** The schema uses the column-list `ON DELETE SET NULL (col)` form from PG15 in seven migrations; `Migrate` refuses an older server before applying anything.
@@ -828,6 +852,10 @@ flowchart TB
 **Rollout order:** stop the outbox owners (`all`/`api`/`scheduler`) → `cerbix migrate` (one-off,
 NEW binary) → scheduler → workers → api. Probers (`worker`) and pull agents do not deliver outbox
 events and keep running throughout. Every role fails fast on an invalid config or unreachable DB.
+Across FR-049 the stop is required in both directions, because an old leader writes no epoch and a new
+leader it deposes would not be fenced: a rollback stops every new `all`/`api`/`scheduler` first,
+replaces the binary of every worker that has a DSN (it would migrate the table back at its next start),
+then runs the Down migration of 00125, then starts the old nodes (D-0296).
 
 Roles also auto-apply migrations at startup whenever `database.dsn` is set, and doing so concurrently
 is safe from races: `store.Migrate` holds a session `pg_advisory_lock` for the whole goose run, so

@@ -276,18 +276,12 @@ func TestForwardSliceLeavesTheLeaderSessionUnpoisoned(t *testing.T) {
 	}
 	ls := leader.ls
 
-	// The session's timeouts are the defaults again. If a slice's SET leaked, everything
-	// that runs on this connection from now on — the leadership Check included — inherits a
-	// 250ms bound it never asked for.
-	var stmtTimeout, lockTimeout string
-	if err := ls.conn.QueryRow(ctx, `SHOW statement_timeout`).Scan(&stmtTimeout); err != nil {
-		t.Fatalf("show statement_timeout: %v", err)
-	}
-	if err := ls.conn.QueryRow(ctx, `SHOW lock_timeout`).Scan(&lockTimeout); err != nil {
-		t.Fatalf("show lock_timeout: %v", err)
-	}
-	if stmtTimeout != "0" || lockTimeout != "0" {
-		t.Fatalf("the slice poisoned the leader session: statement_timeout=%s lock_timeout=%s, want 0/0",
+	// The bounds are read inside a fenced transaction (FR-049 §4.3): the next transaction on the
+	// work connection carries its own bounds and nothing a slice set. If a slice's SET leaked as a
+	// session setting, the transaction's SET LOCAL would still hide it here — which is why the
+	// pool's connections are read once the session is released, below (I15).
+	if stmtTimeout, lockTimeout := fencedSetting(t, ctx, ls, "statement_timeout"), fencedSetting(t, ctx, ls, "lock_timeout"); stmtTimeout != "5s" || lockTimeout != "3s" {
+		t.Fatalf("a fenced transaction after the slices runs under statement_timeout=%s lock_timeout=%s, want its own 5s/3s",
 			stmtTimeout, lockTimeout)
 	}
 
@@ -317,21 +311,20 @@ func TestForwardSliceLeavesTheLeaderSessionUnpoisoned(t *testing.T) {
 		t.Log("the blocked slice returned no error; only session hygiene is under test here")
 	}
 	_ = blocker.Rollback(ctx)
-	if err := ls.conn.QueryRow(ctx, `SHOW statement_timeout`).Scan(&stmtTimeout); err != nil {
-		t.Fatalf("show after error path: %v", err)
-	}
-	if stmtTimeout != "0" {
-		t.Fatalf("the ERROR path poisoned the leader session: statement_timeout=%s", stmtTimeout)
+	if stmtTimeout := fencedSetting(t, ctx, ls, "statement_timeout"); stmtTimeout != "5s" {
+		t.Fatalf("after the ERROR path a fenced transaction runs under statement_timeout=%s, want its own 5s", stmtTimeout)
 	}
 	if held, err := ls.Check(ctx); err != nil || !held {
 		t.Fatalf("leadership check after the error path: held=%v err=%v", held, err)
 	}
 
-	// Release frees the lock for a successor — the unlock ran on a healthy session.
-	key := ls.key
+	// Release frees the lock for a successor, and every connection the session used comes back to
+	// the pool with the defaults or not at all (I15).
+	key := leader.key
 	ls.Release()
 	leader.ls = nil
-	successor, ok2, err := st.TryBecomeLeaderSession(ctx, key)
+	assertPoolClean(t, ctx, st, fenceTestDSN(t), "after the slices and their release")
+	successor, ok2, err := st.TryBecomeLongLivedLeader(ctx, key, LeaderHolderScheduler)
 	if err != nil || !ok2 {
 		t.Fatalf("the released lock could not be re-acquired: ok=%v err=%v", ok2, err)
 	}
@@ -963,7 +956,7 @@ func TestForwardSliceCadenceHoldsWhileBlocked(t *testing.T) {
 		t.Fatalf("lock ingest: %v", err)
 	}
 
-	ls, ok, err := st.TryBecomeLeaderSession(ctx, time.Now().UnixNano())
+	ls, ok, err := st.TryBecomeLongLivedLeader(ctx, time.Now().UnixNano(), LeaderHolderScheduler)
 	if err != nil || !ok {
 		t.Fatalf("leader: %v ok=%v", err, ok)
 	}
@@ -981,13 +974,10 @@ func TestForwardSliceCadenceHoldsWhileBlocked(t *testing.T) {
 	if limit := cadenceLimit(250 * time.Millisecond); elapsed > limit {
 		t.Fatalf("BEGIN→return took %s against the %s contract", elapsed, limit)
 	}
-	// …and the leader's session survived the server-side refusal.
-	var stmtTimeout string
-	if err := ls.conn.QueryRow(ctx, `SHOW statement_timeout`).Scan(&stmtTimeout); err != nil {
-		t.Fatalf("the leader connection did not survive the blocked slice: %v", err)
-	}
-	if stmtTimeout != "0" {
-		t.Fatalf("the slice left statement_timeout=%s on the leader session", stmtTimeout)
+	// …and the leader's session survived the server-side refusal: a fenced transaction opens, under
+	// its own bounds.
+	if stmtTimeout := fencedSetting(t, ctx, ls, "statement_timeout"); stmtTimeout != "5s" {
+		t.Fatalf("after the blocked slice a fenced transaction runs under statement_timeout=%s, want its own 5s", stmtTimeout)
 	}
 	if held, err := ls.Check(ctx); err != nil || !held {
 		t.Fatalf("leadership lost to one blocked bucket: held=%v err=%v", held, err)
@@ -1059,7 +1049,7 @@ func TestForwardPersistenceIsBoundedAndTheSessionSurvives(t *testing.T) {
 		t.Fatalf("lock materialization: %v", err)
 	}
 
-	ls, ok, err := st.TryBecomeLeaderSession(ctx, time.Now().UnixNano())
+	ls, ok, err := st.TryBecomeLongLivedLeader(ctx, time.Now().UnixNano(), LeaderHolderScheduler)
 	if err != nil || !ok {
 		t.Fatalf("leader: %v ok=%v", err, ok)
 	}
@@ -1080,12 +1070,8 @@ func TestForwardPersistenceIsBoundedAndTheSessionSurvives(t *testing.T) {
 	if limit := cadenceLimit(250 * time.Millisecond); elapsed > limit {
 		t.Fatalf("persistence blocked for %s against the %s contract", elapsed, limit)
 	}
-	var stmtTimeout string
-	if err := ls.conn.QueryRow(ctx, `SHOW statement_timeout`).Scan(&stmtTimeout); err != nil {
-		t.Fatalf("the leader connection did not survive the blocked persistence: %v", err)
-	}
-	if stmtTimeout != "0" {
-		t.Fatalf("persistence left statement_timeout=%s on the leader session", stmtTimeout)
+	if stmtTimeout := fencedSetting(t, ctx, ls, "statement_timeout"); stmtTimeout != "5s" {
+		t.Fatalf("after the blocked persistence a fenced transaction runs under statement_timeout=%s, want its own 5s", stmtTimeout)
 	}
 	if held, err := ls.Check(ctx); err != nil || !held {
 		t.Fatalf("leadership lost to blocked persistence: held=%v err=%v", held, err)
@@ -1112,7 +1098,7 @@ func TestABlockedClaimIsBoundedOnTheLeaderSession(t *testing.T) {
 		t.Fatalf("lock queue: %v", err)
 	}
 
-	ls, ok, err := st.TryBecomeLeaderSession(ctx, time.Now().UnixNano())
+	ls, ok, err := st.TryBecomeLongLivedLeader(ctx, time.Now().UnixNano(), LeaderHolderScheduler)
 	if err != nil || !ok {
 		t.Fatalf("leader: %v ok=%v", err, ok)
 	}
@@ -1291,7 +1277,7 @@ func TestAFullSliceBlockedAtTheLifecycleWriteHoldsCadence(t *testing.T) {
 		t.Fatalf("lock ingest: %v", err)
 	}
 
-	ls, ok, err := st.TryBecomeLeaderSession(ctx, time.Now().UnixNano())
+	ls, ok, err := st.TryBecomeLongLivedLeader(ctx, time.Now().UnixNano(), LeaderHolderScheduler)
 	if err != nil || !ok {
 		t.Fatalf("leader: %v ok=%v", err, ok)
 	}
@@ -1338,13 +1324,9 @@ func TestAFullSliceBlockedAtTheLifecycleWriteHoldsCadence(t *testing.T) {
 		t.Fatalf("the slice took %s against the %s §10.10 contract", res.elapsed, limit)
 	}
 
-	// The leader survived: default bounds on the session, leadership still held.
-	var stmtTimeout string
-	if err := ls.conn.QueryRow(ctx, `SHOW statement_timeout`).Scan(&stmtTimeout); err != nil {
-		t.Fatalf("the leader connection did not survive: %v", err)
-	}
-	if stmtTimeout != "0" {
-		t.Fatalf("the slice left statement_timeout=%s on the leader session", stmtTimeout)
+	// The leader survived: a fenced transaction opens under its own bounds, leadership still held.
+	if stmtTimeout := fencedSetting(t, ctx, ls, "statement_timeout"); stmtTimeout != "5s" {
+		t.Fatalf("after the blocked slice a fenced transaction runs under statement_timeout=%s, want its own 5s", stmtTimeout)
 	}
 	if held, err := ls.Check(ctx); err != nil || !held {
 		t.Fatalf("leadership lost: held=%v err=%v", held, err)
@@ -1494,7 +1476,7 @@ func TestAnUndersizedTailRunsNeitherRepairNorForward(t *testing.T) {
 	}
 	before := forwardCursor()
 
-	ls, ok, err := st.TryBecomeLeaderSession(ctx, time.Now().UnixNano())
+	ls, ok, err := st.TryBecomeLongLivedLeader(ctx, time.Now().UnixNano(), LeaderHolderScheduler)
 	if err != nil || !ok {
 		t.Fatalf("leader: %v ok=%v", err, ok)
 	}

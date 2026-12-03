@@ -479,7 +479,12 @@ func serveRuntime(opts serveOptions, stdout, stderr io.Writer) int {
 			return 1
 		}
 		// Only api/all actually spawn file-provider leaders (see startFileProviders), so only
-		// those roles need the pool sized for the leader pins; other roles stay at the floor.
+		// those roles need the pool sized for them; other roles stay at the floor. Since FR-049
+		// (D1) a provider pins its lock connection for life and takes a work connection per
+		// fenced call, and only a running reconcile makes fenced calls, so RequiredMaxConns counts
+		// one connection per provider plus two per reconcile that can run at once (the smaller of
+		// the provider count and maxConcurrentReconciles); the scheduler's lock and work
+		// connections are in its baseline. Without a file provider that is below the floor.
 		fpCount := 0
 		if opts.Role == "all" || opts.Role == "api" {
 			fpCount = len(cfg.Providers.File)
@@ -491,11 +496,13 @@ func serveRuntime(opts serveOptions, stdout, stderr io.Writer) int {
 		}
 		st = opened
 		// Log the ACTUAL configured cap (an operator may set a larger valid pool_max_conns)
-		// alongside the computed minimum, so the line never understates the real pool size.
+		// alongside the computed minimum and both of its inputs, so the line never understates
+		// the real pool size and an operator can recompute the minimum from it.
 		logger.Info("db_pool_sized",
 			"actual", st.PoolMaxConns(),
 			"required_min", store.RequiredMaxConns(fpCount, maxConcurrentReconciles),
-			"file_providers", fpCount)
+			"file_providers", fpCount,
+			"reconcile_concurrency", maxConcurrentReconciles)
 		// Result-ingest timestamp policy (spec func-result-protocol): skew bound + the
 		// retention floor below which a result is ignored (= the raw heartbeat window).
 		st.WithResultPolicy(cfg.Result.AllowedSkew.Std(), time.Duration(cfg.Heartbeats.RetentionDays)*24*time.Hour)

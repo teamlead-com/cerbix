@@ -2,46 +2,44 @@ package store
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
 
-// FR-021 §16.7 / invariant 85 — the evaluators are FENCED to the leader's lock-owning connection,
-// not merely gated by a leader check.
+// FR-021 §16.7 / invariant 85, as FR-049 builds the fence (I4): the evaluators are FENCED by the
+// leader's epoch, not merely gated by a leader check.
 //
-// The scenario this exists for: a leader passes its watchdog sample, its pinned lock connection then
-// dies, a successor takes leadership — and the old process, still inside the window before its next
+// The scenario this exists for: a leader passes its watchdog sample, its lock connection then dies,
+// a successor takes leadership — and the old process, still inside the window before its next
 // sample, finishes an evaluation. Gating cannot see that. A generation/lease CAS cannot fix it
-// either, because the episode and its outbox row are written BEFORE the latch upsert: by the time a
-// CAS loses, somebody has already been paged, and a stale CLOSE is the worst of it — delivery
-// deliberately never drops closes, so recipients would be told an alert ended while the real leader
-// keeps it firing.
+// either, because the episode and its outbox row are written BEFORE the latch upsert.
 //
-// The proof runs against real Postgres and kills the leader's backend mid-transaction.
+// With two connections the evaluation runs on a work connection, so the lock's death does not
+// abort it. What the fence guarantees instead: the successor's acquisition cannot return while the
+// evaluation's transaction — opened in the old epoch, holding the epoch row FOR SHARE — is open, so
+// that transaction ends before the successor leads; and the deposed leader's NEXT evaluation is
+// refused. No transaction of the old epoch commits after the successor's acquisition returned.
 func TestADeposedLeaderCannotCommitAnEvaluation(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
 	f := burnAlertService(t, st, ctx, oneBurnRule)
 	plantBurn(t, st, ctx, f, 5, minute/60) // over the threshold: this pass WOULD fire
 
 	// A unique key per run: a fixed one leaks across runs when a test process is killed while a
-	// pooled connection still holds the session-scoped advisory lock.
+	// connection still holds the session-scoped advisory lock.
 	key := time.Now().UnixNano()
-	session, ok, err := st.TryBecomeLeaderSession(ctx, key)
+	session, ok, err := st.TryBecomeLongLivedLeader(ctx, key, LeaderHolderScheduler)
 	if err != nil || !ok {
 		t.Fatalf("elect: %v ok=%v", err, ok)
 	}
-	// The deposed session still holds a pooled connection, dead or not. Releasing it is what lets
-	// the pool close at the end of the test — a leader that loses its lock must give the connection
-	// back exactly like one that stepped down cleanly.
 	defer session.Release()
-	var leaderPID int
-	if err := session.conn.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&leaderPID); err != nil {
-		t.Fatalf("leader pid: %v", err)
+	lockPID, err := lockHolderPID(ctx, st.pool, key)
+	if err != nil || lockPID == 0 {
+		t.Fatalf("lock backend: %d %v", lockPID, err)
 	}
 
 	// Block the evaluation from inside: an uncommitted row on the exact primary key the evaluator
-	// must upsert holds it on the unique index, in the middle of its transaction — after it has read
-	// its snapshot and written its episode, before it can commit.
+	// must upsert holds it on the unique index, in the middle of its transaction.
 	blocker, err := st.pool.Begin(ctx)
 	if err != nil {
 		t.Fatalf("begin blocker: %v", err)
@@ -57,22 +55,29 @@ func TestADeposedLeaderCannotCommitAnEvaluation(t *testing.T) {
 		f.serviceID, f.projectID, f.targetID, oneBurnRuleKey); err != nil {
 		t.Fatalf("blocker insert: %v", err)
 	}
+	var blockerPID int
+	if err := blocker.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&blockerPID); err != nil {
+		t.Fatalf("blocker pid: %v", err)
+	}
 
-	done := make(chan error, 1)
+	type ended struct {
+		err error
+		at  time.Time
+	}
+	done := make(chan ended, 1)
 	go func() {
 		_, err := session.EvaluateServiceBurnAlerts(ctx, burnCadence)
-		done <- err
+		done <- ended{err, time.Now()}
 	}()
 
-	// Find WHICH backend the evaluation is running on, by looking for the one now waiting on the
-	// blocker's row lock. This is the fence assertion itself: an evaluation on a pool connection
-	// waits on some other backend, and then killing the leader's connection would not touch it.
+	// The evaluation waits on the blocker's row — on a work connection, not on the lock's.
 	deadline := time.Now().Add(10 * time.Second)
 	var waiterPID int
 	for waiterPID == 0 {
 		if err := st.pool.QueryRow(ctx, `
 			SELECT COALESCE(max(pid), 0) FROM pg_stat_activity
-			 WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiterPID); err != nil {
+			 WHERE datname = current_database() AND wait_event_type = 'Lock'
+			   AND $1 = ANY(pg_blocking_pids(pid))`, blockerPID).Scan(&waiterPID); err != nil {
 			t.Fatalf("probe waiters: %v", err)
 		}
 		if waiterPID != 0 {
@@ -83,55 +88,52 @@ func TestADeposedLeaderCannotCommitAnEvaluation(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if waiterPID != leaderPID {
-		t.Fatalf("the evaluation is running on backend %d, not the leader's %d: it is NOT fenced to "+
-			"the lock-owning connection, so losing the lock would not stop it", waiterPID, leaderPID)
+	if waiterPID == lockPID {
+		t.Fatalf("the evaluation runs on the lock's own backend %d: a budget refusal there would cost the leadership", lockPID)
 	}
 
-	// The lock-owning connection dies. This is exactly what a network partition or a Postgres
-	// restart does to a leader, and it is what makes the lock available to a successor.
-	if _, err := st.pool.Exec(ctx, `SELECT pg_terminate_backend($1)`, leaderPID); err != nil {
-		t.Fatalf("terminate leader: %v", err)
+	// The lock connection dies: what a network partition does to a leader, and what makes the lock
+	// available to a successor. The successor's acquisition then waits for the evaluation.
+	if _, err := st.pool.Exec(ctx, `SELECT pg_terminate_backend($1)`, lockPID); err != nil {
+		t.Fatalf("terminate the lock connection: %v", err)
 	}
+	succ := contendInBackground(t, st, ctx, key, LeaderHolderScheduler, 15*time.Second)
+	waitForQueryLockWait(t, ctx, st, "INSERT INTO leader_epochs")
 	if err := blocker.Rollback(ctx); err != nil {
 		t.Fatalf("rollback blocker: %v", err)
 	}
 
+	var ev ended
 	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("the deposed leader's evaluation reported success")
-		}
+	case ev = <-done:
 	case <-time.After(15 * time.Second):
-		t.Fatal("the evaluation neither failed nor returned after its connection died")
+		t.Fatal("the evaluation neither committed nor failed")
+	}
+	r := <-succ
+	if !r.ok {
+		t.Fatalf("the successor did not lead: %v", r.err)
+	}
+	if r.at.Before(ev.at) {
+		t.Fatalf("the successor's acquisition returned at %s, before the old epoch's evaluation ended at %s", r.at, ev.at)
 	}
 
-	// NOTHING of it survives: no episode, no page, no latch. If the evaluator had run on a pool
-	// connection, the transaction would have been untouched by the lock connection's death and
-	// would have committed an onset behind the successor.
-	assertEmpty(t, st, ctx, "service_alert_episodes")
-	assertEmpty(t, st, ctx, "service_burn_alert_state")
-	var events int
-	if err := st.pool.QueryRow(ctx,
-		`SELECT count(*) FROM outbox_events WHERE topic = 'service_alert'`).Scan(&events); err != nil {
-		t.Fatalf("count events: %v", err)
+	// The deposed leader's next evaluation is refused, and publishes nothing.
+	before := allServiceAlerts(t, st, ctx)
+	if _, err := session.EvaluateServiceBurnAlerts(ctx, burnCadence); !errors.Is(err, ErrLeadershipLost) {
+		t.Fatalf("the deposed leader's next evaluation answered %v, want ErrLeadershipLost", err)
 	}
-	if events != 0 {
-		t.Fatalf("a deposed leader published %d service alerts", events)
+	if after := allServiceAlerts(t, st, ctx); len(after) != len(before) {
+		t.Fatalf("a refused evaluation published %d alerts", len(after)-len(before))
 	}
 
-	// And the successor — the process that actually holds leadership now — evaluates normally.
-	next, ok, err := st.TryBecomeLeaderSession(ctx, key)
-	if err != nil || !ok {
-		t.Fatalf("successor election: %v ok=%v", err, ok)
-	}
-	defer next.Release()
-	got, err := next.EvaluateServiceBurnAlerts(ctx, burnCadence)
-	if err != nil {
+	// And the successor evaluates normally. Between the two of them the edge is announced exactly
+	// once: by the old epoch's evaluation, which committed before the successor led, or by the
+	// successor.
+	if _, err := r.ls.EvaluateServiceBurnAlerts(ctx, burnCadence); err != nil {
 		t.Fatalf("successor evaluation: %v", err)
 	}
-	if got.Onsets != 1 {
-		t.Fatalf("the successor produced %d onsets, want the one the deposed leader could not", got.Onsets)
+	if n := len(allServiceAlerts(t, st, ctx)); n != 1 {
+		t.Fatalf("%d service alerts published for one edge, want exactly one (the old epoch's evaluation answered %v)", n, ev.err)
 	}
 }
 

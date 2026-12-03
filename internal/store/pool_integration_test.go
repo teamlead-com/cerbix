@@ -11,23 +11,23 @@ import (
 	"github.com/teamlead-com/cerbix/internal/store"
 )
 
-// TestPoolSizingFitsFileProviderLeaders proves the P0 fix end to end against a real
-// Postgres (gated on CERBIX_TEST_DATABASE_DSN): with the pool opened via
-// WithFileProviderPool(N, R) for N above the old floor, N distinct leader sessions can
-// each pin their connection AND a pooled query still makes progress. Pre-fix this
-// deadlocked — the leader pins exhausted the floor-sized pool so pool.Query blocked
-// forever. Bounded by context timeouts so it fails fast instead of hanging.
+// TestPoolSizingFitsFileProviderLeaders proves FR-049 I16 end to end against a real Postgres
+// (gated on CERBIX_TEST_DATABASE_DSN): with the pool opened via WithFileProviderPool(N, R) and N
+// above the old floor, N long-lived provider leaders each pin their lock connection, and with the
+// reconcile concurrency in use — R reconciles at once, each running fenced applies on a work
+// connection of its own and pool queries beside them — everything completes. Bounded by context
+// timeouts so it fails fast instead of hanging.
 func TestPoolSizingFitsFileProviderLeaders(t *testing.T) {
 	dsn := os.Getenv("CERBIX_TEST_DATABASE_DSN")
 	if dsn == "" {
 		t.Skip("set CERBIX_TEST_DATABASE_DSN to run pool sizing integration test")
 	}
 	const (
-		providers = 15 // clearly above poolMaxConnsFloor (12) — would deadlock pre-fix
+		providers = 15 // clearly above poolMaxConnsFloor (12)
 		reconcile = 4  // matches cli.maxConcurrentReconciles
 	)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if err := store.Migrate(ctx, dsn); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -38,22 +38,24 @@ func TestPoolSizingFitsFileProviderLeaders(t *testing.T) {
 	}
 	defer st.Close()
 
-	// The pool must actually be sized to the computed requirement.
-	want := store.RequiredMaxConns(providers, reconcile)
-	if got := st.PoolMaxConns(); got < want {
-		t.Fatalf("pool MaxConns=%d, want >= RequiredMaxConns=%d", got, want)
+	// The pool is sized to the formula of D1: 15 + 2×4 + 5 + 2.
+	if want := store.RequiredMaxConns(providers, reconcile); want != 30 {
+		t.Fatalf("RequiredMaxConns(%d,%d)=%d, want 30", providers, reconcile, want)
+	}
+	if got := st.PoolMaxConns(); got != 30 {
+		t.Fatalf("pool MaxConns=%d, want 30", got)
 	}
 
-	// Pin N distinct leader sessions, each holding its own connection for life (fencing).
+	// Every provider leads, each pinning its lock connection for life.
 	sessions := make([]*store.LeaderSession, 0, providers)
 	defer func() {
 		for _, s := range sessions {
 			s.Release()
 		}
 	}()
-	base := int64(918273645000)
+	base := int64(918273645000) + time.Now().UnixNano()%1000*100
 	for i := 0; i < providers; i++ {
-		ls, ok, err := st.TryBecomeLeaderSession(ctx, base+int64(i))
+		ls, ok, err := st.TryBecomeLongLivedLeader(ctx, base+int64(i), store.LeaderHolderFileProvider)
 		if err != nil {
 			t.Fatalf("leader %d acquire error: %v", i, err)
 		}
@@ -63,12 +65,47 @@ func TestPoolSizingFitsFileProviderLeaders(t *testing.T) {
 		sessions = append(sessions, ls)
 	}
 
-	// Progress property: with all N leader conns pinned, a pooled query must still get a
-	// connection and complete under a short deadline. This is exactly what deadlocked pre-fix.
-	qctx, qcancel := context.WithTimeout(ctx, 5*time.Second)
+	// The reconcile concurrency in use: four reconciles at once, each a fenced attempt record on a
+	// work connection and, beside it, the reconcile's pool queries; then a fifth reconcile. Pre-fix
+	// the work connections had no place in the pool.
+	qctx, qcancel := context.WithTimeout(ctx, 20*time.Second)
 	defer qcancel()
-	if _, err := st.FileProviderProjects(qctx, "sizing-probe"); err != nil {
-		t.Fatalf("pooled query did not make progress with %d leaders pinned: %v", providers, err)
+	for round := 0; round < 3; round++ {
+		errs := make(chan error, 2*reconcile)
+		for i := 0; i < reconcile; i++ {
+			ls := sessions[(round*reconcile+i)%providers]
+			go func() {
+				errs <- ls.RecordBundleAttemptByPath(qctx, "sizing-probe", "none.yaml", "error", "x")
+			}()
+			go func() {
+				_, err := st.FileProviderProjects(qctx, "sizing-probe")
+				errs <- err
+			}()
+		}
+		for i := 0; i < 2*reconcile; i++ {
+			if err := <-errs; err != nil {
+				t.Fatalf("round %d: with %d leaders and %d reconciles in use: %v", round, providers, reconcile, err)
+			}
+		}
+	}
+}
+
+// FR-049 I16: without a file provider RequiredMaxConns is the floor, so a process that starts today
+// with an explicit pool_max_conns=12 still starts.
+func TestOpenWithTheFloorAndNoFileProviderStarts(t *testing.T) {
+	dsn := os.Getenv("CERBIX_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("set CERBIX_TEST_DATABASE_DSN to run pool sizing integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	st, err := store.Open(ctx, withMaxConns(dsn, 12), store.WithFileProviderPool(0, 4))
+	if err != nil {
+		t.Fatalf("a store with pool_max_conns=12 and no file provider did not open: %v", err)
+	}
+	defer st.Close()
+	if got := st.PoolMaxConns(); got != 12 {
+		t.Fatalf("pool MaxConns=%d, want 12", got)
 	}
 }
 

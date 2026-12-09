@@ -152,7 +152,7 @@ func TestOneReplayDeliversTheIncidentsDeadChainInOrder(t *testing.T) {
 			if which == "the resolution" {
 				named = o.closed
 			}
-			if _, err := r.p.st.ReplayDeadOutbox(r.ctx(), named); err != nil {
+			if _, err := r.p.st.ReplayDeadOutbox(r.ctx(), named, fixtureAuditActor); err != nil {
 				t.Fatal(err)
 			}
 			for _, id := range []string{o.open, o.closed} {
@@ -331,9 +331,9 @@ func TestAHeldWebhookThatIsGoneHoldsNothing(t *testing.T) {
 			r := o.r
 			var err error
 			if how == "deleted" {
-				err = r.p.st.DeleteWebhook(r.ctx(), r.hookIDs["bad"])
+				err = r.p.st.DeleteWebhook(r.ctx(), r.hookIDs["bad"], fixtureAuditActor)
 			} else {
-				err = r.p.st.SetWebhookEnabled(r.ctx(), r.hookIDs["bad"], false)
+				err = r.p.st.SetWebhookEnabled(r.ctx(), r.hookIDs["bad"], false, fixtureAuditActor)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -393,7 +393,7 @@ func TestASubscriberWithoutARecordOfAnUnfinishedOpeningIsHeld(t *testing.T) {
 		r.kill(open)
 		r.due(open)
 		r.attempt()
-		if err := r.p.st.DeleteWebhook(r.ctx(), r.hookIDs["bad"]); err != nil {
+		if err := r.p.st.DeleteWebhook(r.ctx(), r.hookIDs["bad"], fixtureAuditActor); err != nil {
 			t.Fatal(err)
 		}
 		r.due(closed)
@@ -402,7 +402,7 @@ func TestASubscriberWithoutARecordOfAnUnfinishedOpeningIsHeld(t *testing.T) {
 			t.Fatalf("the resolution: %+v; want parked dead by the subscriber alone, %q", w, deadSentence(1, open, 1))
 		}
 		r.rx.setRefuse(fr048Sub, false)
-		if _, err := r.p.st.ReplayDeadOutbox(r.ctx(), closed); err != nil {
+		if _, err := r.p.st.ReplayDeadOutbox(r.ctx(), closed, fixtureAuditActor); err != nil {
 			t.Fatal(err)
 		}
 		r.attempt()

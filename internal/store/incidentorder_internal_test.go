@@ -914,7 +914,7 @@ func TestReplayReleasesTheIncidentsDeadChain(t *testing.T) {
 			if by == "the later" {
 				named = a2
 			}
-			if n, err := st.ReplayDeadOutbox(ctx, named); err != nil || n != 2 {
+			if n, err := st.ReplayDeadOutbox(ctx, named, fixtureActor); err != nil || n != 2 {
 				t.Fatalf("replay = %d, %v; want 2 — the named row and the rest of its chain", n, err)
 			}
 			for _, id := range []string{a1, a2} {
@@ -946,7 +946,7 @@ func TestReplayReleasesTheIncidentsDeadChain(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if n, err := st.ReplayDeadOutbox(ctx, mt); err != nil || n != 1 {
+		if n, err := st.ReplayDeadOutbox(ctx, mt, fixtureActor); err != nil || n != 1 {
 			t.Fatalf("replay = %d, %v; want 1 — the named row alone", n, err)
 		}
 		if row := readOutboxRow(t, st, mt); row.Status != "pending" || row.Attempts != 0 {
@@ -969,7 +969,7 @@ func TestReplayReleasesTheIncidentsDeadChain(t *testing.T) {
 			VALUES ('incident_event', '{"event":"incident.updated","seq":3}', 'dead', 10, 'boom') RETURNING id::text`).Scan(&noIncident); err != nil {
 			t.Fatal(err)
 		}
-		if n, err := st.ReplayDeadOutbox(ctx, e1); err != nil || n != 1 {
+		if n, err := st.ReplayDeadOutbox(ctx, e1, fixtureActor); err != nil || n != 1 {
 			t.Fatalf("replay = %d, %v; want 1 — the named row alone", n, err)
 		}
 		if row := readOutboxRow(t, st, e1); row.Status != "pending_fenced" {
@@ -980,7 +980,7 @@ func TestReplayReleasesTheIncidentsDeadChain(t *testing.T) {
 				t.Fatalf("%s became %s: an empty incident id matches no other row", id, row.Status)
 			}
 		}
-		if _, err := st.ReplayDeadOutbox(ctx, noIncident); err != nil {
+		if _, err := st.ReplayDeadOutbox(ctx, noIncident, fixtureActor); err != nil {
 			t.Fatalf("replay a payload without an incident: %v", err)
 		}
 		if row := readOutboxRow(t, st, e2); row.Status != "dead" {
@@ -992,7 +992,7 @@ func TestReplayReleasesTheIncidentsDeadChain(t *testing.T) {
 		st, ctx := outboxTestStore(t)
 		a1 := seedDead(t, st, "inc-a", 1, 2*time.Minute)
 		a2 := seedIncidentEventAt(t, st, "inc-a", 2, time.Minute) // pending
-		if _, err := st.ReplayDeadOutbox(ctx, a2); !errors.Is(err, ErrNotFound) {
+		if _, err := st.ReplayDeadOutbox(ctx, a2, fixtureActor); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("replay of a pending row = %v, want ErrNotFound", err)
 		}
 		if row := readOutboxRow(t, st, a1); row.Status != "dead" {
@@ -1006,27 +1006,22 @@ func TestReplayReleasesTheIncidentsDeadChain(t *testing.T) {
 // commits after a settling's snapshot leaves the later event parked dead behind a holding event that
 // is pending again — stranded, its sentence naming an id that is no longer dead.
 
-// waitBlockedOrDone polls until a session waits on the outbox replay lock, or until done delivers. It
-// reports which: true for a waiter seen. No sleeps stand in for an ordering.
-func waitBlockedOrDone[T any](t *testing.T, st *Store, done <-chan T) (blocked bool, got T) {
+// waitBlockedOrDone polls until a session waits on the outbox replay lock behind blockerPID — the
+// test's own transaction that holds it — or until done delivers. It reports which: true for a waiter
+// seen. No sleeps stand in for an ordering.
+func waitBlockedOrDone[T any](t *testing.T, st *Store, blockerPID int, done <-chan T) (blocked bool, got T) {
 	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(lockWaitWithin)
 	for time.Now().Before(deadline) {
 		select {
 		case got = <-done:
 			return false, got
 		default:
 		}
-		var waiters int
-		if err := st.pool.QueryRow(t.Context(), `
-			SELECT count(*) FROM pg_locks
-			 WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
-			   AND classid::bigint = ($1::bigint >> 32) AND objid::bigint = ($1::bigint & 4294967295)
-			   -- This test's database only, and never this polling session: a waiter in another
-			   -- test database on the same server is not the one this test is waiting for.
-			   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-			   AND pid <> pg_backend_pid()`,
-			outboxReplayLockKey).Scan(&waiters); err != nil {
+		waiters, err := lockWaitersBehind(t.Context(), st, blockerPID, `l.locktype = 'advisory' AND l.objsubid = 1
+			   AND l.classid::bigint = ($2::bigint >> 32) AND l.objid::bigint = ($2::bigint & 4294967295)`,
+			st.lockKeys.outboxReplay)
+		if err != nil {
 			t.Fatalf("read pg_locks: %v", err)
 		}
 		if waiters > 0 {
@@ -1034,7 +1029,7 @@ func waitBlockedOrDone[T any](t *testing.T, st *Store, done <-chan T) (blocked b
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatal("neither a waiter on the replay lock nor a result within 15 s")
+	t.Fatalf("neither a waiter on the replay lock behind backend %d nor a result within %s", blockerPID, lockWaitWithin)
 	return false, got
 }
 
@@ -1062,7 +1057,7 @@ func heldSettlingWaitsForAReplayInFlight(t *testing.T, st *Store, ctx context.Co
 		t.Fatalf("begin: %v", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once committed
-	if n, err := replayDeadOutboxTx(ctx, tx, h); err != nil || n != 1 {
+	if n, err := st.replayDeadOutboxTx(ctx, tx, h, fixtureActor); err != nil || n != 1 {
 		t.Fatalf("replay in flight: n=%d err=%v, want the holding event alone", n, err)
 	}
 
@@ -1071,7 +1066,7 @@ func heldSettlingWaitsForAReplayInFlight(t *testing.T, st *Store, ctx context.Co
 		s, err := st.SettleHeldOutbox(ctx, ev, tok, 1, []string{h})
 		done <- settleResult{s, err}
 	}()
-	blocked, r := waitBlockedOrDone(t, st, done)
+	blocked, r := waitBlockedOrDone(t, st, backendPID(t, ctx, tx), done)
 	if !blocked {
 		t.Errorf("the settling did not wait for the replay in flight: it settled %+v (err %v) from a "+
 			"snapshot in which the holding event is still dead", r.s, r.err)
@@ -1120,7 +1115,7 @@ func replayWaitsForAHeldSettlingInFlight(t *testing.T, st *Store, ctx context.Co
 		t.Fatalf("begin: %v", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once committed
-	s, err := settleHeldOutboxTx(ctx, tx, ev, tok, 1, []string{h})
+	s, err := st.settleHeldOutboxTx(ctx, tx, ev, tok, 1, []string{h})
 	if err != nil || s.Outcome != domain.HeldDead {
 		t.Fatalf("settling in flight = %+v, %v; want dead", s, err)
 	}
@@ -1128,14 +1123,14 @@ func replayWaitsForAHeldSettlingInFlight(t *testing.T, st *Store, ctx context.Co
 	done := make(chan error, 1)
 	go func() {
 		if all {
-			_, err := st.ReplayAllDeadOutbox(ctx)
+			_, err := st.ReplayAllDeadOutbox(ctx, fixtureActor)
 			done <- err
 			return
 		}
-		_, err := st.ReplayDeadOutbox(ctx, h)
+		_, err := st.ReplayDeadOutbox(ctx, h, fixtureActor)
 		done <- err
 	}()
-	blocked, replayErr := waitBlockedOrDone(t, st, done)
+	blocked, replayErr := waitBlockedOrDone(t, st, backendPID(t, ctx, tx), done)
 	if !blocked {
 		t.Errorf("the replay did not wait for the settling in flight (err %v): its snapshot "+
 			"missed the event being parked dead", replayErr)
@@ -1205,9 +1200,8 @@ func outboxTestStoreRepeatableRead(t *testing.T) (*Store, context.Context) {
 }
 
 func TestTheOutboxReplayLockKeyIsItsOwnSlot(t *testing.T) {
-	const schedulerLeaderKey int64 = 0x6365726269780001 // internal/scheduler advisoryLockKey
 	for name, k := range map[string]int64{
-		"scheduler leadership": schedulerLeaderKey, "migrations": migrateLockKey,
+		"scheduler leadership": SchedulerLeaderLockKey, "migrations": MigrateLockKey,
 		"gate maintenance": GateMaintenanceLockKey, "audit retention": AuditRetentionMaintenanceLockKey,
 	} {
 		if k == outboxReplayLockKey {

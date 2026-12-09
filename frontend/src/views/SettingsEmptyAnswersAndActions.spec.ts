@@ -364,3 +364,100 @@ describe("SettingsView: a failed workspace read leaves no unhandled rejection (i
     expect(v.text()).toContain("Product name");
   });
 });
+
+// ── iter-0232 round 3, item 8: an empty 502 or 503 is not a success ─────────────────────────────
+// openapi-fetch leaves `error` undefined for a refusal with `Content-Length: 0`, and "" for an empty
+// text body. Changing the password and deleting a channel judged the answer by `res.error` alone, so
+// both took either for success: "Password changed." for a password left as it was, a channel gone
+// from the list that the server still has.
+const PASSWORD = "/api/v1/me/password";
+const CHANNEL = "/api/v1/notification-channels/{channelID}";
+const ACTION_FAILURES: (Answer & { want?: string })[] = [
+  { name: "refused with 500 and the server's sentence", answer: (p) => p.resolve(fail(500)), want: "database unavailable" },
+  { name: "refused with an empty 502", answer: (p) => p.resolve(emptyFail(502)) },
+  { name: "refused with an empty-text 503", answer: (p) => p.resolve(fail(503, "")) },
+  { name: "rejected (fetch threw)", answer: (p) => p.reject(rejected()) },
+];
+const CHANNEL_ROW = { id: "ch1", name: "ops-mail", type: "email", enabled: true, config: { to: "ops@example.com" } };
+
+describe("SettingsView: an action refused without a body is a failure (iter-0232 round 3, item 8)", () => {
+  for (const f of ACTION_FAILURES) {
+    it(`changing the password ${f.name}: the form says it failed, never "Password changed."`, async () => {
+      const v = await mountOn("security");
+      const inputs = v.findAll('input[type="password"]');
+      await inputs[0].setValue("old-password");
+      await inputs[1].setValue("new-password-1");
+      await inputs[2].setValue("new-password-1");
+      await v.get("form").trigger("submit");
+      f.answer(take("POST", PASSWORD));
+      await settle();
+      expect(unhandled, "no unhandled rejection").toEqual([]);
+      const want = f.want ?? "Could not change the password.";
+      expect(vm(v).pwDone, "not done").toBe(false);
+      expect(v.text()).not.toContain("Password changed.");
+      expect(vm(v).pwError).toBe(want);
+      expect(v.text()).toContain(want);
+      expect(v.text(), "never the browser's words").not.toContain("Failed to fetch");
+    });
+
+    it(`deleting a channel ${f.name}: the row says it failed and the channel stays listed`, async () => {
+      const v = await mountOn("channels");
+      take("GET", CHANNELS, "pA").resolve(ok([CHANNEL_ROW]));
+      await settle();
+      await button(v, "Delete").trigger("click");
+      f.answer(take("DELETE", CHANNEL));
+      await settle();
+      expect(unhandled, "no unhandled rejection").toEqual([]);
+      const want = f.want ?? "Could not delete the channel.";
+      expect(v.findAll('[data-testid="channel-row"]').map((r) => r.attributes("data-name")), "the channel is still listed").toEqual(["ops-mail"]);
+      expect(v.get('[data-testid="channel-row-error"]').text()).toBe(want);
+      expect(v.text(), "never the browser's words").not.toContain("Failed to fetch");
+    });
+  }
+
+  it("changing the password answered 204: done", async () => {
+    const v = await mountOn("security");
+    const inputs = v.findAll('input[type="password"]');
+    await inputs[0].setValue("old-password");
+    await inputs[1].setValue("new-password-1");
+    await inputs[2].setValue("new-password-1");
+    await v.get("form").trigger("submit");
+    take("POST", PASSWORD).resolve({ data: undefined, error: undefined, response: { ok: true, status: 204 } });
+    await settle();
+    expect(vm(v).pwDone).toBe(true);
+    expect(v.text()).toContain("Password changed.");
+  });
+});
+
+// ── iter-0232 round 3, item 14: the SSO form while its read is made again ───────────────────────
+// After a failed read of the OIDC settings, opening the tab again reset `loadFailed` at once while
+// `loaded` stayed true: the form was drawn with its defaults (SSO off, no client id, the default
+// scopes) for as long as the new read had not answered — a form Save would write over the stored one.
+describe("SettingsView: the SSO form is not drawn before its read answers again (iter-0232 round 3, item 14)", () => {
+  for (const f of ACTION_FAILURES) {
+    it(`after a read ${f.name}, the tab opened again shows no form until the new read answers`, async () => {
+      const v = await mountOn("authentication");
+      f.answer(take("GET", OIDC));
+      take("GET", AUTH_POLICY).resolve(ok({ local_login: true }));
+      await settle();
+      expect(unhandled, "no unhandled rejection").toEqual([]);
+      expect(v.text(), "the failed read shows no form").not.toContain("Single sign-on (OIDC)");
+
+      vm(v).tab = "branding";
+      await settle();
+      take("GET", BRANDING).resolve(ok({ product_name: "Acme status" }));
+      vm(v).tab = "authentication";
+      await settle();
+      const again = take("GET", OIDC);
+      take("GET", AUTH_POLICY).resolve(ok({ local_login: true }));
+      await settle();
+      expect(v.text(), "no form of defaults while the new read is open").not.toContain("Single sign-on (OIDC)");
+      expect(v.text()).toContain("Loading…");
+
+      again.resolve(ok({ configured: true, enabled: true, client_id: "cerbix-web", scopes: ["openid"] }));
+      await settle();
+      expect(v.text()).toContain("Single sign-on (OIDC)");
+      expect(vm(v).oidc.form.client_id).toBe("cerbix-web");
+    });
+  }
+});

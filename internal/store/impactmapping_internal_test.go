@@ -17,7 +17,7 @@ var customMapping = domain.ImpactMapping{
 func writeMapping(t *testing.T, st *Store, f alertFixture, m domain.ImpactMapping) (domain.ServiceAlertPolicy, error) {
 	t.Helper()
 	return st.UpdateServiceAlertPolicy(t.Context(), f.projectID, f.serviceID,
-		ServiceAlertPolicyPatch{ImpactByState: &m}, AlertActor{})
+		ServiceAlertPolicyPatch{ImpactByState: &m}, fixtureActor)
 }
 
 func mappingColumnIsNull(t *testing.T, st *Store, f alertFixture) bool {

@@ -122,7 +122,7 @@ describe("ServiceDetailView · review 2 finding 5: write controls need a project
   it("when the service could not be read, neither control is offered", async () => {
     const w = mountView("pA");
     await settle();
-    reads[0].resolve({ error: { error: "not_found" } });
+    reads[0].resolve({ error: { error: "not_found" }, response: { ok: false, status: 404 } });
     await settle();
     expect(w.text()).toContain("This service does not exist");
     expect(offered(w)).toEqual({ edit: false, del: false });

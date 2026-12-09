@@ -184,7 +184,7 @@ func TestGateLedgerRowSurvivesRenameAndDeletion(t *testing.T) {
 	}
 	// Delete: the row survives with service_id NULL and is still readable; the listing carries
 	// service_id present-and-null.
-	if err := st.DeleteService(ctx, f.projectID, f.serviceID); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, f.serviceID, fixtureActor); err != nil {
 		t.Fatalf("delete service: %v", err)
 	}
 	got, err = st.GetGateDecision(ctx, f.projectID, dec.DecisionID)
@@ -781,7 +781,7 @@ func TestGateLedgerListingPresenceMatchesByID(t *testing.T) {
 		t.Fatal(err)
 	}
 	overridden := gateDecide(t, st, ctx, f)
-	if err := st.DeleteService(ctx, f.projectID, f.serviceID); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, f.serviceID, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	from, to := notConfigured.EvaluatedAt.Add(-time.Second), overridden.EvaluatedAt.Add(time.Second)

@@ -496,11 +496,11 @@ describe("ServiceChanges — every refusal renders", () => {
     expect(has(w, "changes-retry")).toBe(true);
   });
 
-  it("a network failure keeps the transport's own words, verbatim, at status 0", async () => {
+  it("a network failure is one fixed sentence, never the browser's words, at status 0", async () => {
     serve({ list: () => Promise.reject(new Error("Failed to fetch")) });
     const w = mountCard();
     await settle();
-    expect(t(w, "changes-error").text()).toBe("Could not reach the server: Failed to fetch");
+    expect(t(w, "changes-error").text()).toBe("Could not reach the server.");
     expect(t(w, "changes-error").attributes("data-status")).toBe("0");
   });
 

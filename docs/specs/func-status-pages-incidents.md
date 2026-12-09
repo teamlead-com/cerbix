@@ -347,7 +347,11 @@ Rules:
 3. `months[].count` is the number of past incidents in that month inside `H`. The counts and the
    incident list are read in **one read-only `REPEATABLE READ` snapshot**, so the count shown for a
    month agrees with the list read with it. Both are bounded above by the handler's `now`, the same
-   instant the response publishes as `to`: an incident resolved after it is in neither (review R1-4).
+   instant the response publishes as `to`: an incident resolved after it is in neither (review R1-4). That `now`
+   is the DATABASE's clock (`SELECT clock_timestamp()`, read once per request), the clock that wrote every
+   `resolved_at`; the render's `recent_incidents` and its maintenance use the same clock. With the API process's
+   clock, a process behind the database lost an incident resolved within the lag from both lists and the history
+   (iter-0232 round 6, D-0297).
 4. **Pagination is a live keyset.** Within one traversal of a month (first page, then each
    `next_cursor`), an incident is never returned twice and the order never goes backwards.
    Incidents resolved after the traversal started land at the newest end and are not part of it. An

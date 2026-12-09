@@ -176,8 +176,14 @@ func TestOutboxFencedClassMatchesTheBinary(t *testing.T) {
 // whichever binary happened to be inserting.
 func TestAnOldProducersRowIsFencedByTheDatabase(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	// Exactly what an old binary's INSERT looks like: the legacy class, no sequence in the payload.
 	var status string

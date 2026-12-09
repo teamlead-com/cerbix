@@ -203,10 +203,7 @@ func (h *Handler) getServiceAlerting(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	p, ok := h.readServiceAlertPolicy(w, r, proj.ID, serviceID)
 	if !ok {
 		return
@@ -225,10 +222,7 @@ func (h *Handler) getServiceAlertingState(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	st, err := h.store.ServiceAlertingState(r.Context(), proj.ID, serviceID)
 	if h.writeServiceError(w, "get_service_alerting_state", err) {
 		return
@@ -253,10 +247,7 @@ func (h *Handler) patchServiceAlerting(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	var body patchServiceAlertingRequest
 	if !decodeJSONBody(w, r, serviceMaxBody, &body) {
 		return
@@ -295,7 +286,7 @@ func (h *Handler) patchServiceAlerting(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	stored, err := h.store.UpdateServiceAlertPolicy(r.Context(), proj.ID, serviceID, patch, h.alertActor(r))
+	stored, err := h.store.UpdateServiceAlertPolicy(r.Context(), proj.ID, serviceID, patch, h.requestActor(r))
 	if h.writeServiceError(w, "update_service_alert_policy", err) {
 		return
 	}
@@ -366,10 +357,7 @@ func (h *Handler) setServiceBurnAlerting(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	var body setServiceBurnAlertingRequest
 	if !decodeJSONBody(w, r, serviceMaxBody, &body) {
 		return
@@ -432,12 +420,9 @@ func (h *Handler) setServiceEscalationPolicy(w http.ResponseWriter, r *http.Requ
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	var body setServiceEscalationPolicyRequest
-	if !decodeJSONBody(w, r, serviceMaxBody, &body) {
+	if !decodeJSONBody(w, r, serviceMaxBody, &body) || !h.optionalIDs(w, &body.EscalationPolicyID) {
 		return
 	}
 	stored, err := h.store.SetServiceEscalationPolicy(r.Context(), proj.ID, serviceID,

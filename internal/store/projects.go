@@ -27,6 +27,9 @@ func (s *Store) CreateProject(ctx context.Context, orgID, slug, name string) (do
 		if isUniqueViolation(err) {
 			return domain.Project{}, ErrConflict
 		}
+		if isOrgFKViolation(err, "projects") {
+			return domain.Project{}, ErrNotFound
+		}
 		return domain.Project{}, fmt.Errorf("store: create project: %w", err)
 	}
 	return p, nil
@@ -58,8 +61,14 @@ func (s *Store) GetProject(ctx context.Context, id string) (domain.Project, erro
 //
 // A deadlock victim (40P01) is run again from Begin, at most deadlockAttempts times in all
 // (deadlock_retry.go): the whole transaction is one unit, so a re-run sees the tree as it is then.
-func (s *Store) DeleteProject(ctx context.Context, orgID, projectID string) error {
-	return s.retryOnDeadlock(ctx, func() error { return s.deleteProjectOnce(ctx, orgID, projectID) })
+//
+// Its `project.delete` audit row is written in the organization's trail in its transaction, naming
+// the actor (iter-0232 round 7, step 13).
+func (s *Store) DeleteProject(ctx context.Context, orgID, projectID string, actor AuditActor) error {
+	if err := actor.valid(); err != nil {
+		return err
+	}
+	return s.retryOnDeadlock(ctx, func() error { return s.deleteProjectOnce(ctx, orgID, projectID, actor) })
 }
 
 // deleteProjectLockSQL is DeleteProject's lock on the project's row, before the pages of its components
@@ -67,7 +76,7 @@ func (s *Store) DeleteProject(ctx context.Context, orgID, projectID string) erro
 const deleteProjectLockSQL = `SELECT 1 FROM projects WHERE id = $1 AND org_id = $2 FOR UPDATE`
 
 // deleteProjectOnce is one attempt of DeleteProject: its whole transaction, from Begin to Commit.
-func (s *Store) deleteProjectOnce(ctx context.Context, orgID, projectID string) error {
+func (s *Store) deleteProjectOnce(ctx context.Context, orgID, projectID string, actor AuditActor) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: delete project: begin: %w", err)
@@ -109,10 +118,28 @@ func (s *Store) deleteProjectOnce(ctx context.Context, orgID, projectID string) 
 	} else if err != nil {
 		return fmt.Errorf("store: delete project: lock the project: %w", err)
 	}
+	// The actor after the tenant (keyShareActorTx): DeleteUser takes the person's projects FOR KEY
+	// SHARE before the person.
+	if err := keyShareActorTx(ctx, tx, actor); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM status_pages
 		 WHERE id IN (SELECT status_page_id FROM components WHERE source_project = $1)
 		 ORDER BY id FOR UPDATE`, projectID); err != nil {
 		return fmt.Errorf("store: delete project: lock the pages of its components: %w", err)
+	}
+	// Then every monitor of the project and every service of it, FOR UPDATE, each in ONE pass in id
+	// order (lock_order.go, "Rows of services"), before the cascade, which takes the services in the
+	// order of its own scan — by slug, or by the heap — and only then the monitors, or the other way
+	// round, by its triggers' names. A check result holds its monitor and key-shares the monitor's
+	// services in id order without the tenant; against the cascade's order it held a lower service
+	// while the deletion held a higher one (40P01; iter-0232 round 7). Every other writer of the
+	// project waits for the project's row above.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM monitors WHERE project_id = $1 ORDER BY id FOR UPDATE`, projectID); err != nil {
+		return fmt.Errorf("store: delete project: lock its monitors: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM services WHERE project_id = $1 ORDER BY id FOR UPDATE`, projectID); err != nil {
+		return fmt.Errorf("store: delete project: lock its services: %w", err)
 	}
 
 	tag, err := tx.Exec(ctx, `DELETE FROM projects WHERE id = $1 AND org_id = $2`, projectID, orgID)
@@ -121,6 +148,9 @@ func (s *Store) deleteProjectOnce(ctx context.Context, orgID, projectID string) 
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
+	}
+	if err := insertAuditTx(ctx, tx, orgID, actor, "project.delete", projectID); err != nil {
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("store: delete project: commit: %w", err)

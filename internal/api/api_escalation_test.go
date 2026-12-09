@@ -186,8 +186,9 @@ func TestAcknowledgeIncidentAPI(t *testing.T) {
 	if rec := do(h, p1Viewer, http.MethodPost, "/api/v1/incidents/inc1/acknowledge", ""); rec.Code != http.StatusForbidden {
 		t.Fatalf("viewer ack = %d, want 403", rec.Code)
 	}
-	// Unknown incident → 404.
-	if rec := do(h, o1Admin, http.MethodPost, "/api/v1/incidents/nope/acknowledge", ""); rec.Code != http.StatusNotFound {
+	// Unknown incident → 404. An id that is not a UUID is 400 on the database's store, whose ids are
+	// UUIDs; the fake names its incidents inc1 (TestMalformedIncidentIDIs400).
+	if rec := do(h, o1Admin, http.MethodPost, "/api/v1/incidents/00000000-0000-4000-8000-0000000000ee/acknowledge", ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown ack = %d, want 404", rec.Code)
 	}
 }

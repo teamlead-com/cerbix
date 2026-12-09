@@ -1,5 +1,6 @@
 import { defineStore } from "pinia";
 import { api } from "@/api/client";
+import { unread } from "@/lib/apiResult";
 import { accentInkFor } from "@/lib/brandColor";
 import type { components } from "@/api/schema";
 
@@ -48,6 +49,8 @@ export const useBranding = defineStore("branding", {
     async load() {
       try {
         const res = await api.GET("/api/v1/public/branding");
+        // Best-effort (rule 3: judged): a refused read keeps the defaults, which say nothing false.
+        if (unread(res)) return;
         const b = (res.data ?? {}) as PublicBranding;
         this.productName = b.product_name?.trim() || "cerbix";
         this.accentColor = b.accent_color || "";

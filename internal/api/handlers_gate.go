@@ -184,26 +184,9 @@ const gateListDefaultLimit = 50
 
 // ── path parameters ──────────────────────────────────────────────────────────────────────────
 
-// overrideIDParam and decisionIDParam follow serviceIDParam's convention (D15): transport owns
-// the format, so a malformed id is 400 HERE and the store never sees a value PostgreSQL would
-// refuse with a cast error; a well-formed but absent id is the store's honest 404.
-func overrideIDParam(w http.ResponseWriter, r *http.Request) (string, bool) {
-	id := r.PathValue("overrideID")
-	if !serviceUUIDPattern.MatchString(id) {
-		writeError(w, http.StatusBadRequest, "overrideID must be a UUID")
-		return "", false
-	}
-	return id, true
-}
-
-func decisionIDParam(w http.ResponseWriter, r *http.Request) (string, bool) {
-	id := r.PathValue("decisionID")
-	if !serviceUUIDPattern.MatchString(id) {
-		writeError(w, http.StatusBadRequest, "decisionID must be a UUID")
-		return "", false
-	}
-	return id, true
-}
+// The override's and the decision's ids in the path are held to the one rule for an id before the
+// handler runs (idCheckedMux, D15): a malformed one is 400 whoever asks, and the store never sees a
+// value PostgreSQL would refuse with a cast error; a well-formed but absent id is its honest 404.
 
 // ── principal, actor, bounds ─────────────────────────────────────────────────────────────────
 
@@ -542,10 +525,7 @@ func (h *Handler) postGateDecision(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	if !gateDecodeEmptyBody(w, r) {
 		return
 	}
@@ -578,10 +558,7 @@ func (h *Handler) getGatePolicy(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	if policies, ok := h.projectGatePolicies(); ok {
 		effective, err := policies.EffectiveGatePolicy(r.Context(), proj.ID, serviceID)
 		if h.writeGateError(w, "gate_policy_get", err) {
@@ -649,10 +626,7 @@ func (h *Handler) putGatePolicy(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	expected, doc, ok := gatePolicyDocumentFromRequest(w, r)
 	if !ok {
 		return
@@ -735,10 +709,7 @@ func (h *Handler) deleteGatePolicy(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	q := r.URL.Query()
 	if !q.Has("expected_revision") {
 		writeError(w, http.StatusBadRequest, "expected_revision_required")
@@ -764,10 +735,7 @@ func (h *Handler) getGateOverride(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	rec, err := h.store.ActiveGateOverride(r.Context(), proj.ID, serviceID)
 	if h.writeGateError(w, "gate_override_active", err) {
 		return
@@ -787,10 +755,7 @@ func (h *Handler) createGateOverride(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	var req gateOverrideCreateRequest
 	if !gateDecodeBody(w, r, &req) {
 		return
@@ -824,10 +789,7 @@ func (h *Handler) listGateOverrides(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	recs, err := h.store.ListGateOverrides(r.Context(), proj.ID, serviceID)
 	if h.writeGateError(w, "gate_override_list", err) {
 		return
@@ -846,14 +808,8 @@ func (h *Handler) getGateOverrideByID(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
-	overrideID, ok := overrideIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
+	overrideID := r.PathValue("overrideID")
 	rec, err := h.store.GetGateOverride(r.Context(), proj.ID, serviceID, overrideID)
 	if h.writeGateError(w, "gate_override_get", err) {
 		return
@@ -868,14 +824,8 @@ func (h *Handler) revokeGateOverride(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
-	overrideID, ok := overrideIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
+	overrideID := r.PathValue("overrideID")
 	if h.writeGateError(w, "gate_override_revoke", h.store.RevokeGateOverride(r.Context(), proj.ID, serviceID, overrideID, h.gateActor(r))) {
 		return
 	}
@@ -892,10 +842,7 @@ func (h *Handler) getGateDecision(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	decisionID, ok := decisionIDParam(w, r)
-	if !ok {
-		return
-	}
+	decisionID := r.PathValue("decisionID")
 	release, ok := h.gateAdmit(w, r, false)
 	if !ok {
 		return
@@ -917,11 +864,21 @@ func (h *Handler) getGateDecision(w http.ResponseWriter, r *http.Request) {
 // repeatable `state` — every occurrence one of the five states, the set OR-ed, deduplicated
 // here so the store's array carries each state once, no occurrence at all = no filter.
 func (h *Handler) listGateDecisions(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	// The id in the query is held to the one rule for an id before rights, as an id in the path is
+	// (idCheckedMux): a malformed one is the same 400 whoever asks.
+	var serviceID *string
+	v, present, ok := h.queryID(w, r, "service_id")
+	if !ok {
+		return
+	}
+	if present {
+		serviceID = &v
+	}
 	proj, ok := h.projectAccess(w, r, r.PathValue("projectID"), authz.ActionGateEvaluate)
 	if !ok {
 		return
 	}
-	q := r.URL.Query()
 	fromS, toS := q.Get("from"), q.Get("to")
 	if fromS == "" || toS == "" {
 		writeError(w, http.StatusBadRequest, "range_required")
@@ -945,15 +902,6 @@ func (h *Handler) listGateDecisions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		limit = n
-	}
-	var serviceID *string
-	if q.Has("service_id") {
-		v := q.Get("service_id")
-		if !serviceUUIDPattern.MatchString(v) {
-			writeError(w, http.StatusBadRequest, "service_id must be a UUID")
-			return
-		}
-		serviceID = &v
 	}
 	var states []domain.GateState
 	if raw := q["state"]; len(raw) > 0 {

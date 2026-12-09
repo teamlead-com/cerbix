@@ -73,6 +73,14 @@ func (a *Authenticator) LocalLoginHandler(w http.ResponseWriter, r *http.Request
 		http.Error(w, `{"error":"invalid JSON body"}`, http.StatusBadRequest)
 		return
 	}
+	// The email is looked up as text, which a NUL or bytes that are not UTF-8 would fail as the
+	// database's error: it is the request's, refused before the database is asked and before any
+	// attempt is counted against the email (iter-0232 round 4). The password and the second factor
+	// reach no statement as text.
+	if domain.UnstorableText(body.Username) {
+		writeJSONError(w, http.StatusBadRequest, domain.UnstorableTextSentence)
+		return
+	}
 	email := strings.TrimSpace(body.Username)
 	key := normalizeEmail(body.Username)
 	if !a.limits.perIPEmail.allow("login|"+ip+"|"+key, time.Now()) || a.limits.emailFailures.blocked(key, time.Now()) {
@@ -93,8 +101,7 @@ func (a *Authenticator) LocalLoginHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err != nil {
-		a.logger.Error("local_credential_lookup_failed", "error", err.Error())
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		a.storeFailed(w, "local_credential_lookup", err)
 		return
 	}
 	// Known user: a session is issued ONLY when the real hash verifies (structurally,
@@ -128,9 +135,14 @@ func (a *Authenticator) LocalLoginHandler(w http.ResponseWriter, r *http.Request
 	// issue an MFA-less session on a transient store error.
 	if !cred.TOTPEnabled && pol.RequireTOTP != domain.TOTPNone {
 		u, uerr := a.store.GetUser(r.Context(), cred.UserID)
+		if errors.Is(uerr, store.ErrNotFound) {
+			// The person was deleted between the credential read and this one (iter-0232 round 7, owner
+			// decision on round-6 default 23): no one to sign in — the answer an unknown account gets.
+			unauthorized(w)
+			return
+		}
 		if uerr != nil {
-			a.logger.Error("totp_policy_user_lookup_failed", "user_id", cred.UserID, "error", uerr.Error())
-			http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+			a.storeFailed(w, "totp_policy_user_lookup", uerr, "user_id", cred.UserID)
 			return
 		}
 		if pol.TOTPRequiredFor(u.IsGlobalAdmin) {
@@ -141,8 +153,13 @@ func (a *Authenticator) LocalLoginHandler(w http.ResponseWriter, r *http.Request
 		}
 	}
 	if err := a.issueSession(r.Context(), w, cred.UserID); err != nil {
-		a.logger.Error("session_create_failed", "error", err.Error())
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		// The person was deleted while signing in (iter-0232 round 6, item 10): the answer an
+		// unknown account gets.
+		if errors.Is(err, store.ErrNotFound) {
+			unauthorized(w)
+			return
+		}
+		a.storeFailed(w, "session_create", err)
 		return
 	}
 	a.logger.Info("local_login_success", "user_id", cred.UserID)

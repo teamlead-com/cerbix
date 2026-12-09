@@ -31,7 +31,7 @@ func TestAComponentCanBeCreatedBoundToAServiceInItsOwnOrg(t *testing.T) {
 	}
 	c, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "billing", ServiceID: svc.ID,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("a service-bound component must be creatable: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestACreateRefusesABindingOutsideThePagesOrg(t *testing.T) {
 	}
 	if _, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "alien", ServiceID: alienSvc.ID,
-	}); !errors.Is(err, ErrComponentBindingNotFound) {
+	}, fixtureActor); !errors.Is(err, ErrComponentBindingNotFound) {
 		t.Fatalf("foreign service binding = %v, want ErrComponentBindingNotFound", err)
 	}
 	// A service id that exists NOWHERE answers identically: the difference between "not yours" and
@@ -81,7 +81,7 @@ func TestACreateRefusesABindingOutsideThePagesOrg(t *testing.T) {
 	if _, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "ghost",
 		ServiceID: "00000000-0000-4000-8000-0000000000ff",
-	}); !errors.Is(err, ErrComponentBindingNotFound) {
+	}, fixtureActor); !errors.Is(err, ErrComponentBindingNotFound) {
 		t.Fatalf("absent service binding = %v, want the same ErrComponentBindingNotFound", err)
 	}
 	// The MONITOR half of the same resolver keeps the rule too — it had the scope only by way of
@@ -96,7 +96,7 @@ func TestACreateRefusesABindingOutsideThePagesOrg(t *testing.T) {
 	}
 	if _, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "alien-mon", MonitorID: alienMon.ID,
-	}); !errors.Is(err, ErrComponentBindingNotFound) {
+	}, fixtureActor); !errors.Is(err, ErrComponentBindingNotFound) {
 		t.Fatalf("foreign monitor binding = %v, want ErrComponentBindingNotFound", err)
 	}
 }
@@ -118,7 +118,7 @@ func TestACreateRefusesABindingOutsideThePagesProject(t *testing.T) {
 	}
 	_, err = st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "out-of-scope", ServiceID: other.ID,
-	})
+	}, fixtureActor)
 	if !errors.Is(err, ErrComponentConversionTarget) {
 		t.Fatalf("out-of-scope binding = %v, want a named refusal", err)
 	}
@@ -129,14 +129,14 @@ func TestACreateRefusesABindingOutsideThePagesProject(t *testing.T) {
 	// about the page's scope and not about the service.
 	if _, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageOrg, Name: "org-level", ServiceID: other.ID,
-	}); err != nil {
+	}, fixtureActor); err != nil {
 		t.Fatalf("an org-level page accepts any of its org's services: %v", err)
 	}
 	// And a MANUAL component still creates on a project-scoped page: it has no binding, so the
 	// scope rule has nothing to compare and must not fire.
 	if _, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "manual",
-	}); err != nil {
+	}, fixtureActor); err != nil {
 		t.Fatalf("a manual component must still be creatable on a scoped page: %v", err)
 	}
 }
@@ -202,7 +202,7 @@ func TestACreateWithBothBindingsRefusesAMismatchedPair(t *testing.T) {
 	_, err = st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "mismatched pair",
 		ServiceID: f.serviceID, MonitorID: strayMon.ID,
-	})
+	}, fixtureActor)
 	if !errors.Is(err, ErrComponentConversionTarget) {
 		t.Fatalf("a mismatched retained pair = %v, want a named refusal", err)
 	}
@@ -212,7 +212,7 @@ func TestACreateWithBothBindingsRefusesAMismatchedPair(t *testing.T) {
 	got, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "matched pair",
 		ServiceID: f.serviceID, MonitorID: f.monitorID,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("a matched pair must create: %v", err)
 	}

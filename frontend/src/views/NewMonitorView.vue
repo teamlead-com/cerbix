@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api } from "@/api/client";
+import { refusalText, refused, sayOf, unread, UserFacingError, type ApiAnswer } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import { applyCredentialSelection, isDanglingSecretRef } from "@/lib/monitorCredentials";
 import {
@@ -37,10 +38,14 @@ import { createdMonitorDestination } from "@/lib/onboarding";
 import { dependencyHintShown, hasRecoveryThreshold, soakWarning } from "@/lib/monitorRun";
 import AppShell from "@/components/AppShell.vue";
 import { useSession } from "@/stores/session";
-import { useWorkspace } from "@/stores/workspace";
+import { useWorkspace, workspaceFailure } from "@/stores/workspace";
 
 type MonitorType = "http" | "tcp" | "icmp" | "dns" | "tls" | "grpc" | "composite" | "postgres" | "mysql" | "redis" | "promql" | "rabbitmq" | "websocket" | "ssh" | "synthetic" | "async_canary" | "push";
 type CreateMonitor = components["schemas"]["CreateMonitor"];
+// A set's monitors (iter-0232 round 6): a member of any type but composite, and the quorum composite,
+// whose config.children, mode and quorum the server sets.
+type SetMember = components["schemas"]["CreateMonitorSetMember"];
+type SetComposite = components["schemas"]["CreateMonitorSetComposite"];
 type UpdateMonitor = components["schemas"]["UpdateMonitor"];
 type TestMonitorSpec = components["schemas"]["TestMonitorSpec"];
 type Channel = components["schemas"]["NotificationChannel"];
@@ -452,9 +457,10 @@ function monName(id: string): { name: string; down: boolean } {
 }
 
 // ---- multi-region set wizard (D-0101) ---------------------------------------
-// Pure frontend sugar: expands one spec into N region children ("name @ region",
-// no channels) plus a quorum composite that carries the alerting. Backend only
-// knows composite mode "quorum".
+// Expands one spec into N region children ("name @ region", no channels) plus a
+// quorum composite that carries the alerting, and sends them in ONE request: the
+// server creates the set in one transaction, whole or not at all, and sets the
+// composite's children, mode and quorum (iter-0232 round 5, D-0297).
 const multiRegion = ref(false);
 const mrRegions = ref<Set<string>>(new Set());
 const mrQuorum = ref(2);
@@ -466,21 +472,23 @@ function toggleMrRegion(name: string) {
   mrQuorum.value = Math.ceil((s.size + 1) / 2); // default: majority
 }
 const mrEligible = computed(() => !isEdit.value && showTarget.value);
-// Everything a multi-region set is created with, read in one go when Save is pressed: the members
-// and the quorum composite are sent over several round trips, and an edit of the form, or the reset
-// a workspace switch makes, meanwhile must not change what the later requests carry (review 1 of
-// iter-0223). Arrays are copied so a later push into the live form's tags does not reach them.
+// Everything a multi-region set is created with, read in one go when Save is pressed, so an edit of
+// the form, or the reset a workspace switch makes, while the request is out changes nothing it
+// carries (review 1 of iter-0223). Arrays are copied so a later push into the live form's tags does
+// not reach them.
 interface MultiRegionPlan {
-  members: CreateMonitor[];
-  composite: CreateMonitor;
+  members: SetMember[];
+  composite: SetComposite;
   quorum: number;
 }
-function multiRegionPlan(): MultiRegionPlan {
+// iter-0232 round 4, item 7: each monitor of the set carries its channels — the members none, the
+// quorum composite (it carries the alerts) the chosen ones — so no link is made after a create.
+function multiRegionPlan(memberType: SetMember["type"], channelIDs: string[]): MultiRegionPlan {
   const name = form.name.trim();
-  const base: CreateMonitor = {
+  const base: SetMember = {
     name,
     description: form.description.trim(),
-    type: form.type,
+    type: memberType,
     target: form.target.trim(),
     interval_seconds: form.interval_seconds,
     timeout_seconds: form.timeout_seconds,
@@ -494,13 +502,13 @@ function multiRegionPlan(): MultiRegionPlan {
     tags: [...form.tags],
   };
   // FR-043: the regional children carry the form's recovery threshold; the composite parent below
-  // carries none — above 1 it is refused (D8) and would roll back the children already created.
+  // carries none — above 1 it is refused (D8).
   if (showRecoveryThreshold.value) base.recovery_threshold = form.recovery_threshold;
   if (form.type === "http") base.method = form.method as CreateMonitor["method"];
   if (showConditions.value) base.conditions = [...assembled.value];
   { const cfg = typeConfig(); if (cfg) base.config = cfg; }
-  const members = [...mrRegions.value].map((r): CreateMonitor => ({ ...base, tags: [...form.tags], name: `${name} @ ${r}`, region: r }));
-  const composite: CreateMonitor = {
+  const members = [...mrRegions.value].map((r): SetMember => ({ ...base, tags: [...form.tags], notification_channel_ids: [] /* the alerts are the composite's */, name: `${name} @ ${r}`, region: r }));
+  const composite: SetComposite = {
     name,
     description: form.description.trim(),
     type: "composite",
@@ -516,35 +524,36 @@ function multiRegionPlan(): MultiRegionPlan {
     tags: [...form.tags],
     region: "core",
     escalation_policy_id: form.escalation_policy_id,
+    notification_channel_ids: [...channelIDs],
   };
   return { members, composite, quorum: mrQuorum.value };
 }
-async function createMultiRegionSet(scope: TenantScope, links: ChannelLinks, plan: MultiRegionPlan): Promise<void> {
-  const created: string[] = [];
-  const rollback = async () => {
-    for (const id of created) await api.DELETE("/api/v1/monitors/{monitorID}", { params: { path: { monitorID: id } } });
-  };
-  for (const member of plan.members) {
-    const res = await api.POST("/api/v1/projects/{projectID}/monitors", {
+// iter-0232 round 5, item 5 (D-0297): the set is ONE request — POST …/monitor-sets — and the server
+// creates it in one transaction, whole or not at all. A refusal names the monitor it is about:
+// `member` is a member's index (said with its region) or "composite"; nothing was created, so nothing
+// is removed with a DELETE and Create can be pressed again.
+const SET_FAILED = "Could not create the multi-region set.";
+function setRefusalText(res: ApiAnswer, plan: MultiRegionPlan): string {
+  const said = refusalText(res, "");
+  if (!said) return SET_FAILED;
+  const member = (res.error as { member?: unknown } | null | undefined)?.member;
+  if (member === "composite") return `Quorum composite: ${said}`;
+  if (typeof member === "number" && plan.members[member]?.region) return `${plan.members[member].region}: ${said}`;
+  return said;
+}
+async function createMultiRegionSet(scope: TenantScope, plan: MultiRegionPlan): Promise<void> {
+  // A rejected request is said in this set's own words, never the browser's.
+  const res = await api
+    .POST("/api/v1/projects/{projectID}/monitor-sets", {
       params: { path: { projectID: scope.project } },
-      body: member,
-    });
-    if (res.error || !res.data?.id) {
-      await rollback();
-      throw new Error((res.error as { error?: string })?.error || `Could not create the ${member.region} member.`);
-    }
-    created.push(res.data.id);
-  }
-  const comp = await api.POST("/api/v1/projects/{projectID}/monitors", {
-    params: { path: { projectID: scope.project } },
-    body: { ...plan.composite, config: { children: created.join(","), mode: "quorum", quorum: String(plan.quorum) } },
-  });
-  if (comp.error || !comp.data?.id) {
-    await rollback();
-    throw new Error((comp.error as { error?: string })?.error || "Could not create the quorum composite.");
-  }
-  await syncChannels(comp.data.id, links); // alerts live on the composite
-  if (isCurrentTenant(scope)) finishCreate(comp.data.id, "composite");
+      body: { members: plan.members, composite: plan.composite, quorum: plan.quorum },
+    })
+    .catch(() => null);
+  if (!res) throw new UserFacingError("Could not reach the server.");
+  if (refused(res)) throw new UserFacingError(setRefusalText(res, plan));
+  const compositeID = res.data?.composite?.id;
+  if (!compositeID) throw new UserFacingError(SET_FAILED);
+  if (isCurrentTenant(scope)) finishCreate(compositeID, "composite");
 }
 const mode = ref<"all" | "any" | "quorum">("all");
 const quorum = ref(2); // down-vote threshold for mode "quorum"
@@ -570,8 +579,9 @@ function toggleChannel(id: string) {
   selectedChannels.value = s;
 }
 
-// Link newly-checked channels and unlink unchecked ones (create starts empty). The choices are the
-// ones read when Save was pressed: a workspace switch clears the live ones meanwhile.
+// Editing: link newly-checked channels and unlink unchecked ones. The choices are the ones read when
+// Save was pressed: a workspace switch clears the live ones meanwhile. A create sends its channels in
+// the create request instead (iter-0232 round 4, item 7) and links nothing afterwards.
 interface ChannelLinks {
   before: Set<string>;
   target: Set<string>;
@@ -579,18 +589,23 @@ interface ChannelLinks {
 function channelLinks(): ChannelLinks {
   return { before: new Set(initialChannels.value), target: new Set(selectedChannels.value) };
 }
-async function syncChannels(monitorID: string, links: ChannelLinks) {
+// iter-0232 round 3, item 8: each link's answer is judged — a refusal (with or without a body) or a
+// rejected request was taken for a link made, and the monitor page opened as if every channel were
+// set. Answers whether every link was made; the caller says it when one was not.
+const UPDATED_LINKS_FAILED = "The monitor was saved, but its notification channels could not all be changed. Save again to retry them.";
+async function syncChannels(monitorID: string, links: ChannelLinks): Promise<boolean> {
   const { before, target } = links;
   const add = [...target].filter((id) => !before.has(id));
   const remove = [...before].filter((id) => !target.has(id));
-  await Promise.all([
+  const answers = await Promise.all([
     ...add.map((id) =>
-      api.POST("/api/v1/monitors/{monitorID}/notifications", { params: { path: { monitorID } }, body: { channel_id: id } }),
+      api.POST("/api/v1/monitors/{monitorID}/notifications", { params: { path: { monitorID } }, body: { channel_id: id } }).catch(() => ({ error: {} })),
     ),
     ...remove.map((id) =>
-      api.DELETE("/api/v1/monitors/{monitorID}/notifications/{channelID}", { params: { path: { monitorID, channelID: id } } }),
+      api.DELETE("/api/v1/monitors/{monitorID}/notifications/{channelID}", { params: { path: { monitorID, channelID: id } } }).catch(() => ({ error: {} })),
     ),
   ]);
+  return !answers.some(refused);
 }
 
 // Structured conditions — serialized to the backend's string[] on submit.
@@ -711,6 +726,8 @@ const sentName = computed(() => {
 const nameBound = computed(() => checkBound("name", NAME_MAX, sentName.value, isEdit.value ? loadedName.value : null));
 const canSubmit = computed(() => {
   if (!writeAllowed.value || !form.name.trim() || submitting.value) return false;
+  // iter-0232 round 3 (rule 3): an edit whose monitor could not be read never saves the form of defaults.
+  if (isEdit.value && loadedName.value === null) return false;
   if (nameBound.value.state === "blocked") return false;
   // FR-030: the refusal is met at the field; Create/Save stays disabled while the description is over.
   if (descriptionOver.value) return false;
@@ -817,15 +834,21 @@ async function submit() {
         params: { path: { monitorID: editId } },
         body: patch,
       });
-      if (res.error || !res.data) {
+      if (refused(res) || !res.data) {
         if (isCurrentTenant(scope)) error.value = (res.error as { error?: string })?.error || "Could not update the monitor.";
         return;
       }
-      await syncChannels(editId, links);
+      if (!(await syncChannels(editId, links))) {
+        if (isCurrentTenant(scope)) error.value = UPDATED_LINKS_FAILED;
+        return;
+      }
       if (isCurrentTenant(scope)) router.push({ name: "monitor", params: { id: editId } });
       return;
     }
-    if (multiRegion.value && mrEligible.value) {
+    // A set is offered only for a type with a target (mrEligible), so never for a composite: the
+    // member type is read here, narrowed to what a set's member may be.
+    const memberType = form.type;
+    if (multiRegion.value && mrEligible.value && memberType !== "composite") {
       if (mrRegions.value.size < 2) {
         error.value = "Pick at least two regions for a multi-region set.";
         return;
@@ -834,11 +857,11 @@ async function submit() {
         error.value = "Quorum must be between 1 and the number of regions.";
         return;
       }
-      const plan = multiRegionPlan(); // read now, before the first request is awaited
+      const plan = multiRegionPlan(memberType, [...links.target]); // read now, before the first request is awaited
       try {
-        await createMultiRegionSet(scope, links, plan);
+        await createMultiRegionSet(scope, plan);
       } catch (e) {
-        if (isCurrentTenant(scope)) error.value = e instanceof Error ? e.message : "Could not create the multi-region set.";
+        if (isCurrentTenant(scope)) error.value = sayOf(e, SET_FAILED);
       }
       return;
     }
@@ -859,6 +882,8 @@ async function submit() {
       tags: form.tags,
       region: form.type === "composite" ? "core" : form.region.trim() || "core",
       escalation_policy_id: form.escalation_policy_id,
+      // iter-0232 round 4, item 7: the channels are written with the monitor, in its transaction.
+      notification_channel_ids: [...links.target],
     };
     if (showTarget.value) body.target = form.target.trim();
     if (form.type === "http") body.method = form.method as CreateMonitor["method"];
@@ -869,12 +894,12 @@ async function submit() {
       params: { path: { projectID: scope.project } },
       body,
     });
-    if (res.error || !res.data) {
+    // iter-0232 round 5, item 19: a 2xx without the monitor's id created nothing the form can open.
+    if (refused(res) || !res.data?.id) {
       if (isCurrentTenant(scope)) error.value = (res.error as { error?: string })?.error || "Could not create the monitor.";
       return;
     }
-    if (res.data.id) await syncChannels(res.data.id, links);
-    if (isCurrentTenant(scope)) finishCreate(res.data.id!, body.type as MonitorType);
+    if (isCurrentTenant(scope)) finishCreate(res.data.id, body.type as MonitorType);
   } catch {
     if (isCurrentTenant(scope)) error.value = isEdit.value ? "Could not update the monitor." : "Could not create the monitor.";
   } finally {
@@ -884,13 +909,16 @@ async function submit() {
 
 async function loadForEdit() {
   const scope = tenantScope();
-  const res = await api.GET("/api/v1/monitors/{monitorID}", { params: { path: { monitorID: editId } } });
+  // iter-0232 round 3 (rule 3): only a 404 is "Monitor not found."; any other refusal — with or without a
+  // body, a 2xx without one — and a rejection say the monitor could not be loaded. Either way nothing is
+  // prefilled and `loadedName` stays null, which keeps Save off (`canSubmit`).
+  const res = await api.GET("/api/v1/monitors/{monitorID}", { params: { path: { monitorID: editId } } }).catch(() => null);
   if (!isCurrentTenant(scope)) return; // the workspace watcher reads it again
-  const m = res.data;
-  if (!m) {
-    error.value = "Monitor not found.";
+  if (res === null || unread(res) || !res.data) {
+    error.value = res?.response?.status === 404 ? "Monitor not found." : "Could not load the monitor.";
     return;
   }
+  const m = res.data;
   prefilling.value = true;
   form.name = m.name ?? "";
   loadedName.value = m.name ?? "";
@@ -987,57 +1015,76 @@ async function loadForEdit() {
     initialCredentialMode.value = "value";
     secretRef.value = "";
   }
-  // Preselect the channels already linked to this monitor.
-  const linked = await api.GET("/api/v1/monitors/{monitorID}/notifications", { params: { path: { monitorID: editId } } });
+  // Preselect the channels already linked to this monitor. A refused read preselects nothing and says so:
+  // with nothing known to be linked, Save changes no link.
+  const linked = await api.GET("/api/v1/monitors/{monitorID}/notifications", { params: { path: { monitorID: editId } } }).catch(() => null);
   if (isCurrentTenant(scope)) {
-    const ids = new Set((linked.data ?? []).map((c) => c.id!).filter(Boolean));
-    selectedChannels.value = new Set(ids);
-    initialChannels.value = new Set(ids);
+    if (linked === null || unread(linked)) {
+      listUnread("Could not load the channels linked to this monitor.");
+    } else {
+      const ids = new Set((linked.data ?? []).map((c) => c.id!).filter(Boolean));
+      selectedChannels.value = new Set(ids);
+      initialChannels.value = new Set(ids);
+    }
   }
   setTimeout(() => (prefilling.value = false), 0);
 }
 
+// iter-0232 round 3 (rule 3): a refused list read — with or without a body, a 2xx without one, a
+// rejection — is said in the form's error line (the first one said stays), never an empty choice; a JSON
+// null list is an empty list.
+function listUnread(sentence: string) {
+  if (!error.value) error.value = sentence;
+}
 async function loadChannels() {
   const scope = tenantScope();
   if (!scope.project) return;
-  const res = await api.GET("/api/v1/projects/{projectID}/notification-channels", { params: { path: { projectID: scope.project } } });
+  const res = await api.GET("/api/v1/projects/{projectID}/notification-channels", { params: { path: { projectID: scope.project } } }).catch(() => null);
   if (!isCurrentTenant(scope)) return;
+  if (res === null || unread(res)) return listUnread("Could not load the notification channels.");
   channels.value = res.data ?? [];
 }
 
 async function loadEscalationPolicies() {
   const scope = tenantScope();
   if (!scope.project) return;
-  const res = await api.GET("/api/v1/projects/{projectID}/escalation-policies", { params: { path: { projectID: scope.project } } });
+  const res = await api.GET("/api/v1/projects/{projectID}/escalation-policies", { params: { path: { projectID: scope.project } } }).catch(() => null);
   if (!isCurrentTenant(scope)) return;
+  if (res === null || unread(res)) return listUnread("Could not load the escalation policies.");
   escalationPolicies.value = (res.data ?? []).map((p) => ({ id: p.id ?? "", name: p.name ?? "" }));
 }
 
 async function loadProjectMonitors() {
   const scope = tenantScope();
   if (!scope.project) return;
-  const res = await api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: scope.project } } });
+  const res = await api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: scope.project } } }).catch(() => null);
   if (!isCurrentTenant(scope)) return;
+  if (res === null || unread(res)) return listUnread("Could not load the project's monitors.");
   projectMonitors.value = res.data ?? [];
 }
 
 async function loadProjectSecrets() {
   const scope = tenantScope();
   if (!scope.project) return;
-  const res = await api.GET("/api/v1/projects/{projectID}/secrets", { params: { path: { projectID: scope.project } } });
+  const res = await api.GET("/api/v1/projects/{projectID}/secrets", { params: { path: { projectID: scope.project } } }).catch(() => null);
   if (!isCurrentTenant(scope)) return;
-  const code = (res.error as { error?: string } | undefined)?.error;
+  const code = (res?.error as { error?: string } | undefined)?.error;
   secretFeatureDisabled.value = code === "feature_disabled";
-  projectSecrets.value = res.data ?? [];
-  projectSecretsLoaded.value = !res.error;
+  // iter-0232 round 3, item 8: an empty refusal, or a 2xx without a body, is no list either; the secret
+  // picker says it could not be read (`projectSecretsLoaded`).
+  const read = res !== null && !unread(res);
+  projectSecrets.value = read ? (res.data ?? []) : [];
+  projectSecretsLoaded.value = read;
 }
 
 type Region = { name: string; live: boolean };
 const regions = ref<Region[]>([{ name: "core", live: false }]);
 const regionOpen = ref(false);
+// Best-effort: a refused or rejected read keeps the region field free text with "core" offered — the
+// picker is a convenience, the region is typed and checked by the server.
 async function loadRegions() {
-  const res = await api.GET("/api/v1/regions");
-  if (res.data?.regions?.length) regions.value = res.data.regions as Region[];
+  const res = await api.GET("/api/v1/regions").catch(() => null);
+  if (res !== null && !unread(res) && res.data?.regions?.length) regions.value = res.data.regions as Region[];
 }
 const filteredRegions = computed(() => {
   const q = form.region.trim().toLowerCase();
@@ -1091,8 +1138,9 @@ async function testConnection() {
       body,
     });
     if (!isCurrentTenant(scope)) return;
-    if (res.error) {
-      testError.value = (res.error as { error?: string })?.error || "Test failed.";
+    // iter-0232 round 3, item 8: an empty 502 or 503, and a 2xx without the result, are no test result.
+    if (refused(res) || !res.data) {
+      testError.value = refusalText(res, "Test failed.");
       return;
     }
     const d = res.data;
@@ -1134,10 +1182,12 @@ function prefill<K extends DefaultedField>(key: K, value: (typeof form)[K]) {
 
 // Prefill a NEW monitor from the instance defaults (Settings → Monitor
 // defaults) — the local literals above are only the pre-fetch fallback.
+// A refused or rejected read keeps the local literals: they are the form's own defaults, shown as values
+// the person can see and change, never as the instance's.
 async function applyInstanceDefaults() {
-  const res = await api.GET("/api/v1/monitor-defaults", {});
+  const res = await api.GET("/api/v1/monitor-defaults", {}).catch(() => null);
+  if (res === null || unread(res) || !res.data) return;
   const d = res.data;
-  if (!d) return;
   if (d.interval_seconds) prefill("interval_seconds", d.interval_seconds);
   if (d.timeout_seconds) prefill("timeout_seconds", d.timeout_seconds);
   if (d.retries !== undefined) prefill("retries", d.retries);
@@ -1201,7 +1251,14 @@ watch(
 );
 
 onMounted(async () => {
-  await ws.init();
+  // iter-0232 round 4, item 13: a failed workspace read is said in the form's error line, not an
+  // unhandled rejection over an empty form.
+  try {
+    await ws.init();
+  } catch (e) {
+    error.value = workspaceFailure(e);
+    return;
+  }
   await Promise.all([loadProjectLists(), loadRegions()]);
   if (isEdit.value) await loadForEdit();
   else {

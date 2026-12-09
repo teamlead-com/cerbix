@@ -325,6 +325,21 @@ describe("search combobox semantics", () => {
     wrapper.unmount();
   });
 
+  // iter-0232 round 4, item 14: the search was judged by refused() alone — a 2xx without a body said
+  // "No matches for …".
+  it("says a search answered 200 without a body failed, never \"No matches\"", async () => {
+    apiMock.GET.mockReset();
+    apiMock.GET.mockResolvedValue({ data: undefined, response: { ok: true, status: 200 } });
+
+    const wrapper = mount(SearchBox);
+    await startSearch(wrapper, "check");
+
+    expect(wrapper.get('[aria-live="polite"]').text()).toBe("Search failed. Please try again.");
+    expect(wrapper.text()).not.toContain("No matches");
+
+    wrapper.unmount();
+  });
+
   it("renders the newest query and ignores a stale response and stale navigation", async () => {
     const requestA = deferred<{ data: { hits: Array<Record<string, string>> } }>();
     const requestB = deferred<{ data: { hits: Array<Record<string, string>> } }>();

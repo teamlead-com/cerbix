@@ -47,7 +47,7 @@ func newProjectDeliveryWorld(t *testing.T) projectDeliveryWorld {
 	inst := domain.TelephonySettings{Enabled: true, Provider: domain.TelephonyProviderTwilio, PublicBaseURL: ppBase,
 		Twilio: domain.TelephonyTwilio{AccountSID: ppAccount("a"), AuthToken: "instance-token", From: "+15005550006"}}
 	inst.Normalize()
-	if err := st.SaveTelephonySettings(ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := st.SaveTelephonySettings(ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureActor); err != nil {
 		t.Fatalf("instance save: %v", err)
 	}
 	org, err := st.CreateOrganization(ctx, "acme", "Acme")
@@ -63,19 +63,19 @@ func newProjectDeliveryWorld(t *testing.T) projectDeliveryWorld {
 		t.Fatal(err)
 	}
 	admin := phoneUser(t, st, ctx, "admin@example.com")
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: admin, OrgID: org.ID, Role: domain.RoleOrgAdmin}); err != nil {
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: admin, OrgID: org.ID, Role: domain.RoleOrgAdmin}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	w := projectDeliveryWorld{st: st, ctx: ctx, org: org.ID, withBlk: a.ID, plain: b.ID,
 		actor: AuditActor{ActorUserID: admin, Label: "admin@example.com"}}
 	w.user = phoneUser(t, st, ctx, "pat@example.com")
 	for _, p := range []string{a.ID, b.ID} {
-		if _, err := st.CreateProjectMembership(ctx, p, w.user, domain.RoleEditor); err != nil {
+		if _, err := st.CreateProjectMembership(ctx, p, w.user, domain.RoleEditor, fixtureActor); err != nil {
 			t.Fatal(err)
 		}
 	}
 	code := mustSetPhone(t, st, ctx, w.user, ppNumber)
-	if _, err := st.VerifyUserPhone(ctx, w.user, code); err != nil {
+	if _, err := st.VerifyUserPhone(ctx, w.user, code, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	w.chBlk = w.channel(t, a.ID, domain.ChannelSMS)
@@ -636,13 +636,13 @@ func TestSavesKeepAQuotaLimitTheyDoNotName(t *testing.T) {
 	}
 	inst.QuotaSMSSegments, inst.QuotaCallMinutes = n(100), n(10)
 	inst.ProjectQuotaSMSSegments, inst.ProjectQuotaCallMinutes = n(50), n(5)
-	if err := w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	inst.QuotaSMSSegments, inst.QuotaCallMinutes, inst.ProjectQuotaSMSSegments, inst.ProjectQuotaCallMinutes = nil, nil, nil, n(6)
 	keep := domain.TelephonySaveOptions{ConfirmUnroutable: true,
 		KeepQuota: domain.TelephonyQuotaKeep{SMSSegments: true, ProjectSMSSegments: true}}
-	if err := w.st.SaveTelephonySettings(w.ctx, inst, keep); err != nil {
+	if err := w.st.SaveTelephonySettings(w.ctx, inst, keep, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	got, err := w.st.GetTelephonySettings(w.ctx)
@@ -684,8 +684,10 @@ func TestReservationHoldsTheProjectBeforeItsBlockAgainstDeletes(t *testing.T) {
 		name string
 		del  func(w projectDeliveryWorld) error
 	}{
-		{"DeleteProject", func(w projectDeliveryWorld) error { return w.st.deleteProjectOnce(w.ctx, w.org, w.withBlk) }},
-		{"DeleteOrganization", func(w projectDeliveryWorld) error { return w.st.deleteOrganizationOnce(w.ctx, w.org) }},
+		{"DeleteProject", func(w projectDeliveryWorld) error {
+			return w.st.deleteProjectOnce(w.ctx, w.org, w.withBlk, fixtureActor)
+		}},
+		{"DeleteOrganization", func(w projectDeliveryWorld) error { return w.st.deleteOrganizationOnce(w.ctx, w.org, fixtureActor) }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := newProjectDeliveryWorld(t)

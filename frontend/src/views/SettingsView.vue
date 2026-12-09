@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { api } from "@/api/client";
+import { refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
 import AgentTokensPanel from "@/components/settings/AgentTokensPanel.vue";
@@ -31,7 +32,7 @@ import {
 } from "@/lib/tokenActions";
 import { useBranding } from "@/stores/branding";
 import { useSession } from "@/stores/session";
-import { useWorkspace } from "@/stores/workspace";
+import { useWorkspace, workspaceFailure } from "@/stores/workspace";
 import { instantLabelShort, localInputZoneHint } from "@/lib/wallclock";
 import {
   CHANNEL_TYPE_LABEL,
@@ -184,6 +185,9 @@ const oidc = reactive({
   active: false,
   clientSecretSet: false,
   reloadError: "",
+  // The read failed: the error line says so and no form is drawn. A failed SAVE shares the error line
+  // but keeps the form, with what was typed (iter-0232 item 8).
+  loadFailed: false,
   saving: false,
   error: "",
   scopeInput: "",
@@ -241,27 +245,36 @@ function takeOIDCBounded(d: { issuer?: string; button_label?: string }) {
 // iter-0230 (D-0295) E: every read a tab makes on opening it says when it failed, in the error line
 // that tab already has, and never draws an empty list or a form of defaults in its place. A read failed
 // when the request was rejected (fetch threw), or when the client answers an `error` or a response that
-// is not ok — an error answer with an empty body has no `error`. Only a 403 is about rights.
+// is not ok — an error answer with an empty body has no `error` (`refused()`, lib/apiResult). Only a
+// 403 is about rights.
 type ReadAnswer = { error?: unknown; response?: { ok?: boolean; status?: number } };
-const refusedRead = (r: ReadAnswer) => r.error !== undefined || r.response?.ok === false;
 const forbiddenRead = (r: ReadAnswer) => r.response?.status === 403;
+/** iter-0232 item 8: a refused save's sentence — the server's own, or the save's fallback when its
+ * answer had none (an empty-bodied refusal, or a 2xx that did not carry what the form takes from it). */
+const saveRefusal = (r: ReadAnswer, fallback: string) => (r.error as { error?: string } | undefined)?.error || fallback;
 
 let oidcSeq = 0;
 async function loadOIDC() {
   const seq = ++oidcSeq;
   oidc.error = "";
+  // iter-0232 round 3, item 14: no form until this read answers — after a failed read the form holds
+  // only its defaults, which Save would write over the stored settings.
+  oidc.loaded = false;
+  oidc.loadFailed = false;
   let res;
   try {
     res = await api.GET("/api/v1/settings/oidc");
   } catch {
     if (seq !== oidcSeq) return;
     oidc.error = "Could not load the authentication settings.";
+    oidc.loadFailed = true;
     oidc.loaded = true;
     return;
   }
   if (seq !== oidcSeq) return;
-  if (refusedRead(res) || !res.data) {
+  if (refused(res) || !res.data) {
     oidc.error = forbiddenRead(res) ? "You need global-admin rights to manage authentication." : "Could not load the authentication settings.";
+    oidc.loadFailed = true;
     oidc.loaded = true;
     return;
   }
@@ -309,17 +322,21 @@ async function saveOIDC() {
     // Send the secret only when the admin typed a new one (blank preserves it).
     if (oidc.form.client_secret) body.client_secret = oidc.form.client_secret;
     const res = await api.PUT("/api/v1/settings/oidc", { body: body as never });
-    if (res.error) {
-      oidc.error = (res.error as { error?: string })?.error || "Could not save the configuration.";
+    // iter-0232 item 8: a refusal — with an empty body too — and a 2xx without the stored settings are
+    // no save; the form keeps what was typed.
+    if (refused(res) || !res.data) {
+      oidc.error = saveRefusal(res, "Could not save the configuration.");
       return;
     }
-    const d = res.data!;
+    const d = res.data;
     oidc.configured = true;
     oidc.active = !!d.active;
     oidc.clientSecretSet = !!d.client_secret_set;
     oidc.reloadError = d.reload_error || "";
     oidc.form.client_secret = "";
     takeOIDCBounded(d);
+  } catch {
+    oidc.error = "Could not save the configuration.";
   } finally {
     oidc.saving = false;
   }
@@ -331,7 +348,9 @@ const brand = reactive({
   form: { product_name: "", accent_color: "", logo_url: "", footer_text: "", support_url: "",
     announcement: { enabled: false, text: "", level: "info" } },
 });
-const alerting = reactive({ loaded: false, loadError: "", saving: false, saved: false, enabled: false, until: "" });
+// `error` is a failed save (iter-0232 item 8). The tab has no line of its own: like a failed read, it is
+// said in the page's error line (`activeError`), and the form stays under it.
+const alerting = reactive({ loaded: false, loadError: "", saving: false, error: "", saved: false, enabled: false, until: "" });
 // <input type=datetime-local> speaks local time without a zone; the API speaks RFC 3339.
 function isoToLocalInput(iso?: string | null): string {
   if (!iso) return "";
@@ -395,7 +414,7 @@ async function readGroup<T>(group: SettingsGroup, failed: string, read: () => Pr
   try {
     const res = await read();
     if (groupSeq.get(group) !== seq) return null;
-    if (refusedRead(res) || res.data == null) {
+    if (refused(res) || res.data == null) {
       fail();
       return null;
     }
@@ -419,14 +438,18 @@ async function saveBranding() {
   brand.saving = true; brand.error = "";
   try {
     const res = await api.PUT("/api/v1/settings/branding", { body: brand.form as never });
-    if (res.error) { brand.error = (res.error as { error?: string })?.error || "Could not save."; return; }
-    if (res.data) takeBrandBounded(res.data);
+    // iter-0232 item 8: the form takes the stored fields from the answer — no answer is no save.
+    if (refused(res) || !res.data) { brand.error = saveRefusal(res, "Could not save."); return; }
+    takeBrandBounded(res.data);
     await useBranding().load(); // re-apply live theming
     flash(brand);
+  } catch {
+    brand.error = "Could not save.";
   } finally { brand.saving = false; }
 }
 
 async function loadAlerting() {
+  alerting.error = "";
   const d = await readGroup(alerting, "Could not load the alerting settings.", () => api.GET("/api/v1/settings/alerting"));
   if (d === null) return;
   alerting.enabled = d.global_silence?.enabled ?? false;
@@ -435,15 +458,22 @@ async function loadAlerting() {
 }
 async function saveAlerting(enabled: boolean) {
   alerting.saving = true;
+  alerting.error = "";
   try {
     // Round-trip the full object — sending only {enabled} used to wipe `until`.
     const until = alerting.until ? isoInstant(new Date(alerting.until)) : undefined;
     const res = await api.PUT("/api/v1/settings/alerting", { body: { global_silence: { enabled, until } } as never });
-    if (!res.error) {
-      alerting.enabled = res.data?.global_silence?.enabled ?? enabled;
-      alerting.until = isoToLocalInput(res.data?.global_silence?.until);
-      flash(alerting);
+    // iter-0232 item 8: a refusal used to change nothing and say nothing. The switch shows what the
+    // server stored, so an answer without it is no save either.
+    if (refused(res) || !res.data) {
+      alerting.error = saveRefusal(res, "Could not save the alerting settings.");
+      return;
     }
+    alerting.enabled = res.data.global_silence?.enabled ?? enabled;
+    alerting.until = isoToLocalInput(res.data.global_silence?.until);
+    flash(alerting);
+  } catch {
+    alerting.error = "Could not save the alerting settings.";
   } finally { alerting.saving = false; }
 }
 
@@ -467,8 +497,11 @@ async function saveMonDefaults() {
       renotify_seconds: Number(f.renotify_seconds), auto_incident: f.auto_incident,
     };
     const res = await api.PUT("/api/v1/settings/monitor-defaults", { body: body as never });
-    if (res.error) { monDefaults.error = (res.error as { error?: string })?.error || "Could not save."; return; }
+    // iter-0232 item 8: an empty-bodied refusal is a refusal. The form takes nothing from the answer.
+    if (refused(res)) { monDefaults.error = saveRefusal(res, "Could not save."); return; }
     flash(monDefaults);
+  } catch {
+    monDefaults.error = "Could not save.";
   } finally { monDefaults.saving = false; }
 }
 
@@ -496,8 +529,11 @@ async function saveAuthPolicy() {
       require_totp: f.require_totp, allowed_email_domains: f.allowed_email_domains,
     };
     const res = await api.PUT("/api/v1/settings/auth-policy", { body: body as never });
-    if (res.error) { authPolicy.error = (res.error as { error?: string })?.error || "Could not save."; return; }
+    // iter-0232 item 8: an empty-bodied refusal is a refusal. The form takes nothing from the answer.
+    if (refused(res)) { authPolicy.error = saveRefusal(res, "Could not save."); return; }
     flash(authPolicy);
+  } catch {
+    authPolicy.error = "Could not save.";
   } finally { authPolicy.saving = false; }
 }
 
@@ -532,18 +568,20 @@ async function saveMail() {
     };
     if (f.smtp_password) body.smtp_password = f.smtp_password;
     const res = await api.PUT("/api/v1/settings/mail", { body: body as never });
-    if (res.error) { mailS.error = (res.error as { error?: string })?.error || "Could not save."; return; }
+    // iter-0232 item 8: the form takes the stored settings from the answer — no answer is no save, and
+    // the typed password stays for another try.
+    if (refused(res) || !res.data) { mailS.error = saveRefusal(res, "Could not save."); return; }
     const d = res.data;
-    mailS.passwordSet = d?.smtp_password_set ?? mailS.passwordSet;
-    mailS.deliverable = d?.deliverable ?? false;
-    if (d) {
-      // The server stores the public base URL trimmed: the form holds what it stored (the password is
-      // never echoed and stays blank, as after a load).
-      mailS.form.public_base_url = d.public_base_url || "";
-      mailLoadedBaseURL.value = d.public_base_url ?? "";
-    }
+    mailS.passwordSet = d.smtp_password_set ?? mailS.passwordSet;
+    mailS.deliverable = d.deliverable ?? false;
+    // The server stores the public base URL trimmed: the form holds what it stored (the password is
+    // never echoed and stays blank, as after a load).
+    mailS.form.public_base_url = d.public_base_url || "";
+    mailLoadedBaseURL.value = d.public_base_url ?? "";
     mailS.form.smtp_password = "";
     flash(mailS);
+  } catch {
+    mailS.error = "Could not save.";
   } finally { mailS.saving = false; }
 }
 
@@ -600,7 +638,8 @@ async function loadProjectPhone() {
   if (!projectID || !canWriteChannels.value) return;
   try {
     const res = await api.GET("/api/v1/projects/{projectID}/telephony", { params: { path: { projectID } } });
-    const eff = res.data?.effective;
+    // An unread answer leaves /me deciding, as a rejected one does (rule 3: judged).
+    const eff = unread(res) ? undefined : res.data?.effective;
     if (seq !== projectPhoneSeq || projectID !== ws.projectId) return;
     projectPhone.value = eff && typeof eff.enabled === "boolean" && typeof eff.can_call === "boolean" ? { enabled: eff.enabled, can_call: eff.can_call } : null;
     projectPhoneFor = projectPhone.value ? projectID : "";
@@ -896,7 +935,7 @@ async function loadChannels(opts: { keepRowErrors?: boolean } = {}) {
   // Another project's list (or its refusal) is never drawn here; nor an older read of this one.
   if (seq !== channelsSeq || !isCurrentProject(scope)) return;
   // Round 2 (P2-3): a 2xx answer without a body is no list — never drawn as "No channels yet.".
-  if (refusedRead(res) || res.data === undefined) {
+  if (refused(res) || res.data === undefined) {
     if (opts.keepRowErrors) return;
     channelsError.value = forbiddenRead(res) ? "You need editor rights on this project to view channels." : "Could not load the notification channels.";
     channels.value = [];
@@ -929,7 +968,7 @@ async function addChannel() {
       body,
     });
     if (!isCurrentProject(scope)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       // Type is disabled while the create is in flight; should it change anyway, the refusal is not
       // shown above the other type's fields.
       if (channelForm.type === t) channelFormError.value = (res.error as { error?: string })?.error || "Could not create the channel.";
@@ -970,7 +1009,7 @@ async function editChannel() {
       body: { name: channelForm.name.trim(), config },
     });
     if (!isCurrentProject(scope)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       channelFormError.value = (res.error as { error?: string })?.error || "Could not save the channel.";
       return;
     }
@@ -1007,7 +1046,8 @@ async function deleteChannel(c: Channel) {
     });
     // A delete sent on the previous project: its answer and its refusal stay with that project.
     if (!isCurrentProject(scope)) return;
-    if (!res.error) {
+    // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too — the channel stays listed.
+    if (!refused(res)) {
       channels.value = channels.value.filter((x) => x.id !== id);
       if (deliveriesFor.value?.id === id) deliveriesFor.value = null;
       return;
@@ -1114,7 +1154,7 @@ async function loadTokens() {
   }
   if (!current()) return;
   // Round 2 (P2-3): a 2xx answer without a body is no list — never drawn as "No tokens yet.".
-  if (refusedRead(res) || res.data === undefined) {
+  if (refused(res) || res.data === undefined) {
     failed(forbiddenRead(res) ? "You need org-admin rights to manage API tokens." : undefined);
     return;
   }
@@ -1138,11 +1178,11 @@ async function addToken() {
       body,
     });
     if (!isCurrentOrg(scope)) {
-      if (!res.error && res.data?.token) staleCreation(`API token "${body.name}"`, "secret", "revoke it and issue a new one", scope);
+      if (!refused(res) && res.data?.token) staleCreation(`API token "${body.name}"`, "secret", "revoke it and issue a new one", scope);
       return;
     }
-    if (res.error || !res.data) {
-      tokenFormError.value = (res.error as { error?: string })?.error || "Could not create the token.";
+    if (refused(res) || !res.data) {
+      tokenFormError.value = saveRefusal(res, "Could not create the token.");
       return;
     }
     if (res.data.api_token) tokens.value.unshift(res.data.api_token);
@@ -1152,6 +1192,9 @@ async function addToken() {
     tokenForm.role = "viewer";
     tokenForm.actions = [];
     showTokenAdd.value = false;
+  } catch {
+    // iter-0232 item 8: a rejected request is said in the form, as a refusal is.
+    if (isCurrentOrg(scope)) tokenFormError.value = "Could not create the token.";
   } finally {
     if (isCurrentOrg(scope)) tokenBusy.value = false;
   }
@@ -1167,7 +1210,7 @@ async function deleteToken(t: ApiToken) {
   try {
     const res = await api.DELETE("/api/v1/tokens/{tokenID}", { params: { path: { tokenID: id } } });
     if (!isCurrentOrg(scope)) return;
-    if (refusedRead(res)) {
+    if (refused(res)) {
       tokensError.value = (res.error as { error?: string } | undefined)?.error || "Could not revoke the token.";
       return;
     }
@@ -1224,7 +1267,7 @@ async function loadWebhooks(opts: { reread?: boolean } = {}) {
   }
   if (!current()) return;
   // Round 2 (P2-3): a 2xx answer without a body is no list — never drawn as "No webhooks yet.".
-  if (refusedRead(res) || res.data === undefined) {
+  if (refused(res) || res.data === undefined) {
     failed(forbiddenRead(res) ? "You need org-admin rights to manage webhooks." : undefined);
     return;
   }
@@ -1245,11 +1288,11 @@ async function addWebhook() {
       body,
     });
     if (!isCurrentOrg(scope)) {
-      if (!res.error && res.data?.secret) staleCreation("A webhook", "signing secret", "delete it and create a new one", scope);
+      if (!refused(res) && res.data?.secret) staleCreation("A webhook", "signing secret", "delete it and create a new one", scope);
       return;
     }
-    if (res.error || !res.data) {
-      webhookFormError.value = (res.error as { error?: string })?.error || "Could not create the webhook.";
+    if (refused(res) || !res.data) {
+      webhookFormError.value = saveRefusal(res, "Could not create the webhook.");
       return;
     }
     webhooks.value.unshift(res.data);
@@ -1257,6 +1300,9 @@ async function addWebhook() {
     webhookForm.url = "";
     webhookForm.project_id = "";
     showWebhookAdd.value = false;
+  } catch {
+    // iter-0232 item 8: a rejected request is said in the form, as a refusal is.
+    if (isCurrentOrg(scope)) webhookFormError.value = "Could not create the webhook.";
   } finally {
     if (isCurrentOrg(scope)) webhookBusy.value = false;
   }
@@ -1275,7 +1321,7 @@ async function toggleWebhook(h: Webhook) {
       body: { enabled: !h.enabled },
     });
     if (!isCurrentOrg(scope)) return;
-    if (refusedRead(res) || !res.data) {
+    if (refused(res) || !res.data) {
       sentence = (res.error as { error?: string } | undefined)?.error || "Could not update the webhook.";
     } else {
       h.enabled = res.data.enabled;
@@ -1308,7 +1354,7 @@ async function toggleChannel(c: Channel) {
       body: { enabled: !c.enabled },
     });
     if (!isCurrentProject(scope)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       rowErrors.value = { ...rowErrors.value, [id]: phoneErrorMessage(res.error, "Could not update the channel.") };
       await loadChannels({ keepRowErrors: true }).catch(() => {});
       return;
@@ -1342,7 +1388,7 @@ async function togglePhoneChannel(c: Channel) {
       body: { enabled: !c.enabled },
     });
     if (!isCurrentProject(scope)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       rowErrors.value = { ...rowErrors.value, [id]: phoneErrorMessage(res.error, "Could not update the channel.") };
       if (phoneErrorReason(res.error) === "telephony_disabled") {
         void session.fetchMe();
@@ -1370,7 +1416,7 @@ async function deleteWebhook(h: Webhook) {
   try {
     const res = await api.DELETE("/api/v1/webhooks/{webhookID}", { params: { path: { webhookID: id } } });
     if (!isCurrentOrg(scope)) return;
-    if (refusedRead(res)) {
+    if (refused(res)) {
       webhooksError.value = (res.error as { error?: string } | undefined)?.error || "Could not delete the webhook.";
       return;
     }
@@ -1414,8 +1460,9 @@ async function changePassword() {
     const res = await api.POST("/api/v1/me/password", {
       body: { current_password: pw.current, new_password: pw.next },
     });
-    if (res.error) {
-      pwError.value = (res.error as { error?: string })?.error || "Could not change the password.";
+    // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too, never "Password changed.".
+    if (refused(res)) {
+      pwError.value = saveRefusal(res, "Could not change the password.");
       return;
     }
     pw.current = pw.next = pw.confirm = "";
@@ -1437,7 +1484,7 @@ async function startEnroll() {
   totpError.value = "";
   try {
     const res = await api.POST("/api/v1/me/totp/enroll");
-    if (refusedRead(res) || !res.data) {
+    if (refused(res) || !res.data) {
       totpError.value = (res.error as { error?: string } | undefined)?.error || "Could not start enrollment.";
       return;
     }
@@ -1458,7 +1505,7 @@ async function confirmEnable() {
   totpError.value = "";
   try {
     const res = await api.POST("/api/v1/me/totp/enable", { body: { code: totpCode.value.trim() } });
-    if (refusedRead(res) || !res.data) {
+    if (refused(res) || !res.data) {
       // Only a refusal of the request (4xx) can be about the code; a server failure, or a success
       // without a body, is not.
       const status = res.response?.status ?? 0;
@@ -1493,7 +1540,7 @@ async function disableTotp() {
   totpError.value = "";
   try {
     const res = await api.POST("/api/v1/me/totp/disable", { body: { password: disablePassword.value } });
-    if (refusedRead(res)) {
+    if (refused(res)) {
       totpError.value = (res.error as { error?: string } | undefined)?.error || "Could not disable two-factor.";
       return;
     }
@@ -1590,7 +1637,7 @@ const activeError = computed(() => {
     case "branding":
       return brand.loadError;
     case "alerting":
-      return alerting.loadError;
+      return alerting.loadError || alerting.error;
     case "monitordefaults":
       return monDefaults.loadError;
     case "email":
@@ -1636,8 +1683,15 @@ async function onProjectMembersSelfChanged() {
     session.isGlobalAdmin ||
     session.memberships.some((m) => m.org_id === orgId && (!m.project_id || m.project_id === projectId));
   if (!stillSeesProject) {
-    await ws.init(true);
-    selfNotice.value = `You no longer have access to ${projectName}.`;
+    // iter-0232 round 4, item 13: a failed re-read was an unhandled rejection that left the notice
+    // unsaid and the tab in place; the notice now says both, in the store's sentence.
+    try {
+      await ws.init(true);
+      selfNotice.value = `You no longer have access to ${projectName}.`;
+    } catch (e) {
+      workspaceFailed.value = true;
+      selfNotice.value = `You no longer have access to ${projectName}. ${workspaceFailure(e)}`;
+    }
   } else {
     selfNotice.value = `You no longer manage the members of ${projectName}. Your other access is unchanged.`;
   }
@@ -1974,8 +2028,8 @@ watch(tab, loadActive);
 
       <!-- ── Authentication (instance-wide OIDC) ── -->
       <template v-else-if="tab === 'authentication'">
-        <div v-if="oidc.error" class="rounded border border-down/40 bg-down-weak p-4 text-[13px] text-down">{{ oidc.error }}</div>
-        <section v-else-if="oidc.loaded" class="flex flex-col gap-4 rounded border border-border bg-surface p-[18px] shadow-card">
+        <div v-if="oidc.error" class="mb-4 rounded border border-down/40 bg-down-weak p-4 text-[13px] text-down">{{ oidc.error }}</div>
+        <section v-if="oidc.loaded && !oidc.loadFailed" class="flex flex-col gap-4 rounded border border-border bg-surface p-[18px] shadow-card">
           <div>
             <h2 class="text-[14px] font-semibold">Single sign-on (OIDC)</h2>
             <p class="mt-[3px] text-[13px] leading-[1.5] text-ink-3">
@@ -2083,7 +2137,7 @@ watch(tab, loadActive);
             <span class="text-[12.5px] text-ink-3">Saving rebuilds the provider immediately.</span>
           </div>
         </section>
-        <div v-else class="text-[13px] text-ink-3">Loading…</div>
+        <div v-else-if="!oidc.loaded" class="text-[13px] text-ink-3">Loading…</div>
 
         <!-- auth policy -->
         <section v-if="authPolicy.loaded" class="mt-5 flex flex-col gap-4 rounded border border-border bg-surface p-[18px] shadow-card">

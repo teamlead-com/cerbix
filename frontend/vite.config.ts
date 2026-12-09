@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { fileURLToPath, URL } from "node:url";
 
 import vue from "@vitejs/plugin-vue";
@@ -41,6 +42,10 @@ export default defineConfig(({ mode }) => {
     build: {
       outDir: "dist",
       emptyOutDir: true,
+    },
+    test: {
+      // Every component a test mounts is unmounted when the test ends (vitest.setup.ts).
+      setupFiles: ["./vitest.setup.ts"],
     },
   };
 });

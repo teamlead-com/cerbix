@@ -100,6 +100,7 @@ type fakeInbound struct {
 	targets map[string]domain.PhoneActionTarget // delivery id → target
 	ack     map[string]store.IncidentAckResult  // incident id → outcome (default: acknowledged)
 	snooze  map[string]store.IncidentSnoozeResult
+	actErr  error // when set, what the acknowledge and snooze doors answer
 	reads   []string
 	writes  []string
 }
@@ -160,6 +161,9 @@ func (f *fakeStore) AcknowledgeIncidentByPrincipalViaPhone(_ context.Context, in
 	actor store.AuditActor, ref store.PhoneActionRef) (store.IncidentAckResult, error) {
 	in := f.inbound()
 	in.writes = append(in.writes, "ack|"+incidentID+"|"+userID+"|"+actor.Label+"|"+ref.Via+"|"+ref.DeliveryID)
+	if in.actErr != nil {
+		return store.IncidentAckResult{}, in.actErr
+	}
 	if r, ok := in.ack[incidentID]; ok {
 		return r, nil
 	}
@@ -170,6 +174,9 @@ func (f *fakeStore) SnoozeIncidentByPrincipal(_ context.Context, incidentID stri
 	ref store.PhoneActionRef) (store.IncidentSnoozeResult, error) {
 	in := f.inbound()
 	in.writes = append(in.writes, "snooze|"+incidentID+"|"+itoa(minutes)+"|"+actor.Label+"|"+ref.Via+"|"+ref.DeliveryID)
+	if in.actErr != nil {
+		return store.IncidentSnoozeResult{}, in.actErr
+	}
 	if r, ok := in.snooze[incidentID]; ok {
 		return r, nil
 	}

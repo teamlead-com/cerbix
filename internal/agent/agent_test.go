@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -752,5 +755,198 @@ func TestReadinessDegradesOnPersistentFailureNotTheFirst(t *testing.T) {
 	a.recordCredentialFailure(domain.ProbeErrorUnsupportedVersion)
 	if !ready() {
 		t.Fatal("an unsupported future version must not claim our keyring is broken")
+	}
+}
+
+// iter-0232 round 5 (open defect 4): a backfill the server answered 400 is a batch the server will
+// refuse however often it is sent, so the agent drops it, with one ERROR naming the count and the
+// server's sentence and nothing of the results' content, and later results flush. Before, the agent
+// kept the buffer and posted it again on every flush, so one such result blocked every later
+// backfill until the ring overflowed. Any other failure — a 5xx, the network — keeps the buffer for
+// the next flush, as before.
+func TestABackfillTheServerRefusedIsDroppedAndLaterResultsFlush(t *testing.T) {
+	const sentence = "a text value contains a NUL character or is not valid UTF-8"
+	var mu sync.Mutex
+	status := http.StatusBadRequest
+	var posts []int // the size of each backfill posted
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/agent/backfill" {
+			t.Errorf("unexpected request %s", r.URL.Path)
+			return
+		}
+		var body struct {
+			Results []domain.Heartbeat `json:"results"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		posts = append(posts, len(body.Results))
+		st := status
+		mu.Unlock()
+		if st == http.StatusBadRequest {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(st)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": sentence})
+			return
+		}
+		w.WriteHeader(st)
+	}))
+	defer srv.Close()
+	var logs bytes.Buffer
+	a := New(srv.URL, "tok", "pull1", fixedRunner{}, slog.New(slog.NewTextHandler(&logs, nil)))
+	ctx := context.Background()
+	setStatus := func(s int) { mu.Lock(); status = s; mu.Unlock() }
+	postSizes := func() []int { mu.Lock(); defer mu.Unlock(); return append([]int(nil), posts...) }
+
+	a.bufferResults([]domain.Heartbeat{
+		{MonitorID: "m1", Msg: "private-body\x00tail"},
+		{MonitorID: "m2", Msg: "private-body"},
+	})
+	a.flushBuffer(ctx)
+	if len(a.buf) != 0 {
+		t.Fatalf("buffer = %d after the server answered 400, want the refused batch dropped", len(a.buf))
+	}
+	out := logs.String()
+	if n := strings.Count(out, "level=ERROR"); n != 1 ||
+		!strings.Contains(out, `level=ERROR msg=agent_backfill_refused count=2 status=400 error="`+sentence+`"`) {
+		t.Errorf("want one ERROR agent_backfill_refused count=2 status=400 with the server's sentence, got:\n%s", out)
+	}
+	if strings.Contains(out, "private-body") {
+		t.Errorf("the log carries a result's content:\n%s", out)
+	}
+	a.flushBuffer(ctx)
+	if got := postSizes(); len(got) != 1 {
+		t.Fatalf("backfills posted = %v, want the refused batch posted once and never again", got)
+	}
+
+	// A later result flushes: a 5xx keeps it for the next flush, which then takes it.
+	logs.Reset()
+	a.bufferResults([]domain.Heartbeat{{MonitorID: "m3", Msg: "ok"}})
+	setStatus(http.StatusServiceUnavailable)
+	a.flushBuffer(ctx)
+	if len(a.buf) != 1 || !strings.Contains(logs.String(), "level=WARN msg=agent_backfill_failed") {
+		t.Fatalf("after a 503 the buffer = %d, want 1 kept with WARN agent_backfill_failed:\n%s", len(a.buf), logs.String())
+	}
+	setStatus(http.StatusOK)
+	a.flushBuffer(ctx)
+	if len(a.buf) != 0 {
+		t.Fatalf("buffer = %d after a 200, want it flushed", len(a.buf))
+	}
+	if got := postSizes(); len(got) != 3 || got[1] != 1 || got[2] != 1 {
+		t.Errorf("backfills posted = %v, want [2 1 1]: the refused batch once, the later result twice (503, then 200)", got)
+	}
+	if strings.Contains(logs.String(), "level=ERROR") {
+		t.Errorf("an ERROR was logged for a 503:\n%s", logs.String())
+	}
+}
+
+// iter-0232 round 6 (the owner's word on round 5's default 24, open defect 1): a backfill is dropped
+// on every 4xx but 401, 403, 408 and 429 — a refusal of what the batch holds, which the server would
+// give however often it is sent — with the ERROR agent_backfill_refused naming the status. 401 and
+// 403 (a token or a region being put right), 408 and 429 (the server asking for the request later)
+// and every 5xx keep the buffer, with WARN agent_backfill_failed, and the next flush that the server
+// answers 200 takes it. Before, only a 400 dropped the batch, so a 403 — a monitor moved to another
+// region while the agent held its results — or a 404, 409, 413 or 422 blocked every later backfill
+// until the ring overflowed.
+func TestABackfillIsDroppedOnARefusalOfItsContentAndKeptOtherwise(t *testing.T) {
+	const sentence = "the server's own sentence"
+	for _, c := range []struct {
+		status int
+		drop   bool
+	}{
+		{http.StatusBadRequest, true},
+		{http.StatusNotFound, true},
+		{http.StatusMethodNotAllowed, true},
+		{http.StatusConflict, true},
+		{http.StatusGone, true},
+		{http.StatusRequestEntityTooLarge, true},
+		{http.StatusUnsupportedMediaType, true},
+		{http.StatusUnprocessableEntity, true},
+		{499, true},
+		{http.StatusUnauthorized, false},
+		{http.StatusForbidden, false},
+		{http.StatusRequestTimeout, false},
+		{http.StatusTooManyRequests, false},
+		{http.StatusInternalServerError, false},
+		{http.StatusNotImplemented, false},
+		{http.StatusBadGateway, false},
+		{http.StatusServiceUnavailable, false},
+		{http.StatusGatewayTimeout, false},
+		{599, false},
+	} {
+		t.Run(strconv.Itoa(c.status), func(t *testing.T) {
+			var mu sync.Mutex
+			status := c.status
+			var posts []int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/agent/backfill" {
+					t.Errorf("unexpected request %s", r.URL.Path)
+					return
+				}
+				var body struct {
+					Results []domain.Heartbeat `json:"results"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				posts = append(posts, len(body.Results))
+				st := status
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(st)
+				if st != http.StatusOK {
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": sentence})
+				}
+			}))
+			defer srv.Close()
+			var logs bytes.Buffer
+			a := New(srv.URL, "tok", "pull1", fixedRunner{}, slog.New(slog.NewTextHandler(&logs, nil)))
+			ctx := context.Background()
+			a.bufferResults([]domain.Heartbeat{{MonitorID: "m1", Msg: "private-body"}, {MonitorID: "m2", Msg: "private-body"}})
+
+			a.flushBuffer(ctx)
+			out := logs.String()
+			if strings.Contains(out, "private-body") {
+				t.Errorf("the log carries a result's content:\n%s", out)
+			}
+			if c.drop {
+				if len(a.buf) != 0 {
+					t.Fatalf("buffer = %d after the server answered %d, want the refused batch dropped", len(a.buf), c.status)
+				}
+				want := fmt.Sprintf(`level=ERROR msg=agent_backfill_refused count=2 status=%d error="%s"`, c.status, sentence)
+				if n := strings.Count(out, "level=ERROR"); n != 1 || !strings.Contains(out, want) {
+					t.Errorf("want one ERROR %s, got:\n%s", want, out)
+				}
+				if strings.Contains(out, "agent_backfill_failed") {
+					t.Errorf("a dropped batch also logged agent_backfill_failed:\n%s", out)
+				}
+				a.flushBuffer(ctx)
+				mu.Lock()
+				got := append([]int(nil), posts...)
+				mu.Unlock()
+				if len(got) != 1 {
+					t.Errorf("backfills posted = %v, want the refused batch posted once and never again", got)
+				}
+				return
+			}
+			if len(a.buf) != 2 {
+				t.Fatalf("buffer = %d after the server answered %d, want both results kept for the next flush", len(a.buf), c.status)
+			}
+			if strings.Contains(out, "level=ERROR") || !strings.Contains(out, "level=WARN msg=agent_backfill_failed") ||
+				!strings.Contains(out, fmt.Sprintf("status %d", c.status)) {
+				t.Errorf("want WARN agent_backfill_failed naming status %d and no ERROR, got:\n%s", c.status, out)
+			}
+			mu.Lock()
+			status = http.StatusOK
+			mu.Unlock()
+			a.flushBuffer(ctx)
+			if len(a.buf) != 0 {
+				t.Fatalf("buffer = %d after a 200, want the kept batch flushed", len(a.buf))
+			}
+			mu.Lock()
+			got := append([]int(nil), posts...)
+			mu.Unlock()
+			if len(got) != 2 || got[0] != 2 || got[1] != 2 {
+				t.Errorf("backfills posted = %v, want [2 2]: the batch kept on %d and sent again", got, c.status)
+			}
+		})
 	}
 }

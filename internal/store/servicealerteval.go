@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -214,6 +215,38 @@ func (s *Store) evaluateServiceAlertsOn(
 		return out, err
 	}
 
+	// (1b) The slice in ascending order of each service's open auto-incident, the one row a raise or a
+	// close below locks (lock_order.go, "Rows of incidents"). In the slice's own order — the service
+	// evaluated longest ago first — a pass that raised two incidents held the later one while it waited
+	// for the earlier, and an escalation pass or a correlation, which take them in id order, closed a
+	// cycle with it (iter-0232 round 6). An incident opened after this snapshot is one the pass never
+	// locks: under REPEATABLE READ its locking reads see the snapshot's rows only.
+	openIncident := map[string]string{}
+	orows, err := tx.Query(ctx, `SELECT service_id::text, id::text FROM incidents
+		 WHERE service_id = ANY($1::uuid[]) AND source = 'auto' AND status <> 'resolved'`, lockIDs)
+	if err != nil {
+		return out, fmt.Errorf("store: read the slice's open incidents: %w", err)
+	}
+	for orows.Next() {
+		var svc, inc string
+		if err := orows.Scan(&svc, &inc); err != nil {
+			orows.Close()
+			return out, fmt.Errorf("store: read the slice's open incidents: %w", err)
+		}
+		openIncident[svc] = inc
+	}
+	orows.Close()
+	if err := orows.Err(); err != nil {
+		return out, fmt.Errorf("store: read the slice's open incidents: %w", err)
+	}
+	sort.SliceStable(slice, func(i, j int) bool {
+		a, b := openIncident[slice[i].serviceID], openIncident[slice[j].serviceID]
+		if (a == "") != (b == "") {
+			return a != "" // a service with no open incident locks none: after the others
+		}
+		return a < b
+	})
+
 	// (2) ONE snapshot for the whole slice, through the public page's own evaluation path.
 	refs := make([]ServiceRef, 0, len(slice))
 	for _, c := range slice {
@@ -391,6 +424,8 @@ func (s *Store) evaluateServiceAlertsOn(
 				}
 			}
 		}
+		// lock-order: the slice's services, held FOR UPDATE in id order by lockAlertConfigRowsTx before the first
+		// write.
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO service_alert_state
 			  (service_id, project_id, observed_state, candidate_state, streak, live_firing,
@@ -479,6 +514,7 @@ func writeAlertErrorTx(
 	ctx context.Context, tx pgx.Tx, serviceID, projectID string, generation int64,
 	asOf time.Time, reason string,
 ) error {
+	// lock-order: one service row of the slice, held FOR UPDATE by lockAlertConfigRowsTx.
 	_, err := tx.Exec(ctx, `
 		INSERT INTO service_alert_state
 		  (service_id, project_id, observed_state, candidate_state, streak, config_generation,
@@ -594,6 +630,7 @@ func (s *Store) emitServiceAlertTx(ctx context.Context, tx pgx.Tx, e serviceAler
 		// `project_id` is the SERVICE'S own project, read in the same snapshot: the episode carries a
 		// composite FK to (services.id, project_id), so a caller-supplied tenant would be refused by
 		// the database rather than silently filed under the wrong one.
+		// lock-order: one service row of the slice, held FOR UPDATE by lockAlertConfigRowsTx.
 		if err := tx.QueryRow(ctx, `
 			INSERT INTO service_alert_episodes
 			  (service_id, project_id, service_name, signal, target_snapshot_id, target_window,
@@ -668,10 +705,10 @@ func resolveServiceRecipientsTx(
 				// erroring surfaces it as the evaluation error it is, which collapses the lease and
 				// dis-arms — so the members keep paging while somebody fixes the schedule. The write
 				// path refuses such a value now (`domain.OnCallSchedule.Validate`), so this can only
-				// be a row written before that guard existed.
+				// be a row written before that guard existed. The refusal names the schedule, never the
+				// stored value (iter-0232 round 2, defect 10).
 				if !domain.IsChannelID(ch) {
-					return nil, fmt.Errorf(
-						"store: on-call schedule %s names %q, which is not a channel id", sc.ID, ch)
+					return nil, &StoredOnCallNotChannelError{ScheduleID: sc.ID}
 				}
 				var live bool
 				if err := tx.QueryRow(ctx, `
@@ -761,7 +798,7 @@ func (s *Store) beginAlertSnapshot(ctx context.Context, db alertConn) (pgx.Tx, t
 		}
 		return tx, asOf.UTC(), nil
 	}
-	tx, err := db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	tx, err := beginTxUnder(ctx, db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("store: begin alert snapshot: %w", err)
 	}

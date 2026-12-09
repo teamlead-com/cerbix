@@ -34,13 +34,13 @@ func TestAPageProjectSetIsOneAxisInBothDirections(t *testing.T) {
 	manualPage, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: org.ID, ProjectID: own.ID, Slug: "manual", Title: "Manual",
 		Visibility: domain.VisibilityPublic,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("manual page: %v", err)
 	}
 	if _, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: manualPage.ID, Name: "Typed by hand",
-	}); err != nil {
+	}, fixtureActor); err != nil {
 		t.Fatalf("manual component: %v", err)
 	}
 
@@ -62,14 +62,14 @@ func TestAPageProjectSetIsOneAxisInBothDirections(t *testing.T) {
 	}
 	svcPage, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: org.ID, Slug: "svc", Title: "Service only", Visibility: domain.VisibilityPublic,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("service page: %v", err)
 	}
 	if _, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: svcPage.ID, Name: "Checkout", Source: "service",
 		ServiceID: svc.ID, SourceProject: other.ID,
-	}); err != nil {
+	}, fixtureActor); err != nil {
 		t.Fatalf("service component: %v", err)
 	}
 
@@ -131,8 +131,14 @@ func TestAPageProjectSetIsOneAxisInBothDirections(t *testing.T) {
 // the page shows — the same disagreement, in the other direction.
 func TestADormantBindingKeepsThePageReportingItsProject(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "api", Type: domain.MonitorHTTP, Target: "https://x",
@@ -141,12 +147,15 @@ func TestADormantBindingKeepsThePageReportingItsProject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("monitor: %v", err)
 	}
-	page, _ := st.CreateStatusPage(ctx, domain.StatusPage{
+	page, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: org.ID, Slug: "s", Title: "S", Visibility: domain.VisibilityPublic,
-	})
+	}, fixtureActor)
+	if err != nil {
+		t.Fatalf("CreateStatusPage: %v", err)
+	}
 	comp, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: page.ID, Name: "API", MonitorID: mon.ID, Source: "monitor", SourceProject: proj.ID,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("component: %v", err)
 	}

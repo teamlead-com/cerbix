@@ -203,14 +203,14 @@ func TestChangeRecordHappyPathNormalizesBeforeTheStore(t *testing.T) {
 	}
 }
 
-// `occurred_at` absent defaults to the server clock; `decision_id` rides through normalized; a
-// token principal is a NULL actor_user_id with via_token true and the `token:<name>` label.
+// `occurred_at` absent defaults to the server clock; `decision_id` rides through in its canonical
+// case; a token principal is a NULL actor_user_id with via_token true and the `token:<name>` label.
 func TestChangeRecordDefaultsAndTokenActor(t *testing.T) {
 	fs := seededStore()
 	seedGateService(fs, "p1", gateSvcID)
 	h := newChangeHandler(fs, changeLimits(), &changeFakeMetrics{})
 	before := time.Now().UTC()
-	body := changeWith(t, changeBody, map[string]any{"decision_id": " " + strings.ToUpper(gateDecID) + " "}, "occurred_at", "ref", "url")
+	body := changeWith(t, changeBody, map[string]any{"decision_id": strings.ToUpper(gateDecID)}, "occurred_at", "ref", "url")
 	rec := do(h, gateToken, http.MethodPost, changeP(gateSvcID), body)
 	out := wantStatus(t, rec, http.StatusCreated, "")
 	in := fs.changeInputs()[0]
@@ -220,8 +220,11 @@ func TestChangeRecordDefaultsAndTokenActor(t *testing.T) {
 	if in.Ref != "" || in.URL != "" {
 		t.Fatalf("absent ref/url must be empty, got %q %q", in.Ref, in.URL)
 	}
-	if in.DecisionID == nil || *in.DecisionID != strings.ToUpper(gateDecID) {
-		t.Fatalf("decision_id = %v, want the trimmed value (case is the store's to fold)", in.DecisionID)
+	// iter-0232 round 4: an id is spelled in lower case at the API's boundary, so the store receives
+	// the id in its canonical case. (Round 6: an id with white space at its ends is malformed —
+	// TestChangeRecordDecisionIDIsJudgedAsSent.)
+	if in.DecisionID == nil || *in.DecisionID != strings.ToLower(gateDecID) {
+		t.Fatalf("decision_id = %v, want the value in lower case (the API's canonical spelling)", in.DecisionID)
 	}
 	if in.Actor.Label != "token:ci" || in.Actor.ActorUserID != "" || !in.Actor.ViaToken {
 		t.Fatalf("token actor = %+v", in.Actor)
@@ -232,6 +235,44 @@ func TestChangeRecordDefaultsAndTokenActor(t *testing.T) {
 	}
 	if change["via_token"] != true || change["actor_label"] != "token:ci" {
 		t.Fatalf("change = %s", out)
+	}
+}
+
+// decision_id is held to the one rule for an optional id as sent, before any normalization (iter-0232
+// round 6, the owner's word on round 5's default 15): "" is the field left out; white space alone and a
+// UUID with white space at an end are malformed ids, refused before the store is asked.
+func TestChangeRecordDecisionIDIsJudgedAsSent(t *testing.T) {
+	for _, tc := range []struct {
+		name, id string
+		want     int
+	}{
+		{"empty", "", http.StatusCreated},
+		{"white space alone", "   ", http.StatusBadRequest},
+		{"a UUID with a space at each end", " " + gateDecID + " ", http.StatusBadRequest},
+		{"a UUID after a tab", "\t" + gateDecID, http.StatusBadRequest},
+		{"a UUID before a new line", gateDecID + "\n", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := seededStore()
+			seedGateService(fs, "p1", gateSvcID)
+			h := newChangeHandler(fs, changeLimits(), &changeFakeMetrics{})
+			body := changeWith(t, changeBody, map[string]any{"decision_id": tc.id})
+			rec := do(h, gateToken, http.MethodPost, changeP(gateSvcID), body)
+			if tc.want == http.StatusBadRequest {
+				wantStatus(t, rec, http.StatusBadRequest, "")
+				if got := errorOf(t, rec.Body.Bytes()); got != "an id in the request is not a UUID" {
+					t.Fatalf("decision_id %q: error = %q, want %q", tc.id, got, "an id in the request is not a UUID")
+				}
+				if n := len(fs.changeInputs()); n != 0 {
+					t.Fatalf("decision_id %q reached the store %d time(s)", tc.id, n)
+				}
+				return
+			}
+			wantStatus(t, rec, tc.want, "")
+			if in := fs.changeInputs(); len(in) != 1 || in[0].DecisionID != nil {
+				t.Fatalf("decision_id %q: store inputs %+v, want one with no decision", tc.id, in)
+			}
+		})
 	}
 }
 
@@ -312,25 +353,30 @@ func TestChangeRecordDomainValidationBeforeTheBounds(t *testing.T) {
 	cases := []struct {
 		set  map[string]any
 		code string
+		msg  string // the answer's sentence when it is not the code first (the one rule for an id)
 	}{
-		{map[string]any{"kind": "config"}, "kind_invalid"},
-		{map[string]any{"kind": "Deploy"}, "kind_invalid"},
-		{map[string]any{"phase": "running"}, "phase_invalid"},
-		{map[string]any{"source": "Deploy_Bot"}, "source_invalid"},
-		{map[string]any{"source": ""}, "source_invalid"},
-		{map[string]any{"external_id": strings.Repeat("x", 129)}, "external_id_invalid"},
-		{map[string]any{"external_id": "   "}, "external_id_invalid"},
-		{map[string]any{"ref": "v1\u200b"}, "ref_invalid"},
-		{map[string]any{"ref": "v1\nv2"}, "ref_invalid"},
-		{map[string]any{"url": "http://ci.example/run/42"}, "url_invalid"},
-		{map[string]any{"decision_id": "not-a-uuid"}, "decision_unknown"},
-		{map[string]any{"decision_id": "0199a0f0-1111-7222-8333-44445555666"}, "decision_unknown"},
+		{map[string]any{"kind": "config"}, "kind_invalid", ""},
+		{map[string]any{"kind": "Deploy"}, "kind_invalid", ""},
+		{map[string]any{"phase": "running"}, "phase_invalid", ""},
+		{map[string]any{"source": "Deploy_Bot"}, "source_invalid", ""},
+		{map[string]any{"source": ""}, "source_invalid", ""},
+		{map[string]any{"external_id": strings.Repeat("x", 129)}, "external_id_invalid", ""},
+		{map[string]any{"external_id": "   "}, "external_id_invalid", ""},
+		{map[string]any{"ref": "v1\u200b"}, "ref_invalid", ""},
+		{map[string]any{"ref": "v1\nv2"}, "ref_invalid", ""},
+		{map[string]any{"url": "http://ci.example/run/42"}, "url_invalid", ""},
+		{map[string]any{"decision_id": "not-a-uuid"}, "body_invalid", "an id in the request is not a UUID"},
+		{map[string]any{"decision_id": "0199a0f0-1111-7222-8333-44445555666"}, "body_invalid", "an id in the request is not a UUID"},
 	}
 	for _, tc := range cases {
 		rec := do(h, gateEditor, http.MethodPost, changeP(gateSvcID), changeWith(t, changeBody, tc.set))
-		out := wantStatus(t, rec, http.StatusBadRequest, tc.code)
-		if got := errorOf(t, out); !strings.HasPrefix(got, tc.code) {
-			t.Fatalf("error = %q, want the code first", got)
+		first := tc.code
+		if tc.msg != "" {
+			first = tc.msg
+		}
+		out := wantStatus(t, rec, http.StatusBadRequest, first)
+		if got := errorOf(t, out); !strings.HasPrefix(got, first) {
+			t.Fatalf("error = %q, want %q first", got, first)
 		}
 	}
 	if calls := fs.changeCalls(); len(calls) != 0 {
@@ -362,7 +408,7 @@ func TestChangeRecordMalformedDecisionIDCostsNoRateBudget(t *testing.T) {
 	for i := 0; i < 25; i++ {
 		body := changeWith(t, changeBody, map[string]any{"decision_id": "not-a-uuid"})
 		rec := do(h, gateEditor, http.MethodPost, changeP(gateSvcID), body)
-		wantStatus(t, rec, http.StatusBadRequest, "decision_unknown")
+		wantStatus(t, rec, http.StatusBadRequest, "an id in the request is not a UUID")
 		if ra := rec.Header().Get("Retry-After"); ra != "" {
 			t.Fatalf("request %d carried Retry-After %q — it was rate-refused, not body-refused", i, ra)
 		}
@@ -444,7 +490,7 @@ func TestChangeRecordAuthorizationAndTenantOrder(t *testing.T) {
 	wantStatus(t, do(h, gateViewer, http.MethodPost, changeP(gateSvcID), changeBody), http.StatusForbidden, "forbidden")
 	wantStatus(t, do(h, outsider, http.MethodPost, changeP(gateSvcID), changeBody), http.StatusNotFound, "not found")
 	wantStatus(t, do(h, gateEditor, http.MethodPost, "/api/v1/projects/p3/services/"+gateSvcID+"/changes", changeBody), http.StatusNotFound, "not found")
-	wantStatus(t, do(h, gateEditor, http.MethodPost, changeP("not-a-uuid"), changeBody), http.StatusBadRequest, "serviceID must be a UUID")
+	wantStatus(t, do(h, gateEditor, http.MethodPost, changeP("not-a-uuid"), changeBody), http.StatusBadRequest, "an id in the request is not a UUID")
 	if calls := fs.changeCalls(); len(calls) != 0 {
 		t.Fatalf("a refusal before the store still reached it: %v", calls)
 	}
@@ -613,7 +659,7 @@ func TestChangeTimelineQueryContract(t *testing.T) {
 
 	// Tenant order: a malformed id is 400 before the store; a foreign service is the store's 404;
 	// an invisible project 404.
-	wantStatus(t, do(h, gateViewer, http.MethodGet, changeP("nope")+changeRange(from, to), ""), http.StatusBadRequest, "serviceID must be a UUID")
+	wantStatus(t, do(h, gateViewer, http.MethodGet, changeP("not-a-uuid")+changeRange(from, to), ""), http.StatusBadRequest, "an id in the request is not a UUID")
 	wantStatus(t, do(h, gateViewer, http.MethodGet, changeP(gateP2SvcID)+changeRange(from, to), ""), http.StatusNotFound, "not found")
 	wantStatus(t, do(h, outsider, http.MethodGet, base+changeRange(from, to), ""), http.StatusNotFound, "not found")
 	fs.changeState().listErr = errors.New("boom")
@@ -962,7 +1008,7 @@ func TestIncidentChangesRoute(t *testing.T) {
 		t.Fatalf("empty = %s", out)
 	}
 	wantStatus(t, do(h, gateViewer, http.MethodGet, "/api/v1/projects/p1/incidents/"+changeP2IncID+"/changes", ""), http.StatusNotFound, "not found")
-	wantStatus(t, do(h, gateViewer, http.MethodGet, "/api/v1/projects/p1/incidents/inc1/changes", ""), http.StatusBadRequest, "incidentID must be a UUID")
+	wantStatus(t, do(h, gateViewer, http.MethodGet, "/api/v1/projects/p1/incidents/not-a-uuid/changes", ""), http.StatusBadRequest, "an id in the request is not a UUID")
 	wantStatus(t, do(h, gateViewer, http.MethodGet, "/api/v1/projects/p1/incidents/"+changeChgID+"/changes", ""), http.StatusNotFound, "not found")
 	wantStatus(t, do(h, outsider, http.MethodGet, "/api/v1/projects/p1/incidents/"+changeIncID+"/changes", ""), http.StatusNotFound, "not found")
 	if calls := fs.changeCalls(); len(calls) != 4 {

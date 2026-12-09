@@ -649,6 +649,20 @@ class GoCommentCitationsResolve(unittest.TestCase):
             {"TestAlsoMissing"},
             "a full stop ends the clause, and with it the marker's reach")
 
+    def test_formerly_marks_the_name_as_gone(self):
+        """iter-0231 §8 item 4: "Formerly TestRepairLockTimeoutKeepsTheFailurePath" was refused.
+
+        `\\bformer\\b` does not match inside "Formerly", so the adverb was outside the vocabulary
+        while the adjective was in it — the same statement about the same name, read two ways.
+        """
+        self.assertEqual(self.cited("// Formerly TestRepairLockTimeoutKeepsTheFailurePath"), set(),
+                         "\"Formerly X\" tells the reader X is gone, exactly as \"the former X\" does")
+        self.assertEqual(self.cited("// this was formerly TestGoneThree, now split in two"), set(),
+                         "the lower-case adverb inside its clause is the same marker")
+        self.assertEqual(self.cited("// formerly flaky. TestStillMissing covers the new path"),
+                         {"TestStillMissing"},
+                         "the new word obeys the clause rule like every other marker")
+
     def test_the_marker_reaches_its_own_clause_from_either_side(self):
         self.assertEqual(self.cited("// The former TestGoneOne was superseded in round 5"), set())
         self.assertEqual(self.cited("// TestGoneTwo is no longer in the tree"), set(),
@@ -665,6 +679,47 @@ class GoCommentCitationsResolve(unittest.TestCase):
                          {"TestGoneForGood"},
                          "the historical rule loosens the BARE half only; widening it to the "
                          "backticked half would let a real dangling citation hide behind a word")
+
+
+class StoreDoorNamesResolve(unittest.TestCase):
+    """iter-0232 round 5 item 20 — a store door a living document names must be declared in the tree.
+
+    Four specs named `CreateIncidentBySystem` and `AddIncidentUpdateBySystem` for a round after both
+    doors were removed: five citations no rule read, because neither is a path nor a `Test…` name.
+    """
+
+    def findings(self, text, declared=frozenset({"OpenAutoIncidentOfTransition", "insertMonitorTx"})):
+        with tempfile.TemporaryDirectory() as d:
+            doc = os.path.join(d, "spec.md")
+            pathlib.Path(doc).write_text(text, encoding="utf-8")
+            return [(n, m) for (_, n, _, m) in cdr.check_store_door_names([doc], set(declared))]
+
+    def test_each_suffix_names_a_door(self):
+        self.assertEqual(self.findings(
+            "the reconciler through `CreateIncidentBySystem`\n"
+            "the principal door AcknowledgeIncidentByPrincipal, bare\n"
+            "and `ResolveAutoIncidentOfTrans` | `OpenGoneOfTransition` in a table\n"
+            "the caller's transaction: `openServiceIncidentTx`\n"),
+            [(1, "CreateIncidentBySystem"), (2, "AcknowledgeIncidentByPrincipal"), (3, "OpenGoneOfTransition"),
+             (4, "openServiceIncidentTx")])
+
+    def test_a_declared_door_a_test_and_a_marked_removal_pass(self):
+        self.assertEqual(self.findings(
+            "the reconciler through `OpenAutoIncidentOfTransition` and `insertMonitorTx`\n"
+            "`TestIncidentEnqueuesOutboxInTx` is a test, held by the test-name rule\n"
+            "`CreateIncidentBySystem` was removed in round 4\n"
+            "a `pgx.Tx` and a store.Tx are not doors\n"), [])
+
+    def test_the_tree_declares_the_doors_its_specs_name(self):
+        declared = cdr.declared_go_names()
+        for name in ("OpenAutoIncidentOfTransition", "ResolveAutoIncidentOfTransition", "OpenServiceIncidentTx",
+                     "CreateIncidentByPrincipal", "closeServiceEpisodesTx"):
+            self.assertIn(name, declared)
+        self.assertNotIn("CreateIncidentBySystem", declared,
+                         "a door planted in a test fixture's string is not a door of the tree")
+
+    def test_the_living_documents_name_no_missing_door(self):
+        self.assertEqual([f"{p}:{n} {m}" for (p, n, _, m) in cdr.check_store_door_names()], [])
 
 
 class OpenapiRetentionGuardFails(unittest.TestCase):

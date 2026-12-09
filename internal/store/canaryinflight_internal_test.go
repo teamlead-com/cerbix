@@ -13,8 +13,14 @@ import (
 // crashed executor from parking a monitor forever.
 func TestCanaryInflightHoldsOneRunPerMonitorAndBoundsTheRegion(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	mk := func(name string) string {
 		m, err := st.CreateMonitor(ctx, domain.Monitor{
@@ -74,7 +80,9 @@ func TestCanaryInflightHoldsOneRunPerMonitorAndBoundsTheRegion(t *testing.T) {
 	if err := st.ReleaseCanaryInflight(ctx, first, "run-2"); err != nil {
 		t.Fatalf("a mismatched release must not error: %v", err)
 	}
-	if byRegion, _ := st.CanaryInflightRegions(ctx); byRegion["eu"] != CanaryRegionLimit {
+	if byRegion, err := st.CanaryInflightRegions(ctx); err != nil {
+		t.Fatalf("CanaryInflightRegions: %v", err)
+	} else if byRegion["eu"] != CanaryRegionLimit {
 		t.Fatalf("a release for a run that does not hold the row freed it anyway: %v", byRegion)
 	}
 	if err := st.ReleaseCanaryInflight(ctx, first, "run-1"); err != nil {
@@ -90,8 +98,14 @@ func TestCanaryInflightHoldsOneRunPerMonitorAndBoundsTheRegion(t *testing.T) {
 
 func TestCanaryInflightExpiresSoACrashedExecutorDoesNotParkAMonitor(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	m, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "canary", Type: domain.MonitorHTTP, Target: "https://x",
@@ -226,8 +240,14 @@ func TestCanaryInflightExpiresSoACrashedExecutorDoesNotParkAMonitor(t *testing.T
 // which is exactly the concurrency the lease exists to forbid.
 func TestAStaleCanaryResultCannotReleaseANewerRunsSlot(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	m, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "canary", Type: domain.MonitorHTTP, Target: "https://x",
@@ -272,8 +292,14 @@ func TestAStaleCanaryResultCannotReleaseANewerRunsSlot(t *testing.T) {
 // TTL on every run. The claim refuses it loudly instead.
 func TestACanaryClaimWithoutARunKeyIsRefused(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	m, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "canary", Type: domain.MonitorHTTP, Target: "https://x",

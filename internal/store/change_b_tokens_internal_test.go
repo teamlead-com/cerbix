@@ -22,7 +22,7 @@ func TestApiTokenEmptyActionsListIsStoredAsAListAndDuplicatesAreKeptVerbatim(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	none, err := st.CreateApiToken(ctx, domain.ApiToken{OrgID: org.ID, Name: "none", Role: domain.RoleOrgAdmin, Actions: []string{}}, HashToken("s-none"))
+	none, err := st.CreateApiToken(ctx, domain.ApiToken{OrgID: org.ID, Name: "none", Role: domain.RoleOrgAdmin, Actions: []string{}}, HashToken("s-none"), fixtureActor)
 	if err != nil {
 		t.Fatalf("create with an empty list: %v", err)
 	}
@@ -64,7 +64,7 @@ func TestApiTokenEmptyActionsListIsStoredAsAListAndDuplicatesAreKeptVerbatim(t *
 	}
 
 	dup, err := st.CreateApiToken(ctx, domain.ApiToken{OrgID: org.ID, Name: "dup", Role: domain.RoleEditor,
-		Actions: []string{"change:record", "change:record", "gate:evaluate", "change:record"}}, HashToken("s-dup"))
+		Actions: []string{"change:record", "change:record", "gate:evaluate", "change:record"}}, HashToken("s-dup"), fixtureActor)
 	if err != nil {
 		t.Fatalf("create with duplicates: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestApiTokenEmptyActionsListIsStoredAsAListAndDuplicatesAreKeptVerbatim(t *
 		t.Fatalf("duplicates stored as %v, want verbatim %v", dup.Actions, want)
 	}
 	_, err = st.CreateApiToken(ctx, domain.ApiToken{OrgID: org.ID, Name: "dup-bad", Role: domain.RoleEditor,
-		Actions: []string{"change:record", "change:record", "change:read"}}, HashToken("s-dup-bad"))
+		Actions: []string{"change:record", "change:record", "change:read"}}, HashToken("s-dup-bad"), fixtureActor)
 	var ce *domain.ChangeError
 	if !errors.As(err, &ce) || ce.Code != domain.ChangeErrActionUnknown || !strings.Contains(ce.Msg, "change:read") {
 		t.Fatalf("unknown among duplicates: %v, want action_unknown naming change:read", err)

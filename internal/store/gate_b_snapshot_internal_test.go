@@ -187,21 +187,21 @@ func renderTxs(txs [][]string) string {
 	return b.String()
 }
 
-// waitForLockWaiters polls pg_locks until `want` backends wait on the relation, or fails.
-func waitForLockWaiters(t *testing.T, st *Store, ctx context.Context, relation string, want int, within time.Duration) {
+// waitForLockWaiters polls until `want` backends wait on the relation behind blockerPID (the
+// test's own holder, lockChainSQL), or fails.
+func waitForLockWaiters(t *testing.T, st *Store, ctx context.Context, blockerPID int, relation string, want int, within time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(within)
 	for {
-		var n int
-		if err := st.pool.QueryRow(ctx,
-			`SELECT count(*) FROM pg_locks WHERE relation = $1::regclass AND NOT granted`, relation).Scan(&n); err != nil {
+		n, err := lockWaitersBehind(ctx, st, blockerPID, `l.relation = $2::regclass`, relation)
+		if err != nil {
 			t.Fatal(err)
 		}
 		if n >= want {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("no backend waited on %s within %s", relation, within)
+			t.Fatalf("no backend waited on %s behind backend %d within %s", relation, blockerPID, within)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -248,7 +248,7 @@ func TestGateBDecisionOneSnapshotUnderARealBlocker(t *testing.T) {
 		d, err := st.DecideGate(ctx, f.projectID, f.serviceID, 10*time.Second)
 		done <- res{d, err}
 	}()
-	waitForLockWaiters(t, st, ctx, "services", 1, 2500*time.Millisecond)
+	waitForLockWaiters(t, st, ctx, backendPID(t, ctx, btx), "services", 1, 2500*time.Millisecond)
 
 	// The edit, on a third connection, touching nothing that needs a lock on `services`.
 	editor, err := st.pool.Acquire(ctx)

@@ -37,8 +37,10 @@ func NewPushRecorder(store PushStore, reconciler *Reconciler, recorder Recorder,
 //
 // It returns the store's error when the result could not be written — including a deadlock that
 // took every run RecordPushResult makes — so the push endpoint does not acknowledge a result it
-// lost. A monitor deleted since the lookup, and a result dropped by the state re-check, are not
-// write failures: nil, as an accepted result.
+// lost; the endpoint logs it (iter-0232 round 8: a deadlock or a reference deleted meanwhile is the
+// general rule's WARN, anything else the ERROR record_push_result_failed). A monitor deleted since
+// the lookup, and a result dropped by the state re-check, are not write failures: nil, as an
+// accepted result.
 func (p *PushRecorder) Record(ctx context.Context, monitorID string, up bool, msg string, receivedAt, observedAt time.Time) error {
 	o, err := p.store.RecordPushResult(ctx, monitorID, up, msg, receivedAt, observedAt)
 	if errors.Is(err, store.ErrNotFound) {
@@ -46,7 +48,6 @@ func (p *PushRecorder) Record(ctx context.Context, monitorID string, up bool, ms
 		return nil
 	}
 	if err != nil {
-		p.logger.Error("record_push_result_failed", "monitor_id", monitorID, "error", err.Error())
 		return err
 	}
 	if !o.Applied && !o.Inserted && o.Reason == "" {
@@ -64,7 +65,7 @@ func (p *PushRecorder) Record(ctx context.Context, monitorID string, up bool, ms
 	}
 	if o.Applied && o.Prev != o.Cur {
 		hb := domain.Heartbeat{MonitorID: monitorID, Up: up, Msg: msg, Ts: receivedAt}
-		p.reconciler.Reconcile(ctx, hb, o.Prev, o.Cur, o.Suppressed, o.Recovery)
+		p.reconciler.ReconcileOutcome(ctx, hb, o)
 	}
 	return nil
 }

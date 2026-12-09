@@ -64,7 +64,7 @@ func TestChangeRetentionWaitsForAHeldIdentityLockBoundedByTheCallerAndDeletesNot
 
 	// Unbounded: parked on the advisory lock, not on a row; released → completes whole.
 	done := purgeAsync(st, ctx, cutoff, 10)
-	blocked := waitForBlockedBackends(t, st, ctx, 1)
+	blocked := waitForBlockedBackends(t, st, ctx, backendPID(t, ctx, holder), 1)
 	if blocked[0].waitEvent != "advisory" || !strings.Contains(blocked[0].query, "pg_advisory_xact_lock") {
 		t.Fatalf("the purge is parked at %+v, want the identity's advisory lock", blocked[0])
 	}
@@ -116,13 +116,13 @@ func TestChangeRetentionKeepsAGroupWholeWhenAYoungTerminalCommitsBetweenSelectio
 		_, _, err := st.RecordChangePhase(ctx, in)
 		writer <- err
 	}()
-	blocked := waitForBlockedBackends(t, st, ctx, 1)
+	blocked := waitForBlockedBackends(t, st, ctx, backendPID(t, ctx, plant), 1)
 	if !strings.Contains(blocked[0].query, "INSERT INTO service_changes") {
 		t.Fatalf("the writer is parked at %+v, want its INSERT", blocked[0])
 	}
 
 	done := purgeAsync(st, ctx, cutoff, 10)
-	blocked = waitForBlockedBackends(t, st, ctx, 2)
+	blocked = waitForBlockedBackends(t, st, ctx, backendPID(t, ctx, plant), 2)
 	onLock := 0
 	for _, b := range blocked {
 		if b.waitEvent == "advisory" && strings.Contains(b.query, "pg_advisory_xact_lock") {
@@ -184,7 +184,7 @@ func TestChangeRetentionSerializesAWriterBehindThePurgeOfItsIdentity(t *testing.
 		t.Fatal(err)
 	}
 	done := purgeAsync(st, ctx, cutoff, 10)
-	blocked := waitForBlockedBackends(t, st, ctx, 1)
+	blocked := waitForBlockedBackends(t, st, ctx, backendPID(t, ctx, park), 1)
 	if !strings.Contains(blocked[0].query, "DELETE FROM service_changes") {
 		t.Fatalf("the purge is parked at %+v, want its DELETE", blocked[0])
 	}
@@ -196,7 +196,7 @@ func TestChangeRetentionSerializesAWriterBehindThePurgeOfItsIdentity(t *testing.
 		_, _, err := st.RecordChangePhase(ctx, in)
 		writer <- err
 	}()
-	blocked = waitForBlockedBackends(t, st, ctx, 2)
+	blocked = waitForBlockedBackends(t, st, ctx, backendPID(t, ctx, park), 2)
 	onLock := 0
 	for _, b := range blocked {
 		if b.waitEvent == "advisory" {

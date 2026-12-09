@@ -58,7 +58,17 @@ var ErrSuccessorNotAService = errors.New("store: successor must be a service in 
 // generation, and cannot be restated by a reconcile — so refusing it would remove the operator's
 // only way to annotate a file-managed composite while protecting nothing. `enabled` is the
 // opposite: it IS declared, so a UI write there is one the next apply would silently overwrite.
+//
+// A deadlock victim (40P01) is run again from Begin, at most deadlockAttempts times in all
+// (deadlock_retry.go); one attempt is one whole transaction, the audit row inside it.
 func (s *Store) SetMonitorSuccessor(ctx context.Context, projectID, monitorID, serviceID string, actor GraphActor) (domain.Monitor, error) {
+	return retryOnDeadlockValue(ctx, s, func() (domain.Monitor, error) {
+		return s.setMonitorSuccessorOnce(ctx, projectID, monitorID, serviceID, actor)
+	})
+}
+
+// setMonitorSuccessorOnce is one attempt of SetMonitorSuccessor: its whole transaction.
+func (s *Store) setMonitorSuccessorOnce(ctx context.Context, projectID, monitorID, serviceID string, actor GraphActor) (domain.Monitor, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return domain.Monitor{}, fmt.Errorf("store: begin set successor: %w", err)
@@ -68,14 +78,23 @@ func (s *Store) SetMonitorSuccessor(ctx context.Context, projectID, monitorID, s
 	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
 		return domain.Monitor{}, err
 	}
-
+	// Then the monitor's row, the one row of this path in lock_order.go's step 4, and only then the
+	// service (step 5, "Bindings of a component and a successor"). The service was read unlocked and
+	// met again only at the UPDATE's foreign key: a deletion of it that committed in between made the
+	// UPDATE fail with 23503, answered 500 (iter-0232 round 6, item 9). Held FOR KEY SHARE before it
+	// is checked, the service cannot go until this commits; one deleted before is not a service of the
+	// project, as when it never was. A monitor gone or not of the project is locked by nothing here,
+	// and assertCompositeTx answers for it as before.
+	if _, err := lockMonitorRowsTx(ctx, tx, projectID, []string{monitorID}, nil); err != nil {
+		return domain.Monitor{}, err
+	}
 	if err := assertCompositeTx(ctx, tx, projectID, monitorID); err != nil {
 		return domain.Monitor{}, err
 	}
 	if serviceID != "" {
 		var one int
 		err := tx.QueryRow(ctx,
-			`SELECT 1 FROM services WHERE id = $1 AND project_id = $2`, serviceID, projectID).Scan(&one)
+			`SELECT 1 FROM services WHERE id = $1 AND project_id = $2 FOR KEY SHARE`, serviceID, projectID).Scan(&one)
 		if noRows(err) {
 			return domain.Monitor{}, ErrSuccessorNotAService
 		}
@@ -86,6 +105,7 @@ func (s *Store) SetMonitorSuccessor(ctx context.Context, projectID, monitorID, s
 	// No execution fence here on purpose: the link changes no probe input, so bumping
 	// execution_revision would force a needless re-probe of every annotated monitor.
 	row := tx.QueryRow(ctx,
+		// lock-order: one service row, key-shared above.
 		`UPDATE monitors SET superseded_by_service_id = $3, updated_at = now()
 		  WHERE id = $1 AND project_id = $2 RETURNING `+monitorColumns,
 		monitorID, projectID, nullableID(serviceID))

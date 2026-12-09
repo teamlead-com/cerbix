@@ -157,6 +157,8 @@ func (h *Handler) writeServiceError(w http.ResponseWriter, op string, err error)
 		writeError(w, http.StatusConflict, "revision_conflict")
 	case errors.Is(err, store.ErrSLINotInContext):
 		writeError(w, http.StatusBadRequest, "sli_not_in_monitors")
+	case errors.Is(err, store.ErrDeclaredMonitorNotInProject):
+		writeError(w, http.StatusBadRequest, "monitor_not_in_project")
 	case errors.Is(err, store.ErrRetroactiveNotFirstRevision):
 		writeError(w, http.StatusBadRequest, "retroactive_not_first_revision")
 	case errors.As(err, &pinned):
@@ -240,7 +242,7 @@ func (h *Handler) createService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req createServiceRequest
-	if !decodeJSONBody(w, r, serviceMaxBody, &req) {
+	if !decodeJSONBody(w, r, serviceMaxBody, &req) || !h.optionalIDs(w, &req.EscalationPolicyID, &req.OncallScheduleID) {
 		return
 	}
 	if !domain.ValidServiceSlug(req.Slug) {
@@ -259,7 +261,7 @@ func (h *Handler) createService(w http.ResponseWriter, r *http.Request) {
 	// Create-with-edges crosses the SAME transport fence as the replace-set PUT
 	// ([292]): the shared store mutator reaches a uuid-typed query, so a malformed
 	// id here would be a 500 instead of the promised 400.
-	if !validDependsOn(w, req.DependsOn) {
+	if !h.validDependsOn(w, req.DependsOn) {
 		return
 	}
 	toCreate := domain.Service{
@@ -423,13 +425,16 @@ func (h *Handler) putServiceDeclaration(w http.ResponseWriter, r *http.Request) 
 	if !decodeJSONBody(w, r, serviceMaxBody, &req) {
 		return
 	}
+	if !h.idList(w, req.Monitors) || !h.idList(w, req.SLI) {
+		return
+	}
 	opts := store.DeclarationOptions{CreatedBy: h.actorLabel(r)}
 	if req.BackfillFrom != nil {
 		opts.BackfillFrom = *req.BackfillFrom
 	}
 	rev, epoch, err := h.store.PutServiceDeclaration(r.Context(), proj.ID, r.PathValue("serviceID"),
 		domain.ServiceDeclaration{Monitors: req.Monitors, SLI: req.SLI, Policies: req.Policies},
-		req.ExpectedRevision, opts)
+		req.ExpectedRevision, opts, h.requestActor(r))
 	if h.writeServiceError(w, "put_service_declaration", err) {
 		return
 	}
@@ -454,7 +459,7 @@ func (h *Handler) deleteService(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if h.writeServiceError(w, "delete_service", h.store.DeleteService(r.Context(), proj.ID, r.PathValue("serviceID"))) {
+	if h.writeServiceError(w, "delete_service", h.store.DeleteService(r.Context(), proj.ID, r.PathValue("serviceID"), h.requestActor(r))) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

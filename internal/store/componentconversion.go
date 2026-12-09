@@ -88,18 +88,40 @@ func (s *Store) PreviewComponentConversion(
 		// looked up with it. A plan for a component that is gone, or a refusal naming a binding its
 		// deletion took, would answer for a line that no longer exists: it is not found, as if the
 		// first read had not found it either (iter-0230 round 2, D-0295).
-		present, perr := componentPresentTx(ctx, tx, orgID, componentID, "")
+		revision, present, perr := componentRevisionTx(ctx, tx, orgID, componentID)
 		if perr != nil {
 			return ComponentConversionPlan{}, perr
 		}
 		if !present {
 			return ComponentConversionPlan{}, ErrNotFound
 		}
+		// A refusal of a component that changed after the plan read it — a dormant monitor deleted
+		// meanwhile, whose trigger clears the binding and so bumps the revision — judged a row that is
+		// no longer there: a re-preview would not repeat it. That is a stale preview, answered as every
+		// other one is (item 15, iter-0232, D-0297).
+		if err != nil && plan.Current.ID != "" && revision != plan.Current.Revision {
+			return ComponentConversionPlan{}, fmt.Errorf("%w: component revision %d, read as %d while it was previewed",
+				ErrComponentConversionStale, revision, plan.Current.Revision)
+		}
 	}
 	if err != nil {
 		return ComponentConversionPlan{}, err
 	}
 	return plan, tx.Commit(ctx)
+}
+
+// componentRevisionTx reads the component's revision, and whether it still exists in the organization.
+func componentRevisionTx(ctx context.Context, tx pgx.Tx, orgID, componentID string) (int64, bool, error) {
+	var revision int64
+	err := tx.QueryRow(ctx, `SELECT revision FROM components WHERE id = $1 AND org_id = $2`,
+		componentID, orgID).Scan(&revision)
+	if noRows(err) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("store: re-read component: %w", err)
+	}
+	return revision, true, nil
 }
 
 // componentPresentTx reports whether the component still exists in the organization — on pageID
@@ -121,7 +143,24 @@ func componentPresentTx(ctx context.Context, tx pgx.Tx, orgID, componentID, page
 // so a conversion and a create cannot deadlock. Re-validation happens INSIDE the lock: an
 // operator's consent is checked against the state it will actually be applied to, never against
 // the state the preview read.
+//
+// A deadlock victim (40P01) is run again from Begin, at most deadlockAttempts times in all
+// (deadlock_retry.go): a monitor deletion holds the monitor while its trigger waits for the page this
+// confirmation holds, and the confirmation's foreign-key check waits for that monitor (item 16,
+// iter-0232, D-0297). One attempt is one whole transaction — the audit row is inside it — and its
+// inputs are the caller's, the same on every run; a run after the deletion committed answers what
+// the deletion left (a stale page, or the target refusal).
 func (s *Store) ConfirmComponentConversion(
+	ctx context.Context, orgID, componentID string, target ComponentConversionTarget,
+	revision, pageGeneration int64, actor GraphActor,
+) (domain.Component, error) {
+	return retryOnDeadlockValue(ctx, s, func() (domain.Component, error) {
+		return s.confirmComponentConversionOnce(ctx, orgID, componentID, target, revision, pageGeneration, actor)
+	})
+}
+
+// confirmComponentConversionOnce is one attempt of ConfirmComponentConversion: its whole transaction.
+func (s *Store) confirmComponentConversionOnce(
 	ctx context.Context, orgID, componentID string, target ComponentConversionTarget,
 	revision, pageGeneration int64, actor GraphActor,
 ) (domain.Component, error) {
@@ -184,6 +223,7 @@ func (s *Store) ConfirmComponentConversion(
 	}
 
 	p := plan.Proposed
+	// lock-order: one service row, the component's binding.
 	row := tx.QueryRow(ctx, `
 		UPDATE components
 		   SET source = $2, source_project = $3, monitor_id = $4, service_id = $5,
@@ -197,11 +237,16 @@ func (s *Store) ConfirmComponentConversion(
 		// product path does. Still "gone meanwhile", not a server error.
 		return domain.Component{}, ErrNotFound
 	}
-	if kind := vanishedConversionBinding(err); kind != "" {
-		// The plan validated the binding, and it was deleted before this UPDATE bound it: the same
-		// refusal the plan gives a binding that is already gone.
-		return domain.Component{}, fmt.Errorf("%w: the %s was deleted while the conversion was confirmed",
-			ErrComponentConversionTarget, kind)
+	// The plan validated the binding, and it was deleted before this UPDATE bound it: the same
+	// refusal the plan gives a binding that is already gone. Each sentence is a constant: nothing read
+	// from the database error reaches the refusal's text (iter-0232 round 4 item 22).
+	switch vanishedConversionBinding(err) {
+	case "monitor":
+		return domain.Component{}, fmt.Errorf("%w: the monitor was deleted while the conversion was confirmed",
+			ErrComponentConversionTarget)
+	case "service":
+		return domain.Component{}, fmt.Errorf("%w: the service was deleted while the conversion was confirmed",
+			ErrComponentConversionTarget)
 	}
 	if err != nil {
 		return domain.Component{}, fmt.Errorf("store: apply component conversion: %w", err)
@@ -254,6 +299,9 @@ func buildConversionPlanTx(
 	if err != nil {
 		return ComponentConversionPlan{}, fmt.Errorf("store: read component: %w", err)
 	}
+	// Every refusal from here on carries the row it judged, so a preview can tell a target refused
+	// because the component changed under it from one refused as it stands (item 15, iter-0232).
+	partial := ComponentConversionPlan{Current: current}
 	var pageProject *string
 	var gen int64
 	// No row: the page was deleted after the component was read, and its cascade took the
@@ -261,9 +309,9 @@ func buildConversionPlanTx(
 	if err := tx.QueryRow(ctx,
 		`SELECT project_id, component_generation FROM status_pages WHERE id = $1`,
 		current.StatusPageID).Scan(&pageProject, &gen); noRows(err) {
-		return ComponentConversionPlan{}, ErrNotFound
+		return partial, ErrNotFound
 	} else if err != nil {
-		return ComponentConversionPlan{}, fmt.Errorf("store: read component page: %w", err)
+		return partial, fmt.Errorf("store: read component page: %w", err)
 	}
 
 	proposed := current
@@ -276,10 +324,10 @@ func buildConversionPlanTx(
 		}
 		proj, err := bindingProjectTx(ctx, tx, `services`, id, orgID)
 		if err != nil {
-			return ComponentConversionPlan{}, err
+			return partial, err
 		}
 		if err := assertBindingInPageScope(pageProject, proj); err != nil {
-			return ComponentConversionPlan{}, err
+			return partial, err
 		}
 		proposed.ServiceID, proposed.SourceProject = id, proj
 	case domain.ComponentSourceMonitor:
@@ -289,10 +337,10 @@ func buildConversionPlanTx(
 		}
 		proj, err := bindingProjectTx(ctx, tx, `monitors`, id, orgID)
 		if err != nil {
-			return ComponentConversionPlan{}, err
+			return partial, err
 		}
 		if err := assertBindingInPageScope(pageProject, proj); err != nil {
-			return ComponentConversionPlan{}, err
+			return partial, err
 		}
 		proposed.MonitorID, proposed.SourceProject = id, proj
 	case domain.ComponentSourceManual:
@@ -310,7 +358,7 @@ func buildConversionPlanTx(
 	// dormant at A, and the composite FK then failed at CONFIRM as a raw 500. A conversion that
 	// cannot be applied must be refused where the operator is still looking at it.
 	if err := assertRetainedBindingsSameProjectTx(ctx, tx, orgID, proposed); err != nil {
-		return ComponentConversionPlan{}, err
+		return partial, err
 	}
 
 	plan := ComponentConversionPlan{
@@ -393,9 +441,15 @@ func assertBindingInPageScope(pageProject *string, bindingProject string) error 
 // its bindings are deliberately NOT editable here: changing what a page line means goes through
 // the previewed conversion above, and an update path that could do it silently would be the way
 // around that gate.
-func (s *Store) UpdateComponent(ctx context.Context, orgID string, c domain.Component) (domain.Component, error) {
+//
+// Its `statuspage.component.update` audit row is written in its transaction, naming the actor and the
+// fields the edit changed against the row as this transaction found it (iter-0232 round 7, step 13).
+func (s *Store) UpdateComponent(ctx context.Context, orgID string, c domain.Component, actor AuditActor) (domain.Component, error) {
 	if err := c.Validate(); err != nil {
 		return domain.Component{}, fmt.Errorf("store: invalid component: %w", err)
+	}
+	if err := actor.valid(); err != nil {
+		return domain.Component{}, err
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -408,8 +462,20 @@ func (s *Store) UpdateComponent(ctx context.Context, orgID string, c domain.Comp
 	// page→component and deadlocks for real (`40P01`). The earlier "page-first" claim was false:
 	// blocking while another session holds the page does not prove this path had not already
 	// locked the component tuple.
-	if err := lockComponentPageTx(ctx, tx, c.ID, orgID); err != nil {
+	if err := lockComponentPageTx(ctx, tx, c.ID, orgID, actor); err != nil {
 		return domain.Component{}, err
+	}
+	before, err := scanComponent(tx.QueryRow(ctx,
+		`SELECT `+componentColumns+` FROM components WHERE id = $1 AND org_id = $2`, c.ID, orgID))
+	if noRows(err) {
+		return domain.Component{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.Component{}, fmt.Errorf("store: read component: %w", err)
+	}
+	var pageSlug string
+	if err := tx.QueryRow(ctx, `SELECT slug FROM status_pages WHERE id = $1`, before.StatusPageID).Scan(&pageSlug); err != nil {
+		return domain.Component{}, fmt.Errorf("store: read component page: %w", err)
 	}
 
 	row := tx.QueryRow(ctx, `
@@ -428,6 +494,10 @@ func (s *Store) UpdateComponent(ctx context.Context, orgID string, c domain.Comp
 	}
 	if err != nil {
 		return domain.Component{}, fmt.Errorf("store: update component: %w", err)
+	}
+	if err := insertAuditTx(ctx, tx, orgID, actor, "statuspage.component.update",
+		ComponentUpdateAuditTarget(pageSlug, before, updated)); err != nil {
+		return domain.Component{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.Component{}, fmt.Errorf("store: commit update component: %w", err)
@@ -494,7 +564,10 @@ func assertDormantProject(ctx context.Context, tx pgx.Tx, orgID, kind, table, id
 // Every structural mutation goes through here so there is ONE order — page, then component — and
 // therefore no cycle. The lookup is a plain read: the component row is not locked by it, which is
 // the point; locking it first is precisely the order this function exists to prevent.
-func lockComponentPageTx(ctx context.Context, tx pgx.Tx, componentID, orgID string) error {
+//
+// The actor's user row comes between the tenant and the page (keyShareActorTx): the edit writes an
+// audit row naming it.
+func lockComponentPageTx(ctx context.Context, tx pgx.Tx, componentID, orgID string, actor AuditActor) error {
 	var pageID string
 	err := tx.QueryRow(ctx,
 		`SELECT status_page_id FROM components WHERE id = $1 AND org_id = $2`,
@@ -508,6 +581,9 @@ func lockComponentPageTx(ctx context.Context, tx pgx.Tx, componentID, orgID stri
 	// The tenant before the page (lock_order.go): the page's organization and the component's
 	// current project, whose deletion deletes this component before it bumps the page.
 	if err := keyShareComponentTenantTx(ctx, tx, pageID, "", "", componentID); err != nil {
+		return err
+	}
+	if err := keyShareActorTx(ctx, tx, actor); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx,

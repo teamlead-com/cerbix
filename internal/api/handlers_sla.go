@@ -148,6 +148,11 @@ func (h *Handler) setMonitorSLATarget(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	target, err := h.store.UpsertMonitorSLATarget(r.Context(), mon.ID, body.Window, body.Objective, body.BurnAlert, rules)
+	if errors.Is(err, store.ErrNotFound) {
+		// Deleted after monitorAccess found it (iter-0232 round 6, item 10): that check's own answer.
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	if err != nil {
 		h.serverError(w, "upsert_sla_target", err)
 		return
@@ -195,6 +200,9 @@ func (h *Handler) projectSLA(w http.ResponseWriter, r *http.Request) {
 	}
 	reportEnabled, err := h.store.ProjectSLAReportEnabled(r.Context(), proj.ID)
 	if err != nil {
+		if targetGone(w, err) { // deleted after the access check (iter-0232 round 7)
+			return
+		}
 		h.serverError(w, "project_sla_report_enabled", err)
 		return
 	}
@@ -219,6 +227,9 @@ func (h *Handler) setProjectSLAReport(w http.ResponseWriter, r *http.Request) {
 	}
 	enabled, err := h.store.SetProjectSLAReport(r.Context(), proj.ID, body.Enabled)
 	if err != nil {
+		if targetGone(w, err) { // deleted after the access check (iter-0232 round 7)
+			return
+		}
 		h.serverError(w, "set_project_sla_report", err)
 		return
 	}
@@ -236,7 +247,7 @@ func (h *Handler) listMaintenance(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "list_maintenance", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, windows)
+	writeJSON(w, http.StatusOK, emptyIfNil(windows))
 }
 
 // createMaintenance schedules a maintenance window for a project or one of its
@@ -257,6 +268,10 @@ func (h *Handler) createMaintenance(w http.ResponseWriter, r *http.Request) {
 		PreviewID string `json:"preview_id"`
 	}
 	if !decodeJSON(w, r, &body) {
+		return
+	}
+	// A prospective window never reads its preview_id; a malformed one is refused all the same.
+	if !h.optionalIDs(w, &body.MonitorID, &body.PreviewID) {
 		return
 	}
 	// A monitor-scoped window must reference a monitor in this project.
@@ -282,7 +297,7 @@ func (h *Handler) createMaintenance(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	created, err := h.store.CreateMaintenanceWindowChecked(r.Context(), mw, body.PreviewID, h.rawRetention())
+	created, err := h.store.CreateMaintenanceWindowChecked(r.Context(), mw, body.PreviewID, h.rawRetention(), h.requestActor(r))
 	if h.writeMaintenanceError(w, "create_maintenance", err) {
 		return
 	}
@@ -302,9 +317,19 @@ func (h *Handler) writeMaintenanceError(w http.ResponseWriter, op string, err er
 	case errors.Is(err, store.ErrPreviewApproximate):
 		writeError(w, http.StatusConflict, "preview_approximate")
 	case errors.Is(err, store.ErrUnrecomputableRange):
-		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		writeError(w, http.StatusUnprocessableEntity, refusalText(err, store.ErrUnrecomputableRange))
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not found")
+	case errors.Is(err, store.ErrMaintenanceMonitorNotInProject):
+		// The create's monitor, deleted since its handler's check (iter-0232 round 7, step 9): that
+		// check's own answer.
+		writeError(w, http.StatusBadRequest, "monitor does not belong to this project")
+	case errors.Is(err, store.ErrPreviewTimedOut):
+		// Only the preview answers it: its budget ran out before it could mint even an
+		// approximate token (iter-0232 round 2, defect 22). 503, as FR-048's replay ended by its
+		// bound; the budget's own error is the log's, never the answer's.
+		h.logger.Warn("maintenance_preview_timed_out", "op", op, "error", err.Error())
+		writeError(w, http.StatusServiceUnavailable, "the preview timed out; try again")
 	default:
 		h.serverError(w, op, err)
 	}
@@ -328,7 +353,7 @@ func (h *Handler) previewMaintenance(w http.ResponseWriter, r *http.Request) {
 		StartsAt      time.Time `json:"starts_at"`
 		EndsAt        time.Time `json:"ends_at"`
 	}
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || !h.optionalIDs(w, &body.MonitorID, &body.MaintenanceID) {
 		return
 	}
 	mutation := store.MutationCreate
@@ -426,8 +451,11 @@ func (h *Handler) annulMaintenance(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength > 0 && !decodeJSON(w, r, &body) {
 		return
 	}
+	if !h.optionalIDs(w, &body.PreviewID) {
+		return
+	}
 	if h.writeMaintenanceError(w, "annul_maintenance",
-		h.store.AnnulMaintenanceWindow(r.Context(), mw.ProjectID, mw.ID, body.PreviewID, h.rawRetention())) {
+		h.store.AnnulMaintenanceWindow(r.Context(), mw.ProjectID, mw.ID, body.PreviewID, h.rawRetention(), h.requestActor(r))) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -452,7 +480,7 @@ func (h *Handler) deleteMaintenance(w http.ResponseWriter, r *http.Request) {
 	// silently restate settled numbers with no preview, no audit and no way back. Removing a
 	// window's past effect is a different operation, and it is called annul.
 	if h.writeMaintenanceError(w, "archive_maintenance",
-		h.store.ArchiveMaintenanceWindow(r.Context(), mw.ProjectID, mw.ID)) {
+		h.store.ArchiveMaintenanceWindow(r.Context(), mw.ProjectID, mw.ID, h.requestActor(r))) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -525,12 +553,14 @@ func (h *Handler) putProjectSLATarget(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, cerr.Error())
 		return
 	}
-	target, err := h.store.UpsertProjectSLATarget(r.Context(), proj.ID, body.Window, objective)
+	target, err := h.store.UpsertProjectSLATarget(r.Context(), proj.ID, body.Window, objective, h.requestActor(r))
 	if err != nil {
+		if targetGone(w, err) { // the project, deleted after the access check (iter-0232 round 7)
+			return
+		}
 		h.serverError(w, "upsert_project_sla_target", err)
 		return
 	}
-	h.audit(r, proj.OrgID, "project.sla_target", proj.Slug+" "+body.Window)
 	writeJSON(w, http.StatusOK, target)
 }
 
@@ -550,7 +580,7 @@ func (h *Handler) deleteProjectSLATarget(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "unknown window")
 		return
 	}
-	if err := h.store.DeleteProjectSLATarget(r.Context(), proj.ID, window); err != nil {
+	if err := h.store.DeleteProjectSLATarget(r.Context(), proj.ID, window, h.requestActor(r)); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not found")
 			return
@@ -558,6 +588,5 @@ func (h *Handler) deleteProjectSLATarget(w http.ResponseWriter, r *http.Request)
 		h.serverError(w, "delete_project_sla_target", err)
 		return
 	}
-	h.audit(r, proj.OrgID, "project.sla_target_clear", proj.Slug+" "+window)
 	w.WriteHeader(http.StatusNoContent)
 }

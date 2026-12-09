@@ -612,7 +612,10 @@ must never receive an envelope it would misread as a credential-less job:
 decrypt_auth_failed | unsupported_version, job/claim id where the transport has one}`
 (a found key_id with failed GCM auth is indistinguishable from a corrupt envelope, so the
 reasons never pretend to distinguish them — no diagnostic oracle; persistent
-`decrypt_auth_failed` degrades readiness like a key mismatch),
+`decrypt_auth_failed` degrades readiness like a key mismatch). The recorded reason has one
+value more, `unknown`, which no executor sends: a reason outside those four is recorded as
+`unknown` and the results consumer names the reason it was sent in one WARN
+`probe_error_reason_unknown` (iter-0232 round 5, `domain.ProbeErrorUnknown`). The message is
 authenticated per transport exactly like heartbeat results (region-scoped), stale-revision-
 checked at ingest like any result. Semantics: scheduled — no heartbeat inserted, no status
 flip; recorded on the monitor's **probe diagnostics** (new nullable `last_probe_error

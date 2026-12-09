@@ -22,8 +22,14 @@ import (
 // broken version. What separates them is the status, the counter and the outbox.
 func TestACanaryShortageResultFlipsTheMonitorAndTheBareInsertDoesNot(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	shortage := func(m domain.Monitor, at time.Time) domain.Heartbeat {
 		return domain.Heartbeat{
 			MonitorID:         m.ID,

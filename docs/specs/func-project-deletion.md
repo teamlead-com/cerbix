@@ -57,9 +57,9 @@ provider.
 3. **Confirmation.** The UI requires typing the project **slug** to enable the delete
    button (mirrors the create dialog's slug centrality and GitHub-style destructive
    confirms). The API itself does not require a confirm token — the guard is RBAC.
-4. **Audit.** One best-effort `project.delete` audit row is written by the handler after
-   a successful delete (`h.audit`, org-scoped — the org survives — with the project id as
-   the target), matching the codebase's existing post-commit audit pattern.
+4. **Audit.** One `project.delete` audit row is written in the delete's own transaction
+   (org-scoped — the org survives — with the project id as the target, naming the actor):
+   the delete and its row are both written or neither is (iter-0232 round 7).
 5. **In-flight checks.** The scheduler works off an in-memory snapshot (15 s refresh)
    plus `monitor_config_changed`; removed monitors drop out on the next refresh. A late
    heartbeat insert for an already-deleted monitor simply fails its FK and is logged —
@@ -146,8 +146,8 @@ func (s *Store) DeleteProject(ctx context.Context, orgID, projectID string) erro
 ```
 - One tx: (a) `SELECT 1 … FROM file_provider_bundles / managed_monitors WHERE project_id`
   guard → `ErrManagedByFile`; (b) `DELETE FROM projects WHERE id=$1 AND org_id=$2` →
-  `ErrNotFound` if `RowsAffected()==0`. The store does **not** audit; the `project.delete`
-  audit is written by the handler (`h.audit`, best-effort, post-commit) — see §4.4.
+  `ErrNotFound` if `RowsAffected()==0`; (c) the `project.delete` audit row, naming the actor it is
+  handed (iter-0232 round 7; it was the handler's best-effort post-commit write before) — see §4.4.
 - Adding `DeleteProject` to the `Store` interface in `internal/api/api.go` will break
   `fakeStore` in `internal/api/api_test.go` (intentional — implement the stub). The
   scheduler/outbox fakes do not include project-lifecycle methods and are unaffected.

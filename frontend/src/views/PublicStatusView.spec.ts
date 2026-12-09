@@ -326,7 +326,8 @@ describe("PublicStatusView service-first active incidents", () => {
     routeMock.query = { preview: "status-page-id" };
     apiMock.GET.mockImplementation((path: string) => {
       if (path === "/api/v1/public/status-pages/{slug}") {
-        return Promise.resolve({ error: { error: "not found" } });
+        // An internal page answers 404 publicly (iter-0232 round 3: only a 404 leads to the preview).
+        return Promise.resolve({ error: { error: "not found" }, response: { ok: false, status: 404 } });
       }
       if (path === "/api/v1/status-pages/{pageID}/render") {
         return Promise.resolve({ data: render });

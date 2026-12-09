@@ -271,7 +271,7 @@ inserts the row:
 | Path | `impact` | `impact_basis.source` |
 | --- | --- | --- |
 | Service auto-incident — `OpenServiceIncidentTx` (`internal/store/serviceincidents.go`) | `mapping[opening state]` instead of the `'major'` literal | `service_mapping`, with the resolved mapping, the opening state and the service's name and slug |
-| Monitor auto-incident — the reconciler through `CreateIncidentBySystem` (`internal/store/incidents.go`) | the project's `default_incident_impact` | `project_default` |
+| Monitor auto-incident — the reconciler through `OpenAutoIncidentOfTransition` (`internal/store/incidents.go`) | the project's `default_incident_impact` | `project_default` |
 | Manual — `POST …/incidents` (`internal/api/handlers_incidents.go`) | the author's choice, default `minor` (unchanged) | `manual` |
 | Alertmanager receiver (`internal/api/handlers_alertmanager.go`) | from `severity` (unchanged) | `alertmanager` |
 
@@ -301,14 +301,14 @@ passing `domain.ImpactMajor`, which has two consequences the builder must meet:
   without a valid impact — by a rule in `Validate` (empty allowed only for `source = auto` with a
   monitor anchor, the way `IncidentUpdate.Validate` allows an empty status), or by validating after
   the default is resolved inside the transaction. The builder chooses; §7 tests both sides.
-- **The system door takes one kind of incident.** `CreateIncidentBySystem` accepts a
+- **The system door takes one kind of incident.** `OpenAutoIncidentOfTransition` accepts a
   monitor-anchored `auto` incident with an **empty** impact, and refuses everything else: an impact
   supplied by the caller (it would be silently overridden or silently win, and neither is a
   default), a missing monitor anchor, another source. Production has one caller, the reconciler; the
   door's present defensive branch for a service-anchored incident goes, because such an incident
   could not be given a `service_mapping` basis there — `OpenServiceIncidentTx` is the only way to
-  open one. The store's test fixtures that use this door for anything else (the door has 62 call sites in test files
-  today) move to `CreateIncidentByPrincipal` or
+  open one. The store's test fixtures that use this door for anything else (the door had 62 call sites in test files
+  when this was written) move to `CreateIncidentByPrincipal` or
   `OpenServiceIncidentTx`; a fixture that needs a monitor incident of a particular impact sets the
   project default.
 
@@ -441,7 +441,7 @@ field:
 - **No-op** — an empty object, or the value already stored: 200 with the project, no write, no
   `updated_at` change, no audit row.
 - **Audit** — in the same transaction as the write, through `insertProjectAudit`
-  (`internal/store/incidentaudit.go`), not the best-effort `h.audit`. Action
+  (`internal/store/incidentaudit.go`), as every audited act's row is since iter-0232 round 7. Action
   `project.default_incident_impact`, beside the existing `project.sla_target`,
   `project.sla_target_clear` and `project.delete`. Target `<project slug> <old>→<new>`, passed
   through `incidentAuditTarget`, so a token caller — the route is open to a token holding

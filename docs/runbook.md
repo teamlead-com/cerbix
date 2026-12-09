@@ -480,9 +480,11 @@ types are implemented, including ICMP (`internal/prober/icmp.go`, D-0032; unpriv
 socket) and push (dead-man's-switch, D-0028).
 
 **A push that could not be recorded** (`POST /api/v1/public/push/{token}`) answers
-`503 {"error":"could not record the result"}` and logs `record_push_result_failed` with the monitor id and
-the store's error (D-0292). That includes a write that lost a deadlock on each of the three runs
-`RecordPushResult` makes. Nothing was stored: the sender should push again, and an ordinary cron-style
+`503 {"error":"could not record the result"}`, without `Retry-After` (D-0292). A write that lost a deadlock on
+each of the three runs `RecordPushResult` makes logs `api_deadlock op=record_push_result` (WARN), and one whose
+record was deleted meanwhile `api_reference_gone op=record_push_result` (WARN, with `constraint`), neither with the
+database's text (iter-0232 round 8); any other failure logs `record_push_result_failed` (ERROR) with the monitor id
+and the store's error. Nothing was stored: the sender should push again, and an ordinary cron-style
 pusher does so on its next interval. Earlier builds answered 200, so a lost ping looked accepted and the
 dead-man's switch could later mark the monitor DOWN. A push for a monitor deleted since its token was read
 (`push_result_for_deleted_monitor`) and one dropped because the monitor was disabled or changed type in
@@ -730,6 +732,17 @@ an operator window (e.g. 3× `resync_interval`), and on a rising
 `cerbix_file_provider_bundle_errors{provider=...}` — a persistently invalid or half-written
 bundle keeps last-known-good running while the desired generation is rejected (degraded).
 
+**A bundle slug another monitor holds (`slug_taken`).** A monitor the bundle creates with a slug that a
+monitor of the same project already holds (one made in the interface, or by another provider) is
+refused by name: the bundle's status is `rejected`, its `last_error` reads `slug_taken [<uid>]: the slug
+"<s>" is held by another monitor of the project`, the throttled WARN `file_provider_apply_failed` carries
+`reason=slug_taken` and `slug`, and it counts in `bundle_errors`. The other projects of the scan apply.
+Like any other refusal of the scan, it holds `last_success` back until the conflict is gone. The slug of
+an existing monitor cannot be changed, so resolve it on one of two sides: change the bundle monitor's
+`slug` (it defaults to its uid) to one no monitor of the project holds, or delete the monitor that holds
+the slug and, if it is still needed, recreate it after the next scan has applied the bundle (a monitor
+created in the interface then takes the next free slug). The next clean scan advances `last_success`.
+
 **Degraded vs down:** an invalid dynamic bundle, a duplicate-project file, or a temporarily
 unreadable directory rejects the desired generation and marks the provider degraded — it never
 restarts the process or mutates the committed runtime. A directory that disappears is NOT a
@@ -755,7 +768,10 @@ permissions; do not create the directory at runtime or downgrade the provider si
 **Smoke:** `e2e/mac-smoke.sh` proves the full live lifecycle on a throwaway DB with the process
 never restarting: create → scheduler executes the file-managed monitor → in-place semantic
 update (generation bump, same DB id) → last-known-good on invalid input → orphan-disable (no
-hard delete) → restore (same DB id and push token).
+hard delete) → restore (same DB id and push token). It starts a Postgres container of its own, or
+creates and drops a database of its own in the container `PG_CONTAINER` names (`PG_USER`,
+`PG_PASSWORD`); every container, database, role and port is the run's own (`e2e/smoke-lib.sh`), so
+two runs — two worktrees — do not meet, and it removes only what it made.
 
 ## Notification channels: editing and credential rotation
 
@@ -1831,6 +1847,8 @@ statement it ran reaches its own bound, while the pool already opens a replaceme
   - `lock_connection_closed` — the lock connection reports itself closed;
   - `check_failed` — the 5 s check answered that the lock or the epoch is no longer this node's, or could
     not answer within its 2 s bound; for a check that answered an error, `error` carries it.
+    A leader that is stopping (a shutdown, a deploy) does not log it: since iter-0232 a check its own stop
+    interrupted is not a lost leadership (§ Small defects, fourth round).
 
   `scheduler_leader_lost_recontending` follows, as before. A slice or evaluation refused for a lost
   leadership logs nothing else: no `service_slice_*`, no `service_alert_eval_failed` or
@@ -1845,7 +1863,8 @@ statement it ran reaches its own bound, while the pool already opens a replaceme
   provider to the next leader.
 - `service_slice_budget` (WARN; key `error`, the store's answer) — a service slice was refused for its time
   budget: the slice's statement or
-  lock timeout, or its own client deadline, a work connection not acquired in time included. Counted as
+  lock timeout, or its own client deadline, a work connection not acquired in time included, and a write that
+  deadline cut at the socket (`write failed: … i/o timeout` once the deadline has passed; iter-0232). Counted as
   `cerbix_service_slices_total{outcome="budget"}`. The next slice resumes the work; a repair range is
   released at its cursor without a counted failure. `service_slice_failed` (ERROR) and `outcome="error"`
   stay for every other failure, a repair range the store failed included. A lost leadership counts no
@@ -1903,7 +1922,15 @@ provider's key, and file providers run in the role `api`.
   2. replace the binary of every `worker` that has a database DSN (a core worker): every role with a DSN
      migrates at start, so a new binary left there would create the table again at its next restart.
      Workers without a DSN and agents are not concerned;
-  3. run the Down migration of 00125 (it drops `leader_epochs`);
+  3. migrate down to version 124: the Down of 00128 (iter-0232) changes nothing, the Down of 00127
+     (iter-0232) drops the two columns of owed incident work, which an older binary never reads, the Down of
+     00126 (iter-0232) changes nothing, and the Down of 00125 drops `leader_epochs`. 00128 is a Go migration
+     built into the binary, which a goose tool cannot run, so its Down is done by removing its version row:
+     `DELETE FROM goose_db_version WHERE version_id = 128;`. `cerbix migrate` only applies Ups, so run the
+     other Downs with a goose tool of your own, as for every rollback in this runbook, from a checkout of the
+     release being rolled back (its `internal/store/migrations` holds these three Downs):
+     `goose -dir internal/store/migrations postgres "<dsn>" down-to 124`. Without the DELETE first, the goose
+     tool stops at once with `migration file not found for current version (128)`, changing nothing;
   4. start the old nodes.
 - **If the Down migration is run while a new node leads,** against the rule: its next fenced call finds the
   table gone, or its next check does within 5 s, and it steps down and releases the lock. Every later
@@ -2121,11 +2148,10 @@ queue." and reads the list again.
 
 The audit row (`outbox.replay`, the instance trail) records what the replay did: `event <id>` when it set
 the named row alone pending, `event <id> (+N of its incident)` when it set `N` more of its incident
-pending too. "Replay all" writes `outbox.replay_all` with the number of events. The row is written after
-the replay committed, on a context of its own bounded by 3 seconds, so a client that closes the connection
-right after the replay does not lose it. The replay and its row are still two transactions: if the audit
-write itself fails (the database gone, the bound reached), the replay stands without its row and the log
-has `audit_record_failed` with the action — every audited action of the API behaves so.
+pending too. "Replay all" writes `outbox.replay_all` with the number of events. The row is one of the
+replay's own statements: the replay and its row commit together or not at all, bounded like the replay —
+a row that cannot be written within the bound ends the replay with the 503 above, nothing replayed. Every
+audited action of the API writes its row so (iter-0232 round 7); `audit_record_failed` is no longer logged.
 
 A replay and a held settling are serialised by one transaction-scoped advisory lock (slot 5 of the
 `cerbix` namespace, `0x6365726269780005`: shared for the settling, exclusive for both replays), so a
@@ -2723,7 +2749,7 @@ cases are accepted as they are (D-0284):
   "already acknowledged" and writes nothing; that code stays open until the leader's catch-up, or for
   its 24 hours when maintenance suppressed the opening of the new outage's incident (the mechanism
   is read from the code, not tested: the reconciler opens an incident only when not suppressed,
-  `internal/ingest/reconciler.go` ~:67, and `internal/store/monitors.go` ~:1361 comments the
+  `internal/ingest/reconciler.go` ~:67, and `internal/store/monitors.go` ~:1593 comments the
   enqueue during maintenance; the spec's wording is the statement).
 
 **The voice retry.** A call the provider reports `no-answer`, `busy` or `failed` is placed once more
@@ -2773,10 +2799,24 @@ in on.
 **Warnings by mail.** At **80 %**, and at **100 % or the first refusal**, whichever comes first, once
 per month per scope and kind: to the members with the project-admin role on that project for a
 project's quota, to the global admins for the instance's; whatever their quiet hours. The scheduler
-leader checks every minute. It needs mail (Settings → Mail): without it nothing is claimed, and the
-warning goes once mail works. A warning is claimed before it is mailed, so a failed send
-(`phone_quota_warning_not_sent`) is not retried; that month's usage reads and the "Quota spent" rows
-remain.
+leader checks every minute, in a loop of its own beside its tick (first at once when it becomes the
+leader), so a slow or hanging mail server delays only the next quota check, never dispatch or the
+other steps of the leader. It needs mail (Settings → Mail): without it nothing is claimed, and the
+warning goes once mail works. A warning is claimed before it is mailed; the claim is bounded by the
+check's 30 s budget, and each recipient's mail by its own 15 s, so a slow server no longer cuts the
+later recipients off. A mail the server answered 250 to is sent, whatever happens to the session
+after it. A failed send (`phone_quota_warning_not_sent`, WARN, with the error) is not retried — unless
+the server certainly did not take it (the session broke before the whole message was written, or the
+server refused it) and the leader then stops before the server took the warning for anyone, which gives
+it back; that month's usage reads and the "Quota spent" rows remain. A send whose answer never came
+after the whole message was written may have been delivered: it is logged the same way and never sent
+again. A leader that stops (a shutdown, a deploy, a step-down) loses no warning: one the server had
+taken for nobody is given back and the next leader sends it (`phone_quota_warning_released`, INFO), and
+one it had taken for some recipient is finished by the stopping leader: the remaining recipients are
+mailed at once, one session each, inside one window of 15 s that opens when the stop is seen, so a stop
+waits at most those 15 s for the warning in hand, however many recipients remain. A remaining recipient
+whose mail fails in that window is `phone_quota_warning_not_sent` and is not retried. Only a crash between
+the claim and the mail still loses it.
 
 **Reading usage.** Settings → Administration → Telephony shows this month's bars (amber from 80 %, red
 at or over the limit), the reset, the warnings sent, and the projects on their own account with their
@@ -2963,9 +3003,10 @@ lookups match a number under every configured key.
   `phone_retry_rows_written`, `retry_phone_calls_failed`, `close_phone_ack_codes_failed`,
   `telephony_inbound_failed`. No line carries a code, a number, the auth token or the route key; the
   access log redacts the key from every telephony path.
-- Part (c) log lines: `phone_quota_warning_sent` (scope, project, kind, level, recipients),
+- Part (c) log lines: `phone_quota_warning_sent` (scope, project, kind, threshold_percent, recipients),
   `phone_quota_warning_not_sent`, `phone_quota_gauge_failed`, `phone_quota_warnings_failed`,
   `phone_quota_counters_purged`, `purge_phone_quota_failed`, `phone_quota_release_failed`,
+  `phone_quota_warning_released` (INFO: a stop gave a held warning's claim back; the next leader sends it),
   `phone_reply_quota_failed`, `phone_fallbacks_swept`, `sweep_phone_fallbacks_failed`, "phone fallback
   not delivered".
 - Leader log lines: `stale_phone_deliveries_closed`, `phone_verifications_purged`,
@@ -3741,19 +3782,18 @@ reached the database is logged at INFO as `api_request_value_refused` with the o
 `string_to_uuid`, 22021 or 22P05) — never the value. A burst of them is a client sending bad input, not a
 database problem; a 22P02 from any other routine is still a `500` and still worth reading.
 
-**`webhook.toggle` rows written before the upgrade carry the webhook's URL.** From iter-0230 the row's target is
-`webhook <id> · <host>[ · project <id>] → enabled=<bool>`; before, it was the whole URL, whose path or query is
-often the incoming webhook's credential. To find the old rows:
-
-```sql
-SELECT id, org_id, created_at, target
-  FROM audit_logs
- WHERE action = 'webhook.toggle' AND target LIKE 'http%';
-```
-
-Whether to keep them is the operator's call: they are part of the trail, and an organization deleted since
-took its rows with it. If the URL's credential is still live, rotate it at the receiving service — rewriting
-the row does not undo who has already read it.
+**`webhook.toggle` rows written before iter-0230 carried the webhook's URL.** From iter-0230 the row's target
+is `webhook <id> · <host>[ · project <id>] → enabled=<bool>`; before, it was the whole URL, whose path or query
+is often the incoming webhook's credential. Migration 00126 (iter-0232) rewrites every such row into the new
+form: the id and project of the organization's one webhook with that URL (left out when the webhook was
+deleted since or the URL is shared by several), the host, and `url removed` in the host's place for a URL it
+cannot read. No part of a URL's path, query or userinfo stays, and its Down restores nothing. One exception:
+a row the current product wrote for a webhook whose host is a bracketed IPv6 literal with a zone
+(`https://[fe80::1%25en0]/` is written as `[fe80::1%en0]`) is already in the new form and is left as written,
+its zone included — a zone may hold a space, a `]` or a non-ASCII character. An older row with such a URL
+gets `url removed`, as every URL the migration does not reproduce. If the URL's
+credential is still live, rotate it at the receiving service — rewriting the row does not undo who has already
+read it.
 
 **RabbitMQ as a non-root user in production.** The dev and geo compose files run the broker as `999:999` with no
 added capabilities (the image's `rabbitmq` user; its entrypoint used to start as root, and a root
@@ -3771,3 +3811,302 @@ owned by root, Docker copies it into a new volume, and the broker never reads or
 An empty answer means the change is safe; otherwise `chown -R 999:999` the listed paths with the broker stopped,
 then set `user: "999:999"` on the `rabbitmq` service and drop `*dataCaps` from its `<<:` merge list, as the
 dev compose file does.
+
+## Small defects, fourth round (iter-0232 / D-0297)
+
+**A scheduler leader that stops logs no failure.** A step of the leader that its own stop interrupts — a
+shutdown, a deploy, or the leader stepping down — writes no `*_failed` line, counts no error, reports no
+canary shortage, and the leadership check writes no `scheduler_leadership_lost reason=check_failed`. The next
+leader does the work again. A step that runs out of its OWN time limit is still a failure and is logged as
+before; `deadman_result_failed` (ERROR) now appears when its 30 s limit expires, where it was silent. So a
+scheduler `*_failed` line is no longer deploy noise: read it. A stop no longer loses a claimed quota warning
+either: a warning nobody had received is given back (`phone_quota_warning_released`) and sent by the next
+leader, one already partly sent is finished; `phone_quota_warning_not_sent` now means a send that failed while
+the leader lived, or a give-back that failed.
+
+**The quota warning lines carry `threshold_percent`.** `phone_quota_warning_sent` and
+`phone_quota_warning_not_sent` named the warning's threshold (80 or 100) `level`, the key slog writes the
+record's own level under, so each line had two `level` keys. The attribute is now `threshold_percent`; a log
+query or alert that read the threshold from `level` must read `threshold_percent`.
+
+**A stop no longer loses an automatic incident.** A monitor's automatic incident is opened (or resolved) right
+after its DOWN (or UP) commits. A process that stopped or crashed in between — a deploy, the scheduler leader
+stepping down during a push monitor's dead-man DOWN, an HTTP client leaving during a push — or a database
+failure there left the outage with no incident, or the recovered monitor with its incident open, for good.
+Migration 00127 records each such transition's owed incident work on the monitor in the transition's own
+transaction (`monitors.incident_due_seq`, `incident_due_at`; none for a DOWN that begins in maintenance), and
+the scheduler leader, every 30 s, does the work still owed two minutes after its transition — opening the
+incident ("Automatically opened: the monitor is failing its checks.") or resolving it — unless the monitor has
+changed state since or an automatic incident already covers that outage, which a person may have resolved
+meanwhile. Each pass claims up to 100 owed transitions, oldest first, skipping any monitor whose row a
+transition holds at that moment, and tries each once; a claimed one that could not be done is due again two
+minutes later (`incident_due_at` is set to the claim's time), so transitions whose incident cannot be opened
+never hold up the ones behind them. Every action — the leader's repair and the live one right after a
+transition alike — is judged under the monitor's row lock in the transaction that writes the incident, and the
+owed record is cleared in that same transaction: an action for a transition the monitor has moved on from
+writes nothing, so a late action never opens an incident on a monitor that is up again, never resolves a newer
+outage's incident, and never opens a second one after a person resolved the first. An incident a person
+resolved first is work done, not a failure. Every origin of a transition reconciles at once — scheduled
+results, push, the dead-man pass and a canary shortage; a shortage's opening reads `Automatically opened:
+dispatch: <reason>` (for example `no_capable_runner`). Log lines: `incident_reconciles_repaired` (INFO, count)
+when it did any; `incident_reconcile_repair_failed` (ERROR) when it could not claim the owed work;
+`incident_due_settle_failed` (ERROR) when a transition's record could not be cleared (the next repair clears
+it). A reconcile that a stop interrupts now logs nothing (`transition_get_monitor_failed`,
+`auto_incident_open_failed`, `find_open_auto_incident_failed`, `auto_incident_resolve_failed` are failures only
+while the process lives). To see what is owed: `SELECT id, incident_due_seq, incident_due_at FROM monitors
+WHERE incident_due_seq IS NOT NULL ORDER BY incident_due_at`. Versions may be mixed across 00127: an older
+binary neither writes nor reads the two columns, and only its own transitions go unrepaired.
+
+**`outbox_delivered`'s `attempt` is the attempt that delivered.** It used to say one more than the event's
+`attempts` (an event delivered at its first try logged `attempt=2`); it now matches `outbox_delivery_retry`,
+`outbox_dead` and the row.
+
+**"Test connection" answers 502 with its cause.** The body is one of:
+- `the test was not answered: no worker responded in region "<r>"` (AMQP, nothing answered in time),
+  `… no worker queue for region "<r>" (AMQP <code> <text>)` (the broker returned it: no queue for the region) or
+  `… no agent responded in region "<r>"` (pull) — start a worker or agent in that region;
+- `credential test rejected: <reason>` — the monitor's secret could not be prepared for the region;
+- `probe_error: <reason>` — the region's executor refused the job;
+- `the test could not be dispatched to region "<r>"; the result is unknown` — the server's own failure (the
+  broker, the pull queue, the database). Its error is logged as `test_connection_failed` (WARN; keys `user_id`,
+  `region`, `error`); read it there, it is never in the answer.
+
+**A malformed id answers 400, on every route.** A UUID is one form everywhere: 32 hex digits in the hyphenated
+8-4-4-4-12 grouping, either case — no other spelling (no hyphens, braces, other groupings) is an id. An id that is
+not a UUID — in the path, a UUID query parameter or a UUID field of the body — answers `400 {"error":"an id in the request is not a UUID"}`, and one with a NUL
+character or bytes that are not UTF-8 `400 {"error":"a text value contains a NUL character or is not valid
+UTF-8"}`, whoever asks: a path id is checked right after authentication, before rights and existence. So a
+burst of 400s from a client that used to get 404 (the incident, channel, membership and organization routes)
+or 403 (an admin-only route asked by someone else) is the same mistake, answered differently; an unknown
+well-formed id is still the route's 404, and `/api/v1/incidents/by-ref/{ref}` is unchanged. A global admin's
+create of a project, token or webhook under an organization that does not exist answers 404 (it was 500), and
+so does every other `/api/v1/organizations/{orgID}/…` request of a global admin or a member for an organization
+that does not exist. A body's ids are checked before the request changes anything, so a refused request leaves no
+row and no audit record behind; an agent's results are not published when one of their ids or `ack` tokens is
+malformed. A push token, or any other path value that is not an id, with a NUL character or bytes that are not
+UTF-8 answers the NUL sentence. The telephony provider callbacks are not held to the rule.
+
+**`managed_by_file` on every route.** Retire, reactivate and convert-to-service of a file-managed monitor answer
+`409 {"error":"managed_by_file","management":{…}}`, as its edit and delete do, and a refused edit changes nothing,
+its dependencies included; deleting a UI monitor that a file-managed service declares answers `409
+{"error":"managed_by_file","management":{…,"via":"service"}}` (it was a 500), where `management` is that service's
+provider, uid and bundle path. Change a file-managed monitor in its bundle; to delete a monitor a file-managed
+service declares, take it out of the declaration in the bundle `management.path` names first.
+
+**A maintenance preview that timed out.** `POST …/maintenance/preview` answers `503 {"error":"the preview timed
+out; try again"}` and logs `maintenance_preview_timed_out` (WARN; keys `op`, `error`) when its time budget ran
+out before it could answer anything: the project's service-membership lock held by another writer, or the reads
+before the first service too slow. Nothing changed; the request can be repeated. A steady stream of them is a
+slow database or a long-held membership lock — read `error` (a statement or lock timeout, or the slice budget)
+and the database's locks. A budget spent inside one service's projection is not this line: that service is
+reported with `reason: wall_budget` in the 200.
+
+**Two creates of one name at once** both succeed: the second takes the next free slug instead of failing on the
+unique index, and a create that keeps losing that race takes, on its last attempt, the slug with its own id. A
+bundle's explicit slug is not moved; one that another monitor of the project already holds is refused by name,
+`slug_taken` (§ Monitoring as Code file providers).
+
+**A composite whose children's statuses cannot be read** is down with `composite evaluation failed: the child
+monitors' statuses could not be read`, and the process logs `composite_child_statuses_unreadable` (WARN; keys
+`children`, the number of children, and `error`). A stored child that is not a well-formed id no longer fails
+the read: it counts as a missing child, so the composite does not see it up.
+
+**Refusals carry no `store: ` text.** A 4xx body is a fixed sentence plus values; a client or a log search that
+matched `store: …` in an answer must match the sentence. `page_configuration_stale: ` is kept.
+
+**An agent token revoked twice** writes one `agenttoken.revoke` row; the second revoke answers 204 and changes
+nothing.
+
+**Answers that changed in iter-0232's third round.** A list is `[]`, never `null`. Unlinking a channel that is not
+linked to the monitor answers `404 not found` (it was 204), as every other delete of something that is not there.
+A maintenance preview, a release-gate decision or a lifecycle write whose transaction start ran out of its own time
+limit is a budget refusal — 503 for the preview and the gate decision, where it was 500.
+
+**A mail the server accepted counts as sent.** For every mail cerbix sends — an email channel's alert, a status-page
+subscription mail, a password reset, a quota warning — a message the server answered 250 to is sent, even if the
+session then breaks before QUIT; it used to count as failed, and the outbox sent it again. A send whose answer
+never came after the whole message was written may have been delivered; the quota warnings do not send it again.
+A cancelled send (a shutdown) ends at once and says which of these it was.
+
+**A result whose text PostgreSQL cannot hold.** The results consumer keeps a result whose `msg` or
+`probe_error.reason` holds a NUL character or bytes that are not UTF-8, whatever its transport — an agent's
+(`POST /api/v1/agent/results`), an AMQP worker's or the in-process prober's: each such byte run is replaced by
+U+FFFD before the result is stored (before, the result was lost, `record_result_failed`; since round 4 an agent's
+was cleaned at the door only, and a worker's was still lost). The agent door publishes the text as sent. A result
+whose `canary_run_key` holds one cannot have come from the scheduler and is dropped alone, by one rule: at the agent
+door, one `agent_result_dropped` (WARN; keys `reason=unstorable_canary_run_key`, `monitor_id`, `region`) — the
+batch's other results are taken, its `ack` is acknowledged whole, and the answer is 200 with `accepted` the number
+of results taken; for any other transport, in the consumer, one `result_dropped` (WARN; keys
+`reason=unstorable_canary_run_key`, `monitor_id` — the consumer cannot tell the transport); either way one count of
+`cerbix_result_rejected_total{reason="unstorable_canary_run_key"}`, never two for one result. A steady rate of that
+reason is an executor sending run keys the server never issued — for `agent_result_dropped` read the agent's
+version and region, for `result_dropped` the workers'. The other reasons of `cerbix_result_rejected_total`
+(`missing_timestamp`, `stale_revision`, `missing_revision`) are the ingest consumer's, unchanged.
+
+**A probe error whose reason cerbix does not know** is recorded with the reason `unknown`: the consumer logs one
+`probe_error_reason_unknown` (WARN; keys `monitor_id`, `sent_reason` — the reason as sent, made storable and cut to
+64 bytes), then records it as every probe error (`executor_probe_error … reason=unknown`,
+`cerbix_executor_probe_error_total{reason="unknown"}`), and the monitor page shows `unknown`. No executor of this
+release sends such a reason, so a steady rate is an executor of another version — compare the workers' and agents'
+versions with the server's. `unknown` is not a decryption failure and is not in `CerbixCredentialEnvelopeFailures`'
+reasons (before, the diagnostic was lost with `record_probe_error_failed` at ERROR).
+
+**An agent's backfill.** `POST /api/v1/agent/backfill` takes each result as `/results` does: the text made
+storable, a result with a run key that cannot be held dropped alone with the same `agent_result_dropped` and count,
+and counted in the answer's `skipped` (`inserted + skipped = received`); one bad message no longer refuses the
+whole batch. A result whose monitor is now in another region than the agent's (moved while the agent held its
+results) is skipped alone since iter-0232's sixth round: the server logs one `agent_result_dropped` (WARN; keys
+`reason=foreign_region`, `monitor_id`, `region` — the agent's — and `monitor_region`, where the monitor is now),
+counts it under `cerbix_result_rejected_total{reason="foreign_region"}` and in `skipped`, and stores the rest; a batch
+of only such results answers 200 with `inserted` 0. (`POST /api/v1/agent/results` still answers 403 for the whole
+batch, naming its first such result; the agent then buffers the batch and backfills it.) A batch with skipped results
+also logs the batch's one `agent_backfill_skipped` (WARN; `skipped`, `received`), so a moved monitor shows as two WARN
+lines per backfill. A result of a monitor deleted meanwhile is skipped with `agent_backfill_skipped` only. An agent
+drops a batch the server refused for its content — every 4xx but 401, 403, 408 and 429 — with one
+`agent_backfill_refused` (ERROR, on the agent; keys `count`, the results dropped, `status`, the server's status, and
+`error`, the server's sentence cut to 256 bytes; no result content) instead of re-sending it on every flush until its
+buffer overflows; a 401, 403, 408, 429, a 5xx, a network failure or any other answer that is not 200 keeps the batch
+and logs `agent_backfill_failed` (WARN, naming the status) as before. An `agent_backfill_refused` means those results
+are lost: read the status and the sentence. A steady `agent_result_dropped reason=foreign_region` for one monitor is an
+agent of its old region that still holds its results: it ends once that agent's buffer has flushed.
+
+**Answers that changed in iter-0232's fourth round.** An id a route needs, and every element of a list of ids,
+is never empty: `""` there answers `400 {"error":"an id in the request is not a UUID"}` before anything is read,
+published or written (an empty escalation target, on-call participant or override channel answered sentences of
+their own before). Every id is turned to lower case where it enters, so one id in two cases is one entity, and an
+id is answered and stored in lower case. A composite's `config.children` is a list of ids under the same rule. A
+sign-in or reset request whose email holds a NUL character answers 400 before the account is looked up, with no
+ERROR line (it was 500 and `local_credential_lookup_failed`, or 200 and `reset_lookup_failed`). An Alertmanager
+batch with such a text anywhere answers 400 and acts on no alert. A dependency edit racing the deletion of a
+parent answers 400 `dependencies must be other monitors of the same project`, never 500: a monitor deletion now
+takes the project's dependency-graph lock, so deletions and dependency edits of one project run one after the
+other. A monitor create takes `notification_channel_ids` and writes the monitor, its dependencies and its channel
+links in one transaction; a refused create writes nothing, no audit record included. A reconcile of a monitor
+deleted meanwhile no longer logs `transition_get_monitor_failed`.
+
+**Answers that changed in iter-0232's fifth round.** `POST /api/v1/projects/{projectID}/monitor-sets` creates a
+multi-region set — its members and their quorum composite — in one transaction, whole or not at all; the audit log
+gets one `monitor.create` row per monitor, and a refused set writes none (a `400` names the refused monitor in
+`member`: its index, or `composite`). A monitor create, single or in a set, whose project or organization is deleted
+while it runs answers `404 not found` (it was a 500 with a foreign-key error in the log); a create chosen as a
+deadlock victim runs again, up to three times. Every text of a monitor's create, set or edit with a NUL character
+or bytes that are not UTF-8 answers the NUL sentence before anything else. `""` in an optional id is the field left
+out on every route. `/auth/login` with a `redirect` that is not valid UTF-8 goes to `/`, and `/auth/callback`
+answers 400 for a `state`, `code` or `error` holding such a value, so neither writes `auth_flow_create_failed` or
+`auth_flow_take_failed` for a request value any more; `GET /api/v1/search?q` and `GET /api/v1/admin/users?q` answer
+400 for one. A check result waiting for the monitor's row lock judges maintenance once it holds it, and an
+escalation step pages whoever is on call — overrides included — at the instant the step is judged. Every change that
+locks several monitors takes them in one order, so a dependency edit, a deletion, a create or a set's create, a secret's
+rotation or rename, a conversion, a service declaration and a file provider's apply no longer end in a deadlock
+answered 500; a conversion whose composite's children an edit keeps changing answers `409 the composite's children
+changed while it was being converted; try again` after three runs, with nothing written — repeat it once the edits
+have stopped.
+
+**Answers that changed in iter-0232's sixth round.** A request whose own user is deleted while it runs answers
+`401 {"error":"unauthorized"}` — the answer that person's next request gets — and the server logs
+`api_actor_deleted_meanwhile` (INFO; key `op`), not `api_error`: the write's foreign key on its actor refused it and
+nothing of it was kept. The same person's phone reply or keypress gets the "no longer allowed" answer, and a sign-in
+of such a person (local or OIDC) answers 401. A row deleted while a request writes a reference to it is the route's
+refusal, never a 500: a component whose monitor or service is being deleted, a successor, an SLA target, a change
+record, an incident, a monitor's escalation policy, a service declaration naming a monitor that is not the project's
+(`400 monitor_not_in_project`); `api_error` lines with `23503` for these are gone. A status page's render and its
+incident history read the time from the database (`SELECT clock_timestamp()`, once per request), the clock that
+wrote every `resolved_at`: an API host whose clock is behind the database's no longer hides an incident resolved in
+that gap; a failed read of that clock answers 500 and logs `api_error op=database_now`, which, like any failed read,
+means the database did not answer. Deleting a service, or a paging-policy change that ends its paging, writes an
+`incident.status` row naming the person for the automatic incident it resolves, and the service and maintenance rows
+(`service.deleted`, `service.declaration_put`, `maintenance.window_archived`, `service.maintenance_mutated`,
+`service.member_retired`) name who acted; an audit query that took a NULL `actor_user_id` on those rows for "the
+system" must read `via_token` and the actor. `decision_id`, `fallback_channel_id` and `recipient_user_id` of white
+space answer `400 an id in the request is not a UUID`. A monitor test with a NUL character in its settings answers
+400 before it is sent to a prober. The renotify reminders, the escalation pass, the live service evaluation, an
+incident's correlation and the burn-rate evaluation take their rows in one order (`internal/store/lock_order.go`), so
+none of them ends in a deadlock (`40P01`) with another or with a monitor's writers; the passes that run over every
+tenant (burn, renotify, escalation) take the tenants first, so deleting a monitor, a project or an organization while
+one of them runs no longer ends either side in a deadlock.
+
+**Answers that changed in iter-0232's seventh round.** A request whose transaction PostgreSQL ended to break a
+deadlock (`40P01`) answers `503 {"error":"the request conflicted with another one; try again"}` with `Retry-After:
+1` and logs `api_deadlock` (WARN; key `op`); a write whose referenced record another request deleted meanwhile
+(`23503`) answers `409 {"error":"a record the request refers to was deleted meanwhile; try again"}` and logs
+`api_reference_gone` (WARN; keys `op`, `constraint`, the constraint's name). Both hold on every route, the sign-in
+doors (where `op` is the old ERROR line's name without `_failed`) and the telephony callbacks (an empty
+`<Response/>`, no more `telephony_inbound_failed` for them); nothing of the request was kept, so a client can send it
+again. Neither line is a fault of cerbix: a steady rate of `api_deadlock` for one `op` is two kinds of writes that keep
+meeting — report it with the `op`; `api_reference_gone` is a race with a deletion. A row deleted after a request was
+let in answers `404 not found` instead of 500 on the doors that act on it, and a person deleted meanwhile `401
+unauthorized` (their session's cookie is cleared); a sign-in of such a person between its reads is 401 too. Every
+audited action writes its audit row in its own transaction: the action and its row are kept together or not at all,
+a person deleted while their action runs gets 401 and the action does not happen, and `audit_record_failed` is no
+longer logged. A password reset requested for an account deleted meanwhile logs `reset_user_deleted_meanwhile`
+(INFO; key `user_id`), not `reset_token_store_failed`, which now means a real failure. Adding an organization member
+answers 500 for a server failure (`api_error`), 400 `could not create membership` only for a refusal of the grant.
+A maintenance window whose monitor is deleted while it is created is refused (`400 monitor does not belong to this
+project`; it was created over the deleted monitor). Every change that locks several services takes them in id order
+(`internal/store/lock_order.go`, "Rows of services"), so service writes, evaluations, check results, suppressions and
+the deletions of a policy, a rotation, a project or an organization no longer deadlock with each other; a suppression
+whose owner service was deleted meanwhile names only the owners left, and with none left the alert is delivered and
+`suppression_record_failed` logged.
+
+**Answers that changed in iter-0232's eighth round.** The doors that answer a store error themselves log a deadlock
+as `api_deadlock` and a record deleted meanwhile as `api_reference_gone` (WARN, as above, with none of the database's
+text), no longer an ERROR line with it: the sign-out (`op=session_delete`), the reset request (`op=reset_lookup`,
+`op=reset_token_store`), the first-administrator grant of an SSO sign-in (`op=bootstrap_admin`) and the push
+(`op=record_push_result`). Their `*_failed` ERROR lines (`session_delete_failed`, `reset_lookup_failed`,
+`reset_token_store_failed`, `bootstrap_admin_failed`, `record_push_result_failed`) now mean a real failure. `POST
+/auth/logout` whose delete lost a deadlock answers `503` with `Retry-After: 1` and keeps the cookie — the session is
+still valid, and the person signs out again; any other failure still answers 200 and clears the cookie. A
+first-administrator grant that met a conflict is skipped, the sign-in goes on without it, and the next sign-in tries
+again. `GET /auth/login` and `/auth/callback` answer the deadlock's 503 and the deleted record's 409 as
+`text/plain`, the sentence alone, like their other refusals. Two administrators deleting each other no longer
+deadlock: the second finds its own account gone and answers 401. The deletion of an escalation policy or an on-call
+rotation takes the monitors and services that name it before its own row (`internal/store/lock_order.go`, "Rows of
+escalation policies and on-call rotations"), so it no longer deadlocks with a push or scheduled result, a file
+provider's apply or a monitor's edit; when a row that came to name it meanwhile is held, it tries again, up to five
+times, and then answers 500 with `api_error` naming `55P03` — send the deletion again.
+
+**Migration 00126** rewrites the `webhook.toggle` rows written before iter-0230 (§ Small defects, third round).
+**Migration 00127** adds `monitors.incident_due_seq` and `incident_due_at` (above, "A stop no longer loses an
+automatic incident"); an older binary runs on the new schema unchanged, so a rollback of iter-0232 needs no
+Down. If its Down is run (`DELETE FROM goose_db_version WHERE version_id = 128;`, which is the Down of the Go migration
+00128 and changes nothing else, then `goose -dir internal/store/migrations postgres "<dsn>" down-to 126`, from a
+checkout of this release — `cerbix migrate` only applies Ups), it runs only after every new process with a database DSN has been replaced by an
+older one: a new process writes the two columns in every transition's transaction, so after the Down each
+transition it records fails, and its leader's repair fails every 30 s.
+**Migration 00128** rewrites every stored composite monitor's `config.children` to the form the API stores — each
+child trimmed, in lower case, named once where first named, empty elements dropped — so a child stored before
+iter-0232 in upper case or twice is one vote of the composite; only composites are read, and a row already in that
+form is not rewritten. A composite in mode `quorum` whose quorum is an integer above the number N of distinct
+children left is given the quorum N when N is at least 1, so it goes down when all of them are down and a PATCH
+without `config` or a conversion to a service is no longer refused for the quorum; a quorum that is not an integer,
+or none, is not changed. A composite with no child left (N = 0) is paused, whatever its mode and quorum: `enabled`
+false, its run expectation removed, and its `config` keeps only what the collapse changed.
+
+A composite whose `enabled`, quorum or votes the migration changed is written as a PATCH of it is written: a new
+execution revision (a result of the older revision still in flight is refused as stale), its row in the revision
+timeline, its run expectation set to that revision (or removed, when paused), and a new evaluation epoch for every
+service whose reliability inputs name it — one epoch per service, describing every composite of it the migration
+changed. The votes changed when a quorum composite named a child twice (each element was a vote); in mode `all` or
+`any`, and wherever only the letter case or white space changed, the migration writes the new spelling and nothing
+else — no revision, no epoch. A later edit of such a monitor opens the epoch of the new spelling then. The migration
+writes no audit record. Its expected-run windows are bounded by the instance's `ledger` settings, as a PATCH's
+are. Unlike a PATCH it has no cap on the services: a composite named by more than 25 services gets an epoch in each,
+all of them at one boundary, and the upgrade does not stop on it. Its statements are its own, written for the schema
+of version 128 and frozen there (iter-0232 round 8), so a database still at version 127 can be upgraded with this
+release or any later one. A second run of it changes nothing. It is a Go migration in the binary (`internal/store/migration00128.go`), not
+a file of `internal/store/migrations`: see the FR-049 rollback for its Down. Such paused composites are found with:
+
+```sql
+SELECT m.id, o.slug AS organization, p.slug AS project, m.name, m.config
+  FROM monitors m
+  JOIN projects p ON p.id = m.project_id
+  JOIN organizations o ON o.id = p.org_id
+ WHERE m.type = 'composite' AND NOT m.enabled
+   AND coalesce(m.config->>'children', '') = '';
+```
+
+Each is put right by a PATCH of `/api/v1/monitors/{id}` with a `config` that names its children (and
+`"enabled": true` to run it again), or deleted; a PATCH without `config` is refused, because a composite needs at least
+one child. An older binary reads the rewritten form unchanged; the Down is a no-op and restores nothing — neither the
+old quorum, `enabled`, the revision nor the epochs. Rolling back FR-049 still migrates down to version 124, which now
+reverts 00128, 00127, 00126 and 00125 (§ the FR-049 rollback).

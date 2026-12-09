@@ -71,9 +71,12 @@ func passwordHash(t *testing.T, st *Store, ctx context.Context, id string) strin
 
 func TestResetRevokesEverySession(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
-	org, _ := st.CreateOrganization(ctx, "reset-org", "Reset")
+	org, err := st.CreateOrganization(ctx, "reset-org", "Reset")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
 	u := localUserWithSessions(t, st, ctx, "r@x.com", "s1", "s2")
-	if _, err := st.CreateApiToken(ctx, domain.ApiToken{OrgID: org.ID, Name: "ci", Role: domain.RoleEditor}, HashToken("api-1")); err != nil {
+	if _, err := st.CreateApiToken(ctx, domain.ApiToken{OrgID: org.ID, Name: "ci", Role: domain.RoleEditor}, HashToken("api-1"), fixtureActor); err != nil {
 		t.Fatalf("api token: %v", err)
 	}
 	if err := st.CreatePasswordResetToken(ctx, u.ID, HashToken("rt"), time.Now().Add(time.Hour)); err != nil {

@@ -41,6 +41,10 @@ func (h *Handler) getIncidentSubroute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.SetPathValue("incidentID", first)
+	// The pattern's wildcards are not named `…ID`, so idCheckedMux leaves the id to this dispatcher.
+	if !h.pathIDsWellFormed(w, r, "incidentID") {
+		return
+	}
 	serve(w, r)
 }
 

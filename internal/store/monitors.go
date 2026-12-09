@@ -63,7 +63,8 @@ const revisionFenceSetSQL = `execution_revision = execution_revision + 1,
 // EVERY caller of `revisionFenceSetSQL` must call this in the same transaction — there are four of
 // them, not one, and three are outside `updateMonitorTx`: retire, restore and the secret-rotation
 // fence. `TestEveryRevisionFenceWritesItsTimelineRow` parses this package and fails when a fifth
-// appears without it.
+// appears without it. Migration 00128 raises the generation too, with its own copy of the fence and
+// of this statement frozen at schema 128 (iter-0232 round 8), and its tests hold that pairing.
 //
 // Variadic and set-based because the rotation fence is a BULK bump: one statement raises the
 // generation of every monitor referencing a rotated secret, and each of them needs its own row.
@@ -357,6 +358,11 @@ const (
 	// internal write paths that must round-trip what is stored; never by a client response
 	// and never by a job payload.
 	readAll
+	// readSemantics is readSafe without the push token: the evaluation-epoch snapshot's reader.
+	// The token is secret material, never part of a monitor's evaluation semantics
+	// (domain.ClassifyMonitorField), so the snapshot never decrypts it — and it is written the same
+	// with and without the at-rest key (iter-0232 round 7).
+	readSemantics
 )
 
 // scanMonitor scans monitorColumns into a Monitor with FULL decryption. It is the execution
@@ -408,7 +414,7 @@ func (s *Store) scanMonitorAs(row pgx.Row, mode readMode, extra ...any) (domain.
 	}
 	m.Type = domain.MonitorType(typ)
 	m.Status = domain.MonitorStatus(stat)
-	if pushToken != nil {
+	if pushToken != nil && mode != readSemantics {
 		// push_token_enc holds the secret at rest (cipher-prefixed ciphertext when a key
 		// is configured, otherwise plaintext). Decrypt is nil- and plaintext-tolerant.
 		plain, derr := s.cipher.Decrypt(*pushToken)
@@ -614,8 +620,20 @@ func (s *Store) marshalConfig(m domain.Monitor) ([]byte, error) {
 
 // MonitorStatuses returns the current status of each given monitor id (missing
 // ids are simply absent from the map) — used by composite evaluation.
+//
+// The ids are a composite's STORED children. An element PostgreSQL's uuid would refuse names no
+// monitor, so it is a missing child like a deleted one — absent from the answer — and it never reaches
+// the statement, whose refusal would fail the whole evaluation and carry the database's text, with the
+// value, into the check result (item 22, iter-0232; the conversion's path closed the same way in
+// iter-0230 P3-2(b)).
 func (s *Store) MonitorStatuses(ctx context.Context, ids []string) (map[string]domain.MonitorStatus, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id, status FROM monitors WHERE id = ANY($1)`, ids)
+	wellFormed := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if pgUUIDText(id) {
+			wellFormed = append(wellFormed, id)
+		}
+	}
+	rows, err := s.pool.Query(ctx, `SELECT id, status FROM monitors WHERE id = ANY($1)`, wellFormed)
 	if err != nil {
 		return nil, fmt.Errorf("store: monitor statuses: %w", err)
 	}
@@ -634,12 +652,45 @@ func (s *Store) MonitorStatuses(ctx context.Context, ids []string) (map[string]d
 	return out, nil
 }
 
+// MonitorLinks is what a monitor's create writes beside the monitor, in the same transaction: its
+// dependency parents and its notification channels (iter-0232 round 4, item 7). Empty links none.
+type MonitorLinks struct {
+	// DependsOn: parent monitors of the same project. A parent that is no monitor of the project —
+	// one deleted meanwhile included — is ErrDependencyForeign, and nothing is created.
+	DependsOn []string
+	// NotificationChannelIDs: channels of the same project, compared in lower case; one channel named
+	// twice is one link. An id that is not a uuid, or no channel of the project, is
+	// ErrRoutingReferenceNotInProject, and nothing is created.
+	NotificationChannelIDs []string
+}
+
 // CreateMonitor inserts a monitor. The caller validates via domain first.
 // createMonitor is the unexported writer: it owns the transaction and calls `audit` inside it, just
 // before the commit, when the caller is a principal door. There is deliberately NO exported form of
 // it in the product (FR-026 §10, D11): the tests reach it through export_test.go, and a handler can
-// only reach CreateMonitorByPrincipal, whose signature demands an actor.
-func (s *Store) createMonitor(ctx context.Context, m domain.Monitor, audit monitorAuditHook) (domain.Monitor, error) {
+// only reach CreateMonitorWithLinksByPrincipal (or CreateMonitorSetByPrincipal), whose signature
+// demands an actor.
+//
+// The monitor, its dependency edges, its channel links and its audit record are ONE transaction
+// (iter-0232 round 4, item 7): a refused parent or channel rolls the monitor back, so a refused create
+// leaves no monitor and no audit record — before, the handler wrote the edges in a second transaction
+// and deleted the committed monitor again on a refusal, auditing a create and a delete. The lock order
+// is lockMonitorCreatesTx's, then createMonitorTx's.
+//
+// A deadlock victim (40P01) is run again from Begin, at most deadlockAttempts times in all
+// (deadlock_retry.go; iter-0232 round 5): createMonitorOnce is one whole transaction, and a set's
+// create (CreateMonitorSetByPrincipal) is retried the same way.
+func (s *Store) createMonitor(ctx context.Context, m domain.Monitor, links MonitorLinks, audit monitorAuditHook) (domain.Monitor, error) {
+	m, err := prepareMonitorCreate(m)
+	if err != nil {
+		return domain.Monitor{}, err
+	}
+	return retryOnDeadlockValue(ctx, s, func() (domain.Monitor, error) { return s.createMonitorOnce(ctx, m, links, audit) })
+}
+
+// prepareMonitorCreate is what a create does to the monitor before its transaction: a credentialed
+// type's settings are put in their stored form. It runs once, not once per attempt.
+func prepareMonitorCreate(m domain.Monitor) (domain.Monitor, error) {
 	if domain.CredentialedType(m.Type) {
 		prepared, err := domain.PrepareCredentialSettings(m.Type, m.Config, domain.SurfaceAPI)
 		if err != nil {
@@ -647,20 +698,137 @@ func (s *Store) createMonitor(ctx context.Context, m domain.Monitor, audit monit
 		}
 		m.Config = prepared
 	}
+	return m, nil
+}
+
+// createMonitorOnce is one attempt of createMonitor: its whole transaction.
+func (s *Store) createMonitorOnce(ctx context.Context, m domain.Monitor, links MonitorLinks, audit monitorAuditHook) (domain.Monitor, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return domain.Monitor{}, fmt.Errorf("store: begin create monitor: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
-	// The tenant before the secret rows and the monitor's insert, the audit row's organization among
-	// them (lock_order.go).
-	if err := keyShareTenantTx(ctx, tx, m.ProjectID); err != nil {
-		return domain.Monitor{}, err
-	}
-	bindings, err := s.monitorSecretBindings(ctx, tx, m.ProjectID, m)
+	bindings, _, err := s.lockMonitorCreatesTx(ctx, tx, []MonitorDraft{{Monitor: m, Links: links}})
 	if err != nil {
 		return domain.Monitor{}, err
 	}
+	created, err := s.createMonitorTx(ctx, tx, m, links, bindings[0], audit)
+	if err != nil {
+		return domain.Monitor{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Monitor{}, fmt.Errorf("store: commit create monitor: %w", err)
+	}
+	return created, nil
+}
+
+// ErrMonitorTenantGone is a create whose project, or the project's organization, no longer exists
+// when its transaction locks them: deleted after the caller's access check (iter-0232 round 5). The
+// API answers it as that check answers a project it cannot see: 404.
+var ErrMonitorTenantGone = errors.New("store: the monitor's project no longer exists")
+
+// keyShareCreateTenantTx is keyShareTenantTx — the organization, then the project, FOR KEY SHARE in
+// one statement — for a create, which must not go on without them: no row is ErrMonitorTenantGone.
+// Before, the lock found nothing to lock and the INSERT met the missing project (23503), a 500. Held,
+// the two rows cannot be deleted before the create commits. An id that is not a uuid locks nothing, as
+// keyShareTenantTx: the statements after it refuse it as they did.
+func keyShareCreateTenantTx(ctx context.Context, tx pgx.Tx, projectID string) error {
+	if !pgUUIDText(projectID) {
+		return nil
+	}
+	var one int
+	// lock-order: one row of each table, the organization and then the project — the order of the
+	// FOR … OF list (step 2 of "Rows of monitors").
+	err := tx.QueryRow(ctx, `SELECT 1 FROM organizations o JOIN projects p ON p.org_id = o.id
+		 WHERE p.id = $1 FOR KEY SHARE OF o, p`, projectID).Scan(&one)
+	if noRows(err) {
+		return ErrMonitorTenantGone
+	}
+	if err != nil {
+		return fmt.Errorf("store: key-share the tenant: %w", err)
+	}
+	return nil
+}
+
+// lockMonitorCreatesTx takes, before the first insert, the locks of monitors created in one
+// transaction — one monitor, or every monitor of a set — once for all of them, in steps 1–4 of
+// lock_order.go's "Rows of monitors" (iter-0232 round 5): the dependency graph's advisory lock of each
+// project where a monitor names parents, then each project's tenant (ErrMonitorTenantGone when it is
+// gone), then every secret row the monitors reference (planSecretBindings: one statement in id order),
+// then every parent of every monitor in ONE pass (lockMonitorRowsTx, FOR KEY SHARE). Taken monitor
+// after monitor, a set's second monitor asked for its secret rows and parents after the first one's
+// parents — a secret row after a monitor row, and parents out of id order. It returns each draft's
+// secret bindings, in the drafts' order; a refusal comes with the index of the draft it is about.
+func (s *Store) lockMonitorCreatesTx(ctx context.Context, tx pgx.Tx, drafts []MonitorDraft) ([]map[string]string, int, error) {
+	byProject := map[string][]int{}
+	for i, d := range drafts {
+		byProject[d.Monitor.ProjectID] = append(byProject[d.Monitor.ProjectID], i)
+	}
+	projects := make([]string, 0, len(byProject))
+	for p := range byProject {
+		projects = append(projects, p)
+	}
+	sort.Strings(projects)
+	parentsOf := func(p string) []string {
+		var out []string
+		for _, i := range byProject[p] {
+			out = append(out, dedupe(drafts[i].Links.DependsOn)...)
+		}
+		return out
+	}
+	// The dependency graph's advisory lock where a monitor names parents: before every row lock, as
+	// every dependency write takes it.
+	for _, p := range projects {
+		if len(parentsOf(p)) > 0 {
+			if err := lockDependencyGraphTx(ctx, tx, p); err != nil {
+				return nil, byProject[p][0], err
+			}
+		}
+	}
+	// The tenant before the secret rows and the inserts, the audit row's organization among them
+	// (lock_order.go) — and it must still be there.
+	for _, p := range projects {
+		if err := keyShareCreateTenantTx(ctx, tx, p); err != nil {
+			return nil, byProject[p][0], err
+		}
+	}
+	bindings := make([]map[string]string, len(drafts))
+	for _, p := range projects {
+		byKey := make(map[string]domain.Monitor, len(byProject[p]))
+		for _, i := range byProject[p] {
+			byKey[fmt.Sprintf("%09d", i)] = drafts[i].Monitor
+		}
+		planned, failed, err := s.planSecretBindings(ctx, tx, p, byKey)
+		if err != nil {
+			at := byProject[p][0]
+			if failed != "" {
+				_, _ = fmt.Sscanf(failed, "%d", &at)
+			}
+			return nil, at, err
+		}
+		for _, i := range byProject[p] {
+			bindings[i] = planned[fmt.Sprintf("%09d", i)]
+			if bindings[i] == nil {
+				bindings[i] = map[string]string{}
+			}
+		}
+	}
+	for _, p := range projects {
+		if parents := parentsOf(p); len(parents) > 0 {
+			if _, err := lockMonitorRowsTx(ctx, tx, p, nil, parents); err != nil {
+				return nil, byProject[p][0], err
+			}
+		}
+	}
+	return bindings, 0, nil
+}
+
+// createMonitorTx writes one prepared monitor, its links and its audit record inside the caller's
+// transaction — the single create's and every monitor of a set's (iter-0232 round 5) — after
+// lockMonitorCreatesTx took their locks: bindings are its secret bindings from there. Its own lock
+// statements (the parents' and the channels' FOR KEY SHARE) take nothing new but the channels, rows of
+// step 5.
+func (s *Store) createMonitorTx(ctx context.Context, tx pgx.Tx, m domain.Monitor, links MonitorLinks, bindings map[string]string, audit monitorAuditHook) (domain.Monitor, error) {
 	created, err := insertMonitorTx(ctx, tx, s, m)
 	if err != nil {
 		return domain.Monitor{}, err
@@ -668,13 +836,19 @@ func (s *Store) createMonitor(ctx context.Context, m domain.Monitor, audit monit
 	if err := replaceMonitorSecretRefsTx(ctx, tx, created.ID, m.ProjectID, bindings); err != nil {
 		return domain.Monitor{}, err
 	}
+	if parents := dedupe(links.DependsOn); len(parents) > 0 {
+		if err := replaceMonitorDependenciesTx(ctx, tx, created.ID, m.ProjectID, parents); err != nil {
+			return domain.Monitor{}, err
+		}
+		created.DependsOn = parents // the row was read back before its edges existed
+	}
+	if err := linkMonitorChannelsTx(ctx, tx, created.ID, m.ProjectID, links.NotificationChannelIDs); err != nil {
+		return domain.Monitor{}, err
+	}
 	if audit != nil {
 		if err := audit(ctx, tx, created, false); err != nil {
 			return domain.Monitor{}, err
 		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return domain.Monitor{}, fmt.Errorf("store: commit create monitor: %w", err)
 	}
 	return created, nil
 }
@@ -773,7 +947,7 @@ func (s *Store) recordPushResultOnce(ctx context.Context, monitorID string, up b
 		return ResultOutcome{}, fmt.Errorf("store: advance last_result_ts: %w", err)
 	}
 	return s.commitOutcome(ctx, tx, ResultOutcome{
-		Applied: true, Inserted: true, Prev: sc.Prev, Cur: sc.Cur, Suppressed: sc.Suppressed, Recovery: sc.Recovery,
+		Applied: true, Inserted: true, Prev: sc.Prev, Cur: sc.Cur, Suppressed: sc.Suppressed, Recovery: sc.Recovery, Seq: sc.Seq,
 	})
 }
 
@@ -790,7 +964,13 @@ func (s *Store) recordPushResultOnce(ctx context.Context, monitorID string, up b
 // `sslmode: require` into a beta row that had none and refuse a row holding `prefer`, both on a
 // request that only toggled `enabled`. The caller says so explicitly rather than the store comparing
 // configs, because the safe reader the handler starts from never has the write-only password.
-func (s *Store) updateMonitor(ctx context.Context, m domain.Monitor, audit monitorAuditHook, configSubmitted bool) (domain.Monitor, error) {
+//
+// dependsOn, when not nil, is the monitor's new dependency parent set, written in this transaction
+// after the ownership check under the monitor's row lock — so a refused update, a file-managed
+// monitor's above all, changes no dependency (iter-0232 round 3, P1-3). Its graph errors
+// (ErrDependencyForeign, ErrDependencyCycle) roll the whole update back. nil leaves the stored set as
+// it is.
+func (s *Store) updateMonitor(ctx context.Context, m domain.Monitor, audit monitorAuditHook, configSubmitted bool, dependsOn *[]string) (domain.Monitor, error) {
 	preserveInline := false
 	if configSubmitted && domain.CredentialedType(m.Type) {
 		prepared, preserve, err := prepareCredentialUpdate(m.Type, m.Config)
@@ -805,6 +985,13 @@ func (s *Store) updateMonitor(ctx context.Context, m domain.Monitor, audit monit
 		return domain.Monitor{}, fmt.Errorf("store: begin update monitor: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The dependency graph's advisory lock, when this update writes the graph: before every row
+	// lock, as a create with parents, the file apply and a monitor's deletion take it.
+	if dependsOn != nil {
+		if err := lockDependencyGraphTx(ctx, tx, m.ProjectID); err != nil {
+			return domain.Monitor{}, err
+		}
+	}
 	// The tenant before the secret rows and the monitor's row (lock_order.go).
 	if err := keyShareTenantTx(ctx, tx, m.ProjectID); err != nil {
 		return domain.Monitor{}, err
@@ -840,6 +1027,16 @@ func (s *Store) updateMonitor(ctx context.Context, m domain.Monitor, audit monit
 			return domain.Monitor{}, err
 		}
 	}
+	// With depends_on, the monitor and its new parents in ONE pass in id order, the monitor FOR UPDATE
+	// and the parents FOR KEY SHARE (lock_order.go, "Rows of monitors"). Locking the monitor first and
+	// its parents after closed a cycle with a secret's rotation or rename, which locks the same rows in
+	// id order, and with a composite's conversion (iter-0232 round 5). The statement below then reads
+	// a row this transaction holds.
+	if dependsOn != nil {
+		if _, err := lockMonitorRowsTx(ctx, tx, m.ProjectID, []string{m.ID}, *dependsOn); err != nil {
+			return domain.Monitor{}, err
+		}
+	}
 	var exists int
 	var prevEnabled bool
 	if err := tx.QueryRow(ctx, `SELECT 1, enabled FROM monitors WHERE id = $1 AND project_id = $2 FOR UPDATE`, m.ID, m.ProjectID).Scan(&exists, &prevEnabled); noRows(err) {
@@ -866,6 +1063,12 @@ func (s *Store) updateMonitor(ctx context.Context, m domain.Monitor, audit monit
 		}
 		if m.Slug != stored {
 			return domain.Monitor{}, fmt.Errorf("%w: %q is stored, %q was submitted", ErrMonitorSlugImmutable, stored, m.Slug)
+		}
+	}
+	// The dependencies before the row, so the row the UPDATE returns carries them.
+	if dependsOn != nil {
+		if err := replaceMonitorDependenciesTx(ctx, tx, m.ID, m.ProjectID, *dependsOn); err != nil {
+			return domain.Monitor{}, err
 		}
 	}
 	var updated domain.Monitor
@@ -1015,6 +1218,16 @@ func updateMonitorTxRow(ctx context.Context, tx pgx.Tx, s *Store, m domain.Monit
 	if region == "" {
 		region = domain.DefaultRegion
 	}
+	// The services this write's epochs lock, before the write (lock_order.go, "Rows of escalation
+	// policies and on-call rotations"; iter-0232 round 8, step 3): the write's foreign key key-shares the
+	// escalation policy it sets, and a deletion of that policy holds those services before it asks for
+	// the policy. Taken after the write, by the fan-out, they closed a cycle with it (40P01).
+	if err := lockEpochServicesTx(ctx, tx, m.ProjectID, m.ID); err != nil {
+		return domain.Monitor{}, err
+	}
+	// lock-order: one monitor row, which the caller holds FOR UPDATE, and the escalation policy it sets,
+	// FOR KEY SHARE through the foreign key, after the monitor and its epochs' services (lock_order.go,
+	// "Rows of escalation policies and on-call rotations").
 	row := tx.QueryRow(ctx,
 		`UPDATE monitors
 		    SET name = $2, target = $3, interval_seconds = $4, timeout_seconds = $5,
@@ -1045,6 +1258,9 @@ func updateMonitorTxRow(ctx context.Context, tx pgx.Tx, s *Store, m domain.Monit
 	updated, err := s.scanMonitorNoSecrets(row)
 	if noRows(err) {
 		return domain.Monitor{}, ErrNotFound
+	}
+	if gone := escalationPolicyGone(err, m.EscalationPolicyID); gone != nil {
+		return domain.Monitor{}, gone
 	}
 	if err != nil {
 		return domain.Monitor{}, fmt.Errorf("store: update monitor: %w", err)
@@ -1219,7 +1435,7 @@ func (s *Store) SetMonitorStatus(ctx context.Context, id string, status domain.M
 	// On a real transition, enqueue the raw fact in the same transaction; the
 	// outbox worker applies the notification policy. No dual-write.
 	if prev != status {
-		seq, err := bumpStateSequenceTx(ctx, tx, id)
+		seq, err := bumpStateSequenceTx(ctx, tx, id, false)
 		if err != nil {
 			return "", err
 		}
@@ -1284,6 +1500,8 @@ type statusChange struct {
 	Prev, Cur  domain.MonitorStatus
 	Suppressed bool
 	Recovery   *domain.RecoverySnapshot
+	// Seq is the monitor's state_sequence after a real flip (0 when the status did not change).
+	Seq int64
 }
 
 // recordCheckStatusTx applies one check result to a monitor's live status inside an
@@ -1295,7 +1513,9 @@ type statusChange struct {
 // The CALLER holds the monitor's row lock before this runs (RecordScheduledResult,
 // RecordPushResult, RecordDeadmanResult and RecordCheckStatus each take it in a statement of
 // their own). That is what makes statement_timestamp() below the clock AFTER the lock — the
-// first-OK of a recovery run (FR-043 D6, I17). Not now(): that is the transaction's start,
+// first-OK of a recovery run (FR-043 D6, I17), and the instant maintenance is judged at: a window
+// archived, or one that started, while the result waited for the lock is judged as it stands
+// when the flip is written (iter-0232 round 5). Not now(): that is the transaction's start,
 // taken before any wait.
 //
 // The recovery run (FR-043 §4.1). `continuing` is a success on a down monitor that does not yet
@@ -1317,10 +1537,12 @@ func recordCheckStatusTx(ctx context.Context, tx pgx.Tx, monitorID string, up bo
 		          ($2 AND status = 'down' AND consecutive_successes + 1 < recovery_threshold) AS continuing
 		   FROM monitors WHERE id = $1 FOR UPDATE
 		 ),
+		 -- Maintenance is judged at this statement's clock, read after the caller's row lock: now()
+		 -- is the transaction's start, before any wait for that lock (iter-0232 round 5).
 		 maint AS (
 		   SELECT EXISTS(
 		     SELECT 1 FROM maintenance_windows mw, cur
-		     WHERE mw.starts_at <= now() AND `+maintEffectiveEnd+` > now()
+		     WHERE mw.starts_at <= statement_timestamp() AND `+maintEffectiveEnd+` > statement_timestamp()
 		       AND (mw.monitor_id = cur.id OR (mw.monitor_id IS NULL AND mw.project_id = cur.project_id))
 		   ) AS in_maint
 		 )
@@ -1387,10 +1609,15 @@ func recordCheckStatusTx(ctx context.Context, tx pgx.Tx, monitorID string, up bo
 	// ingest via the returned suppressed flag — maintenance shouldn't spawn incidents.)
 	// A run in progress, or one that breaks, changes no status and so enqueues nothing (§4.2).
 	if out.Prev != out.Cur {
-		seq, err := bumpStateSequenceTx(ctx, tx, monitorID)
+		// iter-0232 round 2 (defect 14): the flip owes the reconciler's work (an automatic incident
+		// opened or resolved) and records that debt in this transaction — except a DOWN that began
+		// in maintenance, which opens nothing. The reconciler settles it; the leader repairs one a
+		// stop or a failure left (ingest.Reconciler.RepairDue).
+		seq, err := bumpStateSequenceTx(ctx, tx, monitorID, !(out.Cur == domain.StatusDown && inMaint))
 		if err != nil {
 			return statusChange{}, err
 		}
+		out.Seq = seq
 		mt := domain.MonitorTransition{MonitorID: monitorID, Prev: out.Prev, Cur: out.Cur, Seq: seq}
 		// The worker renders the recovery sentence from the event, never from the row, which this
 		// statement has just reset (§4.6). Only a run of more than one carries a sentence, so a
@@ -1415,11 +1642,18 @@ func recordCheckStatusTx(ctx context.Context, tx pgx.Tx, monitorID string, up bo
 // on a real status flip (the row is already row-locked in the same tx), so the
 // counter advances exactly once per applied transition and the returned value is
 // stamped into the transition outbox event for the delivery-time staleness check.
-func bumpStateSequenceTx(ctx context.Context, tx pgx.Tx, monitorID string) (int64, error) {
+//
+// incidentDue records, in the same statement, that the reconciler owes this transition its work
+// (incident_due_seq is the new state_sequence, incident_due_at the statement's clock); false clears
+// any earlier debt, which this flip supersedes (migration 00127).
+func bumpStateSequenceTx(ctx context.Context, tx pgx.Tx, monitorID string, incidentDue bool) (int64, error) {
 	var seq int64
 	if err := tx.QueryRow(ctx,
-		`UPDATE monitors SET state_sequence = state_sequence + 1 WHERE id = $1 RETURNING state_sequence`,
-		monitorID).Scan(&seq); err != nil {
+		`UPDATE monitors SET state_sequence = state_sequence + 1,
+		        incident_due_seq = CASE WHEN $2 THEN state_sequence + 1 END,
+		        incident_due_at = CASE WHEN $2 THEN statement_timestamp() END
+		  WHERE id = $1 RETURNING state_sequence`,
+		monitorID, incidentDue).Scan(&seq); err != nil {
 		return 0, fmt.Errorf("store: bump state sequence: %w", err)
 	}
 	return seq, nil
@@ -1454,6 +1688,9 @@ type ResultOutcome struct {
 	Reason     string
 	// Recovery is the snapshot of a confirmed down→up (FR-043 §4.6), nil on every other outcome.
 	Recovery *domain.RecoverySnapshot
+	// Seq is the monitor's state_sequence after an applied flip (Prev != Cur), 0 otherwise: the
+	// transition the reconciler settles (SettleIncidentDue) once it has done its work.
+	Seq int64
 	// MissingRevisionObserved is set when a scheduled result carried no revision and was
 	// accepted under observe mode (the migration counter watched before switching to
 	// enforce). Orthogonal to Reason (the result is still applied/inserted normally).
@@ -1746,7 +1983,7 @@ func (s *Store) recordScheduledResultOnce(ctx context.Context, hb domain.Heartbe
 		return ResultOutcome{}, fmt.Errorf("store: advance last_result_ts: %w", err)
 	}
 	return s.commitOutcome(ctx, tx, ResultOutcome{
-		Applied: true, Inserted: true, Prev: sc.Prev, Cur: sc.Cur, Suppressed: sc.Suppressed, Recovery: sc.Recovery,
+		Applied: true, Inserted: true, Prev: sc.Prev, Cur: sc.Cur, Suppressed: sc.Suppressed, Recovery: sc.Recovery, Seq: sc.Seq,
 	}.withMissing(missingObserved))
 }
 
@@ -1812,7 +2049,7 @@ func (s *Store) RecordDeadmanResult(ctx context.Context, monitorID string, revis
 		return ResultOutcome{}, err
 	}
 	return s.commitOutcome(ctx, tx, ResultOutcome{
-		Applied: true, Inserted: true, Prev: sc.Prev, Cur: sc.Cur, Suppressed: sc.Suppressed, Recovery: sc.Recovery,
+		Applied: true, Inserted: true, Prev: sc.Prev, Cur: sc.Cur, Suppressed: sc.Suppressed, Recovery: sc.Recovery, Seq: sc.Seq,
 	})
 }
 
@@ -1836,8 +2073,12 @@ func (s *Store) EnqueueRenotifyReminders(ctx context.Context) (int, error) {
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
-	rows, err := tx.Query(ctx,
-		`SELECT id, state_sequence FROM monitors
+	// The due monitors read unlocked, their tenants FOR KEY SHARE (lock_order.go, step 2), then the monitors
+	// themselves in one pass in id order (step 4), their predicate checked again under the lock. A
+	// deletion of a project or an organization holds its tenant's row before its cascade takes the
+	// monitors in its own order: met at the tenant, neither holds a monitor (iter-0232 round 6,
+	// follow-up 1). A monitor due after the read waits for the next pass.
+	cand, err := tx.Query(ctx, `SELECT id::text, project_id::text FROM monitors
 		  WHERE status = 'down' AND renotify_seconds > 0 AND last_notified_at IS NOT NULL
 		    AND escalation_policy_id IS NULL
 		    -- FR-043 D1: no "still DOWN" while a recovery run is in progress — it would be the same
@@ -1845,8 +2086,40 @@ func (s *Store) EnqueueRenotifyReminders(ctx context.Context) (int, error) {
 		    -- the reminder is due on the schedule it already had (last_notified_at is kept by a
 		    -- success that leaves the monitor down, §4.2).
 		    AND consecutive_successes = 0
+		    AND last_notified_at <= now() - make_interval(secs => renotify_seconds)`)
+	if err != nil {
+		return 0, fmt.Errorf("store: read renotify due: %w", err)
+	}
+	var dueIDs, projectIDs []string
+	for cand.Next() {
+		var id, projectID string
+		if err := cand.Scan(&id, &projectID); err != nil {
+			cand.Close()
+			return 0, fmt.Errorf("store: read renotify due: %w", err)
+		}
+		dueIDs, projectIDs = append(dueIDs, id), append(projectIDs, projectID)
+	}
+	cand.Close()
+	if err := cand.Err(); err != nil {
+		return 0, fmt.Errorf("store: read renotify due: %w", err)
+	}
+	if len(dueIDs) == 0 {
+		return 0, tx.Commit(ctx)
+	}
+	if err := keyShareTenantsTx(ctx, tx, projectIDs); err != nil {
+		return 0, err
+	}
+
+	rows, err := tx.Query(ctx,
+		`SELECT id, state_sequence FROM monitors
+		  WHERE id = ANY($1::uuid[]) AND status = 'down' AND renotify_seconds > 0 AND last_notified_at IS NOT NULL
+		    AND escalation_policy_id IS NULL
+		    AND consecutive_successes = 0 -- the read's predicate, again under the lock
 		    AND last_notified_at <= now() - make_interval(secs => renotify_seconds)
-		  FOR UPDATE`)
+		  -- Step 4 of lock_order.go: one pass in ascending id order. In the heap's order the pass
+		  -- closed a cycle with a secret's rotation, its rename and a conversion (iter-0232 round 6).
+		  ORDER BY id
+		  FOR UPDATE`, dueIDs)
 	if err != nil {
 		return 0, fmt.Errorf("store: select renotify due: %w", err)
 	}
@@ -1893,7 +2166,7 @@ func (s *Store) EnqueueRenotifyReminders(ctx context.Context) (int, error) {
 // ErrManagedByFile (checked under the row lock, atomic against a concurrent file apply —
 // spec §8). The file provider never physically deletes; it orphans/disables instead (§10).
 // deleteMonitor: the unexported writer behind DeleteMonitorByPrincipal — see createMonitor.
-func (s *Store) deleteMonitor(ctx context.Context, id string, audit monitorAuditHook) error {
+func (s *Store) deleteMonitor(ctx context.Context, id string, actor AuditActor, audit monitorAuditHook) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: begin delete monitor: %w", err)
@@ -1912,9 +2185,43 @@ func (s *Store) deleteMonitor(ctx context.Context, id string, audit monitorAudit
 	if err := lockServiceMembership(ctx, tx, projectID); err != nil {
 		return err
 	}
-	// The tenant after the advisory lock and before the monitor's row (lock_order.go).
+	// Then the dependency graph's advisory lock, in the order a file apply takes the two (iter-0232
+	// round 4, P1-1). This deletion holds the monitor FOR UPDATE and cascades into its edge rows, and
+	// with a service declaring it, key-shares the service's remaining members first; an update
+	// replacing a child's edges holds the child, deletes its edge rows and key-shares the parents.
+	// Without this lock the two waited for each other (40P01), or the update's INSERT met the parent
+	// this deletion had just removed (23503). With it, a dependency write and a monitor deletion of
+	// the project never overlap, whichever comes first.
+	if err := lockDependencyGraphTx(ctx, tx, projectID); err != nil {
+		return err
+	}
+	// The tenant after the advisory locks and before the monitor's row (lock_order.go).
 	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
 		return err
+	}
+	// What retiring the monitor from the services that declare it will lock, read before any row lock
+	// (the membership lock keeps every declaration writer out), so the monitor and those members are
+	// taken in ONE pass in id order (lock_order.go, "Rows of monitors"). Locking the monitor first and
+	// the members after closed a cycle with a secret's rotation or rename, which locks the same rows in
+	// id order (iter-0232 round 5).
+	retirement, err := planMonitorRetirementTx(ctx, tx, projectID, id)
+	if err != nil {
+		return err
+	}
+	if _, err := lockMonitorRowsTx(ctx, tx, projectID, []string{id}, retirement.remaining); err != nil {
+		return err
+	}
+	// Then every service the retirement rewrites, FOR UPDATE in ONE pass in id order (lock_order.go,
+	// "Rows of services"), before the first declaration: each declaration took its service in turn,
+	// with the previous one's revision, epoch and epoch counter between them, and closed a cycle with a
+	// path that holds a later service and bumps the counter (iter-0232 round 7). The membership lock
+	// keeps the set read above true.
+	if retirement.refusal == nil && len(retirement.serviceIDs) > 0 {
+		locks := serviceLocks{}
+		locks.add(serviceUpdate, retirement.serviceIDs...)
+		if _, err := lockServiceRowsTx(ctx, tx, projectID, locks); err != nil {
+			return err
+		}
 	}
 
 	// The row is locked AND read in one statement: what the audit names — tenant, slug, type,
@@ -1942,10 +2249,17 @@ func (s *Store) deleteMonitor(ctx context.Context, id string, audit monitorAudit
 	// a conflict at all, just an operator removing a check. Nor may the reference simply be
 	// dropped: what a service measures is a DECLARED thing, and changing it silently would
 	// move the meaning of that service's availability with nobody having said so.
-	if err := s.retireMonitorFromServicesTx(ctx, tx, projectID, id); err != nil {
+	if err := s.retireMonitorFromServicesTx(ctx, tx, projectID, id, retirement, actor); err != nil {
 		return err
 	}
 
+	// The monitor's SLA targets, FOR UPDATE in id order, before the cascade (lock_order.go, "Rows of
+	// sla_targets"). The cascade takes them in the order of its own scan — by window, or by the heap —
+	// and against a burn evaluation, which takes them in id order, it held the higher of two while it
+	// waited for the lower (iter-0232 round 6, follow-up 1).
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM sla_targets WHERE monitor_id = $1 ORDER BY id FOR UPDATE`, id); err != nil {
+		return fmt.Errorf("store: lock the monitor's SLA targets: %w", err)
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM monitors WHERE id = $1`, id); err != nil {
 		return fmt.Errorf("store: delete monitor: %w", err)
 	}
@@ -1960,25 +2274,39 @@ func (s *Store) deleteMonitor(ctx context.Context, id string, audit monitorAudit
 	return nil
 }
 
-// retireMonitorFromServicesTx writes a SYSTEM definition revision for every service that
-// declares the monitor, with that monitor removed from both lists.
-//
-// It is a revision rather than a quiet DELETE of the refs because the two lists are the
-// declaration: a service whose SLI shrank has had the meaning of its availability changed,
-// and that belongs on the record with an author, an effective boundary and an epoch — the
-// same treatment a human making the same change would get. The author says `system:` so a
-// reader can tell it was a consequence rather than an intent.
-func (s *Store) retireMonitorFromServicesTx(ctx context.Context, tx pgx.Tx, projectID, monitorID string) error {
+// monitorRetirement is what retiring a monitor from the services that declare it takes: the services,
+// in id order; each one's declaration without the monitor; every remaining member of them, which the
+// deletion locks FOR KEY SHARE in its pass; and the refusal when one of them is file-owned.
+type monitorRetirement struct {
+	serviceIDs []string
+	decls      []retiredDeclaration
+	remaining  []string
+	refusal    *ServiceDeclaresMonitorError
+}
+
+type retiredDeclaration struct {
+	monitors, sli []string
+	policies      domain.ServicePolicies
+	revision      int64
+}
+
+// planMonitorRetirementTx reads, unlocked, what retireMonitorFromServicesTx will write. The caller
+// holds the project's membership lock, which keeps every declaration writer out until it commits, so
+// what is read here stays true.
+func planMonitorRetirementTx(ctx context.Context, tx pgx.Tx, projectID, monitorID string) (monitorRetirement, error) {
+	var plan monitorRetirement
 	rows, err := tx.Query(ctx,
 		`SELECT DISTINCT service_id::text FROM service_member_refs
 		  WHERE project_id = $1 AND monitor_id = $2 ORDER BY 1`,
 		projectID, monitorID)
 	if err != nil {
-		return fmt.Errorf("store: find services declaring monitor: %w", err)
+		return plan, fmt.Errorf("store: find services declaring monitor: %w", err)
 	}
-	serviceIDs, err := collectIDs(rows)
-	if err != nil {
-		return err
+	if plan.serviceIDs, err = collectIDs(rows); err != nil {
+		return plan, err
+	}
+	if len(plan.serviceIDs) == 0 {
+		return plan, nil
 	}
 
 	// §15.1, the UI→file cell. A system-authored revision is permitted only when the mutating
@@ -1989,67 +2317,71 @@ func (s *Store) retireMonitorFromServicesTx(ctx context.Context, tx pgx.Tx, proj
 	// declarations with a system revision — a UI action forcing a change to a resource the
 	// UI does not own, which is the whole thing the matrix exists to prevent. Its test only
 	// ever built a UI-owned service, so the matrix was never exercised.
-	if len(serviceIDs) > 0 {
-		var owner string
-		err := tx.QueryRow(ctx,
-			`SELECT provider_id FROM managed_services
-			  WHERE service_id = ANY($1) ORDER BY service_id LIMIT 1`, serviceIDs).Scan(&owner)
-		switch {
-		case noRows(err):
-			// Every affected service is UI-owned: the delete may proceed.
-		case err != nil:
-			return fmt.Errorf("store: check service ownership: %w", err)
-		default:
-			return fmt.Errorf("%w: a service owned by %q declares this monitor", ErrServiceManagedByFile, owner)
-		}
+	refusal := &ServiceDeclaresMonitorError{}
+	var orphAt *string
+	err = tx.QueryRow(ctx,
+		`SELECT service_id::text, provider_id, source_uid, source_path, orphaned_at::text FROM managed_services
+		  WHERE service_id = ANY($1) ORDER BY service_id LIMIT 1`, plan.serviceIDs).
+		Scan(&refusal.ServiceID, &refusal.Service.Provider, &refusal.Service.UID, &refusal.Service.SourcePath, &orphAt)
+	switch {
+	case noRows(err):
+		// Every affected service is UI-owned: the delete may proceed.
+	case err != nil:
+		return plan, fmt.Errorf("store: check service ownership: %w", err)
+	default:
+		refusal.Service.Orphaned = orphAt != nil
+		plan.refusal = refusal
+		return plan, nil
 	}
 
-	// Every remaining member of every affected service, FOR KEY SHARE and in id order, before the
-	// first service row is locked (iter-0220, as applyBundleServicesTx does). Each
-	// putServiceDeclarationTx below takes its own service FOR UPDATE and only its own members, so the
-	// second service's members used to be asked for while the first service was held — and recording
-	// a result holds its monitor FOR UPDATE and then key-shares every service whose SLI governing the
-	// heartbeat's minute names it, which for a minute after an edit can be a revision that no longer
-	// names the monitor as current. The declarations are read unlocked: the membership advisory lock
-	// this path holds keeps every declaration writer out until it commits.
-	type retiredDeclaration struct {
-		monitors, sli []string
-		policies      domain.ServicePolicies
-		revision      int64
-	}
-	decls := make([]retiredDeclaration, 0, len(serviceIDs))
-	var remaining []string
-	for _, serviceID := range serviceIDs {
+	plan.decls = make([]retiredDeclaration, 0, len(plan.serviceIDs))
+	for _, serviceID := range plan.serviceIDs {
 		monitors, sli, policies, revision, err := currentDeclarationTx(ctx, tx, serviceID)
 		if err != nil {
-			return err
+			return plan, err
 		}
 		d := retiredDeclaration{without(monitors, monitorID), without(sli, monitorID), policies, revision}
-		decls = append(decls, d)
-		remaining = append(remaining, d.monitors...)
-		remaining = append(remaining, d.sli...)
+		plan.decls = append(plan.decls, d)
+		plan.remaining = append(plan.remaining, d.monitors...)
+		plan.remaining = append(plan.remaining, d.sli...)
 	}
-	if remaining = dedupeIDs(remaining); len(remaining) > 0 {
-		if _, err := tx.Exec(ctx,
-			`SELECT 1 FROM monitors WHERE id = ANY($1) AND project_id = $2 ORDER BY id FOR KEY SHARE`,
-			remaining, projectID); err != nil {
-			return fmt.Errorf("store: lock remaining members: %w", err)
-		}
-	}
+	plan.remaining = dedupeIDs(plan.remaining)
+	return plan, nil
+}
 
-	for i, serviceID := range serviceIDs {
-		d := decls[i]
+// retireMonitorFromServicesTx writes a SYSTEM definition revision for every service that
+// declares the monitor, with that monitor removed from both lists.
+//
+// It is a revision rather than a quiet DELETE of the refs because the two lists are the
+// declaration: a service whose SLI shrank has had the meaning of its availability changed,
+// and that belongs on the record with an author, an effective boundary and an epoch — the
+// same treatment a human making the same change would get. The author says `system:` so a
+// reader can tell it was a consequence rather than an intent.
+//
+// plan is planMonitorRetirementTx's, read before the deletion's pass. Every remaining member of every
+// affected service is already held FOR KEY SHARE by that pass, before the first service row is locked
+// (iter-0220, as applyBundleServicesTx does): each putServiceDeclarationTx below takes its own service
+// FOR UPDATE and only its own members, so the second service's members used to be asked for while the
+// first service was held — and recording a result holds its monitor FOR UPDATE and then key-shares
+// every service whose SLI governing the heartbeat's minute names it, which for a minute after an edit
+// can be a revision that no longer names the monitor as current.
+//
+// actor is the principal deleting the monitor: each `service.member_retired` row names it (FR-026 §2),
+// while the revision's own `created_by` keeps saying the system wrote it on the deletion's behalf.
+func (s *Store) retireMonitorFromServicesTx(ctx context.Context, tx pgx.Tx, projectID, monitorID string, plan monitorRetirement, actor AuditActor) error {
+	if plan.refusal != nil {
+		return plan.refusal
+	}
+	for i, serviceID := range plan.serviceIDs {
+		d := plan.decls[i]
 		if _, _, err := s.putServiceDeclarationTx(ctx, tx, projectID, serviceID,
 			d.monitors, d.sli, d.policies, d.revision,
 			DeclarationOptions{CreatedBy: "system:monitor-deleted"}); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO audit_logs (org_id, actor_user_id, via_token, action, target)
-			 SELECT p.org_id, NULL, false, 'service.member_retired', $2
-			   FROM projects p WHERE p.id = $1`,
-			projectID, fmt.Sprintf("service=%s monitor=%s", serviceID, monitorID)); err != nil {
-			return fmt.Errorf("store: audit member retirement: %w", err)
+		if err := insertProjectAudit(ctx, tx, projectID, actor, "service.member_retired",
+			fmt.Sprintf("service=%s monitor=%s", serviceID, monitorID)); err != nil {
+			return err
 		}
 	}
 	return nil

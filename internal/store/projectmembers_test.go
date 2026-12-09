@@ -52,16 +52,16 @@ func newProjectMembersWorld(t *testing.T, st *store.Store) projectMembersWorld {
 	must(err)
 	w.dan, err = st.CreateLocalUser(ctx, "dan@example.com", "Dan", "h", false)
 	must(err)
-	w.aliceOrgAdmin, err = st.CreateMembership(ctx, domain.Membership{UserID: w.alice.ID, OrgID: w.acme.ID, Role: domain.RoleOrgAdmin})
+	w.aliceOrgAdmin, err = st.CreateMembership(ctx, domain.Membership{UserID: w.alice.ID, OrgID: w.acme.ID, Role: domain.RoleOrgAdmin}, storeFixtureActor)
 	must(err)
-	w.bobAPIEditor, err = st.CreateMembership(ctx, domain.Membership{UserID: w.bob.ID, OrgID: w.acme.ID, ProjectID: w.api.ID, Role: domain.RoleEditor})
+	w.bobAPIEditor, err = st.CreateMembership(ctx, domain.Membership{UserID: w.bob.ID, OrgID: w.acme.ID, ProjectID: w.api.ID, Role: domain.RoleEditor}, storeFixtureActor)
 	must(err)
-	w.carolWebViewer, err = st.CreateMembership(ctx, domain.Membership{UserID: w.carol.ID, OrgID: w.acme.ID, ProjectID: w.web.ID, Role: domain.RoleViewer})
+	w.carolWebViewer, err = st.CreateMembership(ctx, domain.Membership{UserID: w.carol.ID, OrgID: w.acme.ID, ProjectID: w.web.ID, Role: domain.RoleViewer}, storeFixtureActor)
 	must(err)
-	w.danGlobexAPI, err = st.CreateMembership(ctx, domain.Membership{UserID: w.dan.ID, OrgID: w.globex.ID, ProjectID: w.gFiles.ID, Role: domain.RoleProjectAdmin})
+	w.danGlobexAPI, err = st.CreateMembership(ctx, domain.Membership{UserID: w.dan.ID, OrgID: w.globex.ID, ProjectID: w.gFiles.ID, Role: domain.RoleProjectAdmin}, storeFixtureActor)
 	must(err)
 	// An org-level membership in the OTHER org, which must never show up as inherited for acme.
-	_, err = st.CreateMembership(ctx, domain.Membership{UserID: w.carol.ID, OrgID: w.globex.ID, Role: domain.RoleEditor})
+	_, err = st.CreateMembership(ctx, domain.Membership{UserID: w.carol.ID, OrgID: w.globex.ID, Role: domain.RoleEditor}, storeFixtureActor)
 	must(err)
 	return w
 }
@@ -88,8 +88,14 @@ func TestProjectMembersListsOnlyThisProjectsRows(t *testing.T) {
 	}
 
 	// Globex's project sees its own project member and globex's org-level carol, nothing of acme.
-	gm, _ := st.ListProjectMembers(ctx, w.gFiles.ID)
-	gi, _ := st.ListProjectInheritedMembers(ctx, w.gFiles.ID)
+	gm, err := st.ListProjectMembers(ctx, w.gFiles.ID)
+	if err != nil {
+		t.Fatalf("ListProjectMembers: %v", err)
+	}
+	gi, err := st.ListProjectInheritedMembers(ctx, w.gFiles.ID)
+	if err != nil {
+		t.Fatalf("ListProjectInheritedMembers: %v", err)
+	}
 	if len(gm) != 1 || gm[0].ID != w.danGlobexAPI.ID {
 		t.Fatalf("globex files members = %+v", gm)
 	}
@@ -110,16 +116,22 @@ func TestProjectMembershipWritesAreScopedToTheProject(t *testing.T) {
 		"other org":     w.danGlobexAPI.ID,
 		"unknown":       "00000000-0000-0000-0000-000000000000",
 	} {
-		if _, err := st.UpdateProjectMembershipRole(ctx, w.api.ID, id, domain.RoleViewer); !errors.Is(err, store.ErrNotFound) {
+		if _, err := st.UpdateProjectMembershipRole(ctx, w.api.ID, id, domain.RoleViewer, storeFixtureActor); !errors.Is(err, store.ErrNotFound) {
 			t.Errorf("update %s through api: err = %v, want ErrNotFound", name, err)
 		}
-		if _, err := st.DeleteProjectMembership(ctx, w.api.ID, id); !errors.Is(err, store.ErrNotFound) {
+		if _, err := st.DeleteProjectMembership(ctx, w.api.ID, id, storeFixtureActor); !errors.Is(err, store.ErrNotFound) {
 			t.Errorf("delete %s through api: err = %v, want ErrNotFound", name, err)
 		}
 	}
 	// None of them changed.
-	all, _ := st.ListMembershipsByOrg(ctx, w.acme.ID)
-	gall, _ := st.ListMembershipsByOrg(ctx, w.globex.ID)
+	all, err := st.ListMembershipsByOrg(ctx, w.acme.ID)
+	if err != nil {
+		t.Fatalf("ListMembershipsByOrg: %v", err)
+	}
+	gall, err := st.ListMembershipsByOrg(ctx, w.globex.ID)
+	if err != nil {
+		t.Fatalf("ListMembershipsByOrg: %v", err)
+	}
 	roles := map[string]domain.Role{}
 	for _, m := range append(all, gall...) {
 		roles[m.ID] = m.Role
@@ -130,19 +142,19 @@ func TestProjectMembershipWritesAreScopedToTheProject(t *testing.T) {
 	}
 
 	// Not a project role, even on its own row.
-	if _, err := st.UpdateProjectMembershipRole(ctx, w.api.ID, w.bobAPIEditor.ID, domain.RoleOrgAdmin); err == nil {
+	if _, err := st.UpdateProjectMembershipRole(ctx, w.api.ID, w.bobAPIEditor.ID, domain.RoleOrgAdmin, storeFixtureActor); err == nil {
 		t.Fatalf("org_admin on a project row was accepted")
 	}
 	// Its own row: update and delete work, and return the row for the audit.
-	up, err := st.UpdateProjectMembershipRole(ctx, w.api.ID, w.bobAPIEditor.ID, domain.RoleProjectAdmin)
+	up, err := st.UpdateProjectMembershipRole(ctx, w.api.ID, w.bobAPIEditor.ID, domain.RoleProjectAdmin, storeFixtureActor)
 	if err != nil || up.Role != domain.RoleProjectAdmin || up.UserID != w.bob.ID {
 		t.Fatalf("update own row = %+v, %v", up, err)
 	}
-	gone, err := st.DeleteProjectMembership(ctx, w.api.ID, w.bobAPIEditor.ID)
+	gone, err := st.DeleteProjectMembership(ctx, w.api.ID, w.bobAPIEditor.ID, storeFixtureActor)
 	if err != nil || gone.UserID != w.bob.ID {
 		t.Fatalf("delete own row = %+v, %v", gone, err)
 	}
-	if _, err := st.DeleteProjectMembership(ctx, w.api.ID, w.bobAPIEditor.ID); !errors.Is(err, store.ErrNotFound) {
+	if _, err := st.DeleteProjectMembership(ctx, w.api.ID, w.bobAPIEditor.ID, storeFixtureActor); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("delete again: err = %v, want ErrNotFound", err)
 	}
 }
@@ -151,35 +163,38 @@ func TestCreateProjectMembershipTellsItsFailuresApart(t *testing.T) {
 	st, ctx := testStore(t)
 	w := newProjectMembersWorld(t, st)
 
-	m, err := st.CreateProjectMembership(ctx, w.api.ID, w.carol.ID, domain.RoleViewer)
+	m, err := st.CreateProjectMembership(ctx, w.api.ID, w.carol.ID, domain.RoleViewer, storeFixtureActor)
 	if err != nil || m.OrgID != w.acme.ID || m.ProjectID != w.api.ID || m.Role != domain.RoleViewer {
 		t.Fatalf("create = %+v, %v; want carol viewer of acme/api", m, err)
 	}
 	// Already a member of this project.
-	if _, err := st.CreateProjectMembership(ctx, w.api.ID, w.bob.ID, domain.RoleViewer); !errors.Is(err, store.ErrConflict) {
+	if _, err := st.CreateProjectMembership(ctx, w.api.ID, w.bob.ID, domain.RoleViewer, storeFixtureActor); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("duplicate: err = %v, want ErrConflict", err)
 	}
 	// A user with an ORG-level membership may still get a project role (two different rows).
-	if _, err := st.CreateProjectMembership(ctx, w.api.ID, w.alice.ID, domain.RoleEditor); err != nil {
+	if _, err := st.CreateProjectMembership(ctx, w.api.ID, w.alice.ID, domain.RoleEditor, storeFixtureActor); err != nil {
 		t.Fatalf("org-level user gets a project row: %v", err)
 	}
 	// Unknown user.
-	if _, err := st.CreateProjectMembership(ctx, w.api.ID, "00000000-0000-0000-0000-000000000000", domain.RoleViewer); !errors.Is(err, store.ErrUnknownUser) {
+	if _, err := st.CreateProjectMembership(ctx, w.api.ID, "00000000-0000-0000-0000-000000000000", domain.RoleViewer, storeFixtureActor); !errors.Is(err, store.ErrUnknownUser) {
 		t.Fatalf("unknown user: err = %v, want ErrUnknownUser", err)
 	}
 	// The project disappeared.
-	if err := st.DeleteProject(ctx, w.acme.ID, w.web.ID); err != nil {
+	if err := st.DeleteProject(ctx, w.acme.ID, w.web.ID, storeFixtureActor); err != nil {
 		t.Fatalf("delete project: %v", err)
 	}
-	if _, err := st.CreateProjectMembership(ctx, w.web.ID, w.dan.ID, domain.RoleViewer); !errors.Is(err, store.ErrNotFound) {
+	if _, err := st.CreateProjectMembership(ctx, w.web.ID, w.dan.ID, domain.RoleViewer, storeFixtureActor); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("vanished project: err = %v, want ErrNotFound", err)
 	}
 	// Not a project role.
-	if _, err := st.CreateProjectMembership(ctx, w.api.ID, w.dan.ID, domain.RoleOrgAdmin); err == nil {
+	if _, err := st.CreateProjectMembership(ctx, w.api.ID, w.dan.ID, domain.RoleOrgAdmin, storeFixtureActor); err == nil {
 		t.Fatalf("org_admin on a project was accepted")
 	}
 
-	members, _ := st.ListProjectMembers(ctx, w.api.ID)
+	members, err := st.ListProjectMembers(ctx, w.api.ID)
+	if err != nil {
+		t.Fatalf("ListProjectMembers: %v", err)
+	}
 	var emails []string
 	for _, m := range members {
 		emails = append(emails, m.Email)

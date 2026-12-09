@@ -59,7 +59,7 @@ func newProjectTelephonyWorld(t *testing.T) projectTelephonyWorld {
 // instance saves the instance's group (confirmed: the tests below do not exercise its 409).
 func (w projectTelephonyWorld) instance(t *testing.T, ts domain.TelephonySettings) {
 	t.Helper()
-	if err := w.st.SaveTelephonySettings(w.ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := w.st.SaveTelephonySettings(w.ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureActor); err != nil {
 		t.Fatalf("instance save: %v", err)
 	}
 }
@@ -474,7 +474,9 @@ func TestProjectTelephonyServicesWithoutRoute(t *testing.T) {
 		if beforeOK != afterOK || before != after || len(w.audits(t)) != audits {
 			t.Fatalf("%s: the 409 wrote something: %+v %v -> %+v %v; audits %d -> %d", label, before, beforeOK, after, afterOK, audits, len(w.audits(t)))
 		}
-		if on, _ := w.st.TelephonyEnabled(w.ctx); !on {
+		if on, err := w.st.TelephonyEnabled(w.ctx); err != nil {
+			t.Fatalf("%s: TelephonyEnabled: %v", label, err)
+		} else if !on {
 			t.Fatalf("%s: the 409 did not roll its transaction back", label)
 		}
 	}
@@ -562,7 +564,9 @@ func TestProjectTelephonyRouteKey(t *testing.T) {
 	if err := w.save(w.project, twilioBlockPT(true, ""), domain.TelephonySaveOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if in, _ := w.st.ProjectTelephonyInbound(w.ctx, w.project); in.State != domain.TelephonyInboundActive {
+	if in, err := w.st.ProjectTelephonyInbound(w.ctx, w.project); err != nil {
+		t.Fatalf("ProjectTelephonyInbound: %v", err)
+	} else if in.State != domain.TelephonyInboundActive {
 		t.Fatalf("project inbound (block on) = %+v", in)
 	}
 
@@ -633,8 +637,14 @@ func TestReencryptCoversProjectTelephony(t *testing.T) {
 	keyA, keyB := randKey(t), randKey(t)
 	cA, _ := secret.New(keyA)
 	st.WithCipher(cA)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "payments", "Payments")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "payments", "Payments")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	actor := AuditActor{ActorUserID: phoneUser(t, st, ctx, "re@example.com"), Label: "re"}
 	pt := twilioBlockPT(true, tsAuthToken)
 	pt.GenericHTTP = genericBlockPT(false, map[string]string{"X-Api-Key": ptHeaderVal}).GenericHTTP
@@ -645,7 +655,9 @@ func TestReencryptCoversProjectTelephony(t *testing.T) {
 	}
 	cB, _ := secret.New(keyB)
 	st.WithCipher(cB)
-	if got, _, _ := st.GetProjectTelephony(ctx, proj.ID); !got.AuthTokenUnreadable || !got.HeadersUnreadable {
+	if got, _, err := st.GetProjectTelephony(ctx, proj.ID); err != nil {
+		t.Fatalf("GetProjectTelephony: %v", err)
+	} else if !got.AuthTokenUnreadable || !got.HeadersUnreadable {
 		t.Fatal("key B alone opened secrets sealed under key A")
 	}
 	rotated, _ := secret.New(keyB, keyA)
@@ -678,7 +690,9 @@ func TestReencryptCoversProjectTelephony(t *testing.T) {
 		t.Fatalf("after reencrypt, read with B alone = %+v, %v", got, err)
 	}
 	st.WithCipher(cA)
-	if got, _, _ := st.GetProjectTelephony(ctx, proj.ID); !got.AuthTokenUnreadable {
+	if got, _, err := st.GetProjectTelephony(ctx, proj.ID); err != nil {
+		t.Fatalf("GetProjectTelephony: %v", err)
+	} else if !got.AuthTokenUnreadable {
 		t.Fatal("the old key still opens the rewritten token")
 	}
 
@@ -784,7 +798,9 @@ func TestProjectTelephonyEffectiveTable(t *testing.T) {
 					t.Errorf("%s: gate enabled %v calls %v; want %v %v", label, gateOn, gateCalls, wantEnabled, wantCall)
 				}
 				// The other project, with no block, follows the instance alone.
-				if eff, _ := w.st.ProjectTelephonyEffective(w.ctx, w.other); eff.OwnBlock || eff.Enabled != instOn {
+				if eff, err := w.st.ProjectTelephonyEffective(w.ctx, w.other); err != nil {
+					t.Fatalf("ProjectTelephonyEffective: %v", err)
+				} else if eff.OwnBlock || eff.Enabled != instOn {
 					t.Errorf("%s: the other project = %+v", label, eff)
 				}
 			}
@@ -922,7 +938,7 @@ func TestProjectTelephonyWritersDoNotDeadlockWithDeleteProject(t *testing.T) {
 		var werr, derr error
 		wg.Add(2)
 		go func() { defer wg.Done(); <-start; werr = writer() }()
-		go func() { defer wg.Done(); <-start; derr = w.st.deleteProjectOnce(w.ctx, w.org, proj.ID) }()
+		go func() { defer wg.Done(); <-start; derr = w.st.deleteProjectOnce(w.ctx, w.org, proj.ID, fixtureActor) }()
 		close(start)
 		wg.Wait()
 		raceOutcome(t, i, "block writer", werr, ErrNotFound, ErrTelephonyNotConfigured)
@@ -938,7 +954,12 @@ func TestProjectTelephonyBarrierDoesNotDeadlock(t *testing.T) {
 	w := projectTelephonyWorld{st: pw.st, ctx: pw.ctx, c: pw.c, org: pw.org, project: pw.project, actor: pw.actor}
 	alice := pw.member(t, "alice@example.com", domain.RoleEditor)
 	pw.verifiedPhone(t, alice, "+12025550123")
+	setup := pw
 	for i := 0; i < 30; i++ {
+		// Each round has a budget of its own (phoneRaceRound): the setup's context, which
+		// outboxTestStore gives 30 s for the whole test, ran out on a loaded machine part way through
+		// the rounds — a timeout no round caused.
+		pw, w, cancel := phoneRaceRound(setup, w)
 		if err := w.save(pw.project, twilioBlockPT(true, tsAuthToken), domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
 			t.Fatal(err)
 		}
@@ -967,15 +988,17 @@ func TestProjectTelephonyBarrierDoesNotDeadlock(t *testing.T) {
 		for k, label := range []string{"block save", "create", "enable"} {
 			raceOutcome(t, i, label, errs[k], domain.ErrPhoneTelephonyDisabled)
 		}
+		cancel()
 	}
 
 	// Enable against DeleteProject, each round in a project of its own.
 	for i := 0; i < 30; i++ {
+		pw, _, cancel := phoneRaceRound(setup, w)
 		proj, err := pw.st.CreateProject(pw.ctx, pw.org, fmt.Sprintf("del-%d", i), fmt.Sprintf("Del %d", i))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := pw.st.CreateProjectMembership(pw.ctx, proj.ID, alice, domain.RoleEditor); err != nil {
+		if _, err := pw.st.CreateProjectMembership(pw.ctx, proj.ID, alice, domain.RoleEditor, fixtureActor); err != nil {
 			t.Fatal(err)
 		}
 		ch, err := pw.st.CreatePhoneChannel(pw.ctx, domain.NotificationChannel{ProjectID: proj.ID, Type: domain.ChannelSMS,
@@ -992,12 +1015,29 @@ func TestProjectTelephonyBarrierDoesNotDeadlock(t *testing.T) {
 			<-start
 			_, eerr = pw.patch(ch.ID, PhoneChannelPatch{Enabled: ptr(true)})
 		}()
-		go func() { defer wg.Done(); <-start; derr = pw.st.deleteProjectOnce(pw.ctx, pw.org, proj.ID) }()
+		go func() {
+			defer wg.Done()
+			<-start
+			derr = pw.st.deleteProjectOnce(pw.ctx, pw.org, proj.ID, fixtureActor)
+		}()
 		close(start)
 		wg.Wait()
 		raceOutcome(t, i, "enable", eerr, ErrNotFound)
 		raceOutcome(t, i, "delete project", derr)
+		cancel()
 	}
+}
+
+// phoneRaceRoundBudget bounds one round of a phone race test — every request of the round, not the
+// test: a round that hangs still fails, and a long test on a loaded machine does not (iter-0232
+// round 5). A deadlock is PostgreSQL's 40P01 within its deadlock_timeout either way.
+const phoneRaceRoundBudget = 30 * time.Second
+
+// phoneRaceRound returns the worlds with a context of the round's own, and its cancel.
+func phoneRaceRound(pw phoneChannelWorld, w projectTelephonyWorld) (phoneChannelWorld, projectTelephonyWorld, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), phoneRaceRoundBudget)
+	pw.ctx, w.ctx = ctx, ctx
+	return pw, w, cancel
 }
 
 // T2 review: every block writer audits in its transaction, and the audit row's foreign key takes FOR
@@ -1008,14 +1048,14 @@ func TestProjectTelephonyBarrierDoesNotDeadlock(t *testing.T) {
 func TestProjectTelephonyWritersDoNotDeadlockWithDeleteOrganization(t *testing.T) {
 	w := newProjectTelephonyWorld(t)
 	w.instance(t, twilioTS(true, tsAuthToken))
-	waitForWaiter := func(label string) {
+	waitForWaiter := func(label string, writerPID int) {
 		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(lockWaitWithin)
 		for {
-			var n int
-			if err := w.st.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_locks l
-				  JOIN pg_stat_activity a ON a.pid = l.pid
-				 WHERE NOT l.granted AND a.datname = current_database() AND l.pid <> pg_backend_pid()`).Scan(&n); err != nil {
+			// The writer under test holds the lock, stopped in its transaction by a step hook that
+			// hands the probe its transaction: the deletion must wait behind THAT backend.
+			n, err := lockWaitersBehind(w.ctx, w.st, writerPID, "true")
+			if err != nil {
 				t.Errorf("%s: read pg_locks: %v", label, err)
 				return
 			}
@@ -1062,8 +1102,8 @@ func TestProjectTelephonyWritersDoNotDeadlockWithDeleteOrganization(t *testing.T
 
 			deleted := make(chan error, 1)
 			projectTelephonyBeforeAfter = func(ctx context.Context, tx pgx.Tx) error {
-				go func() { deleted <- w.st.deleteOrganizationOnce(w.ctx, org.ID) }()
-				waitForWaiter(label)
+				go func() { deleted <- w.st.deleteOrganizationOnce(w.ctx, org.ID, fixtureActor) }()
+				waitForWaiter(label, backendPID(t, ctx, tx))
 				return nil
 			}
 			werr := wr.run(proj.ID)

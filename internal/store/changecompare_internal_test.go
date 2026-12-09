@@ -178,7 +178,7 @@ func TestChangeCompareWithholdsWithThePagesOwnReasons(t *testing.T) {
 	// A second revision (and epoch) planted over the last 30 minutes before T.
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: []string{f.http},
-	}, 1, DeclarationOptions{CreatedBy: "op"}); err != nil {
+	}, 1, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 		t.Fatalf("revision 2: %v", err)
 	}
 	var epoch2 string

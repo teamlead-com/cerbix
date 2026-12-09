@@ -256,9 +256,11 @@ func TestIncidentPhoneActivity(t *testing.T) {
 	if rec := do(newHandler(phoneReadStore()), noRead, http.MethodGet, "/api/v1/incidents/inc1/phone-activity", ""); rec.Code != 403 {
 		t.Errorf("no project:read = %d, want 403", rec.Code)
 	}
-	if rec := do(newHandler(phoneReadStore()), o1Viewer, http.MethodGet, "/api/v1/incidents/nope/phone-activity", ""); rec.Code != 404 {
+	if rec := do(newHandler(phoneReadStore()), o1Viewer, http.MethodGet, "/api/v1/incidents/00000000-0000-4000-8000-0000000000ee/phone-activity", ""); rec.Code != 404 {
 		t.Errorf("unknown = %d, want 404", rec.Code)
 	}
+	// An id that is not a UUID is 400 on the database's store, whose ids are UUIDs; the fake names its
+	// incidents inc1 (TestMalformedIncidentIDIs400).
 }
 
 func TestChannelPhoneDeliveries(t *testing.T) {

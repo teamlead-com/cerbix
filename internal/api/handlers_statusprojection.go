@@ -101,7 +101,7 @@ func (h *Handler) updateComponent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	updated, err := h.store.UpdateComponent(r.Context(), sp.OrgID, next)
+	updated, err := h.store.UpdateComponent(r.Context(), sp.OrgID, next, h.requestActor(r))
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not found")
@@ -113,30 +113,7 @@ func (h *Handler) updateComponent(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "update_component", err)
 		return
 	}
-	h.audit(r, sp.OrgID, "statuspage.component.update", componentUpdateAuditTarget(sp, c, updated))
 	writeJSON(w, http.StatusOK, updated)
-}
-
-// componentUpdateAuditTarget is a component edit's target: the component, by its new name, and the
-// presentation fields the edit changed, or "nothing" (defect B, iter-0229). Texts are not repeated.
-func componentUpdateAuditTarget(sp domain.StatusPage, before, after domain.Component) string {
-	var changed []string
-	if after.Name != before.Name {
-		changed = append(changed, "name")
-	}
-	if after.Description != before.Description {
-		changed = append(changed, "description")
-	}
-	if after.GroupName != before.GroupName {
-		changed = append(changed, "group")
-	}
-	if after.Position != before.Position {
-		changed = append(changed, "position")
-	}
-	if after.ManualStatus != before.ManualStatus {
-		changed = append(changed, "manual_status")
-	}
-	return componentAuditTarget(sp, after) + " · changed: " + changedList(changed)
 }
 
 // conversionTargetBody is the shared request shape of preview and confirm.
@@ -183,7 +160,7 @@ func (h *Handler) previewComponentConversion(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var body conversionTargetBody
-	if !decodeJSON(w, r, &body) || !bindingIDsWellFormed(w, body.MonitorID, body.ServiceID) {
+	if !decodeJSON(w, r, &body) || !h.optionalIDs(w, &body.MonitorID, &body.ServiceID) {
 		return
 	}
 	plan, err := h.store.PreviewComponentConversion(r.Context(), sp.OrgID, c.ID, body.target())
@@ -204,7 +181,7 @@ func (h *Handler) confirmComponentConversion(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var body conversionTargetBody
-	if !decodeJSON(w, r, &body) || !bindingIDsWellFormed(w, body.MonitorID, body.ServiceID) {
+	if !decodeJSON(w, r, &body) || !h.optionalIDs(w, &body.MonitorID, &body.ServiceID) {
 		return
 	}
 	if body.Revision == nil || body.PageGeneration == nil {
@@ -233,11 +210,11 @@ func (h *Handler) writeConversionError(w http.ResponseWriter, err error) bool {
 	case errors.Is(err, store.ErrComponentConversionStale):
 		// The name the spec fixed (invariant 70), so a client can branch on it rather than on
 		// prose: the page changed under the preview, re-read and try again.
-		writeError(w, http.StatusConflict, "page_configuration_stale: "+err.Error())
+		writeError(w, http.StatusConflict, "page_configuration_stale: "+refusalText(err, store.ErrComponentConversionStale))
 	case errors.Is(err, store.ErrComponentConversionTarget):
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, http.StatusBadRequest, refusalText(err, store.ErrComponentConversionTarget))
 	case errors.Is(err, store.ErrPageComponentCeiling):
-		writeError(w, http.StatusConflict, err.Error())
+		writeError(w, http.StatusConflict, refusalText(err, store.ErrPageComponentCeiling))
 	default:
 		h.serverError(w, "component_conversion", err)
 	}
@@ -252,6 +229,21 @@ func (h *Handler) buildConversionPreview(
 	comps, err := h.store.ListComponentsByPage(ctx, sp.ID)
 	if err != nil {
 		h.serverError(w, "list_components", err)
+		return conversionPreviewView{}, false
+	}
+	// The plan was computed in the store's transaction and this list is read in another: the
+	// component, or its whole page, deleted between the two is not in it. A preview of a line that no
+	// longer exists is not found, as when the plan itself finds it gone — never 200 over a page
+	// without it (iter-0232 item 14, D-0297).
+	found := false
+	for _, c := range comps {
+		if c.ID == plan.Proposed.ID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "not found")
 		return conversionPreviewView{}, false
 	}
 	// The PROPOSED page is the current one with this component substituted — the whole page,
@@ -302,7 +294,7 @@ func previewComponentView(c domain.Component, res componentResolution) component
 // preview is more than a diff: an operator about to publish `no_data` to customers should read
 // that sentence before clicking, not after.
 func conversionNotes(plan store.ComponentConversionPlan, after componentResolution) []string {
-	var notes []string
+	notes := []string{} // nothing to say: [], never null (iter-0232 round 4)
 	if plan.NoOp {
 		return append(notes, "This component already renders from that source; confirming changes nothing.")
 	}
@@ -340,11 +332,11 @@ func (h *Handler) setMonitorSuccessor(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ServiceID string `json:"service_id"`
 	}
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || !h.optionalIDs(w, &body.ServiceID) {
 		return
 	}
 	updated, err := h.store.SetMonitorSuccessor(r.Context(), proj.ID, mon.ID, body.ServiceID, h.graphActor(r))
-	if !h.writeLifecycleError(w, err) {
+	if !h.writeLifecycleError(w, r, mon.ID, err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -358,7 +350,7 @@ func (h *Handler) retireMonitor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated, err := h.store.RetireMonitor(r.Context(), proj.ID, mon.ID, h.graphActor(r))
-	if !h.writeLifecycleError(w, err) {
+	if !h.writeLifecycleError(w, r, mon.ID, err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -371,7 +363,7 @@ func (h *Handler) reactivateMonitor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated, err := h.store.ReactivateMonitor(r.Context(), proj.ID, mon.ID, h.graphActor(r))
-	if !h.writeLifecycleError(w, err) {
+	if !h.writeLifecycleError(w, r, mon.ID, err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -403,8 +395,11 @@ func (h *Handler) convertCompositeToService(w http.ResponseWriter, r *http.Reque
 	if r.ContentLength > 0 && !decodeJSON(w, r, &body) {
 		return
 	}
+	if !h.idList(w, body.SLI) {
+		return
+	}
 	got, err := h.store.ConvertCompositeToService(r.Context(), proj.ID, mon.ID, body.SLI, h.graphActor(r))
-	if !h.writeLifecycleError(w, err) {
+	if !h.writeLifecycleError(w, r, mon.ID, err) {
 		return
 	}
 	status := http.StatusCreated
@@ -416,29 +411,38 @@ func (h *Handler) convertCompositeToService(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-// writeLifecycleError maps the composite-lifecycle refusals. Each one is an answer the operator
-// can act on, which is why none of them falls through to a 500.
-func (h *Handler) writeLifecycleError(w http.ResponseWriter, err error) bool {
+// writeLifecycleError maps the composite-lifecycle refusals of the monitor monitorID. Each one is an
+// answer the operator can act on, which is why none of them falls through to a 500.
+func (h *Handler) writeLifecycleError(w http.ResponseWriter, r *http.Request, monitorID string, err error) bool {
 	switch {
 	case err == nil:
 		return true
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not found")
 	case errors.Is(err, store.ErrMonitorAlreadyRetired), errors.Is(err, store.ErrMonitorNotRetired):
-		writeError(w, http.StatusConflict, err.Error())
+		writeError(w, http.StatusConflict, refusalText(err, store.ErrMonitorAlreadyRetired, store.ErrMonitorNotRetired))
 	case errors.Is(err, store.ErrSuccessorNotAService):
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, http.StatusBadRequest, refusalText(err, store.ErrSuccessorNotAService))
 	case errors.Is(err, store.ErrCompositeNotComposite),
 		errors.Is(err, store.ErrNotAComposite),
 		errors.Is(err, store.ErrCompositeQuorumNotTranslatable),
+		errors.Is(err, store.ErrCompositeQuorumOutOfRange),
 		errors.Is(err, store.ErrCompositeSLIRequired),
 		errors.Is(err, store.ErrCompositeSLINotAChild),
 		errors.Is(err, store.ErrCompositeChildMissing):
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, http.StatusBadRequest, refusalText(err, store.ErrCompositeNotComposite, store.ErrNotAComposite,
+			store.ErrCompositeQuorumNotTranslatable, store.ErrCompositeQuorumOutOfRange, store.ErrCompositeSLIRequired, store.ErrCompositeSLINotAChild,
+			store.ErrCompositeChildMissing))
 	case errors.Is(err, store.ErrServiceSlugTaken), errors.Is(err, store.ErrConflict):
-		writeError(w, http.StatusConflict, err.Error())
+		writeError(w, http.StatusConflict, refusalText(err, store.ErrServiceSlugTaken, store.ErrConflict))
+	case errors.Is(err, store.ErrCompositeChangedDuringConversion):
+		// Edits of the composite's children kept landing while it was converted (iter-0232 round 5):
+		// a concurrent change, nothing written, the same request may be sent again.
+		writeError(w, http.StatusConflict, refusalText(err, store.ErrCompositeChangedDuringConversion))
 	case errors.Is(err, store.ErrManagedByFile), errors.Is(err, store.ErrServiceManagedByFile):
-		writeError(w, http.StatusConflict, err.Error())
+		// The monitor routes' answer, on every route that refuses a file-managed monitor
+		// (iter-0232 round 2, defect 9): the code and the monitor's provenance.
+		h.rejectIfManaged(w, r, monitorID, err)
 	default:
 		h.serverError(w, "monitor_lifecycle", err)
 	}

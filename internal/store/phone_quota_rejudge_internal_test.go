@@ -29,7 +29,7 @@ func (w quotaWorld) saveInstanceQuota(t *testing.T, sms, minutes, projectSMS, pr
 	}
 	inst.QuotaSMSSegments, inst.QuotaCallMinutes = sms, minutes
 	inst.ProjectQuotaSMSSegments, inst.ProjectQuotaCallMinutes = projectSMS, projectMinutes
-	if err := w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureActor); err != nil {
 		t.Fatalf("instance save: %v", err)
 	}
 }
@@ -213,12 +213,12 @@ func TestPhoneQuotaUnchangedLimitResetsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	inst.Storm.PerNumberPerHour = 7 // something else changes
-	if err := w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	inst.QuotaSMSSegments, inst.ProjectQuotaSMSSegments = nil, nil // not named: kept as stored
 	if err := w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true,
-		KeepQuota: domain.TelephonyQuotaKeep{SMSSegments: true, ProjectSMSSegments: true}}); err != nil {
+		KeepQuota: domain.TelephonyQuotaKeep{SMSSegments: true, ProjectSMSSegments: true}}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	pt := ppBlock(true, 3)
@@ -352,7 +352,7 @@ func TestPhoneQuotaReservationAtTheLargestLimit(t *testing.T) {
 	w.mustReserve(t, w.sms(t, w.plain, w.chPlain, 1, 1, false), domain.PhoneReservationQuotaExceeded)
 }
 
-// doneOrBlocked waits for done to deliver, or for a backend of the test database to wait for a lock —
+// doneOrBlocked waits for done to deliver, or for a backend of the world's store to wait for a lock —
 // whichever comes first — failing after 15 s. finished says done delivered (its error is then
 // checked); otherwise the change is blocked and the caller collects done later.
 func (w quotaWorld) doneOrBlocked(t *testing.T, done <-chan error) (finished bool) {
@@ -367,9 +367,10 @@ func (w quotaWorld) doneOrBlocked(t *testing.T, done <-chan error) (finished boo
 			return true
 		case <-time.After(20 * time.Millisecond):
 		}
-		var waiting int
-		if err := w.st.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_stat_activity
-			 WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiting); err != nil {
+		// The lock is held by the code under test, stopped in its transaction by a step hook: the
+		// waiter and its holder are both backends of the world's own store (lockWaitersInStore).
+		waiting, err := lockWaitersInStore(w.ctx, w.st, "true")
+		if err != nil {
 			t.Fatal(err)
 		}
 		if waiting > 0 {
@@ -408,7 +409,7 @@ func TestPhoneQuotaClaimCommittedWhileTheSaveWaitsIsJudgedAnew(t *testing.T) {
 			inst, err := w.st.GetTelephonySettings(w.ctx)
 			if err == nil {
 				inst.QuotaSMSSegments = qn(1000)
-				err = w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true})
+				err = w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureActor)
 			}
 			done <- err
 		}()
@@ -474,7 +475,7 @@ func TestPhoneQuotaReservationInFlightAcrossARaise(t *testing.T) {
 				return err
 			}
 			inst.QuotaSMSSegments = qn(1000)
-			return w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true})
+			return w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureActor)
 		})
 		w.wantMarks(t, "after both", qI, "", qSMS, 0, false)
 		if status != domain.PhoneReservationQuotaExceeded || !waited {
@@ -494,7 +495,7 @@ func TestPhoneQuotaReservationInFlightAcrossARaise(t *testing.T) {
 				return err
 			}
 			inst.ProjectQuotaSMSSegments = qn(1000)
-			return w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true})
+			return w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureActor)
 		})
 		w.wantMarks(t, "after both", qP, w.plain, qSMS, 0, false)
 		if status != domain.PhoneReservationQuotaExceeded || !waited {
@@ -543,7 +544,7 @@ func TestPhoneQuotaChargeInFlightAcrossARaise(t *testing.T) {
 					return err
 				}
 				inst.QuotaSMSSegments = qn(1000)
-				return w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true})
+				return w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureActor)
 			},
 			qI, func(quotaWorld) string { return "" }},
 		{"a block's own pair",
@@ -652,7 +653,7 @@ func TestPhoneQuotaSavesAndReservationsConcurrently(t *testing.T) {
 			return err
 		}
 		inst.QuotaSMSSegments, inst.ProjectQuotaSMSSegments = qn(6+i%3), qn(7-i%3)
-		return w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true})
+		return w.st.SaveTelephonySettings(w.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureActor)
 	})
 	run(func(i int) error {
 		pt := ppBlock(true, 0)

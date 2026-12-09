@@ -118,6 +118,7 @@ func (s *Store) materializeBucketTx(ctx context.Context, tx pgx.Tx, projectID, s
 	// the write. The upsert closes it, because that ingest then blocks on the same key.
 	var generation int64
 	if err := tx.QueryRow(ctx,
+		// lock-order: one service row, the one being materialized.
 		`INSERT INTO service_bucket_ingest (service_id, project_id, bucket_start, ingest_generation)
 		 VALUES ($1,$2,$3,0)
 		 ON CONFLICT (service_id, bucket_start)
@@ -231,6 +232,7 @@ func (s *Store) materializeBucketTx(ctx context.Context, tx pgx.Tx, projectID, s
 
 	d := bucket.Durations
 	if _, err := tx.Exec(ctx,
+		// lock-order: one service row, the one being materialized.
 		`INSERT INTO service_reliability_buckets
 		   (service_id, project_id, epoch_id, bucket_start, bucket_size_us,
 		    good_us, bad_us, unknown_us, excluded_us,

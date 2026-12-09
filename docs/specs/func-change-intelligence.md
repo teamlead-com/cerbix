@@ -109,7 +109,8 @@ by any route; retention removes whole changes by age (D9). Replaying a phase wit
 200 with the existing row (a pipeline retry is not an error); replaying it with a different body is 409
 `phase_exists` naming the differing field. **IDENTICAL (review P1-1)** means: the client-owned canonical
 fields — `kind`, `occurred_at` (UTC, microseconds), `ref`, `url`, `decision_id` — are equal after the
-normalization of D2. The server-derived fields (`actor_label`, `actor_user_id`, `via_token`,
+normalization of D2 (`decision_id` is judged as sent, not normalized: one with white space alone or at an end is
+400 `an id in the request is not a UUID`, so an accepted one holds none — iter-0232 round 6, D-0297). The server-derived fields (`actor_label`, `actor_user_id`, `via_token`,
 `recorded_at`) take no part: a retry under a rotated token, or by a person re-running the pipeline, is
 200 with the ORIGINAL row — original actor, original `recorded_at` — writes nothing and emits nothing
 (recording is not an audit event, D5). The order is: `started` may be followed by exactly one of
@@ -397,7 +398,7 @@ Twenty-three, compared as a SET against the traceability map by `make docs-check
 2. the enums are closed and every scalar is bounded on the wire and in the schema (D2); an unknown field
    in the body is 400 naming it; an `http://` url is refused;
 3. a phase row is never updated or deleted by any route; a replay whose client-owned canonical fields
-   (`kind`, `occurred_at`, `ref`, `url`, `decision_id`, after D2 normalization) are equal is 200 with the
+   (`kind`, `occurred_at`, `ref`, `url`, `decision_id`, after D2 normalization; `decision_id` judged as sent) are equal is 200 with the
    ORIGINAL row regardless of actor, writes nothing and emits nothing; a differing replay is 409
    `phase_exists` naming the field;
 4. the phase order is the domain's: `started` then exactly one terminal, a terminal alone accepted, a

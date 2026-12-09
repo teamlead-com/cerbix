@@ -219,7 +219,7 @@ value as it stores it today; no door starts or stops trimming, with one exceptio
 | Status page title, component name | `POST` | `PATCH` |
 | Escalation policy name, on-call schedule name | `POST` | `PUT` of the whole object |
 | Incident title | `POST` incident (refused); Alertmanager, automatic incidents (cut) | no door |
-| Incident update body | `POST` incident — its opening body — and `POST` update (refused); Alertmanager's opening body, and the bodies the system writes through `CreateIncidentBySystem` / `AddIncidentUpdateBySystem` (cut) | no door |
+| Incident update body | `POST` incident — its opening body — and `POST` update (refused); Alertmanager's opening body, and the bodies the system writes through `OpenAutoIncidentOfTransition` / `ResolveAutoIncidentOfTransition` (cut) | no door |
 | User display name | sign-in by OIDC and by a machine client (cut) | each sign-in |
 
 Details:

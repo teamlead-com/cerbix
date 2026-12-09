@@ -86,7 +86,11 @@ shape to an existing table, from write paths that already own a transaction.
 **D1 — only principal writes are audited (owner, 2026-09-01).** Audited: the manual create, the
 Alertmanager receiver's create and its resolve (both authenticated as a project write with a token —
 `internal/api/handlers_alertmanager.go`), the status change and the note (`POST …/incidents/{id}/updates`),
-the acknowledgement (`internal/api/handlers_escalation.go`), and the postmortem upsert. Two reasons,
+the acknowledgement (`internal/api/handlers_escalation.go`), the postmortem upsert, and the resolve of a
+service's auto-incident that a principal's act causes (FR-021 §16.4a): deleting the service
+(`DeleteService`) and a paging-policy edit that switches ownership off or no longer pages the announced
+state (`UpdateServiceAlertPolicy`) each write an `incident.status` row naming that principal, in the
+act's transaction (iter-0232 round 6). Two reasons,
 both already precedent in this tree: a machine's work IS recorded — in the incident's own timeline,
 which names `system` as the author and is the document an operator reads for it — and a flapping
 service would bury an organization's audit log under its own heartbeat, which is exactly why D10 of
@@ -95,27 +99,37 @@ override mutations.
 
 The machine set is defined by ENUMERATING ITS WRITERS, not by a family of markers. Revision 1 wrote
 "the notes appended through the marker guard", which is not a definition: the `🕸 Impact:` note is a
-direct insert, and `⏸ Suppressed:` has two independent writers in two different files. The nine, in
-four families:
+direct insert, and `⏸ Suppressed:` has two independent writers in two different files. The writers are
+the exported entries of `internal/store` that write an incident or a line of its timeline and take no
+`AuditActor` — the doors the incident-door guard finds by type (`internal/api/incidentdoors_types_test.go`,
+iter-0232 round 5 step 11) and holds equal to `systemDoors` (`internal/api/incidentdoors_test.go`). Twelve,
+each with its machine caller:
 
-| # | Writer | File | What it writes |
-|---|---|---|---|
-| 1 | `CreateIncident` via the reconciler | `internal/ingest/reconciler.go` | the monitor auto-incident and its opening update |
-| 2 | `AddIncidentUpdate` via the reconciler | `internal/ingest/reconciler.go` | the monitor auto-resolve |
-| 3 | `OpenServiceIncidentTx` | `internal/store/serviceincidents.go` | the service auto-incident |
-| 4 | `ResolveServiceIncidentTx` | `internal/store/serviceincidents.go` | the service auto-resolve |
-| 5 | `AppendIncidentContext` | `internal/store/incidentcontext.go` | the `⚡ Context:` note |
-| 6a | `AppendSuppressionNote` | `internal/store/dependencies.go` | the `⏸ Suppressed:` note, dependency flavour, on the pool |
-| 6b | `appendSuppressionNoteTx` | `internal/store/alertdelegation.go` | the `⏸ Suppressed:` note, delegation flavour, in the caller's transaction |
-| 7a | the `🚀 Changes:` note | `internal/store/change.go` | FR-025's correlation note |
-| 7b | `CorrelateIncident` | `internal/store/serviceimpact.go` | the impact links and their `🕸 Impact:` note, a DIRECT insert |
+| # | Writer | File | Machine caller | What it writes |
+|---|---|---|---|---|
+| 1 | `OpenAutoIncidentOfTransition` | `internal/store/incidents.go` | the reconciler (`internal/ingest/reconciler.go`) | the monitor auto-incident and its opening update |
+| 2 | `ResolveAutoIncidentOfTransition` | `internal/store/incidents.go` | the reconciler | the monitor auto-resolve |
+| 3 | `OpenServiceIncidentTx` | `internal/store/serviceincidents.go` | `EvaluateServiceAlerts`, in `internal/store` | the service auto-incident |
+| 4 | `ResolveServiceIncidentTx` | `internal/store/serviceincidents.go` | `EvaluateServiceAlerts`, in `internal/store` | the service auto-resolve |
+| 5 | `EvaluateServiceAlerts` | `internal/store/leadership.go` | the scheduler's leader | through 3 and 4: opens and resolves service incidents, and raises an open one's impact |
+| 6 | `AdvanceEscalations` | `internal/store/escalation.go` | the scheduler's escalation tick | an incident's escalation step and its last-escalated instant |
+| 7 | `ApplyFileManagedBundle` | `internal/store/fileapply.go` | a file provider's leader (`internal/fileprovider`) | the §16.4a resolve of a service's auto-incident when the file switches its paging ownership off or no longer pages the announced state |
+| 8 | `AppendIncidentContext` | `internal/store/incidentcontext.go` | the outbox worker | the `⚡ Context:` note |
+| 9a | `AppendSuppressionNote` | `internal/store/dependencies.go` | the outbox worker | the `⏸ Suppressed:` note, dependency flavour, on the pool |
+| 9b | `RecordSuppression` (`appendSuppressionNoteTx`) | `internal/store/alertdelegation.go` | the outbox worker | the `⏸ Suppressed:` note, delegation flavour, in the caller's transaction |
+| 10 | `LinkPrecedingChanges` | `internal/store/change.go` | the outbox worker | FR-025's `🚀 Changes:` correlation note |
+| 11 | `CorrelateIncident` | `internal/store/serviceimpact.go` | the outbox worker | the impact links and their `🕸 Impact:` note, a DIRECT insert |
 
-None of them writes an audit row, and each has its own case in §7 — a writer that grows a sibling
-without a case is a gap this table exists to make visible.
+None of them writes an audit row — `internal/api` reaches none of them (invariant 4's guards) — and a writer
+that grows a sibling without a row here is a gap this table exists to make visible. The round-5 guard
+also reported three entries that `internal/api` calls: `DeleteService` and `UpdateServiceAlertPolicy`,
+whose §16.4a resolve is now the principal's audited write above, and `SetServiceBurnAlerting`, which
+closes burn announcements only and writes no incident (the guard follows its constant burn filter into
+the branch that would resolve one, round 6).
 
 **D2 — the row is written inside the mutating transaction.** Not the best-effort `h.audit(...)` helper
-of `internal/api/handlers_audit.go`, which runs after the mutation on the pool and only logs its own
-failure. The pattern is `insertGateAudit` (`internal/store/gate.go`): a store-level helper taking the
+`internal/api/handlers_audit.go` had then, which ran after the mutation on the pool and only logged its own
+failure (iter-0232 round 7 removed it: every audited act now writes its row in its own transaction). The pattern is `insertGateAudit` (`internal/store/gate.go`): a store-level helper taking the
 caller's `pgx.Tx`, resolving the organization from the project in the same statement. Each incident
 writer owns a transaction — `CreateIncident`, `AddIncidentUpdate` and `AcknowledgeIncident` in
 `internal/store/incidents.go` begin one — so the audit insert joins work that is already atomic, and
@@ -298,7 +312,7 @@ answer. A spec that needed a column here would be D9's declined follow-up, not t
    anchor, and one whose service was deleted, both audit to that organization.
 6. `actor_user_id` is the principal's user uuid, and NULL exactly when the principal is a synthetic
    token identity; `via_token` is true exactly for a token principal.
-7. A machine write produces NO row, for each of the NINE writers named in D1's table — including both
+7. A machine write produces NO row, for each of the writers named in D1's table — including both
    `⏸ Suppressed:` writers, which live in different files and have different idempotency keys, and
    the `🕸 Impact:` note, which is a direct insert rather than a marker-guarded one.
 8. The action is one of the five constants of D4, and the incident audit helper accepts nothing else;
@@ -392,7 +406,9 @@ organization · a session user → `actor_user_id` set, `via_token` false · a C
 `actor_user_id` NULL, `via_token` true, label in the target · an OIDC client-credentials principal →
 a real user uuid, `via_token` true.
 
-*Machine paths, one case per writer of D1's table (nine):* the reconciler's auto-open and its
+*Machine paths, one case per writer of D1's table as revision 3 had it (nine; the evaluator, the
+escalation tick and the file provider's resolve were added to the table in iter-0232 round 6 and are
+held by the incident-door guards):* the reconciler's auto-open and its
 auto-resolve → the incident exists, its timeline names the system author, `audit_logs` is empty ·
 `OpenServiceIncidentTx` and `ResolveServiceIncidentTx` → same · `AppendIncidentContext` writing a
 `⚡ Context:` note → same · `AppendSuppressionNote` (dependency flavour, on the pool) → same ·
@@ -443,7 +459,8 @@ The owner ordered it closed with the rest of the canary residuals (2026-09-03). 
 FR-026's own decisions to the monitor writers, unchanged, and says where they do not apply.
 
 **D11 — the same three principals, the same validated actor, the same door split.** The three monitor
-writers the API reaches — `CreateMonitorByPrincipal`, `UpdateMonitorByPrincipal`,
+writers the API reaches — `CreateMonitorWithLinksByPrincipal` (since iter-0232 round 5 the one create door, and a
+multi-region set's `CreateMonitorSetByPrincipal`), `UpdateMonitorByPrincipal`,
 `DeleteMonitorByPrincipal` — take an `AuditActor` (D3) and write ONE row inside the mutating
 transaction (D2); a failed insert aborts the write (D7). No `…BySystem` door exists for a monitor,
 because no machine writer needs one: the file provider has its own writer (`fileapply.go`) and is

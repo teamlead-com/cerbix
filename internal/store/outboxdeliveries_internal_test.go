@@ -189,13 +189,13 @@ func TestAReplayKeepsTheRecords(t *testing.T) {
 	mustRecordOutboxDelivery(t, st, two, domain.TargetSubscriber, domain.SubscriberTargetKey("a@x.org"))
 	mustRecordOutboxDelivery(t, st, three, domain.TargetChannel, "c3")
 
-	if _, err := st.ReplayDeadOutbox(ctx, one); err != nil {
+	if _, err := st.ReplayDeadOutbox(ctx, one, fixtureActor); err != nil {
 		t.Fatalf("replay one: %v", err)
 	}
 	if n := countOutboxDeliveries(t, st, one); n != 1 {
 		t.Fatalf("after ReplayDeadOutbox the event has %d records, want 1", n)
 	}
-	if n, err := st.ReplayAllDeadOutbox(ctx); err != nil || n != 2 {
+	if n, err := st.ReplayAllDeadOutbox(ctx, fixtureActor); err != nil || n != 2 {
 		t.Fatalf("replay all = %d, %v; want 2", n, err)
 	}
 	for ev, want := range map[string]int{one: 1, two: 2, three: 1} {

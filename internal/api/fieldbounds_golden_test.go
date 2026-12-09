@@ -29,6 +29,8 @@ import (
 	"github.com/teamlead-com/cerbix/internal/fileprovider"
 	"github.com/teamlead-com/cerbix/internal/ingest"
 	"github.com/teamlead-com/cerbix/internal/settings"
+	"github.com/teamlead-com/cerbix/internal/store"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // captureSink is the agent results' result sink: it keeps what the API hands the pipeline.
@@ -326,7 +328,13 @@ func TestFR046I8AnswersUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode bundle: %v", err)
 	}
-	res, err := e.st.ApplyFileManagedBundle(e.ctx, "platform", dp, "acme-prod.yaml", time.Hour, 0, true)
+	// The product applies a bundle only as a file provider's leader (iter-0232 round 5 item 11).
+	provider, elected, err := e.st.TryBecomeLongLivedLeader(e.ctx, testdb.LockKey(), store.LeaderHolderFileProvider)
+	if err != nil || !elected {
+		t.Fatalf("elect a file provider's leader: elected %v, %v", elected, err)
+	}
+	defer provider.Release()
+	res, err := provider.ApplyFileManagedBundle(e.ctx, "platform", dp, "acme-prod.yaml", time.Hour, 0, true)
 	if err != nil {
 		t.Fatalf("apply bundle: %v", err)
 	}
@@ -334,7 +342,7 @@ func TestFR046I8AnswersUnchanged(t *testing.T) {
 	svcID := e.storedOne(`SELECT id::text FROM services WHERE slug = 'storefront'`)
 	g.answer("GET bundle service", e.do(http.MethodGet, "/api/v1/projects/"+e.projID+"/services/"+svcID, ""))
 	g.stored("stored bundle service hash", e.storedOne(`SELECT spec_hash FROM managed_services WHERE service_id = $1`, svcID))
-	res, err = e.st.ApplyFileManagedBundle(e.ctx, "platform", dp, "acme-prod.yaml", time.Hour, 0, true)
+	res, err = provider.ApplyFileManagedBundle(e.ctx, "platform", dp, "acme-prod.yaml", time.Hour, 0, true)
 	if err != nil {
 		t.Fatalf("apply bundle again: %v", err)
 	}

@@ -3,6 +3,7 @@ import { ref } from "vue";
 import { RouterLink } from "vue-router";
 import BrandMark from "@/components/BrandMark.vue";
 import { useTheme } from "@/composables/useTheme";
+import { refusalSentence } from "@/lib/passwordReset";
 
 const { toggle } = useTheme();
 const email = ref("");
@@ -21,8 +22,13 @@ async function submit() {
     });
     // The endpoint always returns 200 (no account enumeration); show the same
     // confirmation regardless.
-    if (res.ok) sent.value = true;
-    else error.value = "Could not reach the server. Try again.";
+    if (res.ok) {
+      sent.value = true;
+      return;
+    }
+    // iter-0232 round 2 (defect 3): the server answered, so the refusal is said in its own words —
+    // "Could not reach the server" is only for a request that got no answer.
+    error.value = await refusalSentence(res, "Could not send the reset link. Try again.");
   } catch {
     error.value = "Could not reach the server. Try again.";
   } finally {

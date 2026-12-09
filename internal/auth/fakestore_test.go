@@ -26,8 +26,12 @@ type fakeStore struct {
 	touched     []string                         // token ids touched
 	seenTouched []string                         // user ids whose last_seen_at was refreshed
 	seenErr     error                            // TouchUserSeen fails with this when set
-	oidc        *domain.OIDCSettings             // nil = no DB override
-	nextID      int
+	sessionErr  error                            // CreateSession fails with this when set
+	// fail, by method name, is an error the method returns instead of its result (iter-0232 round 7):
+	// a store error a door meets — a deadlock victim, a reference deleted meanwhile, a real failure.
+	fail   map[string]error
+	oidc   *domain.OIDCSettings // nil = no DB override
+	nextID int
 	// afterListMemberships, when set, runs right after ListMembershipsForUser read its result —
 	// the window in which a concurrent sign-in could flip a machine to human.
 	afterListMemberships func(userID string)
@@ -51,6 +55,9 @@ func newFakeStore() *fakeStore {
 func (f *fakeStore) UpsertMachineUserByOIDCIdentity(_ context.Context, _, sub, email, displayName string) (domain.User, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.fail["UpsertMachineUserByOIDCIdentity"]; err != nil {
+		return domain.User{}, err
+	}
 	u, ok := f.usersBySub[sub]
 	if ok && u.Kind != domain.UserKindMachine {
 		return domain.User{}, store.ErrSubjectIsHuman
@@ -69,6 +76,9 @@ func (f *fakeStore) UpsertMachineUserByOIDCIdentity(_ context.Context, _, sub, e
 func (f *fakeStore) UpsertHumanUserByOIDCIdentity(_ context.Context, _, sub, email, displayName string) (domain.User, store.HumanFlip, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.fail["UpsertHumanUserByOIDCIdentity"]; err != nil {
+		return domain.User{}, store.HumanFlip{}, err
+	}
 	var flip store.HumanFlip
 	u, ok := f.usersBySub[sub]
 	switch {
@@ -97,6 +107,9 @@ func (f *fakeStore) upsertHuman(ctx context.Context, issuer, sub, email, display
 func (f *fakeStore) SetGlobalAdmin(_ context.Context, id string, admin bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.fail["SetGlobalAdmin"]; err != nil {
+		return err
+	}
 	u, ok := f.usersByID[id]
 	if !ok {
 		return store.ErrNotFound
@@ -110,6 +123,9 @@ func (f *fakeStore) SetGlobalAdmin(_ context.Context, id string, admin bool) err
 func (f *fakeStore) GetUser(_ context.Context, id string) (domain.User, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.fail["GetUser"]; err != nil {
+		return domain.User{}, err
+	}
 	u, ok := f.usersByID[id]
 	if !ok {
 		return domain.User{}, store.ErrNotFound
@@ -119,6 +135,10 @@ func (f *fakeStore) GetUser(_ context.Context, id string) (domain.User, error) {
 
 func (f *fakeStore) ListMembershipsForUser(_ context.Context, userID string) ([]domain.Membership, error) {
 	f.mu.Lock()
+	if err := f.fail["ListMembershipsForUser"]; err != nil {
+		f.mu.Unlock()
+		return nil, err
+	}
 	out := f.memberships[userID]
 	hook := f.afterListMemberships
 	f.mu.Unlock()
@@ -131,6 +151,12 @@ func (f *fakeStore) ListMembershipsForUser(_ context.Context, userID string) ([]
 func (f *fakeStore) CreateSession(_ context.Context, userID, token string, expiresAt time.Time) (store.Session, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.fail["CreateSession"]; err != nil {
+		return store.Session{}, err
+	}
+	if f.sessionErr != nil {
+		return store.Session{}, f.sessionErr
+	}
 	s := store.Session{ID: "sess-" + token, UserID: userID, CreatedAt: time.Now(), ExpiresAt: expiresAt}
 	f.sessions[store.HashToken(token)] = s
 	return s, nil
@@ -139,6 +165,9 @@ func (f *fakeStore) CreateSession(_ context.Context, userID, token string, expir
 func (f *fakeStore) SessionByToken(_ context.Context, token string) (store.Session, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.fail["SessionByToken"]; err != nil {
+		return store.Session{}, err
+	}
 	s, ok := f.sessions[store.HashToken(token)]
 	if !ok || s.ExpiresAt.Before(time.Now()) {
 		return store.Session{}, store.ErrNotFound
@@ -149,6 +178,9 @@ func (f *fakeStore) SessionByToken(_ context.Context, token string) (store.Sessi
 func (f *fakeStore) DeleteSession(_ context.Context, token string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.fail["DeleteSession"]; err != nil {
+		return err
+	}
 	delete(f.sessions, store.HashToken(token))
 	return nil
 }
@@ -173,6 +205,9 @@ func (f *fakeStore) DeleteSessionsByUser(_ context.Context, userID, exceptToken 
 func (f *fakeStore) CreateAuthFlow(_ context.Context, fl store.AuthFlow) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.fail["CreateAuthFlow"]; err != nil {
+		return err
+	}
 	f.flows[fl.State] = fl
 	return nil
 }
@@ -180,6 +215,9 @@ func (f *fakeStore) CreateAuthFlow(_ context.Context, fl store.AuthFlow) error {
 func (f *fakeStore) TakeAuthFlow(_ context.Context, state string) (store.AuthFlow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.fail["TakeAuthFlow"]; err != nil {
+		return store.AuthFlow{}, err
+	}
 	fl, ok := f.flows[state]
 	if !ok || fl.ExpiresAt.Before(time.Now()) {
 		return store.AuthFlow{}, store.ErrNotFound
@@ -204,6 +242,9 @@ func (f *fakeStore) CreateLocalUser(_ context.Context, email, displayName, passw
 func (f *fakeStore) LocalCredentialByEmail(_ context.Context, email string) (store.LocalCredential, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.fail["LocalCredentialByEmail"]; err != nil {
+		return store.LocalCredential{}, err
+	}
 	c, ok := f.localCreds[email]
 	if !ok {
 		return store.LocalCredential{}, store.ErrNotFound
@@ -220,6 +261,9 @@ func (f *fakeStore) CountUsers(_ context.Context) (int64, error) {
 func (f *fakeStore) ApiTokenByHash(_ context.Context, hash string) (domain.ApiToken, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.fail["ApiTokenByHash"]; err != nil {
+		return domain.ApiToken{}, err
+	}
 	t, ok := f.apiTokens[hash]
 	if !ok {
 		return domain.ApiToken{}, store.ErrNotFound
@@ -299,6 +343,9 @@ type resetTok struct {
 func (f *fakeStore) CreatePasswordResetToken(_ context.Context, userID, tokenHash string, expiresAt time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.fail["CreatePasswordResetToken"]; err != nil {
+		return err
+	}
 	if f.resetTokens == nil {
 		f.resetTokens = map[string]resetTok{}
 	}
@@ -323,6 +370,9 @@ func (f *fakeStore) ConsumePasswordResetToken(_ context.Context, tokenHash strin
 func (f *fakeStore) ResetPasswordWithToken(_ context.Context, tokenHash, passwordHash string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.fail["ResetPasswordWithToken"]; err != nil {
+		return "", err
+	}
 	t, ok := f.resetTokens[tokenHash]
 	if !ok || t.used || t.expires.Before(time.Now()) {
 		return "", store.ErrNotFound

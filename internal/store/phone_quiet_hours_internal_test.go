@@ -91,7 +91,10 @@ func TestQuietHoursLiveWithTheNumber(t *testing.T) {
 			t.Fatalf("zone %q: %v, want ErrQuietHoursUnknownZone", tz, err)
 		}
 	}
-	got, _ = w.st.GetUserPhone(w.ctx, uid)
+	got, err = w.st.GetUserPhone(w.ctx, uid)
+	if err != nil {
+		t.Fatalf("GetUserPhone: %v", err)
+	}
 	wantQuietHours(t, "after the refused zones", got.QuietHours, &qhNight, true)
 
 	lang := "de-DE"
@@ -112,14 +115,17 @@ func TestQuietHoursLiveWithTheNumber(t *testing.T) {
 
 	// Replacing the number keeps them, through the write and its verification.
 	code := mustSetPhone(t, w.st, w.ctx, uid, pdOther)
-	got, _ = w.st.GetUserPhone(w.ctx, uid)
+	got, err = w.st.GetUserPhone(w.ctx, uid)
+	if err != nil {
+		t.Fatalf("GetUserPhone: %v", err)
+	}
 	wantQuietHours(t, "a replaced number", got.QuietHours, &berlin, false)
-	v, err := w.st.VerifyUserPhone(w.ctx, uid, code)
+	v, err := w.st.VerifyUserPhone(w.ctx, uid, code, fixtureActor)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantQuietHours(t, "the verification's answer", v.QuietHours, &berlin, false)
-	replaced, _, err := w.st.SetUserPhone(w.ctx, uid, pdNumber)
+	replaced, _, err := w.st.SetUserPhone(w.ctx, uid, pdNumber, fixtureActor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +139,7 @@ func TestQuietHoursLiveWithTheNumber(t *testing.T) {
 
 	// Removed with the number: a new number starts without them.
 	setQuietHours(t, w, uid, &qhNight)
-	if err := w.st.DeleteUserPhone(w.ctx, uid); err != nil {
+	if err := w.st.DeleteUserPhone(w.ctx, uid, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	var rows int
@@ -144,7 +150,7 @@ func TestQuietHoursLiveWithTheNumber(t *testing.T) {
 	if _, err := w.st.pool.Exec(w.ctx, `DELETE FROM phone_verifications`); err != nil {
 		t.Fatal(err)
 	}
-	fresh, _, err := w.st.SetUserPhone(w.ctx, uid, pdNumber)
+	fresh, _, err := w.st.SetUserPhone(w.ctx, uid, pdNumber, fixtureActor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -867,7 +873,7 @@ func TestQuietHoursZoneTheDatabaseCannotLoadFailsOpen(t *testing.T) {
 		t.Fatalf("a language write: %v", err)
 	}
 	wantQuietHours(t, "a language write", p.QuietHours, &gone, false)
-	replaced, _, err := w.st.SetUserPhone(w.ctx, w.ada, "+447700900123")
+	replaced, _, err := w.st.SetUserPhone(w.ctx, w.ada, "+447700900123", fixtureActor)
 	if err != nil {
 		t.Fatalf("replacing the number: %v", err)
 	}

@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, ref } from "vue";
 import { useRoute } from "vue-router";
 import { api } from "@/api/client";
+import { refusalText, refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import BrandGlyph from "@/components/BrandGlyph.vue";
 import PastIncidentRow from "@/components/PastIncidentRow.vue";
@@ -33,30 +34,48 @@ const loading = ref(true);
 const notFound = ref(false);
 const page = ref<Render | null>(null);
 
+// iter-0232 round 3 (rule 3): only a 404 says the page is not available (an internal page answers 404
+// publicly by design). Any other refusal — with or without a body, a 2xx without one — and a rejected
+// request say the page could not be loaded; the loading always ends.
+const loadFailed = ref(false);
 async function load() {
   loading.value = true;
-  const res = await api.GET("/api/v1/public/status-pages/{slug}", {
-    params: { path: { slug }, query: token ? { token } : {} },
-  });
-  if (res.error || !res.data) {
+  notFound.value = false;
+  loadFailed.value = false;
+  try {
+    const res = await api.GET("/api/v1/public/status-pages/{slug}", {
+      params: { path: { slug }, query: token ? { token } : {} },
+    });
+    if (!unread(res) && res.data) {
+      page.value = res.data;
+      return;
+    }
+    if (res.response?.status !== 404) {
+      loadFailed.value = true;
+      return;
+    }
     // Internal pages 404 publicly by design; signed-in members preview them
     // through the authed render endpoint when the editor link carries the id.
     if (previewID) {
       const auth = await api.GET("/api/v1/status-pages/{pageID}/render", {
         params: { path: { pageID: previewID } },
       });
-      if (!auth.error && auth.data) {
+      if (!unread(auth) && auth.data) {
         page.value = auth.data;
         internalPreview.value = true;
-        loading.value = false;
+        return;
+      }
+      if (auth.response?.status !== 404 && auth.response?.status !== 403) {
+        loadFailed.value = true;
         return;
       }
     }
     notFound.value = true;
-  } else {
-    page.value = res.data;
+  } catch {
+    loadFailed.value = true;
+  } finally {
+    loading.value = false;
   }
-  loading.value = false;
 }
 
 function pct(n?: number | null) {
@@ -291,13 +310,15 @@ async function subscribe() {
         body: { email },
       },
     );
-    if (res.error) {
-      subErr.value =
-        (res.error as { error?: string })?.error || "Could not subscribe.";
+    // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too, never "Check your inbox".
+    if (refused(res)) {
+      subErr.value = refusalText(res, "Could not subscribe.");
       return;
     }
     subMsg.value = "Check your inbox to confirm your subscription.";
     subEmail.value = "";
+  } catch {
+    subErr.value = "Could not subscribe.";
   } finally {
     subscribing.value = false;
   }
@@ -307,20 +328,36 @@ async function subscribe() {
 async function handleLinkActions() {
   const confirm = route.query.confirm as string | undefined;
   const unsub = route.query.unsubscribe as string | undefined;
+  // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too — it confirmed or unsubscribed
+  // nothing — and only a refusal of the link itself (a 4xx) says the link is bad; a server error or
+  // a rejected request says the link could not be used now.
+  const linkRefused = (res: { response?: { status?: number } }) => (res.response?.status ?? 0) >= 400 && (res.response?.status ?? 0) < 500;
   if (confirm) {
-    const res = await api.POST("/api/v1/public/subscriptions/{token}/confirm", {
-      params: { path: { token: confirm } },
-    });
-    banner.value = res.error
-      ? "This confirmation link is invalid or expired."
-      : "Subscription confirmed — you’ll get status updates by email.";
+    try {
+      const res = await api.POST("/api/v1/public/subscriptions/{token}/confirm", {
+        params: { path: { token: confirm } },
+      });
+      banner.value = !refused(res)
+        ? "Subscription confirmed — you’ll get status updates by email."
+        : linkRefused(res)
+          ? "This confirmation link is invalid or expired."
+          : "Could not confirm the subscription. Open the link again later.";
+    } catch {
+      banner.value = "Could not confirm the subscription. Open the link again later.";
+    }
   } else if (unsub) {
-    const res = await api.DELETE("/api/v1/public/subscriptions/{token}", {
-      params: { path: { token: unsub } },
-    });
-    banner.value = res.error
-      ? "This unsubscribe link is invalid."
-      : "You’ve been unsubscribed.";
+    try {
+      const res = await api.DELETE("/api/v1/public/subscriptions/{token}", {
+        params: { path: { token: unsub } },
+      });
+      banner.value = !refused(res)
+        ? "You’ve been unsubscribed."
+        : linkRefused(res)
+          ? "This unsubscribe link is invalid."
+          : "Could not unsubscribe. Open the link again later.";
+    } catch {
+      banner.value = "Could not unsubscribe. Open the link again later.";
+    }
   }
 }
 
@@ -354,6 +391,14 @@ onMounted(async () => {
         <p class="mt-1 text-[13px] text-ink-3">
           It may be private, or the link may be incorrect.
         </p>
+      </div>
+      <div
+        v-else-if="loadFailed"
+        class="rounded-lg border border-border bg-surface p-10 text-center shadow-card"
+        data-testid="public-status-unread"
+      >
+        <p class="text-[15px] font-medium">Could not load this status page.</p>
+        <p class="mt-1 text-[13px] text-ink-3">Try again in a moment.</p>
       </div>
 
       <template v-else-if="page">

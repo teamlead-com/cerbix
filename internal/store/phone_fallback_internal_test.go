@@ -344,7 +344,7 @@ func TestPhoneFallbackFinishAfterDeletes(t *testing.T) {
 	ev = w.event(t)
 	w.delivery(t, ev, ann, domain.PhoneReasonQuotaExceeded)
 	c = w.claim(t, w.input(ev, other, true, ann))
-	if err := w.st.DeleteProject(w.ctx, w.org, w.project); err != nil {
+	if err := w.st.DeleteProject(w.ctx, w.org, w.project, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.st.FinishPhoneFallback(w.ctx, c, true); err != nil {
@@ -395,7 +395,7 @@ func TestPhoneFallbackFinishRacesDeletes(t *testing.T) {
 						if what == "channel" {
 							deleteErr = w.st.DeleteNotificationChannel(w.ctx, w.slack)
 						} else {
-							deleteErr = w.st.deleteProjectOnce(w.ctx, w.org, w.project)
+							deleteErr = w.st.deleteProjectOnce(w.ctx, w.org, w.project, fixtureActor)
 						}
 					}
 					wg.Add(2)
@@ -456,7 +456,7 @@ func TestPhoneFallbackReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inc, err := w.st.CreateIncidentBySystem(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: m.ID, Title: "down",
+	inc, err := w.st.OpenAutoIncidentForTest(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: m.ID, Title: "down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "system")
 	if err != nil {
 		t.Fatal(err)

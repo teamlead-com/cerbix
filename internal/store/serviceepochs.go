@@ -42,18 +42,32 @@ const MaxServicesPerMonitor = 25
 // locked and updated: the epoch and the write it describes have to become visible together
 // or not at all.
 func (s *Store) BumpEpochsForMonitor(ctx context.Context, tx pgx.Tx, projectID, monitorID string) error {
-	serviceIDs, err := servicesDeclaringMonitor(ctx, tx, projectID, monitorID)
+	return s.bumpEpochsForMonitorsTx(ctx, tx, projectID, monitorID)
+}
+
+// bumpEpochsForMonitorsTx is BumpEpochsForMonitor for every monitor a write changed (a secret's
+// rotation changes all that reference it), in the order given.
+//
+// The services come first, ALL of them, in ONE pass in id order (lock_order.go, "Rows of services"):
+// FOR NO KEY UPDATE, so two epoch writers of one service wait for each other instead of numbering
+// their epochs alike (23505), and before the first epoch, whose fan-out counter is one row every
+// epoch writer bumps. One service at a time — each monitor's services, then the next monitor's — took
+// them out of id order across monitors, and the counter between two of them, and closed a cycle with
+// every path that takes the same services in id order (iter-0232 round 7). A service deleted since
+// the unlocked read below is not locked and gets no epoch: its rows went with it.
+func (s *Store) bumpEpochsForMonitorsTx(ctx context.Context, tx pgx.Tx, projectID string, monitorIDs ...string) error {
+	perMonitor, locks, err := epochServicesTx(ctx, tx, projectID, monitorIDs...)
 	if err != nil {
 		return err
 	}
-	if len(serviceIDs) == 0 {
+	if len(locks) == 0 {
 		// A monitor in no service's SLI writes nothing. This is what makes "zero services
 		// costs nothing" true rather than rhetorical.
 		return nil
 	}
-	if len(serviceIDs) > MaxServicesPerMonitor {
-		return fmt.Errorf("store: monitor %s is a reliability input for %d services, above the %d cap",
-			monitorID, len(serviceIDs), MaxServicesPerMonitor)
+	locked, err := lockServiceRowsTx(ctx, tx, projectID, locks)
+	if err != nil {
+		return err
 	}
 
 	// One instant for the whole fan-out, ceiled to a bucket boundary, so every epoch this
@@ -69,12 +83,53 @@ func (s *Store) BumpEpochsForMonitor(ctx context.Context, tx pgx.Tx, projectID, 
 		return fmt.Errorf("store: resolve epoch boundary: %w", err)
 	}
 
-	for _, serviceID := range serviceIDs {
-		if err := s.bumpEpochForService(ctx, tx, projectID, serviceID, effectiveAt); err != nil {
-			return err
+	for _, serviceIDs := range perMonitor {
+		for _, serviceID := range serviceIDs {
+			if !locked[serviceID] {
+				continue
+			}
+			if err := s.bumpEpochForService(ctx, tx, projectID, serviceID, effectiveAt); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+// epochServicesTx is what an epoch fan-out of monitorIDs locks: each monitor's services (those whose
+// SLI names it), and the pass of "Rows of services" that takes all of them FOR NO KEY UPDATE. A
+// monitor in more than MaxServicesPerMonitor services is refused here.
+func epochServicesTx(ctx context.Context, tx pgx.Tx, projectID string, monitorIDs ...string) ([][]string, serviceLocks, error) {
+	perMonitor := make([][]string, len(monitorIDs))
+	locks := serviceLocks{}
+	for i, monitorID := range monitorIDs {
+		serviceIDs, err := servicesDeclaringMonitor(ctx, tx, projectID, monitorID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(serviceIDs) > MaxServicesPerMonitor {
+			return nil, nil, fmt.Errorf("store: monitor %s is a reliability input for %d services, above the %d cap",
+				monitorID, len(serviceIDs), MaxServicesPerMonitor)
+		}
+		perMonitor[i] = serviceIDs
+		locks.add(serviceNoKeyUpdate, serviceIDs...)
+	}
+	return perMonitor, locks, nil
+}
+
+// lockEpochServicesTx takes, before a monitor's write, the services that write's epoch fan-out will
+// lock (iter-0232 round 8, step 3): a write that can key-share the monitor's escalation policy — one
+// that sets the reference — must ask for no service after it (lock_order.go, "Rows of escalation
+// policies and on-call rotations"), and the fan-out comes after the write. The caller holds the
+// monitor FOR UPDATE, and every writer of a service's SLI locks the monitors it names first, so the
+// set the fan-out reads later is this one and its own pass takes nothing new.
+func lockEpochServicesTx(ctx context.Context, tx pgx.Tx, projectID string, monitorIDs ...string) error {
+	_, locks, err := epochServicesTx(ctx, tx, projectID, monitorIDs...)
+	if err != nil || len(locks) == 0 {
+		return err
+	}
+	_, err = lockServiceRowsTx(ctx, tx, projectID, locks)
+	return err
 }
 
 // servicesDeclaringMonitor returns, id-ascending, the services whose SLI names this
@@ -181,6 +236,8 @@ func (s *Store) bumpEpochForService(ctx context.Context, tx pgx.Tx, projectID, s
 		return fmt.Errorf("store: next epoch seq: %w", err)
 	}
 	if _, err := tx.Exec(ctx,
+		// lock-order: one service row, held FOR NO KEY UPDATE by bumpEpochsForMonitorsTx's pass of "Rows of
+		// services".
 		`INSERT INTO service_evaluation_epochs
 		   (service_id, project_id, epoch_seq, revision_id, created_at, effective_at, snapshot, snapshot_hash)
 		 VALUES ($1,$2,$3,$4, statement_timestamp(), $5,$6,$7)`,

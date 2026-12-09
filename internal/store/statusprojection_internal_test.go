@@ -38,7 +38,7 @@ func seedProjection(t *testing.T, st *Store, ctx context.Context) projFixture {
 
 	orgPage, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: org.ID, Slug: "acme-status", Title: "Acme", Visibility: domain.VisibilityPublic,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("org page: %v", err)
 	}
@@ -46,7 +46,7 @@ func seedProjection(t *testing.T, st *Store, ctx context.Context) projFixture {
 	projPage, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: org.ID, ProjectID: proj.ID, Slug: "payments-status", Title: "Payments",
 		Visibility: domain.VisibilityPublic,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("project page: %v", err)
 	}
@@ -78,7 +78,7 @@ func TestComponentSourceDiscriminatorAndBackfill(t *testing.T) {
 
 	mc, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "Payments API", MonitorID: f.monitorID,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("monitor component: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestComponentSourceDiscriminatorAndBackfill(t *testing.T) {
 	}
 	sc, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "Checkout", ServiceID: f.serviceID,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("service component: %v", err)
 	}
@@ -95,7 +95,7 @@ func TestComponentSourceDiscriminatorAndBackfill(t *testing.T) {
 		t.Fatalf("service component = %+v, want source service", sc)
 	}
 	// Neither binding nor status: a manual component whose operator has not spoken yet.
-	man, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "Third-party CDN"})
+	man, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "Third-party CDN"}, fixtureActor)
 	if err != nil {
 		t.Fatalf("manual component: %v", err)
 	}
@@ -112,10 +112,13 @@ func TestComponentTenancyBySchema(t *testing.T) {
 	f := seedProjection(t, st, ctx)
 
 	// (a) cross-ORG: another org's page id with this org's org_id.
-	org2, _ := st.CreateOrganization(ctx, "other", "Other")
+	org2, err := st.CreateOrganization(ctx, "other", "Other")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
 	page2, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: org2.ID, Slug: "other-status", Title: "Other", Visibility: domain.VisibilityPublic,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("other page: %v", err)
 	}
@@ -147,7 +150,7 @@ func TestComponentTenancyBySchema(t *testing.T) {
 	// (c) the SAME component is legitimate on an ORG-LEVEL page: it holds several projects.
 	if _, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageOrg, Name: "Alien", ServiceID: alien.ID,
-	}); err != nil {
+	}, fixtureActor); err != nil {
 		t.Fatalf("org-level page must admit another project's service: %v", err)
 	}
 
@@ -176,10 +179,10 @@ func TestServiceDeleteRefusedWhileBackingAComponent(t *testing.T) {
 	f := seedProjection(t, st, ctx)
 	if _, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "Checkout", ServiceID: f.serviceID,
-	}); err != nil {
+	}, fixtureActor); err != nil {
 		t.Fatalf("component: %v", err)
 	}
-	err := st.DeleteService(ctx, f.projectID, f.serviceID)
+	err := st.DeleteService(ctx, f.projectID, f.serviceID, fixtureActor)
 	if err == nil {
 		t.Fatal("the service was deleted while a status-page component rendered it")
 	}
@@ -201,10 +204,10 @@ func TestPageComponentCeiling(t *testing.T) {
 		`UPDATE status_pages SET component_ceiling = 1 WHERE id = $1`, f.pageProj); err != nil {
 		t.Fatalf("set ceiling: %v", err)
 	}
-	if _, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "first"}); err != nil {
+	if _, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "first"}, fixtureActor); err != nil {
 		t.Fatalf("first component: %v", err)
 	}
-	_, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "second"})
+	_, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "second"}, fixtureActor)
 	if !errors.Is(err, ErrPageComponentCeiling) {
 		t.Fatalf("second component = %v, want ErrPageComponentCeiling", err)
 	}
@@ -225,7 +228,7 @@ func TestPageGenerationBumpsOnAnyComponentMutation(t *testing.T) {
 		return g
 	}
 	before := gen()
-	if _, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "one"}); err != nil {
+	if _, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "one"}, fixtureActor); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	after := gen()
@@ -304,7 +307,7 @@ func TestServiceDeleteClearsDormantBinding(t *testing.T) {
 	f := seedProjection(t, st, ctx)
 	c, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "Checkout", ServiceID: f.serviceID,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("component: %v", err)
 	}
@@ -321,7 +324,7 @@ func TestServiceDeleteClearsDormantBinding(t *testing.T) {
 		 WHERE c.id = $1`, c.ID).Scan(&genBefore, &revBefore); err != nil {
 		t.Fatalf("read before: %v", err)
 	}
-	if err := st.DeleteService(ctx, f.projectID, f.serviceID); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, f.serviceID, fixtureActor); err != nil {
 		t.Fatalf("delete with only a dormant binding must succeed: %v", err)
 	}
 	var svcID *string

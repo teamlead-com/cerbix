@@ -111,16 +111,15 @@ func TestEveryPrincipalIncidentWriteIsAudited(t *testing.T) {
 
 func TestAMachineWriteIsNotAudited(t *testing.T) {
 	st, ctx, orgID, projID := auditIncidentFixture(t)
-	inc, err := st.CreateIncidentBySystem(ctx, domain.Incident{
-		ProjectID: projID, MonitorID: fixtureMonitor(t, st, ctx, projID), Title: "auto",
+	monitorID := fixtureMonitor(t, st, ctx, projID)
+	if _, err := st.OpenAutoIncidentOfTransition(ctx, domain.Incident{
+		ProjectID: projID, MonitorID: monitorID, Title: "auto",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
-	}, "monitor went down", "system")
-	if err != nil {
+	}, "monitor went down", "system", owedTransition(t, st, ctx, st.pool, monitorID, domain.StatusDown)); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
-		IncidentID: inc.ID, Status: domain.IncidentResolved, Body: "recovered", Author: "system",
-	}); err != nil {
+	if _, err := st.ResolveAutoIncidentOfTransition(ctx, monitorID,
+		owedTransition(t, st, ctx, st.pool, monitorID, domain.StatusUp), "recovered", "system"); err != nil {
 		t.Fatalf("update: %v", err)
 	}
 	if rows := auditRows(t, st, ctx, orgID); len(rows) != 0 {
@@ -208,21 +207,16 @@ func TestAnUnattributableWriteDoesNotHappen(t *testing.T) {
 // where the opening update and the audit row both live, and a rollback has to take all three.
 func TestARolledBackCreateLeavesNoIncidentAndNoAuditRow(t *testing.T) {
 	st, ctx, orgID, projID := auditIncidentFixture(t)
-	if _, err := st.pool.Exec(ctx, `
-		CREATE OR REPLACE FUNCTION cerbix_test_refuse() RETURNS trigger AS $$
-		BEGIN RAISE EXCEPTION 'planted failure'; END $$ LANGUAGE plpgsql;
-		CREATE TRIGGER cerbix_test_refuse_updates BEFORE INSERT ON incident_updates
-		    FOR EACH ROW EXECUTE FUNCTION cerbix_test_refuse();`); err != nil {
-		t.Fatalf("plant: %v", err)
-	}
-	t.Cleanup(func() {
-		_, _ = st.pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS cerbix_test_refuse_updates ON incident_updates`)
-	})
+	// The trigger refuses the opening update of this test's incident alone: its author is this test's
+	// own (testtrigger_internal_test.go).
+	author := testObjectName(t, "ops")
+	plantTrigger(t, st, ctx, "test_refuse_updates", "BEFORE INSERT", "incident_updates",
+		"NEW.author = "+sqlLiteral(author), "RAISE EXCEPTION 'planted failure'")
 
 	_, err := st.CreateIncidentByPrincipal(ctx, domain.Incident{
 		ProjectID: projID, Title: "manual", Status: domain.IncidentInvestigating,
 		Impact: domain.ImpactMajor, Source: domain.SourceManual,
-	}, domain.ImpactBasisManual, "opened", "ops", AuditActor{ViaToken: true, Label: "token:test"})
+	}, domain.ImpactBasisManual, "opened", author, AuditActor{ViaToken: true, Label: "token:test"})
 	if err == nil {
 		t.Fatal("the planted failure did not surface")
 	}
@@ -411,8 +405,14 @@ func incidentAuditCount(t *testing.T, st *Store, ctx context.Context) int {
 func TestNoMachineWriterAudits(t *testing.T) {
 	t.Run("1+2 the reconciler's doors: auto-open and auto-resolve", func(t *testing.T) {
 		st, ctx := outboxTestStore(t)
-		org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-		proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+		org, err := st.CreateOrganization(ctx, "acme", "Acme")
+		if err != nil {
+			t.Fatalf("CreateOrganization: %v", err)
+		}
+		proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+		if err != nil {
+			t.Fatalf("CreateProject: %v", err)
+		}
 		mon, err := st.CreateMonitor(ctx, domain.Monitor{
 			RecoveryThreshold: 1,
 			ProjectID:         proj.ID, Name: "api", Type: domain.MonitorHTTP, Target: "https://api.example.com/",
@@ -421,16 +421,15 @@ func TestNoMachineWriterAudits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		inc, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+		inc, err := st.OpenAutoIncidentOfTransition(ctx, domain.Incident{
 			ProjectID: proj.ID, MonitorID: mon.ID, Title: "api is down",
 			Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
-		}, "monitor api went down", "system")
+		}, "monitor api went down", "system", owedTransition(t, st, ctx, st.pool, mon.ID, domain.StatusDown))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
-			IncidentID: inc.ID, Status: domain.IncidentResolved, Body: "monitor api recovered", Author: "system",
-		}); err != nil {
+		if _, err := st.ResolveAutoIncidentOfTransition(ctx, mon.ID,
+			owedTransition(t, st, ctx, st.pool, mon.ID, domain.StatusUp), "monitor api recovered", "system"); err != nil {
 			t.Fatal(err)
 		}
 		// The work IS recorded — in the timeline, which is the document an operator reads for it.
@@ -452,7 +451,7 @@ func TestNoMachineWriterAudits(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
-		did, err := resolveServiceIncidentTx(ctx, tx, nil, f.serviceID, "the service recovered")
+		did, err := resolveServiceIncidentTx(ctx, tx, nil, nil, f.serviceID, "the service recovered")
 		if err != nil || !did {
 			t.Fatalf("resolve = %v %v", did, err)
 		}
@@ -469,9 +468,15 @@ func TestNoMachineWriterAudits(t *testing.T) {
 
 	t.Run("5 the ⚡ Context: note", func(t *testing.T) {
 		st, ctx := outboxTestStore(t)
-		org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-		proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-		inc, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+		org, err := st.CreateOrganization(ctx, "acme", "Acme")
+		if err != nil {
+			t.Fatalf("CreateOrganization: %v", err)
+		}
+		proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+		if err != nil {
+			t.Fatalf("CreateProject: %v", err)
+		}
+		inc, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 			ProjectID: proj.ID, MonitorID: fixtureMonitor(t, st, ctx, proj.ID), Title: "auto",
 			Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 		}, "opened", "system")
@@ -489,8 +494,14 @@ func TestNoMachineWriterAudits(t *testing.T) {
 
 	t.Run("6a the ⏸ Suppressed: note, dependency flavour, on the pool", func(t *testing.T) {
 		st, ctx := outboxTestStore(t)
-		org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-		proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+		org, err := st.CreateOrganization(ctx, "acme", "Acme")
+		if err != nil {
+			t.Fatalf("CreateOrganization: %v", err)
+		}
+		proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+		if err != nil {
+			t.Fatalf("CreateProject: %v", err)
+		}
 		mon, err := st.CreateMonitor(ctx, domain.Monitor{
 			RecoveryThreshold: 1,
 			ProjectID:         proj.ID, Name: "api", Type: domain.MonitorHTTP, Target: "https://api.example.com/",
@@ -499,7 +510,7 @@ func TestNoMachineWriterAudits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+		if _, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 			ProjectID: proj.ID, MonitorID: mon.ID, Title: "api is down",
 			Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 		}, "opened", "system"); err != nil {
@@ -516,8 +527,14 @@ func TestNoMachineWriterAudits(t *testing.T) {
 
 	t.Run("6b the ⏸ Suppressed: note, delegation flavour, in a transaction", func(t *testing.T) {
 		st, ctx := outboxTestStore(t)
-		org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-		proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+		org, err := st.CreateOrganization(ctx, "acme", "Acme")
+		if err != nil {
+			t.Fatalf("CreateOrganization: %v", err)
+		}
+		proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+		if err != nil {
+			t.Fatalf("CreateProject: %v", err)
+		}
 		mon, err := st.CreateMonitor(ctx, domain.Monitor{
 			RecoveryThreshold: 1,
 			ProjectID:         proj.ID, Name: "api", Type: domain.MonitorHTTP, Target: "https://api.example.com/",
@@ -526,7 +543,7 @@ func TestNoMachineWriterAudits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+		if _, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 			ProjectID: proj.ID, MonitorID: mon.ID, Title: "api is down",
 			Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 		}, "opened", "system"); err != nil {
@@ -694,10 +711,22 @@ func TestAnAuditRowLandsInTheIncidentsOwnOrganization(t *testing.T) {
 	st, ctx := declStore(t)
 	actor := AuditActor{ViaToken: true, Label: "token:test"}
 
-	orgA, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	projA, _ := st.CreateProject(ctx, orgA.ID, "api", "API")
-	orgB, _ := st.CreateOrganization(ctx, "globex", "Globex")
-	projB, _ := st.CreateProject(ctx, orgB.ID, "web", "Web")
+	orgA, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	projA, err := st.CreateProject(ctx, orgA.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	orgB, err := st.CreateOrganization(ctx, "globex", "Globex")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	projB, err := st.CreateProject(ctx, orgB.ID, "web", "Web")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	// An incident with NO anchor.
 	if _, err := st.CreateIncidentByPrincipal(ctx, domain.Incident{
@@ -866,16 +895,9 @@ func TestTheActorTripleMatchesThePrincipalKind(t *testing.T) {
 
 func TestAnAuditInsertFailureAbortsTheMutation(t *testing.T) {
 	st, ctx, orgID, projID := auditIncidentFixture(t)
-	if _, err := st.pool.Exec(ctx, `
-		CREATE OR REPLACE FUNCTION cerbix_test_refuse_audit() RETURNS trigger AS $$
-		BEGIN RAISE EXCEPTION 'planted audit failure'; END $$ LANGUAGE plpgsql;
-		CREATE TRIGGER cerbix_test_refuse_audit_rows BEFORE INSERT ON audit_logs
-		    FOR EACH ROW EXECUTE FUNCTION cerbix_test_refuse_audit();`); err != nil {
-		t.Fatalf("plant: %v", err)
-	}
-	t.Cleanup(func() {
-		_, _ = st.pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS cerbix_test_refuse_audit_rows ON audit_logs`)
-	})
+	// The trigger refuses the audit rows of this test's organization alone (testtrigger_internal_test.go).
+	plantTrigger(t, st, ctx, "test_refuse_audit", "BEFORE INSERT", "audit_logs",
+		"NEW.org_id = "+sqlLiteral(orgID)+"::uuid", "RAISE EXCEPTION 'planted audit failure'")
 
 	_, err := st.CreateIncidentByPrincipal(ctx, domain.Incident{
 		ProjectID: projID, Title: "manual", Status: domain.IncidentInvestigating,

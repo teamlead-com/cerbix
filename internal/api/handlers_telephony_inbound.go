@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/teamlead-com/cerbix/internal/auth"
 	"github.com/teamlead-com/cerbix/internal/authz"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
@@ -273,8 +274,16 @@ func writeTwiML(w http.ResponseWriter, status int, body string) {
 
 // inboundFailed answers a verified request the server could not serve: 500 `<Response/>`, and a log
 // line with the operation and the error — never the number, the code or the key, which no store error
-// carries.
+// carries. A deadlock victim or a reference deleted meanwhile is answered as on every route (iter-0232
+// round 7, auth.StoreConflictOf), in the provider's form: 503 `<Response/>` with Retry-After: 1, or 409
+// `<Response/>`, with the WARN line api_deadlock or api_reference_gone instead of the ERROR.
 func (h *Handler) inboundFailed(w http.ResponseWriter, kind, op string, err error) {
+	if c, ok := auth.StoreConflictOf(err); ok {
+		c.Log(h.logger, op)
+		c.SetHeaders(w.Header())
+		writeTwiML(w, c.Status, telephony.EmptyTwiML)
+		return
+	}
 	if !errors.Is(err, context.Canceled) {
 		h.logger.Error("telephony_inbound_failed", "kind", kind, "op", op, "error", err.Error())
 	}
@@ -527,6 +536,9 @@ func (h *Handler) smsAct(ctx context.Context, cmd phoneCommand, t domain.PhoneAc
 		if errors.Is(err, store.ErrNotFound) {
 			return inNoIncident, telephony.ReplyNothingToAck(subj), nil
 		}
+		if store.ActingUserGone(err) { // the person was deleted while acting: phonePrincipal's own answer
+			return inPermissionGone, telephony.ReplyAckPermissionGone(t.IncidentRef, subj), nil
+		}
 		if err != nil {
 			return "", "", err
 		}
@@ -543,6 +555,9 @@ func (h *Handler) smsAct(ctx context.Context, cmd phoneCommand, t domain.PhoneAc
 	res, err := h.store.SnoozeIncidentByPrincipal(ctx, t.IncidentID, cmd.minutes, auditActor(p), ref)
 	if errors.Is(err, store.ErrNotFound) {
 		return inNoIncident, telephony.ReplyNothingToSnooze(subj), nil
+	}
+	if store.ActingUserGone(err) {
+		return inPermissionGone, telephony.ReplySnoozePermissionGone(t.IncidentRef, subj), nil
 	}
 	if err != nil {
 		return "", "", err
@@ -644,7 +659,7 @@ func indexOfCode(codes []domain.PhoneOpenCode, code string) int {
 // The answer is spoken in the person's language, else the instance's.
 func (h *Handler) inboundGather(w http.ResponseWriter, r *http.Request, req inboundRequest) {
 	ctx := r.Context()
-	t, err := h.store.PhoneActionTarget(ctx, r.URL.Query().Get("d"))
+	t, err := h.store.PhoneActionTarget(ctx, canonicalID(r.URL.Query().Get("d")))
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		h.inboundFailed(w, inboundGather, "phone_action_target", err)
 		return
@@ -701,6 +716,9 @@ func (h *Handler) voiceAct(ctx context.Context, ack bool, t domain.PhoneActionTa
 		if errors.Is(err, store.ErrNotFound) {
 			return inNoIncident, telephony.VoiceNothingToAck, nil
 		}
+		if store.ActingUserGone(err) { // the person was deleted while acting: phonePrincipal's own answer
+			return inPermissionGone, telephony.VoiceAckPermissionGone, nil
+		}
 		if err != nil {
 			return "", "", err
 		}
@@ -717,6 +735,9 @@ func (h *Handler) voiceAct(ctx context.Context, ack bool, t domain.PhoneActionTa
 	res, err := h.store.SnoozeIncidentByPrincipal(ctx, t.IncidentID, domain.SnoozeDefaultMinutes, auditActor(p), ref)
 	if errors.Is(err, store.ErrNotFound) {
 		return inNoIncident, telephony.VoiceNothingToSnooze, nil
+	}
+	if store.ActingUserGone(err) {
+		return inPermissionGone, telephony.VoiceSnoozePermissionGone, nil
 	}
 	if err != nil {
 		return "", "", err
@@ -767,7 +788,7 @@ func (h *Handler) inboundStatus(w http.ResponseWriter, r *http.Request, req inbo
 			cb.DurationS = &n
 		}
 	}
-	res, err := h.store.RecordPhoneCallback(r.Context(), r.URL.Query().Get("d"), req.route, cb)
+	res, err := h.store.RecordPhoneCallback(r.Context(), canonicalID(r.URL.Query().Get("d")), req.route, cb)
 	if err != nil {
 		h.inboundFailed(w, inboundStatus, "record_phone_callback", err)
 		return

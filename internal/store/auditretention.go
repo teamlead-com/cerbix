@@ -34,7 +34,7 @@ type AuditRetentionReport struct {
 func (s *Store) RunAuditRetentionPass(ctx context.Context, cfg AuditRetentionConfig) (AuditRetentionReport, bool, string, error) {
 	passCtx, cancel := context.WithTimeout(ctx, auditRetentionPassBudget)
 	defer cancel()
-	ls, acquired, err := s.TryBecomeLeaderSession(passCtx, AuditRetentionMaintenanceLockKey)
+	ls, acquired, err := s.TryBecomeLeaderSession(passCtx, s.lockKeys.auditRetention)
 	if err != nil {
 		return AuditRetentionReport{}, false, "error", err
 	}

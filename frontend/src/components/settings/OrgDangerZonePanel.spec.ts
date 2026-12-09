@@ -2,6 +2,7 @@ import { flushPromises, mount } from "@vue/test-utils";
 import { describe, expect, it, vi } from "vitest";
 
 import OrgDangerZonePanel from "@/components/settings/OrgDangerZonePanel.vue";
+import { UserFacingError } from "@/lib/apiResult";
 
 const workspaceMock = vi.hoisted(() => ({
   currentOrg: { id: "org-a", slug: "org-a", name: "Org A" },
@@ -17,7 +18,8 @@ vi.mock("vue-router", () => ({ useRouter: () => routerMock }));
 
 describe("OrgDangerZonePanel", () => {
   it("clears its busy state when replacement loading rejects after deletion", async () => {
-    workspaceMock.deleteOrg.mockRejectedValueOnce(new Error("Could not load projects for the selected organization."));
+    // The store's own error, a sentence for the person (iter-0232 round 4, item 13).
+    workspaceMock.deleteOrg.mockRejectedValueOnce(new UserFacingError("Could not load projects for the selected organization."));
     const wrapper = mount(OrgDangerZonePanel);
 
     await wrapper.find("button").trigger("click");

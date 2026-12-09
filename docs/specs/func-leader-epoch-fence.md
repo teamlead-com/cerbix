@@ -63,7 +63,8 @@ sharing one.
   the server.
 - The file provider's store calls (`fileapply.go`):
   - `ApplyFileManagedBundle` begins a transaction and then sets `statement_timeout` 20 s and
-    `lock_timeout` 10 s inside it, in `applyBundleTx`, which the pool's variant shares; the
+    `lock_timeout` 10 s inside it, in `applyBundleTx`, which the pool's variant shared (iter-0232
+    round 5 removed the pool's variant from the product; it is a test helper now); the
     provider calls it under a client timeout of 60 s;
   - `RecordBundleAttempt` and `RecordBundleAttemptByPath` run on `ls.conn` with no transaction
     and no bound of any kind, and the provider ignores their errors.
@@ -545,9 +546,11 @@ The Down migration drops the table. If it is run against the rule, while a new n
   takes open the snapshot through the fenced method at REPEATABLE READ, with the bounds of D3,
   and take the instant the fence statement answered (D2).
 - `fileapply.go`: the session's `ApplyFileManagedBundle` hands its bounds to the fenced method;
-  the pool's sets the same two itself before calling the shared body, which sets none; the
+  the pool's set the same two itself before calling the shared body, which sets none; the
   session's `RecordBundleAttempt` and `RecordBundleAttemptByPath`
-  become fenced transactions with the bounds of D3. The pool variants are unchanged.
+  become fenced transactions with the bounds of D3. The pool variants were unchanged; iter-0232
+  round 5 removed the pool's apply from the product (a test helper now, with the same body and
+  bounds).
 - `store.go`: `RequiredMaxConns`, `poolPinnedAppBaseline` and their comments as in D1; `Close`
   as in D6; `Store` gains the state of D3 that records which `leader_keepalive_unsupported`
   events were logged, guarded for concurrent acquisitions.
@@ -788,7 +791,8 @@ Each on PostgreSQL in both storage modes unless it has no database in it. Each i
   statement and takes no work connection; an evaluation called without a deadline, and one
   called with a longer deadline, run under a 30 s server bound and a client deadline 25 ms
   later; a bounds statement that does not answer ends the claim within its flat bound; the pool's `ApplyFileManagedBundle`
-  still runs under 20 s and 10 s, read inside its transaction, a regression guard.
+  still runs under 20 s and 10 s, read inside its transaction, a regression guard — removed with the
+  pool's apply in iter-0232 round 5.
 - **I13, a regression guard:** a session of one key holds a fenced transaction open while a session of another key
   is acquired, runs a fenced transaction and is released, without waiting.
 - **I16:** `TestPoolSizingFitsFileProviderLeaders` and the two formula tests as in §4.3; a

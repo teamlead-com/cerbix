@@ -14,8 +14,14 @@ func TestReencryptProjectSecretsConvergesAcrossBatches(t *testing.T) {
 	keyA, keyB := randKey(t), randKey(t)
 	cA, _ := secret.New(keyA)
 	st.WithCipher(cA).WithSecretsEnabled(true)
-	org, _ := st.CreateOrganization(ctx, "batch-org", "Batch org")
-	proj, _ := st.CreateProject(ctx, org.ID, "batch-project", "Batch project")
+	org, err := st.CreateOrganization(ctx, "batch-org", "Batch org")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "batch-project", "Batch project")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	const total = reencryptInventoryBatch + 1
 	ids := make([]string, 0, total)
@@ -63,8 +69,14 @@ func TestReencryptProjectSecretCASDoesNotOverwriteRotate(t *testing.T) {
 	cA, _ := secret.New(keyA)
 	st.WithCipher(cA).WithSecretsEnabled(true)
 
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	created, err := st.CreateProjectSecret(ctx, testSecretActor, proj.ID, "database-password", "old-value")
 	if err != nil {
 		t.Fatal(err)
@@ -136,17 +148,29 @@ func TestReencryptRotatesToPrimary(t *testing.T) {
 	cA, _ := secret.New(keyA)
 	st.WithCipher(cA).WithSecretsEnabled(true)
 
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	inventory, err := st.CreateProjectSecret(ctx, testSecretActor, proj.ID, "database-password", "inventory-secret")
 	if err != nil {
 		t.Fatalf("create inventory secret: %v", err)
 	}
-	wh, _ := st.CreateWebhook(ctx, domain.Webhook{OrgID: org.ID, URL: "https://hook", Secret: "whsecret", Enabled: true})
-	ch, _ := st.CreateNotificationChannel(ctx, domain.NotificationChannel{
+	wh, err := st.CreateWebhook(ctx, domain.Webhook{OrgID: org.ID, URL: "https://hook", Secret: "whsecret", Enabled: true}, fixtureActor)
+	if err != nil {
+		t.Fatalf("CreateWebhook: %v", err)
+	}
+	ch, err := st.CreateNotificationChannel(ctx, domain.NotificationChannel{
 		ProjectID: proj.ID, Type: domain.ChannelTelegram, Name: "tg", Enabled: true,
 		Config: map[string]string{"bot_token": "TOKEN", "chat_id": "1"},
 	})
+	if err != nil {
+		t.Fatalf("CreateNotificationChannel: %v", err)
+	}
 	// A monitor with an encrypted config secret (password) and a user TOTP secret —
 	// both were previously MISSED by reencrypt and would break on old-key removal.
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
@@ -167,7 +191,10 @@ func TestReencryptRotatesToPrimary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create push monitor: %v", err)
 	}
-	usr, _ := st.CreateLocalUser(ctx, "u@x", "U", "pwhash", false)
+	usr, err := st.CreateLocalUser(ctx, "u@x", "U", "pwhash", false)
+	if err != nil {
+		t.Fatalf("CreateLocalUser: %v", err)
+	}
 	encTOTP, _ := cA.Encrypt("totpsecret")
 	if _, err := st.pool.Exec(ctx, `UPDATE users SET totp_secret = $2 WHERE id = $1`, usr.ID, encTOTP); err != nil {
 		t.Fatalf("seed totp: %v", err)
@@ -258,8 +285,14 @@ func TestBackfillPushTokenEnc(t *testing.T) {
 	key := randKey(t)
 	c, _ := secret.New(key)
 	st.WithCipher(c)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "cron", Type: domain.MonitorPush,
@@ -286,7 +319,9 @@ func TestBackfillPushTokenEnc(t *testing.T) {
 		t.Fatalf("encrypted token decrypts to %q, want cbxp_seed", got)
 	}
 	// Idempotent: a second run converts nothing.
-	if n2, _ := st.BackfillPushTokenEnc(ctx); n2 != 0 {
+	if n2, err := st.BackfillPushTokenEnc(ctx); err != nil {
+		t.Fatalf("BackfillPushTokenEnc: %v", err)
+	} else if n2 != 0 {
 		t.Fatalf("second backfill = %d, want 0 (idempotent)", n2)
 	}
 	// Lookup still works (blind index unaffected).

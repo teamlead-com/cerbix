@@ -20,6 +20,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import { api } from "@/api/client";
+import { refused } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 
 type Graph = components["schemas"]["ServiceGraph"];
@@ -79,8 +80,10 @@ function resetEditor() {
 async function guarded<T>(p: Promise<Res<T>>): Promise<Res<T>> {
   try {
     return await p;
-  } catch (e) {
-    return { error: { error: e instanceof Error ? e.message : "request failed" } };
+  } catch {
+    // iter-0232 round 3: a rejected request carries no sentence of the server's — the caller says its
+    // own, never the browser's words ("Failed to fetch").
+    return { error: {} };
   }
 }
 
@@ -103,7 +106,7 @@ async function load() {
     }) as Promise<Res<Graph>>,
   );
   if (gen !== generation) return;
-  if (res.error || !res.data) {
+  if (refused(res) || !res.data) {
     error.value = messageOf(res.error, "Could not read the dependencies.");
     graph.value = null;
   } else {
@@ -133,7 +136,7 @@ async function openEditor() {
   );
   if (gen !== generation || op !== editorOp) return;
   candidatesLoading.value = false;
-  if (res.error || !res.data) {
+  if (refused(res) || !res.data) {
     candidatesError.value = messageOf(res.error, "Could not list this project's services.");
     return;
   }
@@ -182,7 +185,7 @@ async function save() {
   );
   if (gen !== generation) return;
   saving.value = false;
-  if (res.error || !res.data) {
+  if (refused(res) || !res.data) {
     saveError.value = messageOf(res.error, "Could not save the dependencies.");
     // A stale token means someone else's set is the truth now: offer the reload rather
     // than letting a retry silently overwrite it.

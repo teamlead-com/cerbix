@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { api } from "@/api/client";
+import { refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import { useSession } from "@/stores/session";
 import { useWorkspace } from "@/stores/workspace";
@@ -109,7 +110,7 @@ async function load() {
     // iter-0230 (D-0295) E: a refusal is any error answer, one with an empty body included; only a 403
     // is about access — any other is said as a rejected read is. Round 2 (P2-3): so is a 2xx answer
     // without a body, which is no list.
-    if (res.error !== undefined || res.response?.ok === false || res.data === undefined) {
+    if (unread(res)) {
       if ((res.error as { error?: string } | undefined)?.error === "feature_disabled") {
         featureDisabled.value = true;
       } else {
@@ -145,7 +146,8 @@ async function add() {
       signal: req.controller.signal,
     });
     if (!requestIsCurrent(req)) return;
-    if (res.error) {
+    // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too.
+    if (refused(res)) {
       actionError.value = describeSecretError("add", res.error as { error?: string }, submittedName);
       return;
     }
@@ -193,7 +195,8 @@ async function saveEdit(s: ProjectSecret) {
       signal: req.controller.signal,
     });
     if (!requestIsCurrent(req)) return;
-    if (res.error) {
+    // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too.
+    if (refused(res)) {
       actionError.value = describeSecretError("update", res.error as { error?: string; count?: number }, s.name ?? "", newName);
       return;
     }
@@ -220,7 +223,8 @@ async function remove(s: ProjectSecret) {
       signal: req.controller.signal,
     });
     if (!requestIsCurrent(req)) return;
-    if (res.error) {
+    // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too.
+    if (refused(res)) {
       const e = res.error as { error?: string; count?: number };
       actionError.value =
         describeSecretError("delete", e, s.name ?? "");

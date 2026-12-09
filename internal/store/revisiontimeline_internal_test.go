@@ -159,6 +159,10 @@ func TestTheRevisionFenceSitesAreTheFourWeKnowAbout(t *testing.T) {
 	// names wrong on its first run. `updateMonitorTxRow` is where the fence lives: the row write that
 	// both updateMonitorTxPrepared and updateMonitorTxKeepingConfig (an update without a submitted
 	// config, sec-hardening-3 S20) go through — still four sites, and still one writing its timeline row.
+	// iter-0232 round 7 made migration 00128 (compositeChildrenCanonicalTx) a fifth; round 8 froze the
+	// migration at schema 128, so it raises the generation with a statement of its own rather than
+	// this constant, and writes its timeline and schedule rows with its own statements too —
+	// TestMigration00128RevisesACompositeWhoseMeaningItChanges holds them. Four sites again.
 	want := []string{"ReactivateMonitor", "RetireMonitor", "fenceSecretMonitors", "updateMonitorTxRow"}
 	got := fenceSites(parseStorePackage(t))
 	if strings.Join(got, ",") != strings.Join(want, ",") {

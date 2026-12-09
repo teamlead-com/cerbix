@@ -132,7 +132,7 @@ func TestChangeIdentityLockIsHeldUntilTheWriteTransactionEnds(t *testing.T) {
 		_, _, err := st.RecordChangePhase(ctx, changeInput(f, "held", domain.ChangePhaseSucceeded, now.Add(-9*time.Minute)))
 		done <- err
 	}()
-	blocked := waitForBlockedBackends(t, st, ctx, 1)
+	blocked := waitForBlockedBackends(t, st, ctx, backendPID(t, ctx, plant), 1)
 	if !strings.Contains(blocked[0].query, "INSERT INTO service_changes") || blocked[0].waitEvent != "transactionid" {
 		t.Fatalf("the writer is parked at %+v, want its INSERT waiting on the planted transaction", blocked[0])
 	}
@@ -181,7 +181,7 @@ func TestChangeIdentityLockIsHeldUntilTheWriteTransactionEnds(t *testing.T) {
 		_, _, err := st.RecordChangePhase(ctx, changeInput(f, "held-2", domain.ChangePhaseFailed, now.Add(-9*time.Minute)))
 		done2 <- err
 	}()
-	waitForBlockedBackends(t, st, ctx, 1)
+	waitForBlockedBackends(t, st, ctx, backendPID(t, ctx, plant2), 1)
 	if err := plant2.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestChangeIdentityLockKeyDoesNotDependOnTheCaseOfTheServiceID(t *testing.T)
 		_, _, err := st.RecordChangePhase(ctx, changeInput(f, "case", domain.ChangePhaseSucceeded, now.Add(-9*time.Minute)))
 		lower <- err
 	}()
-	waitForBlockedBackends(t, st, ctx, 1)
+	waitForBlockedBackends(t, st, ctx, backendPID(t, ctx, plant), 1)
 
 	upper := make(chan error, 1)
 	go func() {
@@ -227,7 +227,7 @@ func TestChangeIdentityLockKeyDoesNotDependOnTheCaseOfTheServiceID(t *testing.T)
 		_, _, err := st.RecordChangePhase(ctx, in)
 		upper <- err
 	}()
-	blocked := waitForBlockedBackends(t, st, ctx, 2)
+	blocked := waitForBlockedBackends(t, st, ctx, backendPID(t, ctx, plant), 2)
 	atInsert, atLock := 0, 0
 	for _, b := range blocked {
 		switch {

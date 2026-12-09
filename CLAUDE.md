@@ -13,6 +13,7 @@ cerbix — self-hosted, multi-tenant **service reliability platform** (D-0174, t
 ```bash
 go build -buildvcs=false ./...        # -buildvcs=false: repo may be a non-git checkout
 go vet ./...
+make fmt-check                        # gofmt over the git-tracked .go files only (`gofmt -l .` also walks .cache/go-mod)
 make docs-check                       # living docs may not cite a file or Test* name the tree lacks
 
 # Store/integration tests are DB-gated: they SKIP without this env var.
@@ -33,7 +34,7 @@ dev database. `make race-both RACE_PKGS=./internal/store/` narrows it; logs land
 
 Test DB discipline:
 - **Never point tests at the dev `cerbix` DB** — tests run `TruncateAll`. Use `cerbix_test`.
-- Migrations auto-apply in test helpers (`Migrate → Open → TruncateAll`). After **changing** an already-applied migration file, drop and recreate `cerbix_test`.
+- Migrations auto-apply in test helpers (`Migrate → Open → TruncateAll`). After **changing** an already-applied migration file, drop and recreate `cerbix_test` — except for `internal/store`, `internal/testdb`, `internal/fileprovider/runtime`, `internal/scheduler`, `internal/prober` and `internal/appmux`: each of their test runs creates, migrates (where it needs the schema) and drops a database of its own on the same server (`testdb.RunInOwnDatabase`; a later run drops a killed run's leftovers older than 24 h; the test role needs CREATEDB). For every other DB-gated package it still applies.
 - The dev compose Postgres is `timescale/timescaledb` and its extension lives in `template1`, so a fresh `cerbix_test` runs the suite in **hypertable mode**. Storage is adaptive (migration 00043); changes touching `heartbeats`/retention must pass in **both modes** — to cover **declarative-partition mode**, spin a throwaway plain `postgres:16-alpine` on another port for the second run.
 
 ### Frontend (from `frontend/`) — no local node; use docker
@@ -44,12 +45,18 @@ Test DB discipline:
 # `npm ci` cannot delete what root wrote. `npm_config_cache` goes with it: a non-root uid has no
 # writable HOME in this image, and npm fails on its default cache path.
 docker run --rm --user "$(id -u):$(id -g)" -e npm_config_cache=/tmp/.npm -v "$PWD":/app -w /app node:22-alpine sh -c "npm run build"   # vue-tsc + vite (run-p type-check build-only)
+# Tests (vitest + jsdom) need the WHOLE repository: six specs read files outside frontend/ —
+# internal/domain/testdata/*.json (canaryEncoding, canaryBounds, canaryWorkflow.seam, monitorBounds,
+# expectedRunBounds) and docs/ + README.md (brandAssets); with only frontend/ mounted they fail. So the
+# repo root is mounted at /repo and `npm test` runs from /repo/frontend:
+docker run --rm --user "$(id -u):$(id -g)" -e npm_config_cache=/tmp/.npm -v "$PWD/..":/repo -w /repo/frontend node:22-alpine sh -c "npm ci && npm test"
 # After ANY openapi.yaml change — regenerate the TS schema:
 docker run --rm --user "$(id -u):$(id -g)" -e npm_config_cache=/tmp/.npm -v "$PWD":/app -v "$PWD/../openapi.yaml":/openapi.yaml -w /app node:22-alpine npm run gen:api
 
-# If a tree was ALREADY built as root, one cleanup is needed before either command (or before
-# `make spa-snapshot`) can work. The ids MUST expand on the host — inside `sh -c '...'` they would
-# expand in the container, where `id -u` is 0, and the chown would hand the tree back to root:
+# If a tree was ALREADY built as root, one cleanup is needed before any of the three commands above
+# (build, tests, gen:api) or `make spa-snapshot` can work. The ids MUST expand on the host — inside
+# `sh -c '...'` they would expand in the container, where `id -u` is 0, and the chown would hand the
+# tree back to root:
 docker run --rm -v "$PWD":/app alpine chown -R "$(id -u):$(id -g)" /app/dist /app/node_modules
 ```
 
@@ -137,7 +144,7 @@ unchanged, which is what keeps `secrets.enabled: false` meaning "nothing else ch
 
 - `store/monitors.go` `monitorColumns` is a const shared by every monitor SELECT and includes a correlated `depends_on` aggregate; new columns append at the end **and** to `scanMonitor` in exactly that order, plus Create/Update SQL.
 - `outbox_events.topic` has a whitelist CHECK — a new topic needs a migration (see 00042) + a case in the outbox worker + its fakes (`internal/outbox/outbox_test.go`, `internal/api/api_test.go` fakeStore, `internal/scheduler/scheduler_test.go` fakeStore all implement store interfaces and break compilation on interface growth — that's intentional).
-- Migrations: goose, embedded (`//go:embed migrations/*.sql`), auto-applied on startup by every role. `-- +goose NO TRANSACTION` + guarded idempotent DO-blocks is the pattern for conditional/DDL-heavy migrations (see 00043). Never attempt `CREATE EXTENSION timescaledb` in a migration (FATAL without preload).
+- Migrations: goose, embedded (`//go:embed migrations/*.sql`), auto-applied on startup by every role. One is Go code: 00128 (`internal/store/migration00128.go`, registered with goose; no `.sql` file) — it is frozen at schema 128 and must call no store function that follows the schema (`TestMigration00128IsFrozenAtSchema128`); a rollback past it first needs `DELETE FROM goose_db_version WHERE version_id = 128` (`docs/runbook.md`). `-- +goose NO TRANSACTION` + guarded idempotent DO-blocks is the pattern for conditional/DDL-heavy migrations (see 00043). Never attempt `CREATE EXTENSION timescaledb` in a migration (FATAL without preload).
 - API errors: `writeError(w, status, msg)` → `{"error": msg}`; handlers are mounted behind session-auth middleware except `PublicRouter` (status pages) and `AgentRouter` (agent-token auth, region-scoped).
 - Idempotency markers: system incident_updates use unique prefixes (`⚡ Context:`, `⏸ Suppressed:`) as insert guards — reuse the pattern for new system notes.
 

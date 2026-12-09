@@ -101,9 +101,20 @@ const deleteUserAttempts = 5
 // Two kinds of restart, each bounded on its own: a NOWAIT miss (55P03, below, with a backoff), and a
 // deadlock victim (40P01), which each attempt runs again from Begin at most deadlockAttempts times in
 // all (deadlock_retry.go).
-func (s *Store) DeleteUser(ctx context.Context, id string) error {
+//
+// Its `user.delete` audit row (instance-level, "<email> · user <id>") is written in its transaction,
+// naming the actor (iter-0232 round 7, step 13). The actor is never the person deleted — the API
+// refuses a self-deletion before it calls this — so the row's actor survives the deletion; a row
+// naming the deleted person as its actor would be set NULL by the very cascade this deletion runs.
+func (s *Store) DeleteUser(ctx context.Context, id string, actor AuditActor) error {
+	if err := actor.valid(); err != nil {
+		return err
+	}
+	if actor.ActorUserID != "" && actor.ActorUserID == id {
+		return fmt.Errorf("store: a person cannot delete themselves")
+	}
 	for attempt := 1; ; attempt++ {
-		err := s.retryOnDeadlock(ctx, func() error { return s.deleteUserOnce(ctx, id) })
+		err := s.retryOnDeadlock(ctx, func() error { return s.deleteUserOnce(ctx, id, actor) })
 		if !isLockNotAvailable(err) || attempt == deleteUserAttempts {
 			return err
 		}
@@ -132,7 +143,7 @@ func (s *Store) DeleteUser(ctx context.Context, id string) error {
 // user — a deadlock. Its locks are taken NOWAIT instead; on 55P03 the attempt rolls back, which
 // releases the user, the writer finishes, and the next attempt's first pass waits for the channel in
 // the ordinary order.
-func (s *Store) deleteUserOnce(ctx context.Context, id string) error {
+func (s *Store) deleteUserOnce(ctx context.Context, id string, actor AuditActor) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: begin delete user: %w", err)
@@ -154,8 +165,21 @@ func (s *Store) deleteUserOnce(ctx context.Context, id string) error {
 	if err := disable(); err != nil {
 		return err
 	}
-	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT true FROM users WHERE id = $1 FOR UPDATE`, id).Scan(&exists); err != nil {
+	// Then the two rows of users this deletion locks — the person FOR UPDATE, and its actor FOR KEY
+	// SHARE, which keeps a deletion of the actor waiting for this act — in ONE pass in id order
+	// (lock_order.go, "Rows of users"; iter-0232 round 8, step 2). The actor before the channels and
+	// the person after them closed a cycle with the actor's own deletion by the person (40P01): two
+	// administrators deleting each other. An actor gone is left out; its audit row below is then
+	// refused (ActingUserGone), and nothing of this deletion is kept.
+	var share []string
+	if actor.ActorUserID != "" {
+		share = append(share, actor.ActorUserID)
+	}
+	if _, err := lockUserRowsTx(ctx, tx, []string{id}, share); err != nil {
+		return err
+	}
+	var email string
+	if err := tx.QueryRow(ctx, `SELECT email FROM users WHERE id = $1`, id).Scan(&email); err != nil {
 		if noRows(err) {
 			return ErrNotFound
 		}
@@ -174,6 +198,9 @@ func (s *Store) deleteUserOnce(ctx context.Context, id string) error {
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
+	}
+	if err := insertAuditTx(ctx, tx, "", actor, "user.delete", UserDeleteAuditTarget(email, id)); err != nil {
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("store: commit delete user: %w", err)

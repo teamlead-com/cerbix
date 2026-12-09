@@ -21,7 +21,7 @@ import (
 )
 
 // advisoryLockKey is the well-known key for scheduler leadership.
-const advisoryLockKey int64 = 0x6365726269780001 // "cerbix" + slot 1
+const advisoryLockKey = store.SchedulerLeaderLockKey // "cerbix" + slot 1
 
 // LeaderSession is a held long-lived leadership (FR-049 D1/D2). The advisory lock lives on a
 // lock connection that carries no budgeted work; the fenced work runs on a work connection, in
@@ -179,6 +179,13 @@ type Store interface {
 	// `warned`) with its recipients (false when none is due); the purge of the counters of deleted projects; the instance's two
 	// counters this month, for the leader's gauge.
 	ClaimPhoneQuotaWarning(ctx context.Context) (domain.PhoneQuotaWarning, bool, error)
+	// ReleasePhoneQuotaWarning gives back a claimed warning nobody received (its leader stopped), so
+	// the next pass sends it; false when the counter's verdict changed meanwhile.
+	ReleasePhoneQuotaWarning(ctx context.Context, w domain.PhoneQuotaWarning) (bool, error)
+	// ClaimDueIncidentReconciles claims the monitor transitions whose reconcile is still owed
+	// (iter-0232 round 2): the leader's repair of a reconcile a stop or a failure cut off. A claimed
+	// one is due again a grace period later (round 3), so one that cannot be repaired holds no queue.
+	ClaimDueIncidentReconciles(ctx context.Context, before time.Time, limit int) ([]store.IncidentDue, error)
 	PurgeOrphanPhoneQuotaUsage(ctx context.Context) (int, error)
 	PhoneInstanceQuotaUsed(ctx context.Context) (sms, minutes int64, err error)
 	PurgeStaleAgentHeartbeats(ctx context.Context, olderThan time.Duration) (int, error)
@@ -324,6 +331,12 @@ const (
 	// pushCheckEvery is how often the leader runs the single batched query that
 	// finds push monitors whose dead-man's switch has tripped.
 	pushCheckEvery = 5 * time.Second
+	// incidentRepairEvery is how often the leader reconciles the monitor transitions whose reconcile
+	// a stop or a failure left owed (iter-0232 round 2, defect 14), and incidentRepairGrace how old
+	// such a debt must be first: the live reconciler, in this process or an api process, has had its
+	// time — a few seconds even with its retries — so the repair does not race it.
+	incidentRepairEvery = 30 * time.Second
+	incidentRepairGrace = 2 * time.Minute
 	// renotifyEvery is how often the leader re-sends alerts for monitors that have
 	// stayed down past their renotify_seconds (a coarse tick; the per-monitor
 	// interval gates the actual re-send).
@@ -483,11 +496,11 @@ func withCanaryRunKey(m domain.Monitor, at time.Time) domain.Monitor {
 // A cancelled context is the one case this cannot help — the process is going away and no statement
 // will run — and the lease TTL is the backstop there, which is what a TTL is for.
 func (s *Scheduler) releaseCanarySlot(ctx context.Context, m domain.Monitor) {
-	if m.Type != domain.MonitorAsyncCanary || ctx.Err() != nil {
+	if m.Type != domain.MonitorAsyncCanary || stopping(ctx) {
 		return
 	}
 	if err := s.store.ReleaseCanaryInflight(ctx, m.ID, m.Config[domain.CanaryRunKey]); err != nil {
-		s.logger.Error("release_canary_inflight_failed", "monitor_id", m.ID, "error", err.Error())
+		s.stepFailed(ctx, slog.LevelError, "release_canary_inflight_failed", "monitor_id", m.ID, "error", err.Error())
 	}
 }
 
@@ -516,6 +529,11 @@ func (s *Scheduler) canaryRunnerAvailable(ctx context.Context, m domain.Monitor,
 	// region that announced some canary capability but not this one is a version skew, and one that
 	// announced none at all is an absence. An operator reads a different sentence for each because
 	// the fix differs — finish the upgrade, or start a runner.
+	// A stop that interrupted the lookups leaves the announcement empty: that is no shortage, and
+	// it is neither reported nor counted (iter-0232 item 25). The run is not dispatched either.
+	if stopping(ctx) {
+		return false
+	}
 	reason := "no_capable_runner"
 	if len(here) > 0 {
 		reason = "capability_mismatch"
@@ -553,9 +571,7 @@ func (s *Scheduler) canaryAnnouncements(ctx context.Context, caps *regionCapabil
 		}
 	}
 	if byRegion, err := s.store.LiveCanaryAgentCapabilities(ctx, agentLivenessWindow); err != nil {
-		if ctx.Err() == nil {
-			s.logger.Warn("canary_agent_capability_lookup_failed", "error", err.Error())
-		}
+		s.stepFailed(ctx, slog.LevelWarn, "canary_agent_capability_lookup_failed", "error", err.Error())
 	} else {
 		for region, tokens := range byRegion {
 			// Pull-only: an agent heartbeat says nothing about a region served over AMQP, exactly as
@@ -567,9 +583,7 @@ func (s *Scheduler) canaryAnnouncements(ctx context.Context, caps *regionCapabil
 	}
 	if s.credentialLiveRegions != nil {
 		if byRegion, err := s.credentialLiveRegions.LiveCanaryJobRegions(ctx); err != nil {
-			if ctx.Err() == nil {
-				s.logger.Warn("canary_worker_capability_lookup_failed", "error", err.Error())
-			}
+			s.stepFailed(ctx, slog.LevelWarn, "canary_worker_capability_lookup_failed", "error", err.Error())
 		} else {
 			for region, tokens := range byRegion {
 				if caps.servedHere(region) {
@@ -627,7 +641,7 @@ func (s *Scheduler) claimCanarySlot(ctx context.Context, m domain.Monitor) bool 
 	if err == nil {
 		return true
 	}
-	if ctx.Err() != nil {
+	if stopping(ctx) {
 		return false
 	}
 	// Not a queue that grows: the run is refused and reported as ONE ordinary DOWN with a bounded
@@ -674,12 +688,16 @@ func (s *Scheduler) reportCanaryShortage(ctx context.Context, m domain.Monitor, 
 		s.secretResolution.RecordCanaryDispatchRefused(reason)
 	}
 	out, err := s.store.RecordScheduledResult(ctx, hb)
-	if err != nil && ctx.Err() == nil {
-		s.logger.Warn("canary_shortage_heartbeat_failed", "monitor_id", m.ID, "reason", reason, "error", err.Error())
+	if err != nil {
+		s.stepFailed(ctx, slog.LevelWarn, "canary_shortage_heartbeat_failed", "monitor_id", m.ID, "reason", reason, "error", err.Error())
 		return
 	}
-	if err != nil {
-		return
+	// A shortage that flips the monitor is reconciled at once, as every other origin of a transition
+	// is (iter-0232 round 3, D-0297): its automatic incident opens now, its opening naming the
+	// shortage ("Automatically opened: dispatch: <reason>"), not a grace period later through the
+	// leader's repair with the standard text.
+	if out.Applied && out.Prev != out.Cur && s.reconciler != nil {
+		s.reconciler.ReconcileOutcome(ctx, hb, out)
 	}
 	// The pipeline's own verdict is logged rather than assumed: a shortage recorded against a stale
 	// revision, or one that arrived out of order, is REFUSED exactly as any other result would be,
@@ -762,6 +780,11 @@ type Scheduler struct {
 	// mails and the gauge with warn_80. Optional and nil-safe.
 	phoneQuotaMail PhoneQuotaMailer
 	phoneQuotaSink PhoneQuotaSink
+	// phoneQuotaTicks, when set, is the quota loop's tick source instead of a ticker (tests).
+	phoneQuotaTicks <-chan time.Time
+	// phoneQuotaClaimBudget overrides subCadenceTimeout as the quota pass's budget for its gauge and
+	// its claims (tests).
+	phoneQuotaClaimBudget time.Duration
 	// phoneRetryTick overrides phoneRetryEvery (tests).
 	phoneRetryTick time.Duration
 	// phoneRetryTicks, when set, is the loop's tick source instead of a ticker (tests drive the
@@ -1218,11 +1241,10 @@ func (s *Scheduler) serviceStatsLoop(ctx context.Context) {
 		withTimeout(ctx, subCadenceTimeout, func(c context.Context) {
 			st, err := s.store.ServiceReliabilityStats(c)
 			if err != nil {
-				if ctx.Err() != nil {
-					return // shutting down: the join + step-down clear own what follows
+				// Stopping: the join + step-down clear own what follows.
+				if s.stepFailed(c, slog.LevelWarn, "service_reliability_stats_failed", "error", err.Error()) {
+					s.serviceMetrics.SetServiceWedged(true, "service reliability stats unavailable")
 				}
-				s.logger.Warn("service_reliability_stats_failed", "error", err.Error())
-				s.serviceMetrics.SetServiceWedged(true, "service reliability stats unavailable")
 				return
 			}
 			s.serviceMetrics.SetServiceReliabilityStats(st)
@@ -1237,10 +1259,7 @@ func (s *Scheduler) serviceStatsLoop(ctx context.Context) {
 		withTimeout(ctx, subCadenceTimeout, func(c context.Context) {
 			st, err := s.store.ServiceAlertStats(c)
 			if err != nil {
-				if ctx.Err() != nil {
-					return // shutting down: the join + step-down clear own what follows
-				}
-				s.logger.Warn("service_alert_stats_failed", "error", err.Error())
+				s.stepFailed(c, slog.LevelWarn, "service_alert_stats_failed", "error", err.Error())
 				return
 			}
 			s.serviceMetrics.SetServiceAlertStats(st)
@@ -1274,9 +1293,9 @@ func (s *Scheduler) serviceFactMaintenanceLoop(ctx context.Context) {
 		withTimeout(ctx, factMaintenanceTimeout, func(c context.Context) {
 			err := s.store.EnsureServiceFactPartitions(c, factPartitionAheadMonths)
 			if err != nil {
-				s.logger.Warn("ensure_service_fact_partitions_failed", "error", err.Error())
+				s.stepFailed(c, slog.LevelWarn, "ensure_service_fact_partitions_failed", "error", err.Error())
 			}
-			if s.serviceMetrics != nil && ctx.Err() == nil {
+			if s.serviceMetrics != nil && !stopping(c) {
 				s.serviceMetrics.SetServiceFactMaintenance(err == nil, time.Now().Unix())
 			}
 		})
@@ -1325,7 +1344,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 		}
 		session, ok, err := s.store.TryBecomeLongLivedLeader(ctx, s.leaderKey, store.LeaderHolderScheduler)
 		if err != nil {
-			s.logger.Error("leader_election_failed", "error", err.Error())
+			s.stepFailed(ctx, slog.LevelError, "leader_election_failed", "error", err.Error())
 			if !sleep(ctx, s.retry) {
 				return
 			}
@@ -1448,6 +1467,16 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 		go func() { defer close(fbDone); s.phoneFallbackLoop(fbCtx) }()
 		defer func() { stopFB(); <-fbDone }()
 	}
+	// The quota gauge and warnings (FR-041c §6.1, §9) mail through SMTP, which can hang for a mail's
+	// whole bound per recipient: off the tick as well (iter-0232 round 3), cancelled and joined the
+	// same way. A cancel is a stop to the pass: a warning nobody may hold yet is given back for the
+	// next leader, one already held by the server for a recipient is finished (phonequota.go).
+	if s.phoneQuotaMail != nil || s.phoneQuotaSink != nil {
+		quotaCtx, stopQuota := context.WithCancel(ctx)
+		quotaDone := make(chan struct{})
+		go func() { defer close(quotaDone); s.phoneQuotaLoop(quotaCtx) }()
+		defer func() { stopQuota(); <-quotaDone }()
+	}
 	nextRun := map[string]time.Time{}
 	credentialFailures := map[string]int{}
 	// Consecutive publish/enqueue failures per monitor, kept apart from credential
@@ -1466,7 +1495,7 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 	// signal — a recovery stops the signals, so acceleration decays on its own;
 	// the snapshot refresh prunes it authoritatively).
 	confirmFast := map[string]time.Time{}
-	var lastRollup, lastMaintain, lastRefresh, lastPushCheck, lastRenotify, lastBurn, lastReport, lastRegionChk, lastEscalation, lastPullStats, lastPublishWarn, lastLeaderChk, lastServiceSlice, lastServiceAlert, lastServiceBurn, lastChangePurge time.Time
+	var lastRollup, lastMaintain, lastRefresh, lastPushCheck, lastRenotify, lastBurn, lastReport, lastRegionChk, lastEscalation, lastPullStats, lastPublishWarn, lastLeaderChk, lastServiceSlice, lastServiceAlert, lastServiceBurn, lastChangePurge, lastIncidentRepair time.Time
 	var lastPhone phonePasses
 	ticker := time.NewTicker(s.tick)
 	defer ticker.Stop()
@@ -1502,6 +1531,10 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 			if session != nil && (lastLeaderChk.IsZero() || now.Sub(lastLeaderChk) >= leaderCheckEvery) {
 				lastLeaderChk = now
 				held, err := session.Check(ctx)
+				if err != nil && stopping(ctx) {
+					// The stop interrupted the check: no leadership was lost (iter-0232 item 25).
+					return false
+				}
 				if err != nil || !held {
 					// The session keeps the FIRST cause (a lock connection found closed before
 					// this Check is still that); a session that recorded none is check_failed.
@@ -1541,7 +1574,7 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 						// deadline from the leader's, so the leader's context is tested BEFORE it.
 						// An ended context is silent and ends the tick at once: the steps after the
 						// slice would each start on it and each log a failure that is none.
-						if ctx.Err() != nil {
+						if stopping(ctx) {
 							return false
 						}
 						if store.IsSliceBudgetRefusal(err) {
@@ -1571,7 +1604,7 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 				// carry long-range availability.
 				withTimeout(ctx, subCadenceTimeout, func(c context.Context) {
 					if err := s.store.RollupDailyAvailability(c, today.AddDate(0, 0, -s.retentionDays), today); err != nil {
-						s.logger.Error("rollup_daily_failed", "error", err.Error())
+						s.stepFailed(c, slog.LevelError, "rollup_daily_failed", "error", err.Error())
 					}
 				})
 			}
@@ -1596,7 +1629,7 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 						ms, err = s.store.ListEnabledMonitors(c)
 					}
 					if err != nil {
-						s.logger.Error("list_enabled_monitors_failed", "error", err.Error())
+						s.stepFailed(c, slog.LevelError, "list_enabled_monitors_failed", "error", err.Error())
 						return
 					}
 					monitors = ms
@@ -1630,11 +1663,15 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 				lastPushCheck = now
 				withTimeout(ctx, subCadenceTimeout, func(c context.Context) { s.checkStalePush(c, now, nextRun) })
 			}
+			if s.reconciler != nil && (lastIncidentRepair.IsZero() || now.Sub(lastIncidentRepair) >= incidentRepairEvery) {
+				lastIncidentRepair = now
+				withTimeout(ctx, subCadenceTimeout, s.repairIncidentReconciles)
+			}
 			if lastRenotify.IsZero() || now.Sub(lastRenotify) >= renotifyEvery {
 				lastRenotify = now
 				withTimeout(ctx, subCadenceTimeout, func(c context.Context) {
 					if n, err := s.store.EnqueueRenotifyReminders(c); err != nil {
-						s.logger.Error("renotify_failed", "error", err.Error())
+						s.stepFailed(c, slog.LevelError, "renotify_failed", "error", err.Error())
 					} else if n > 0 {
 						s.logger.Info("renotify_reminders_enqueued", "count", n)
 					}
@@ -1644,7 +1681,7 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 				lastBurn = now
 				withTimeout(ctx, subCadenceTimeout, func(c context.Context) {
 					if fired, resolved, err := s.store.EvaluateBurnAlerts(c); err != nil {
-						s.logger.Error("burn_eval_failed", "error", err.Error())
+						s.stepFailed(c, slog.LevelError, "burn_eval_failed", "error", err.Error())
 					} else if fired > 0 || resolved > 0 {
 						s.logger.Info("burn_alerts_evaluated", "fired", fired, "resolved", resolved)
 					}
@@ -1665,6 +1702,11 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 				if reason, lost := sessionLost(session, err); lost {
 					s.leadershipLost(reason, nil)
 					return true
+				}
+				// A stop that interrupted the evaluation is no evaluation error either: no line, no
+				// counter, and the tick ends here (iter-0232 item 25).
+				if err != nil && stopping(ctx) {
+					return false
 				}
 				if err != nil {
 					s.recordServiceAlertArmError(string(domain.ServiceSignalHealth), serviceAlertEvery)
@@ -1703,6 +1745,9 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 					s.leadershipLost(reason, nil)
 					return true
 				}
+				if err != nil && stopping(ctx) {
+					return false
+				}
 				if err != nil {
 					s.recordServiceAlertArmError(string(domain.ServiceSignalBurn), serviceBurnEvery)
 					s.logger.Error("service_burn_eval_failed", "error", err.Error())
@@ -1729,7 +1774,7 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 				lastReport = now
 				withTimeout(ctx, subCadenceTimeout, func(c context.Context) {
 					if n, err := s.store.EnqueueDueSLAReports(c); err != nil {
-						s.logger.Error("sla_report_enqueue_failed", "error", err.Error())
+						s.stepFailed(c, slog.LevelError, "sla_report_enqueue_failed", "error", err.Error())
 					} else if n > 0 {
 						s.logger.Info("sla_reports_enqueued", "count", n)
 					}
@@ -1741,9 +1786,9 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 					// A lookup failure must NOT be treated as "no workers" (that would alert
 					// every region), so evaluate only on a successful management response.
 					if liveSet, err := s.liveRegions.LiveJobRegions(c); err != nil {
-						s.logger.Warn("region_worker_live_lookup_failed", "error", err.Error())
+						s.stepFailed(c, slog.LevelWarn, "region_worker_live_lookup_failed", "error", err.Error())
 					} else if fired, resolved, err := s.store.EvaluateRegionWorkerAlerts(c, liveSet, regionWorkerGraceSeconds); err != nil {
-						s.logger.Error("region_worker_eval_failed", "error", err.Error())
+						s.stepFailed(c, slog.LevelError, "region_worker_eval_failed", "error", err.Error())
 					} else if fired > 0 || resolved > 0 {
 						s.logger.Info("region_worker_alerts_evaluated", "fired", fired, "resolved", resolved)
 					}
@@ -1753,7 +1798,7 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 				lastPullStats = now
 				withTimeout(ctx, subCadenceTimeout, func(c context.Context) {
 					if stats, err := s.store.PullQueueStats(c); err != nil {
-						s.logger.Warn("pull_queue_stats_failed", "error", err.Error())
+						s.stepFailed(c, slog.LevelWarn, "pull_queue_stats_failed", "error", err.Error())
 					} else {
 						s.pullMetrics.SetPullStats(stats)
 						for _, st := range stats {
@@ -1768,7 +1813,7 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 				lastEscalation = now
 				withTimeout(ctx, subCadenceTimeout, func(c context.Context) {
 					if p, err := s.store.AdvanceEscalations(c); err != nil {
-						s.logger.Error("advance_escalations_failed", "error", err.Error())
+						s.stepFailed(c, slog.LevelError, "advance_escalations_failed", "error", err.Error())
 					} else if p.Total() > 0 {
 						// Split by SUBJECT (FR-023): "12 steps fired" stops being an answer the moment
 						// two kinds of thing can page, and the interesting question at 3am is which.
@@ -1850,7 +1895,7 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 			if len(dueIDs) > 0 {
 				loaded, err := s.store.LoadDueExpectations(ctx, dueIDs)
 				if err != nil {
-					if ctx.Err() != nil {
+					if stopping(ctx) {
 						return false
 					}
 					// Degrade in TRUTH, never in delivery (§16.1's third row). With no
@@ -2042,7 +2087,7 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 					// but each job's carrier is picked from its AUTHORITATIVE region.
 					items, err := s.store.MaterializeExecutionConfigs(ctx, ids[start:end], caps.carrier)
 					if err != nil {
-						if ctx.Err() != nil {
+						if stopping(ctx) {
 							return false
 						}
 						s.logger.Error("credential_materialization_batch_failed", "region", snapshotRegion, "count", end-start, "error", err.Error())
@@ -2215,7 +2260,7 @@ func (s *Scheduler) lead(ctx context.Context, session LeaderSession) bool {
 					s.logger.Error("expectation_advance_rejected", "monitor_id", r.MonitorID, "reason", r.Reason)
 				}
 				if err != nil {
-					if ctx.Err() != nil {
+					if stopping(ctx) {
 						return false
 					}
 					reserveFailed = true
@@ -2414,7 +2459,7 @@ func pruneNextRun(nextRun map[string]time.Time, monitors []domain.Monitor) {
 func (s *Scheduler) checkStalePush(ctx context.Context, now time.Time, nextRun map[string]time.Time) {
 	stale, err := s.store.StalePushMonitors(ctx)
 	if err != nil {
-		s.logger.Error("stale_push_monitors_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelError, "stale_push_monitors_failed", "error", err.Error())
 		return
 	}
 	for _, m := range stale {
@@ -2426,7 +2471,7 @@ func (s *Scheduler) checkStalePush(ctx context.Context, now time.Time, nextRun m
 		cutoff := now.Add(-(m.Interval() + time.Duration(m.GraceSeconds)*time.Second))
 		o, err := s.store.RecordDeadmanResult(ctx, m.ID, m.ExecutionRevision, cutoff)
 		if err != nil {
-			if ctx.Err() != nil {
+			if stopping(ctx) {
 				return
 			}
 			s.logger.Error("deadman_result_failed", "monitor_id", m.ID, "error", err.Error())
@@ -2434,9 +2479,24 @@ func (s *Scheduler) checkStalePush(ctx context.Context, now time.Time, nextRun m
 		}
 		if o.Applied && o.Prev != o.Cur && s.reconciler != nil {
 			hb := domain.Heartbeat{MonitorID: m.ID, Up: false, Ts: now, Msg: "push timeout: no heartbeat within interval"}
-			s.reconciler.Reconcile(ctx, hb, o.Prev, o.Cur, o.Suppressed, o.Recovery)
+			s.reconciler.ReconcileOutcome(ctx, hb, o)
 		}
 		nextRun[m.ID] = now.Add(m.Interval())
+	}
+}
+
+// repairIncidentReconciles reconciles every monitor transition whose reconcile is still owed
+// incidentRepairGrace after it committed — a stop or a failure came between the commit and the
+// reconciler, in this process or another (iter-0232 round 2, defect 14) — from the monitor's state:
+// its automatic incident opened, or resolved (ingest.Reconciler.RepairDue).
+func (s *Scheduler) repairIncidentReconciles(ctx context.Context) {
+	n, err := s.reconciler.RepairDue(ctx, s.store, s.clock().Add(-incidentRepairGrace))
+	if err != nil {
+		s.stepFailed(ctx, slog.LevelError, "incident_reconcile_repair_failed", "error", err.Error())
+		return
+	}
+	if n > 0 {
+		s.logger.Info("incident_reconciles_repaired", "count", n)
 	}
 }
 
@@ -2450,7 +2510,7 @@ func (s *Scheduler) purgeChangeGroups(ctx context.Context, now time.Time) {
 	for {
 		groups, rows, err := s.store.PurgeChangeGroups(ctx, cutoff, s.changeGroupsPerBatch)
 		if err != nil {
-			s.logger.Error("purge_change_groups_failed", "error", err.Error(), "cutoff", cutoff.Format(time.RFC3339), "batches", batches)
+			s.stepFailed(ctx, slog.LevelError, "purge_change_groups_failed", "error", err.Error(), "cutoff", cutoff.Format(time.RFC3339), "batches", batches)
 			break
 		}
 		batches++
@@ -2469,7 +2529,7 @@ func (s *Scheduler) purgeChangeGroups(ctx context.Context, now time.Time) {
 	if s.changeMetrics != nil && ctx.Err() == nil {
 		n, err := s.store.CountServiceChanges(ctx)
 		if err != nil {
-			s.logger.Warn("count_service_changes_failed", "error", err.Error())
+			s.stepFailed(ctx, slog.LevelWarn, "count_service_changes_failed", "error", err.Error())
 			return
 		}
 		s.changeMetrics.SetChangesRetained(n)
@@ -2482,7 +2542,7 @@ func (s *Scheduler) purgeChangeGroups(ctx context.Context, now time.Time) {
 // falls behind.
 func (s *Scheduler) maintainPartitions(ctx context.Context, now time.Time) {
 	if err := s.store.EnsureHeartbeatPartitions(ctx, partitionAheadDays); err != nil {
-		s.logger.Warn("ensure_heartbeat_partitions_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelWarn, "ensure_heartbeat_partitions_failed", "error", err.Error())
 	}
 	// FR-032: the same discipline for the expected-run ledger. `expected_runs` is declaratively
 	// partitioned in BOTH storage modes — TimescaleDB never owns it — so unlike the heartbeat twin
@@ -2491,7 +2551,7 @@ func (s *Scheduler) maintainPartitions(ctx context.Context, now time.Time) {
 	// run did not complete, so an insert lost to a missing partition would erase exactly the fact
 	// the ledger exists to keep (invariant 16a).
 	if err := s.store.EnsureExpectedRunPartitions(ctx, partitionAheadDays); err != nil {
-		s.logger.Warn("ensure_expected_run_partitions_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelWarn, "ensure_expected_run_partitions_failed", "error", err.Error())
 	}
 	// FR-032 §12.3. The ledger's own retention, on its OWN window rather than the heartbeat one:
 	// a window's evidentiary value decays faster than a heartbeat's, which is why the default is
@@ -2502,7 +2562,7 @@ func (s *Scheduler) maintainPartitions(ctx context.Context, now time.Time) {
 	// and refused.
 	ledgerCutoff := s.store.ExpectedRunRetentionCutoff(now)
 	if dropped, err := s.store.PurgeOldExpectedRuns(ctx, ledgerCutoff); err != nil {
-		s.logger.Error("purge_expected_runs_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelError, "purge_expected_runs_failed", "error", err.Error())
 	} else if dropped > 0 {
 		s.logger.Info("expected_run_partitions_dropped", "count", dropped, "cutoff", ledgerCutoff.Format("2006-01-02"))
 	}
@@ -2513,48 +2573,48 @@ func (s *Scheduler) maintainPartitions(ctx context.Context, now time.Time) {
 	// "the ratio is undefined" are different facts and only the second may silence the gauge.
 	if s.ledgerMetrics != nil && ctx.Err() == nil {
 		if stat, err := s.store.ExpectedRunHOTRatio(ctx); err != nil {
-			s.logger.Warn("expected_run_hot_sample_failed", "error", err.Error())
+			s.stepFailed(ctx, slog.LevelWarn, "expected_run_hot_sample_failed", "error", err.Error())
 		} else {
 			s.ledgerMetrics.SetExpectedRunHOT(&stat)
 		}
 	}
 	cutoff := now.UTC().Truncate(24*time.Hour).AddDate(0, 0, -s.retentionDays)
 	if dropped, err := s.store.PurgeOldHeartbeats(ctx, cutoff); err != nil {
-		s.logger.Error("purge_old_heartbeats_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelError, "purge_old_heartbeats_failed", "error", err.Error())
 	} else if dropped > 0 {
 		s.logger.Info("heartbeat_partitions_dropped", "count", dropped, "cutoff", cutoff.Format("2006-01-02"))
 	}
 	if purged, err := s.store.PurgeExpiredPullJobs(ctx); err != nil {
-		s.logger.Warn("purge_pull_jobs_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelWarn, "purge_pull_jobs_failed", "error", err.Error())
 	} else if purged > 0 {
 		s.logger.Info("pull_jobs_purged", "count", purged)
 	}
 	if _, err := s.store.PurgeExpiredPullTests(ctx); err != nil {
-		s.logger.Warn("purge_pull_tests_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelWarn, "purge_pull_tests_failed", "error", err.Error())
 	}
 	// Delivered outbox rows accumulate forever otherwise; reclaim old ones (dead-lettered
 	// rows are kept for operator inspection/replay).
 	if purged, err := s.store.PurgeDeliveredOutbox(ctx, deliveredOutboxRetention); err != nil {
-		s.logger.Warn("purge_delivered_outbox_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelWarn, "purge_delivered_outbox_failed", "error", err.Error())
 	} else if purged > 0 {
 		s.logger.Info("delivered_outbox_purged", "count", purged)
 	}
 	// Drop heartbeat rows from long-dead agents (each restart leaves one under a new
 	// agent_id); far beyond the liveness window, so live agents are untouched.
 	if purged, err := s.store.PurgeStaleAgentHeartbeats(ctx, staleAgentHeartbeatAge); err != nil {
-		s.logger.Warn("purge_agent_heartbeats_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelWarn, "purge_agent_heartbeats_failed", "error", err.Error())
 	} else if purged > 0 {
 		s.logger.Info("agent_heartbeats_purged", "count", purged)
 	}
 	// Auth housekeeping: expired session rows and abandoned OIDC login flows
 	// otherwise accumulate forever.
 	if purged, err := s.store.DeleteExpiredSessions(ctx); err != nil {
-		s.logger.Warn("purge_sessions_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelWarn, "purge_sessions_failed", "error", err.Error())
 	} else if purged > 0 {
 		s.logger.Info("expired_sessions_purged", "count", purged)
 	}
 	if purged, err := s.store.DeleteExpiredAuthFlows(ctx); err != nil {
-		s.logger.Warn("purge_auth_flows_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelWarn, "purge_auth_flows_failed", "error", err.Error())
 	} else if purged > 0 {
 		s.logger.Info("expired_auth_flows_purged", "count", purged)
 	}
@@ -2562,7 +2622,7 @@ func (s *Scheduler) maintainPartitions(ctx context.Context, now time.Time) {
 
 // phonePasses is when each of the leader's database-only phone passes last ran: FR-041a's three and
 // FR-041b's 24 h code close. The voice retry is not among them (phoneRetryLoop).
-type phonePasses struct{ stale, verifications, deliveries, ackCodes, quota, quotaPurge time.Time }
+type phonePasses struct{ stale, verifications, deliveries, ackCodes, quotaPurge time.Time }
 
 // runPhonePasses runs the database-only phone passes that are due: the D33 sweep that closes `sending`
 // rows no retry will come back to (a dead-lettered event's), the close of ACK codes past 24 hours or of
@@ -2575,7 +2635,7 @@ func (s *Scheduler) runPhonePasses(ctx context.Context, now time.Time, last *pho
 		last.ackCodes = now
 		withTimeout(ctx, subCadenceTimeout, func(c context.Context) {
 			if n, err := s.store.ClosePhoneAckCodes(c, domain.PhoneAckCodeTTL); err != nil {
-				s.logger.Warn("close_phone_ack_codes_failed", "error", err.Error())
+				s.stepFailed(c, slog.LevelWarn, "close_phone_ack_codes_failed", "error", err.Error())
 			} else if n > 0 {
 				s.logger.Info("phone_ack_codes_closed", "count", n)
 			}
@@ -2589,17 +2649,14 @@ func (s *Scheduler) runPhonePasses(ctx context.Context, now time.Time, last *pho
 		last.verifications = now
 		withTimeout(ctx, subCadenceTimeout, func(c context.Context) {
 			if n, err := s.store.PurgePhoneVerifications(c, phoneVerificationRetention); err != nil {
-				s.logger.Warn("purge_phone_verifications_failed", "error", err.Error())
+				s.stepFailed(c, slog.LevelWarn, "purge_phone_verifications_failed", "error", err.Error())
 			} else if n > 0 {
 				s.logger.Info("phone_verifications_purged", "count", n)
 			}
 		})
 	}
-	// FR-041c §6.1, §9: the quota gauge and warnings every minute, the orphan counters' purge hourly.
-	if last.quota.IsZero() || now.Sub(last.quota) >= phoneQuotaEvery {
-		last.quota = now
-		withTimeout(ctx, subCadenceTimeout, s.runPhoneQuotaPass)
-	}
+	// FR-041c §6.1, §9: the orphan quota counters' purge hourly. The gauge and the warnings run in
+	// phoneQuotaLoop, off the tick: their mail must not hold the tick (iter-0232 round 3).
 	if last.quotaPurge.IsZero() || now.Sub(last.quotaPurge) >= phoneQuotaPurgeEvery {
 		last.quotaPurge = now
 		withTimeout(ctx, subCadenceTimeout, s.purgeOrphanPhoneQuota)
@@ -2608,7 +2665,7 @@ func (s *Scheduler) runPhonePasses(ctx context.Context, now time.Time, last *pho
 		last.deliveries = now
 		withTimeout(ctx, maintainTimeout, func(c context.Context) {
 			if n, err := s.store.PurgePhoneDeliveries(c, phoneDeliveryRetention); err != nil {
-				s.logger.Warn("purge_phone_deliveries_failed", "error", err.Error())
+				s.stepFailed(c, slog.LevelWarn, "purge_phone_deliveries_failed", "error", err.Error())
 			} else if n > 0 {
 				s.logger.Info("phone_deliveries_purged", "count", n)
 			}
@@ -2665,7 +2722,7 @@ func phonePassLoop(ctx context.Context, every, timeout time.Duration, ticks <-ch
 func (s *Scheduler) sweepPhoneFallbacks(ctx context.Context) {
 	n, err := s.phoneFallback.SweepPhoneFallbacks(ctx)
 	if err != nil {
-		s.logger.Warn("sweep_phone_fallbacks_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelWarn, "sweep_phone_fallbacks_failed", "error", err.Error())
 	}
 	if n > 0 {
 		s.logger.Info("phone_fallbacks_swept", "count", n)
@@ -2677,7 +2734,7 @@ func (s *Scheduler) sweepPhoneFallbacks(ctx context.Context) {
 func (s *Scheduler) retryPhoneCalls(ctx context.Context) {
 	n, err := s.phoneRetry.RetryDuePhoneCalls(ctx)
 	if err != nil {
-		s.logger.Warn("retry_phone_calls_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelWarn, "retry_phone_calls_failed", "error", err.Error())
 	}
 	if n > 0 {
 		s.logger.Info("phone_retry_rows_written", "count", n)
@@ -2690,7 +2747,7 @@ func (s *Scheduler) retryPhoneCalls(ctx context.Context) {
 func (s *Scheduler) closeStalePhoneDeliveries(ctx context.Context) {
 	closed, err := s.store.CloseStalePhoneDeliveries(ctx)
 	if err != nil {
-		s.logger.Error("close_stale_phone_deliveries_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelError, "close_stale_phone_deliveries_failed", "error", err.Error())
 		return
 	}
 	if len(closed) == 0 {
@@ -2711,11 +2768,35 @@ func (s *Scheduler) closeStalePhoneDeliveries(ctx context.Context) {
 
 // withTimeout runs a periodic leader task under a bounded child context so one
 // slow/hung store call can't stall the whole leader tick. The child is always
-// cancelled when fn returns.
+// cancelled when fn returns. Its own bound ends it with the cause errStepBudget, which is how
+// stopping tells a step that ran out of time from one whose leader is stopping.
 func withTimeout(parent context.Context, d time.Duration, fn func(context.Context)) {
-	ctx, cancel := context.WithTimeout(parent, d)
+	ctx, cancel := context.WithTimeoutCause(parent, d, errStepBudget)
 	defer cancel()
 	fn(ctx)
+}
+
+// errStepBudget is the cause a leader step's context ends with when the step's OWN time bound
+// (withTimeout) runs out: a real failure, logged and counted like any other.
+var errStepBudget = errors.New("scheduler: the step ran out of its time budget")
+
+// stopping reports whether ctx has ended because the leader that owns it is stopping — the
+// process's shutdown, or lead cancelling the loops it started when it returns — rather than
+// because a step's own time bound ran out (iter-0232 item 25). A store call the stop interrupted
+// has not failed: the next leader does the work again, so it is neither logged nor counted.
+func stopping(ctx context.Context) bool {
+	return ctx.Err() != nil && !errors.Is(context.Cause(ctx), errStepBudget)
+}
+
+// stepFailed is the ONE way a leader step logs its failure: it writes msg at level unless the
+// leader is stopping, and reports whether it wrote, so a caller that also counts the failure
+// counts exactly what it logged. ctx is the step's own context.
+func (s *Scheduler) stepFailed(ctx context.Context, level slog.Level, msg string, args ...any) bool {
+	if stopping(ctx) {
+		return false
+	}
+	s.logger.Log(context.Background(), level, msg, args...)
+	return true
 }
 
 // sleep waits for d or ctx cancellation; returns false if ctx was cancelled.
@@ -2815,7 +2896,7 @@ func (s *Scheduler) publishPending(ctx context.Context, st publishState) map[str
 		// bounds the publish rather than preceding it.
 		publishedAt := time.Now().UTC()
 		if err != nil {
-			if ctx.Err() != nil {
+			if stopping(ctx) {
 				return held
 			}
 			s.releaseCanarySlot(ctx, m) // nothing was published: the slot is not in flight
@@ -2868,11 +2949,11 @@ func (s *Scheduler) publishPending(ctx context.Context, st publishState) map[str
 		}
 	}
 	if len(confirms) > 0 {
-		if _, err := s.store.ConfirmExpectations(ctx, st.now, confirms); err != nil && ctx.Err() == nil {
+		if _, err := s.store.ConfirmExpectations(ctx, st.now, confirms); err != nil {
 			// The publishes HAPPENED; only the record of them did not. Every affected window keeps
 			// its `reserved` verdict, which says exactly that and neither more nor less — and no
 			// later tick can turn it into a fabricated absence, because the row exists.
-			s.logger.Error("confirm_expectations_failed", "count", len(confirms), "error", err.Error())
+			s.stepFailed(ctx, slog.LevelError, "confirm_expectations_failed", "count", len(confirms), "error", err.Error())
 		}
 	}
 	return held

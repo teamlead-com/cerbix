@@ -382,6 +382,8 @@ func (s *Store) evaluateServiceBurnAlertsOn(
 			out.Holds++
 		}
 
+		// lock-order: the slice's services, held FOR UPDATE in id order by lockAlertConfigRowsTx before the first
+		// write.
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO service_burn_alert_state
 			  (service_id, project_id, sla_target_id, rule_key, firing, last_verdict, last_reason,
@@ -497,6 +499,7 @@ func disarmBurnTargetTx(
 		}
 		return nil
 	}
+	// lock-order: one service row of the slice, held FOR UPDATE by lockAlertConfigRowsTx.
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO service_burn_alert_state
 		  (service_id, project_id, sla_target_id, rule_key, firing, last_verdict, last_reason,

@@ -13,8 +13,14 @@ import (
 // name it by.
 func TestCreatedMonitorGetsADerivedSlug(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "payments", "Payments")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "payments", "Payments")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	m, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
@@ -37,8 +43,14 @@ func TestCreatedMonitorGetsADerivedSlug(t *testing.T) {
 // slug on every run and every replica, or a Git-tracked bundle stops being portable.
 func TestSlugCollisionIsResolvedDeterministically(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "payments", "Payments")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "payments", "Payments")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	mk := func(name string) string {
 		m, err := st.CreateMonitor(ctx, domain.Monitor{
@@ -67,8 +79,14 @@ func TestSlugCollisionIsResolvedDeterministically(t *testing.T) {
 // uses — and a malformed one is refused rather than silently normalized.
 func TestExplicitSlugIsHonouredAndValidated(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "payments", "Payments")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "payments", "Payments")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	m, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
@@ -96,8 +114,14 @@ func TestExplicitSlugIsHonouredAndValidated(t *testing.T) {
 // a caller that believes it renamed the reference key would write a bundle nothing resolves.
 func TestSlugIsImmutable(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "payments", "Payments")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "payments", "Payments")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	m, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
@@ -129,9 +153,18 @@ func TestSlugIsImmutable(t *testing.T) {
 // which is what makes the slug usable as a bundle key at all.
 func TestSlugsAreUniquePerProject(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	a, _ := st.CreateProject(ctx, org.ID, "payments", "Payments")
-	b, _ := st.CreateProject(ctx, org.ID, "search", "Search")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	a, err := st.CreateProject(ctx, org.ID, "payments", "Payments")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	b, err := st.CreateProject(ctx, org.ID, "search", "Search")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	for _, proj := range []string{a.ID, b.ID} {
 		m, err := st.CreateMonitor(ctx, domain.Monitor{
@@ -177,8 +210,14 @@ func TestNormalizationMatchesTheBackfillShape(t *testing.T) {
 // tests nothing that will actually run.
 func TestBackfillPrefersTheProviderSourceUID(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "payments", "Payments")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "payments", "Payments")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	uiMon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,

@@ -58,7 +58,9 @@ async function mountForm(setup: Setup = {}) {
     return { data: [] };
   });
   let n = 0;
-  apiMock.POST.mockImplementation(async () => ({ data: { id: `new-${++n}` } }));
+  apiMock.POST.mockImplementation(async (path: string) =>
+    path === "/api/v1/projects/{projectID}/monitor-sets" ? { data: { composite: { id: `new-${++n}` }, members: [] } } : { data: { id: `new-${++n}` } },
+  );
   apiMock.PATCH.mockImplementation(async () => ({ data: { id: setup.editMonitor?.id } }));
   apiMock.DELETE.mockResolvedValue({});
   const w = mount(NewMonitorView, { global: { stubs: { RouterLink: { template: "<a><slot /></a>" } } } });
@@ -265,13 +267,14 @@ describe("multi-region set", () => {
       await b!.trigger("click");
     }
     await submit(w);
-    const bodies = createBodies();
-    expect(bodies).toHaveLength(3);
-    const children = bodies.filter((b) => b.type === "http");
-    const parent = bodies.find((b) => b.type === "composite")!;
-    expect(children.map((c) => c.recovery_threshold)).toEqual([3, 3]);
-    expect(parent, "the quorum composite is created").toBeTruthy();
-    expect("recovery_threshold" in parent).toBe(false);
+    // One request (iter-0232 round 5): the members and the composite in one body.
+    expect(createBodies()).toHaveLength(0);
+    const sets = apiMock.POST.mock.calls.filter((c) => c[0] === "/api/v1/projects/{projectID}/monitor-sets");
+    expect(sets).toHaveLength(1);
+    const { members, composite } = sets[0][1].body as { members: Record<string, unknown>[]; composite: Record<string, unknown> };
+    expect(members.map((c) => c.recovery_threshold)).toEqual([3, 3]);
+    expect(composite.type, "the quorum composite is created").toBe("composite");
+    expect("recovery_threshold" in composite).toBe(false);
   });
 });
 

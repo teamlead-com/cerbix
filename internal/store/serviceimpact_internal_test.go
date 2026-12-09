@@ -52,7 +52,7 @@ func seedImpact(t *testing.T, st *Store, ctx context.Context, names ...string) i
 		f.svc[name] = svc.ID
 		if _, _, err := st.PutServiceDeclaration(ctx, proj.ID, svc.ID, domain.ServiceDeclaration{
 			Monitors: []string{m.ID},
-		}, 0, DeclarationOptions{CreatedBy: "t"}); err != nil {
+		}, 0, DeclarationOptions{CreatedBy: "t"}, fixtureActor); err != nil {
 			t.Fatalf("declaration %s: %v", name, err)
 		}
 	}
@@ -69,7 +69,7 @@ func (f impactFixture) edge(t *testing.T, st *Store, ctx context.Context, child,
 
 func (f impactFixture) open(t *testing.T, st *Store, ctx context.Context, name string) domain.Incident {
 	t.Helper()
-	inc, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+	inc, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 		ProjectID: f.projectID, MonitorID: f.mon[name], Title: name + " is down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, name+" failed", "auto")
@@ -220,7 +220,7 @@ func TestCorrelateResolveBarrier(t *testing.T) {
 	child := f.open(t, st, ctx, "checkout")
 
 	// (a) anchor resolved before any attempt → the whole attempt is void.
-	if _, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+	if _, err := st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 		IncidentID: child.ID, Status: domain.IncidentResolved, Body: "fixed", Author: "t",
 	}); err != nil {
 		t.Fatalf("resolve child: %v", err)
@@ -255,7 +255,7 @@ func TestCorrelateResolveBarrier(t *testing.T) {
 	// blocked on the incident row lock — a sleep could pass even with the
 	// under-lock recheck deleted, because a late goroutine would simply read the
 	// already-resolved witness.
-	waitForLockWaiter(t, st, `FROM incidents WHERE id = ANY%FOR UPDATE`)
+	waitForLockWaiter(t, st, backendPID(t, ctx, tx), `FROM incidents WHERE id = ANY%FOR UPDATE`)
 	if _, err := tx.Exec(ctx,
 		`UPDATE incidents SET status = 'resolved', resolved_at = now() WHERE id = $1`, parent.ID); err != nil {
 		t.Fatalf("resolve under lock: %v", err)
@@ -356,7 +356,10 @@ func TestImpactTenancyBySchema(t *testing.T) {
 	f := seedImpact(t, st, ctx, "payments")
 	inc := f.open(t, st, ctx, "payments")
 
-	org2, _ := st.CreateOrganization(ctx, "other", "Other")
+	org2, err := st.CreateOrganization(ctx, "other", "Other")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
 	proj2, err := st.CreateProject(ctx, org2.ID, "other", "Other")
 	if err != nil {
 		t.Fatalf("project2: %v", err)
@@ -388,44 +391,19 @@ func TestImpactTenancyBySchema(t *testing.T) {
 	}
 }
 
-// waitForLockWaiter blocks until some backend is demonstrably waiting on a lock
-// while executing a query matching pattern (SQL LIKE, wildcards allowed inside)
-// — the deterministic barrier of [276] P1-5b. Bounded: fails after ~5s.
-func waitForLockWaiter(t *testing.T, st *Store, pattern string) {
+// waitForLockWaiter blocks until a backend is demonstrably waiting behind blockerPID (the test's
+// lock holder) while executing a query matching pattern (SQL LIKE, wildcards allowed inside) — the
+// deterministic barrier of [276] P1-5b, bound to its blocker (iter-0232 round 2 item 20).
+func waitForLockWaiter(t *testing.T, st *Store, blockerPID int, pattern string) {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		var n int
-		if err := st.pool.QueryRow(context.Background(), `
-			SELECT count(*) FROM pg_stat_activity
-			 WHERE wait_event_type = 'Lock' AND query LIKE '%' || $1 || '%'`, pattern).Scan(&n); err != nil {
-			t.Fatalf("poll lock waiter: %v", err)
-		}
-		if n > 0 {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatal("no backend ever waited on the expected lock — the barrier was never reached")
+	waitForLockWaitersBehind(t, context.Background(), st, blockerPID, 1, `a.query LIKE '%' || $2 || '%'`, pattern)
 }
 
-// waitForAdvisoryWaiter blocks until some backend is waiting on an advisory
-// lock (the snapshot-lock barriers of [276] P1-1). Bounded: fails after ~5s.
-func waitForAdvisoryWaiter(t *testing.T, st *Store) {
+// waitForAdvisoryWaiter blocks until a backend waits on an advisory lock behind blockerPID (the
+// snapshot-lock barriers of [276] P1-1).
+func waitForAdvisoryWaiter(t *testing.T, st *Store, blockerPID int) {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		var n int
-		if err := st.pool.QueryRow(context.Background(),
-			`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`).Scan(&n); err != nil {
-			t.Fatalf("poll advisory waiter: %v", err)
-		}
-		if n > 0 {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatal("no backend ever waited on an advisory lock — the barrier was never reached")
+	waitForLockWaitersBehind(t, context.Background(), st, blockerPID, 1, `l.locktype = 'advisory'`)
 }
 
 // openManual opens a MANUAL monitor-anchored incident — unlike auto incidents
@@ -504,7 +482,7 @@ func TestCorrelateSnapshotBarrierGraphReplace(t *testing.T) {
 		raced, _, err = st.CorrelateIncident(ctx, child.ID)
 		done <- err
 	}()
-	waitForAdvisoryWaiter(t, st) // the attempt is blocked BEFORE any graph read
+	waitForAdvisoryWaiter(t, st, backendPID(t, ctx, tx)) // the attempt is blocked BEFORE any graph read
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("commit edge removal: %v", err)
 	}
@@ -550,7 +528,7 @@ func TestCorrelateSnapshotBarrierMembershipChange(t *testing.T) {
 		raced, _, err = st.CorrelateIncident(ctx, child.ID)
 		done <- err
 	}()
-	waitForAdvisoryWaiter(t, st)
+	waitForAdvisoryWaiter(t, st, backendPID(t, ctx, tx))
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("commit membership removal: %v", err)
 	}
@@ -639,7 +617,10 @@ func TestListIncidentImpactsTenantScoped(t *testing.T) {
 		t.Fatal("own-project list returned nothing")
 	}
 
-	org2, _ := st.CreateOrganization(ctx, "other", "Other")
+	org2, err := st.CreateOrganization(ctx, "other", "Other")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
 	proj2, err := st.CreateProject(ctx, org2.ID, "other", "Other")
 	if err != nil {
 		t.Fatalf("project2: %v", err)
@@ -784,7 +765,10 @@ func TestNeighbourHealthMatchesSingleServiceOwner(t *testing.T) {
 		}
 	}
 	// A service outside the project is absent from the map, never a guessed entry.
-	org2, _ := st.CreateOrganization(ctx, "other", "Other")
+	org2, err := st.CreateOrganization(ctx, "other", "Other")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
 	proj2, err := st.CreateProject(ctx, org2.ID, "other", "Other")
 	if err != nil {
 		t.Fatalf("project2: %v", err)

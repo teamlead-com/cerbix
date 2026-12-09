@@ -15,8 +15,14 @@ import (
 // table, so the next type to be added cannot pass CI while the database still refuses it.
 func TestEveryValidMonitorTypeIsAcceptedByTheDatabase(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	types := []domain.MonitorType{
 		domain.MonitorHTTP, domain.MonitorTCP, domain.MonitorICMP, domain.MonitorDNS, domain.MonitorTLS,

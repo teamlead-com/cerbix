@@ -44,7 +44,7 @@ func newPhoneRouteWorldOn(t *testing.T, st *Store, ctx context.Context) phoneRou
 	// The fixture's own webhook channel goes: the phone channel under test is the project's only one.
 	exec(t, st, ctx, `DELETE FROM notification_channels WHERE project_id = $1`, f.projectID)
 	admin := phoneUser(t, st, ctx, "admin@example.com")
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: admin, OrgID: f.orgID, Role: domain.RoleOrgAdmin}); err != nil {
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: admin, OrgID: f.orgID, Role: domain.RoleOrgAdmin}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	w := phoneRouteWorld{f: f, phoneChannelWorld: phoneChannelWorld{st: st, ctx: ctx, c: c, org: f.orgID,
@@ -124,7 +124,7 @@ func (w phoneRouteWorld) runLadder(t *testing.T, scheduleID string, channelIDs .
 		t.Fatalf("monitor: %v", err)
 	}
 	exec(t, w.st, w.ctx, `UPDATE monitors SET status = 'down' WHERE id = $1`, mon.ID)
-	inc, err := w.st.CreateIncidentBySystem(w.ctx, domain.Incident{
+	inc, err := w.st.OpenAutoIncidentForTest(w.ctx, domain.Incident{
 		ProjectID: w.f.projectID, MonitorID: mon.ID, Title: "down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, "auto opened", "system")
@@ -199,7 +199,7 @@ func TestPhoneChannelThatCannotDeliverIsNotARoute(t *testing.T) {
 			carol := w.member(t, "carol@example.com", domain.RoleViewer)
 			w.verifiedPhone(t, carol, phoneA)
 			id := w.userChannel(t, domain.ChannelSMS, carol).ID
-			if err := w.st.DeleteUser(w.ctx, carol); err != nil {
+			if err := w.st.DeleteUser(w.ctx, carol, fixtureActor); err != nil {
 				t.Fatal(err)
 			}
 			// The row a user deletion leaves when nothing disabled the channel first (the foreign
@@ -441,13 +441,13 @@ func TestTelephonySaveToMessagingServiceAnswersServicesWithoutRoute(t *testing.T
 	}
 	routeFixture(t, st, ctx, org.ID, "Alpha", true, []string{"alpha-pager"}, "sms")
 	routeFixture(t, st, ctx, org.ID, "Delta", true, []string{"delta-voice"}, "voice")
-	if err := st.SaveTelephonySettings(ctx, twilioTS(true, tsAuthToken), domain.TelephonySaveOptions{}); err != nil {
+	if err := st.SaveTelephonySettings(ctx, twilioTS(true, tsAuthToken), domain.TelephonySaveOptions{}, fixtureActor); err != nil {
 		t.Fatalf("enable: %v", err)
 	}
 	before, _ := readTelephonyRow(t, st, ctx)
 	mg := twilioTS(true, "")
 	mg.Twilio.From = testMessagingServiceSID
-	err = st.SaveTelephonySettings(ctx, mg, domain.TelephonySaveOptions{})
+	err = st.SaveTelephonySettings(ctx, mg, domain.TelephonySaveOptions{}, fixtureActor)
 	var sw *domain.ServicesWithoutRouteError
 	if !errors.As(err, &sw) {
 		t.Fatalf("save with a Messaging Service SID: err = %v, want ServicesWithoutRouteError", err)
@@ -459,7 +459,7 @@ func TestTelephonySaveToMessagingServiceAnswersServicesWithoutRoute(t *testing.T
 	if after, _ := readTelephonyRow(t, st, ctx); !reflect.DeepEqual(before, after) {
 		t.Fatal("the 409 changed the stored settings")
 	}
-	if err := st.SaveTelephonySettings(ctx, mg, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := st.SaveTelephonySettings(ctx, mg, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureActor); err != nil {
 		t.Fatalf("confirmed: %v", err)
 	}
 }

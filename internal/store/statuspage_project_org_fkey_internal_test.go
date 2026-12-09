@@ -83,13 +83,13 @@ func TestTheSchemaRefusesAPageOnAnotherOrganizationsProject(t *testing.T) {
 
 	own, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: tt.orgB, ProjectID: tt.projB, Slug: "b-own", Title: "B own", Visibility: domain.VisibilityPublic,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("a page of B's own project: %v", err)
 	}
 	if _, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: tt.orgB, Slug: "b-org", Title: "B org", Visibility: domain.VisibilityPublic,
-	}); err != nil {
+	}, fixtureActor); err != nil {
 		t.Fatalf("an organization page without a project: %v", err)
 	}
 
@@ -210,14 +210,14 @@ func TestAPageStoredOnAForeignProjectBeforeTheKeySurvivesTheUpgradeAndStaysEdita
 		t.Fatalf("the planted page after the upgrade = %+v, %v; want it unchanged", sp, err)
 	}
 	sp.Title, sp.Visibility, sp.UnlistedToken = "Planted, renamed", domain.VisibilityUnlisted, "tok-planted"
-	updated, err := probe.UpdateStatusPage(ctx, sp)
+	updated, err := probe.UpdateStatusPage(ctx, sp, fixtureActor)
 	if err != nil {
 		t.Fatalf("editing the title and visibility of the planted page: %v", err)
 	}
 	if updated.Title != "Planted, renamed" || updated.Visibility != domain.VisibilityUnlisted || updated.ProjectID != projA {
 		t.Fatalf("the planted page after the edit = %+v", updated)
 	}
-	if _, err := probe.CreateComponent(ctx, domain.Component{StatusPageID: planted, Name: "by hand"}); err != nil {
+	if _, err := probe.CreateComponent(ctx, domain.Component{StatusPageID: planted, Name: "by hand"}, fixtureActor); err != nil {
 		t.Fatalf("a manual component on the planted page: %v", err)
 	}
 	// And the key holds for every new write of the same database.

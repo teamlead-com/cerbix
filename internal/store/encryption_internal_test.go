@@ -21,11 +21,17 @@ func TestSecretsEncryptedAtRest(t *testing.T) {
 	}
 	st.WithCipher(cipher)
 
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	// Webhook signing secret: plaintext to callers, ciphertext in the column.
-	wh, err := st.CreateWebhook(ctx, domain.Webhook{OrgID: org.ID, URL: "https://hook.example", Secret: "topsecret", Enabled: true})
+	wh, err := st.CreateWebhook(ctx, domain.Webhook{OrgID: org.ID, URL: "https://hook.example", Secret: "topsecret", Enabled: true}, fixtureActor)
 	if err != nil {
 		t.Fatalf("create webhook: %v", err)
 	}
@@ -39,7 +45,9 @@ func TestSecretsEncryptedAtRest(t *testing.T) {
 	if rawSecret == "topsecret" || !strings.HasPrefix(rawSecret, "enc:v1:") {
 		t.Fatalf("webhook secret not encrypted at rest: %q", rawSecret)
 	}
-	if got, _ := st.GetWebhook(ctx, wh.ID); got.Secret != "topsecret" {
+	if got, err := st.GetWebhook(ctx, wh.ID); err != nil {
+		t.Fatalf("GetWebhook: %v", err)
+	} else if got.Secret != "topsecret" {
 		t.Fatalf("GetWebhook secret = %q, want decrypted plaintext", got.Secret)
 	}
 
@@ -61,7 +69,9 @@ func TestSecretsEncryptedAtRest(t *testing.T) {
 	if strings.Contains(rawCfg, "SECRETTOKEN") || !strings.Contains(rawCfg, "enc:v1:") {
 		t.Fatalf("channel config not encrypted at rest: %q", rawCfg)
 	}
-	if got, _ := st.GetNotificationChannel(ctx, ch.ID); got.Config["bot_token"] != "SECRETTOKEN" {
+	if got, err := st.GetNotificationChannel(ctx, ch.ID); err != nil {
+		t.Fatalf("GetNotificationChannel: %v", err)
+	} else if got.Config["bot_token"] != "SECRETTOKEN" {
 		t.Fatalf("GetNotificationChannel bot_token = %q, want decrypted", got.Config["bot_token"])
 	}
 
@@ -72,7 +82,9 @@ func TestSecretsEncryptedAtRest(t *testing.T) {
 		org.ID).Scan(&legacyID); err != nil {
 		t.Fatalf("seed legacy: %v", err)
 	}
-	if got, _ := st.GetWebhook(ctx, legacyID); got.Secret != "plainlegacy" {
+	if got, err := st.GetWebhook(ctx, legacyID); err != nil {
+		t.Fatalf("GetWebhook: %v", err)
+	} else if got.Secret != "plainlegacy" {
 		t.Fatalf("legacy plaintext secret = %q, want passthrough", got.Secret)
 	}
 }
@@ -86,8 +98,14 @@ func TestMonitorConfigPasswordEncrypted(t *testing.T) {
 	cipher, _ := secret.New(key)
 	st.WithCipher(cipher)
 
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	m, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "db", Type: domain.MonitorPostgres, Target: "db:5432", IntervalSeconds: 60, TimeoutSeconds: 5,
@@ -115,7 +133,10 @@ func TestMonitorConfigPasswordEncrypted(t *testing.T) {
 		t.Fatalf("username should be plaintext, got %q", user)
 	}
 	// Display/detail reads never decrypt and omit the key entirely (not blank redaction).
-	got, _ := st.GetMonitor(ctx, m.ID)
+	got, err := st.GetMonitor(ctx, m.ID)
+	if err != nil {
+		t.Fatalf("GetMonitor: %v", err)
+	}
 	if _, ok := got.Config["password"]; ok {
 		t.Fatalf("get returned write-only password: %#v", got.Config)
 	}

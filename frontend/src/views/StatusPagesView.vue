@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { api } from "@/api/client";
+import { refusalText, refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
 import { useSession } from "@/stores/session";
@@ -62,16 +63,18 @@ const isCurrentProject = (s: ProjectScope) => s.epoch === projectEpoch && s.pid 
 // Services are the third component source (FR-021 §15.0). Loaded from the SELECTED project:
 // a service component binds a project, and offering another project's services here would
 // build a component the page-scope rule then refuses at write time. With no project, nothing is sent.
-function readSources(pid: string) {
-  return Promise.all([
-    pid
-      ? api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: pid } } })
-      : Promise.resolve({ data: [] as Monitor[] }),
-    pid
-      ? api.GET("/api/v1/projects/{projectID}/services", { params: { path: { projectID: pid } } })
-      : Promise.resolve({ data: [] as ServiceSummary[] }),
+// iter-0232 round 3 (rule 3): both reads are judged here — a refusal with or without a body, a 2xx
+// without one, a rejection — and answer null then, never an empty picker; a JSON null list is empty.
+async function readSources(pid: string): Promise<{ monitors: Monitor[]; services: ServiceSummary[] } | null> {
+  if (!pid) return { monitors: [], services: [] };
+  const [mon, svc] = await Promise.all([
+    api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: pid } } }).catch(() => null),
+    api.GET("/api/v1/projects/{projectID}/services", { params: { path: { projectID: pid } } }).catch(() => null),
   ]);
+  if (mon === null || svc === null || unread(mon) || unread(svc)) return null;
+  return { monitors: mon.data ?? [], services: svc.data ?? [] };
 }
+const SOURCES_FAILED = "Could not load this project's monitors and services.";
 
 async function loadPages() {
   const epoch = orgEpoch;
@@ -87,17 +90,23 @@ async function loadPages() {
       pages.value = [];
       return;
     }
-    const [pg, [mon, svc]] = await Promise.all([
+    const [pg, sources] = await Promise.all([
       api.GET("/api/v1/organizations/{orgID}/status-pages", { params: { path: { orgID: org.org } } }),
       readSources(proj.pid),
     ]);
     if (!isCurrentOrg(org)) return;
-    pages.value = pg.data ?? [];
     // A project switch inside the organization reads its own sources; this answer is the old project's.
     if (isCurrentProject(proj)) {
-      monitors.value = mon.data ?? [];
-      services.value = svc.data ?? [];
+      sourcesError.value = sources ? "" : SOURCES_FAILED;
+      monitors.value = sources?.monitors ?? [];
+      services.value = sources?.services ?? [];
     }
+    if (unread(pg)) {
+      pages.value = [];
+      error.value = "Could not load status pages.";
+      return;
+    }
+    pages.value = pg.data ?? [];
     if (selected.value) select(pages.value.find((p) => p.id === selected.value?.id) ?? null);
   } catch {
     if (epoch === orgEpoch) error.value = "Could not load status pages.";
@@ -111,18 +120,22 @@ async function loadPages() {
 async function loadSources() {
   const proj = projectScope();
   try {
-    const [mon, svc] = await readSources(proj.pid);
+    const sources = await readSources(proj.pid);
     if (!isCurrentProject(proj)) return;
-    monitors.value = mon.data ?? [];
-    services.value = svc.data ?? [];
+    sourcesError.value = sources ? "" : SOURCES_FAILED;
+    monitors.value = sources?.monitors ?? [];
+    services.value = sources?.services ?? [];
   } catch {
-    if (isCurrentProject(proj)) sourcesError.value = "Could not load this project's monitors and services.";
+    if (isCurrentProject(proj)) sourcesError.value = SOURCES_FAILED;
   }
 }
 
 // The page whose components and subscribers are being read: selecting another page, or switching
 // the organization, makes an older read's answer land nowhere.
 let selectSeq = 0;
+// The selected page's components or subscribers could not be read: no empty state is drawn for them.
+const componentsUnread = ref(false);
+const subscribersUnread = ref(false);
 async function select(page: StatusPage | null) {
   const seq = ++selectSeq;
   const org = orgScope();
@@ -131,20 +144,31 @@ async function select(page: StatusPage | null) {
   selected.value = page;
   componentsList.value = [];
   subscribers.value = [];
+  componentsUnread.value = false;
+  subscribersUnread.value = false;
   editing.value = false;
   confirmDelete.value = false;
+  subsError.value = "";
+  pageError.value = "";
   // An add sent for the previous page no longer owns the form's busy flag or its error. Reselecting
   // the page already selected (a click on it, the reselect after a reload of the pages) keeps its add
   // (review round 2): cutting it off lost its refusal and let a second Add go out while it ran.
   if (!samePage) endCompForm();
   if (!page) return;
-  const res = await api.GET("/api/v1/status-pages/{pageID}/components", { params: { path: { pageID: page.id! } } });
+  // iter-0232 round 3 (rule 3): a refused read of the components or the subscribers — with or without a
+  // body, a 2xx without one, a rejection — is said in the page card's line and the subscribers card's
+  // line, never "No components yet." or an empty table; both were unhandled when rejected.
+  const res = await api.GET("/api/v1/status-pages/{pageID}/components", { params: { path: { pageID: page.id! } } }).catch(() => null);
   if (!current()) return;
-  componentsList.value = res.data ?? [];
+  componentsUnread.value = res === null || unread(res);
+  if (res === null || unread(res)) pageError.value = "Could not load this page's components.";
+  else componentsList.value = res.data ?? [];
   if (canManage.value) {
-    const subs = await api.GET("/api/v1/status-pages/{pageID}/subscribers", { params: { path: { pageID: page.id! } } });
+    const subs = await api.GET("/api/v1/status-pages/{pageID}/subscribers", { params: { path: { pageID: page.id! } } }).catch(() => null);
     if (!current()) return;
-    subscribers.value = subs.data ?? [];
+    subscribersUnread.value = subs === null || unread(subs);
+    if (subs === null || unread(subs)) subsError.value = "Could not load the subscribers.";
+    else subscribers.value = subs.data ?? [];
   }
 }
 
@@ -152,14 +176,24 @@ async function select(page: StatusPage | null) {
 const subscribers = ref<components["schemas"]["Subscriber"][]>([]);
 const confirmRemoveSub = ref("");
 const confirmedCount = computed(() => subscribers.value.filter((s) => s.confirmed_at).length);
+// iter-0232 round 3, item 8: a removal the server refused — an empty 502 included — or whose request
+// was rejected keeps the subscriber listed and says so; it took the row off the list, or said nothing.
+const subsError = ref("");
 async function removeSubscriber(id: string) {
   if (!selected.value) return;
   const org = orgScope();
-  const res = await api.DELETE("/api/v1/status-pages/{pageID}/subscribers/{subscriberID}", {
-    params: { path: { pageID: selected.value.id!, subscriberID: id } },
-  });
-  if (!isCurrentOrg(org)) return;
-  if (!res.error) subscribers.value = subscribers.value.filter((s) => s.id !== id);
+  subsError.value = "";
+  try {
+    const res = await api.DELETE("/api/v1/status-pages/{pageID}/subscribers/{subscriberID}", {
+      params: { path: { pageID: selected.value.id!, subscriberID: id } },
+    });
+    if (!isCurrentOrg(org)) return;
+    if (refused(res)) subsError.value = refusalText(res, "Could not remove the subscriber.");
+    else subscribers.value = subscribers.value.filter((s) => s.id !== id);
+  } catch {
+    if (!isCurrentOrg(org)) return;
+    subsError.value = "Could not remove the subscriber.";
+  }
   confirmRemoveSub.value = "";
 }
 const fmtSubDate = (ts?: string) => utcDayLabel(ts);
@@ -194,7 +228,7 @@ async function createPage() {
     });
     // A page created for another organization is neither listed nor selected here.
     if (!isCurrentOrg(org)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       createError.value = (res.error as { error?: string })?.error || "Could not create the page.";
       return;
     }
@@ -204,6 +238,9 @@ async function createPage() {
     pageForm.title = "";
     pageForm.visibility = "internal";
     await select(res.data);
+  } catch {
+    // iter-0232 round 4, item 14: a rejected request escaped as an unhandled rejection and said nothing.
+    if (isCurrentOrg(org)) createError.value = "Could not create the page.";
   } finally {
     if (isCurrentOrg(org)) creating.value = false;
   }
@@ -287,7 +324,7 @@ async function addComponent() {
       if (created && !componentsList.value.some((c) => c.id === created.id)) componentsList.value.push(created);
       return;
     }
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       compError.value = (res.error as { error?: string })?.error || "Could not add the component.";
       return;
     }
@@ -299,16 +336,31 @@ async function addComponent() {
     compForm.group = "";
     compForm.description = "";
     compForm.position = 0;
+  } catch {
+    // iter-0232 round 4, item 14: a rejected request is said in the form it was sent from, while that
+    // form is still the current one — it escaped as an unhandled rejection before.
+    if (seq === compSeq && isCurrentOrg(org) && selected.value?.id === pageId) compError.value = "Could not add the component.";
   } finally {
     if (seq === compSeq && isCurrentOrg(org)) addingComp.value = false;
   }
 }
 
+// iter-0232 round 3, item 8: a refusal — an empty one included — or a rejected request keeps the
+// component listed and is said in the components card's error line.
 async function deleteComponent(id: string) {
   const org = orgScope();
-  const res = await api.DELETE("/api/v1/components/{componentID}", { params: { path: { componentID: id } } });
-  if (!isCurrentOrg(org)) return;
-  if (!res.error) componentsList.value = componentsList.value.filter((c) => c.id !== id);
+  compError.value = "";
+  try {
+    const res = await api.DELETE("/api/v1/components/{componentID}", { params: { path: { componentID: id } } });
+    if (!isCurrentOrg(org)) return;
+    if (refused(res)) {
+      compError.value = refusalText(res, "Could not delete the component.");
+      return;
+    }
+    componentsList.value = componentsList.value.filter((c) => c.id !== id);
+  } catch {
+    if (isCurrentOrg(org)) compError.value = "Could not delete the component.";
+  }
 }
 
 // Edit page (title + visibility; slug/org immutable).
@@ -344,7 +396,7 @@ async function saveEdit() {
     if (!isCurrentOrg(org)) return;
     // Another page was selected meanwhile: the list takes the saved page, the screen stays where it is.
     const stillSelected = selected.value?.id === pageId;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       if (stillSelected) editError.value = (res.error as { error?: string })?.error || "Could not save the page.";
       return;
     }
@@ -353,6 +405,9 @@ async function saveEdit() {
     if (!stillSelected) return;
     selected.value = res.data;
     editing.value = false;
+  } catch {
+    // iter-0232 round 4, item 14: a rejected request keeps the edit form open and says so.
+    if (isCurrentOrg(org) && selected.value?.id === pageId) editError.value = "Could not save the page.";
   } finally {
     if (isCurrentOrg(org)) savingEdit.value = false;
   }
@@ -362,15 +417,20 @@ async function saveEdit() {
 const confirmDelete = ref(false);
 const deleting = ref(false);
 
+const pageError = ref("");
 async function removePage() {
   if (!selected.value) return;
   const org = orgScope();
   deleting.value = true;
+  pageError.value = "";
   try {
     const id = selected.value.id!;
     const res = await api.DELETE("/api/v1/status-pages/{pageID}", { params: { path: { pageID: id } } });
     if (!isCurrentOrg(org)) return;
-    if (!res.error) {
+    // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too — the page stays, and it is said.
+    if (refused(res)) {
+      pageError.value = refusalText(res, "Could not delete the page.");
+    } else {
       pages.value = pages.value.filter((p) => p.id !== id);
       if (selected.value?.id === id) {
         selectSeq += 1;
@@ -380,6 +440,8 @@ async function removePage() {
         editing.value = false;
       }
     }
+  } catch {
+    if (isCurrentOrg(org)) pageError.value = "Could not delete the page.";
   } finally {
     // The previous organization's delete neither ends nor closes the current one's confirmation.
     if (isCurrentOrg(org)) {
@@ -500,6 +562,17 @@ function convertBody() {
   return body;
 }
 
+// A refused preview or confirmation in words. The server names a page that changed under the
+// preview `page_configuration_stale: …` (FR-021 invariant 70) on BOTH routes; the preview and the
+// confirmation say the same sentence for it (iter-0232 round 2, defect 7). Any other refusal says
+// the server's sentence, or the caller's fallback when it sent none.
+function conversionRefusal(error: unknown, fallback: string): string {
+  const msg = (error as { error?: string } | undefined)?.error ?? "";
+  if (msg.includes("page_configuration_stale"))
+    return "This page changed while you were looking at the preview. Preview again to see the current state.";
+  return msg || fallback;
+}
+
 async function runPreview() {
   if (!convertFor.value || convertNeedsProject.value) return;
   const seq = convertSeq;
@@ -512,11 +585,14 @@ async function runPreview() {
       body: convertBody() as never,
     });
     if (seq !== convertSeq) return;
-    if (res.error || !res.data) {
-      convertError.value = (res.error as { error?: string })?.error || "Could not preview the change.";
+    if (refused(res) || !res.data) {
+      convertError.value = conversionRefusal(res.error, "Could not preview the change.");
       return;
     }
     convertPreview.value = res.data;
+  } catch {
+    // iter-0232 round 3, item 14: a rejected preview is said, never an unhandled rejection.
+    if (seq === convertSeq) convertError.value = "Could not preview the change.";
   } finally {
     if (seq === convertSeq) convertBusy.value = false;
   }
@@ -541,17 +617,14 @@ async function confirmConvert() {
     if (seq !== convertSeq) {
       // The dialog is gone (cancelled, or the project's sources were dropped), but the component is
       // still this organization's: its row shows what the server now holds.
-      if (res.data) {
+      if (!refused(res) && res.data) {
         const j = componentsList.value.findIndex((c) => c.id === res.data!.id);
         if (j >= 0) componentsList.value[j] = res.data;
       }
       return;
     }
-    if (res.error || !res.data) {
-      const msg = (res.error as { error?: string })?.error ?? "";
-      convertError.value = msg.includes("page_configuration_stale")
-        ? "This page changed while you were looking at the preview. Preview again to see the current state."
-        : msg || "Could not apply the change.";
+    if (refused(res) || !res.data) {
+      convertError.value = conversionRefusal(res.error, "Could not apply the change.");
       // A stale preview is DISCARDED rather than kept for a retry: re-confirming with the same
       // tokens would fail identically, and leaving them on screen invites exactly that.
       convertPreview.value = null;
@@ -560,6 +633,12 @@ async function confirmConvert() {
     const i = componentsList.value.findIndex((c) => c.id === res.data!.id);
     if (i >= 0) componentsList.value[i] = res.data;
     cancelConvert();
+  } catch {
+    // iter-0232 round 3, item 14: a rejected confirmation is said; whether it was applied is unknown,
+    // so the preview's tokens go, as after a refusal.
+    if (!isCurrentOrg(org) || seq !== convertSeq) return;
+    convertError.value = "Could not apply the change.";
+    convertPreview.value = null;
   } finally {
     if (seq === convertSeq) convertBusy.value = false;
   }
@@ -606,6 +685,8 @@ function orgChanged() {
   editError.value = "";
   confirmDelete.value = false;
   deleting.value = false;
+  pageError.value = "";
+  subsError.value = "";
   cancelConvert();
   void loadPages();
 }
@@ -700,7 +781,7 @@ watch(
             <span class="text-[13px] font-medium">{{ p.title }}</span>
             <span class="font-mono text-[11px] text-ink-3">/{{ p.slug }} · {{ p.visibility }}</span>
           </button>
-          <p v-if="!pages.length && !loading" class="px-4 py-6 text-center text-[13px] text-ink-3">No status pages yet.</p>
+          <p v-if="!pages.length && !loading && !error" class="px-4 py-6 text-center text-[13px] text-ink-3">No status pages yet.</p>
         </section>
 
         <!-- selected page -->
@@ -722,6 +803,7 @@ watch(
                 <button type="button" class="h-[30px] rounded-sm border border-border px-[11px] text-[12.5px] text-ink-2 hover:border-border-strong" @click="confirmDelete = false">Cancel</button>
               </div>
             </div>
+            <p v-if="pageError" class="mt-2 text-[12.5px] text-down" data-testid="page-delete-error">{{ pageError }}</p>
 
             <!-- edit form -->
             <div v-if="editing && canManage" class="mt-3 flex flex-wrap items-end gap-3 rounded-sm border border-border bg-surface-2 p-3">
@@ -778,7 +860,7 @@ watch(
                   </button>
                 </div>
               </li>
-              <li v-if="!componentsList.length" class="px-4 py-5 text-center text-[13px] text-ink-3">No components yet.</li>
+              <li v-if="!componentsList.length && !componentsUnread" class="px-4 py-5 text-center text-[13px] text-ink-3">No components yet.</li>
             </ul>
 
             <!-- Conversion (FR-021 §15.0): the operator consents to the page as it WILL read,
@@ -932,6 +1014,7 @@ watch(
               <h3 class="text-[13px] font-semibold">Subscribers</h3>
               <span class="font-mono text-[12px] text-ink-3">{{ subscribers.length }} · {{ confirmedCount }} confirmed</span>
             </div>
+            <p v-if="subsError" class="px-4 pt-3 text-[12.5px] text-down" data-testid="subscriber-remove-error">{{ subsError }}</p>
             <table class="w-full text-[13px]">
               <thead>
                 <tr class="text-[10.5px] uppercase tracking-[0.06em] text-ink-3">
@@ -958,7 +1041,7 @@ watch(
                     <button v-else type="button" class="text-[12.5px] text-down hover:underline" @click="confirmRemoveSub = s.id ?? ''">Remove</button>
                   </td>
                 </tr>
-                <tr v-if="!subscribers.length"><td colspan="4" class="px-4 py-6 text-center text-[13px] text-ink-3">No subscribers yet — the subscribe form lives on the public page.</td></tr>
+                <tr v-if="!subscribers.length && !subscribersUnread"><td colspan="4" class="px-4 py-6 text-center text-[13px] text-ink-3">No subscribers yet — the subscribe form lives on the public page.</td></tr>
               </tbody>
             </table>
           </div>

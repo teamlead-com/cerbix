@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 
 import { api } from "@/api/client";
+import { refused } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import {
   ASSIGNMENTS,
@@ -100,7 +101,7 @@ async function load() {
   try {
     const res = await api.GET("/api/v1/projects/{projectID}/gate/policy", { params: { path: { projectID: req.pid } } }) as Res<GatePolicy>;
     if (!isCurrent(req)) return;
-    if (res.error !== undefined || (res.response?.status ?? 0) >= 400) {
+    if (refused(res)) {
       if (res.response?.status === 404) {
         policy.value = null;
         return;
@@ -124,7 +125,9 @@ async function load() {
 }
 
 function openEditor() {
-  if (!props.projectId || !props.canManage || conflict.value) return;
+  // iter-0232 item 10: after a failed read the panel does not know the project's policy or its
+  // revision — an editor opened then would send a new policy with no base revision over it.
+  if (!props.projectId || !props.canManage || conflict.value || loading.value || unavailable.value) return;
   draft.value = policy.value ? draftFromPolicy(policy.value) : createTemplate(GATE_WINDOWS);
   baseRevision.value = policy.value?.revision ?? null;
   error.value = "";
@@ -148,7 +151,7 @@ async function save() {
     }) as Res<{ revision: number }>;
     if (!isCurrent(req)) return;
     saving.value = false;
-    if (res.error !== undefined || (res.response?.status ?? 0) >= 400) {
+    if (refused(res)) {
       const item = failure(res);
       error.value = describeFailure(item, { context: "save", fallback: "Could not save the project gate policy." });
       conflict.value = isConflict(item);
@@ -176,7 +179,7 @@ async function remove() {
     }) as Res<unknown>;
     if (!isCurrent(req)) return;
     deleting.value = false;
-    if (res.error !== undefined || (res.response?.status ?? 0) >= 400) {
+    if (refused(res)) {
       const item = failure(res);
       error.value = describeFailure(item, { context: "delete", fallback: "Could not delete the project gate policy." });
       conflict.value = isConflict(item);
@@ -202,11 +205,12 @@ onMounted(load);
         <p class="mt-0.5 text-[12px] text-ink-3">Default policy inherited by services without an explicit service policy.</p>
       </div>
       <div class="flex-1"></div>
-      <template v-if="projectId">
+      <!-- iter-0232 item 10: no claim about the policy while it is being read or after its read failed. -->
+      <template v-if="projectId && !loading && !unavailable">
         <span v-if="policy" :class="chipAcc" data-testid="project-gate-source">project policy</span>
         <span v-else :class="chipDorm" data-testid="project-gate-source">no project policy</span>
       </template>
-      <button v-if="projectId && canManage && !editing" type="button" class="h-[32px] rounded-sm border border-border px-3 text-[12.5px] hover:border-border-strong" :disabled="loading || conflict" data-testid="project-gate-configure" @click="openEditor">
+      <button v-if="projectId && canManage && !editing" type="button" class="h-[32px] rounded-sm border border-border px-3 text-[12.5px] hover:border-border-strong" :disabled="loading || conflict || !!unavailable" data-testid="project-gate-configure" @click="openEditor">
         {{ policy ? "Edit policy" : "Configure policy" }}
       </button>
     </div>

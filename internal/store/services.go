@@ -92,11 +92,24 @@ func (s *Store) CreateService(ctx context.Context, svc domain.Service) (domain.S
 // create-with-edges): owner reference check, project cap, insert — inside a
 // transaction that already holds the membership lock.
 func createServiceCoreTx(ctx context.Context, s *Store, tx pgx.Tx, svc domain.Service) (domain.Service, error) {
+	// The project, which the caller's tenant step holds FOR KEY SHARE from the moment it found it: one
+	// deleted before that step is not found here, as a project that never was, instead of the insert's
+	// foreign key refusing it (23503, answered 500; iter-0232 round 7).
+	if pgUUIDText(svc.ProjectID) {
+		var one int
+		if err := tx.QueryRow(ctx, `SELECT 1 FROM projects WHERE id = $1`, svc.ProjectID).Scan(&one); noRows(err) {
+			return domain.Service{}, ErrNotFound
+		} else if err != nil {
+			return domain.Service{}, fmt.Errorf("store: read the service's project: %w", err)
+		}
+	}
 	// The owner is a REFERENCE to this project's routing primitives. The composite FK added
 	// in 00069 makes a cross-tenant owner impossible in the schema; this turns the resulting
-	// constraint violation into an answer the caller can act on, and takes the rows in the
-	// §15.4 order (routing before services) with KEY SHARE so they cannot vanish under the
-	// insert.
+	// constraint violation into an answer the caller can act on, and takes the rows with KEY
+	// SHARE so they cannot vanish under the insert. Before any services row of the caller's: a
+	// create locks no other service after this but FOR KEY SHARE (its parents), which a deletion
+	// of the policy or the rotation — FOR NO KEY UPDATE on the services that name it — does not
+	// wait for (lock_order.go, "Rows of escalation policies and on-call rotations").
 	if err := assertOwnerInProjectTx(ctx, tx, svc.ProjectID, svc.EscalationPolicyID, svc.OncallScheduleID); err != nil {
 		return domain.Service{}, err
 	}
@@ -105,6 +118,8 @@ func createServiceCoreTx(ctx context.Context, s *Store, tx pgx.Tx, svc domain.Se
 		return domain.Service{}, err
 	}
 	row := tx.QueryRow(ctx,
+		// lock-order: the new service's own row, and the policy and the rotation its owner names, which
+		// assertOwnerInProjectTx holds FOR KEY SHARE.
 		`INSERT INTO services (project_id, slug, name, description, escalation_policy_id, oncall_schedule_id)
 		 VALUES ($1,$2,$3,$4,$5,$6)
 		 RETURNING id, project_id, slug, name, description,
@@ -161,8 +176,16 @@ func (s *Store) CreateServiceWithDependencies(
 	if err != nil {
 		return domain.Service{}, err
 	}
-	// The fresh row belongs to this transaction; no separate row lock is needed
-	// before the edge mutator.
+	// The fresh row belongs to this transaction; the parents are key-shared in ONE pass in id order
+	// (lock_order.go, "Rows of services"), not at each edge's insert in the request's order, which
+	// closed a cycle with every path that takes the same services in id order (iter-0232 round 7).
+	if named := dedupe(parents); len(named) <= domain.MaxServiceDependencies {
+		locks := serviceLocks{}
+		locks.add(serviceKeyShare, named...)
+		if _, err := lockServiceRowsTx(ctx, tx, svc.ProjectID, locks); err != nil {
+			return domain.Service{}, err
+		}
+	}
 	if _, err := applyServiceDependenciesTx(ctx, tx, svc.ProjectID, out.ID, parents, actor); err != nil {
 		return domain.Service{}, err
 	}
@@ -214,12 +237,19 @@ func (s *Store) ListServices(ctx context.Context, projectID string) ([]domain.Se
 //
 // A deadlock victim (40P01) is run again from Begin, at most deadlockAttempts times in all
 // (deadlock_retry.go): the whole transaction is one unit, so a re-run sees the tree as it is then.
-func (s *Store) DeleteService(ctx context.Context, projectID, id string) error {
-	return s.retryOnDeadlock(ctx, func() error { return s.deleteServiceOnce(ctx, projectID, id) })
+//
+// The actor is the principal deleting it (FR-026 §2, iter-0232 round 6): the `service.deleted` row
+// names it, and so does the incident.status row of the service's open auto-incident, which the
+// deletion resolves (§16.4a). A zero-valued actor is refused before anything runs.
+func (s *Store) DeleteService(ctx context.Context, projectID, id string, actor AuditActor) error {
+	if err := actor.valid(); err != nil {
+		return err
+	}
+	return s.retryOnDeadlock(ctx, func() error { return s.deleteServiceOnce(ctx, projectID, id, actor) })
 }
 
 // deleteServiceOnce is one attempt of DeleteService: its whole transaction.
-func (s *Store) deleteServiceOnce(ctx context.Context, projectID, id string) error {
+func (s *Store) deleteServiceOnce(ctx context.Context, projectID, id string, actor AuditActor) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: begin delete service: %w", err)
@@ -247,8 +277,9 @@ func (s *Store) deleteServiceOnce(ctx context.Context, projectID, id string) err
 	// such monitor's row taken while the service is held. Recording a result holds its monitor FOR
 	// UPDATE and then key-shares every service whose SLI names it, so a superseded monitor in this
 	// service's SLI closed a cycle with that UPDATE. Locked here, in id order and in the mode the
-	// cascade writes them in, the deletion waits for the result holding no service. Malformed ids
-	// reach no query: the service lock below answers for them exactly as before.
+	// cascade writes them in, the deletion waits for the result holding no service — one pass of
+	// lock_order.go's "Rows of monitors". Malformed ids reach no query: the service lock below
+	// answers for them exactly as before.
 	if pgUUIDText(id) && pgUUIDText(projectID) {
 		if _, err := tx.Exec(ctx,
 			`SELECT 1 FROM monitors WHERE superseded_by_service_id = $1 AND project_id = $2
@@ -301,6 +332,7 @@ func (s *Store) deleteServiceOnce(ctx context.Context, projectID, id string) err
 	// The revision and the page generation are advanced by TRIGGERS, so this statement only has to
 	// state the sweep itself. `source_project` follows the same rule as everywhere else: it
 	// survives only while a binding still needs it ([314] P0-1A).
+	// lock-order: it sets the column NULL, which no foreign key checks.
 	if _, err := tx.Exec(ctx, `
 		WITH swept AS (
 		    UPDATE components SET service_id = NULL, source_project = CASE WHEN monitor_id IS NOT NULL THEN source_project ELSE NULL END, updated_at = now()
@@ -322,7 +354,7 @@ func (s *Store) deleteServiceOnce(ctx context.Context, projectID, id string) err
 		return fmt.Errorf("store: read service for close: %w", err)
 	}
 	if _, err := closeServiceEpisodesTx(ctx, tx, asOf, id, projectID, slug,
-		episodeCloseFilter{}, domain.CloseServiceDeleted); err != nil {
+		episodeCloseFilter{}, domain.CloseServiceDeleted, &actor); err != nil {
 		return err
 	}
 	// A preview whose affected set included this service goes stale on its own: the stored
@@ -332,13 +364,10 @@ func (s *Store) deleteServiceOnce(ctx context.Context, projectID, id string) err
 		return fmt.Errorf("store: delete service: %w", err)
 	}
 	// Audited in the SAME transaction: a deleted service takes its facts with it (cascade),
-	// and the audit row is then the only durable statement that the deletion was an act.
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO audit_logs (org_id, actor_user_id, via_token, action, target)
-		 SELECT p.org_id, NULL, false, 'service.deleted', $2
-		   FROM projects p WHERE p.id = $1`,
-		projectID, "service="+id); err != nil {
-		return fmt.Errorf("store: audit service delete: %w", err)
+	// and the audit row is then the only durable statement that the deletion was an act — so it
+	// names who acted.
+	if err := insertProjectAudit(ctx, tx, projectID, actor, "service.deleted", "service="+id); err != nil {
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("store: commit delete service: %w", err)
@@ -443,10 +472,16 @@ var ErrRetroactiveNotFirstRevision = errors.New("store: only the first revision 
 // mismatch is ErrRevisionConflict rather than a merge, because two operators editing an SLI
 // have made two different statements about what availability means and picking one silently
 // is the worst of the three options.
+//
+// The actor is the principal declaring it: the `service.declaration_put` row names it (FR-026 §2). A
+// zero-valued actor is refused before anything runs.
 func (s *Store) PutServiceDeclaration(
 	ctx context.Context, projectID, serviceID string,
-	decl domain.ServiceDeclaration, expectedRevision int64, opts DeclarationOptions,
+	decl domain.ServiceDeclaration, expectedRevision int64, opts DeclarationOptions, actor AuditActor,
 ) (domain.DefinitionRevision, domain.EvaluationEpoch, error) {
+	if err := actor.valid(); err != nil {
+		return domain.DefinitionRevision{}, domain.EvaluationEpoch{}, err
+	}
 	monitors := dedupeIDs(decl.Monitors)
 	sli := dedupeIDs(decl.SLI)
 	inContext := map[string]bool{}
@@ -487,12 +522,9 @@ func (s *Store) PutServiceDeclaration(
 	// its own event. The revision row already records who; the audit log is where an org
 	// admin looks first, and a declaration that redefines what availability MEANS belongs
 	// there next to every other privileged act.
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO audit_logs (org_id, actor_user_id, via_token, action, target)
-		 SELECT p.org_id, NULL, false, 'service.declaration_put', $2
-		   FROM projects p WHERE p.id = $1`,
-		projectID, fmt.Sprintf("service=%s revision=%d by=%s", serviceID, rev.Revision, opts.CreatedBy)); err != nil {
-		return domain.DefinitionRevision{}, domain.EvaluationEpoch{}, fmt.Errorf("store: audit declaration: %w", err)
+	if err := insertProjectAudit(ctx, tx, projectID, actor, "service.declaration_put",
+		fmt.Sprintf("service=%s revision=%d by=%s", serviceID, rev.Revision, opts.CreatedBy)); err != nil {
+		return domain.DefinitionRevision{}, domain.EvaluationEpoch{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.DefinitionRevision{}, domain.EvaluationEpoch{}, fmt.Errorf("store: commit declaration: %w", err)
@@ -512,7 +544,8 @@ func (s *Store) putServiceDeclarationTx(
 	createdBy := opts.CreatedBy
 	// Referenced monitors, id ascending and FOR KEY SHARE: the declaration names them, so
 	// they must not vanish under the write, and ascending order is what keeps this path out
-	// of a cycle with every other path that touches monitors.
+	// of a cycle with every other path that touches monitors (lock_order.go, "Rows of
+	// monitors"). A caller that holds them already (a deletion's retirement) takes nothing new.
 	if len(monitors) > 0 {
 		if _, err := tx.Exec(ctx,
 			`SELECT 1 FROM monitors WHERE id = ANY($1) AND project_id = $2 ORDER BY id FOR KEY SHARE`,
@@ -543,6 +576,23 @@ func (s *Store) putServiceDeclarationTx(
 
 	if err := s.enforceDeclarationBoundsTx(ctx, tx, projectID, serviceID, monitors, sli); err != nil {
 		return domain.DefinitionRevision{}, domain.EvaluationEpoch{}, err
+	}
+	if len(monitors) > 0 {
+		// A monitor the KEY SHARE pass above did not find is not one of the project's: deleted (before
+		// this declaration, or while it waited for the membership lock a monitor's deletion takes too),
+		// of another project, or never there. The pass skips it silently, and the member references'
+		// deferred foreign key then refused the COMMIT (23503), answered 500 (iter-0232 round 6,
+		// item 10). Every monitor found is held, so the answer cannot change before the commit. It
+		// comes after the revision and the bounds, whose refusals come first, as before.
+		var missing int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM unnest($1::uuid[]) u
+			  WHERE NOT EXISTS (SELECT 1 FROM monitors m WHERE m.id = u AND m.project_id = $2)`,
+			monitors, projectID).Scan(&missing); err != nil {
+			return domain.DefinitionRevision{}, domain.EvaluationEpoch{}, fmt.Errorf("store: find declared monitors: %w", err)
+		}
+		if missing > 0 {
+			return domain.DefinitionRevision{}, domain.EvaluationEpoch{}, ErrDeclaredMonitorNotInProject
+		}
 	}
 
 	members, err := s.loadEpochMembers(ctx, tx, projectID, sli, rawPolicies)
@@ -608,6 +658,7 @@ func (s *Store) putServiceDeclarationTx(
 		Monitors: monitors, SLI: sli, Policies: policies, CreatedBy: createdBy,
 	}
 	if err := tx.QueryRow(ctx,
+		// lock-order: one service row, held FOR UPDATE above.
 		`INSERT INTO service_definition_revisions
 		   (service_id, project_id, revision, created_at, effective_at, policies, created_by)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
@@ -835,6 +886,7 @@ func assertOwnerInProjectTx(ctx context.Context, tx pgx.Tx, projectID, escalatio
 // is therefore the whole update policy.
 func ensureMaterializationRowTx(ctx context.Context, tx pgx.Tx, projectID, serviceID string, start time.Time) error {
 	if _, err := tx.Exec(ctx,
+		// lock-order: one service row, which the declaration holds FOR UPDATE.
 		`INSERT INTO service_materialization
 		   (service_id, project_id, materialization_start, materialized_through, era_start)
 		 VALUES ($1,$2,$3,$3,$3)
@@ -970,6 +1022,7 @@ func replaceMemberRefs(ctx context.Context, tx pgx.Tx, serviceID, projectID stri
 		}
 		for _, role := range roles {
 			if _, err := tx.Exec(ctx,
+				// lock-order: one service row, which the declaration holds FOR UPDATE.
 				`INSERT INTO service_member_refs (service_id, project_id, monitor_id, role) VALUES ($1,$2,$3,$4)`,
 				serviceID, projectID, id, string(role)); err != nil {
 				return fmt.Errorf("store: insert member ref: %w", err)
@@ -982,8 +1035,8 @@ func replaceMemberRefs(ctx context.Context, tx pgx.Tx, serviceID, projectID stri
 // loadEpochMembers builds the snapshot: the evaluation-semantics projection of every
 // declared SLI member, plus its resolved staleness deadline and dead-man baseline.
 //
-// It reads through scanMonitorNoSecrets — the decrypt-free boundary — so credential
-// plaintext is never even materialized on the way to the snapshot. That is a schema
+// It reads through readSemantics — the decrypt-free boundary, the push token left encrypted
+// too — so credential plaintext is never even materialized on the way to the snapshot. That is a schema
 // guarantee rather than a discipline one, which is the difference between "we filter it
 // out" and "it was never there".
 func (s *Store) loadEpochMembers(ctx context.Context, tx pgx.Tx, projectID string, sli []string, policies domain.ServicePolicies) ([]domain.EpochMember, error) {
@@ -1032,7 +1085,7 @@ func (s *Store) loadEpochMembers(ctx context.Context, tx pgx.Tx, projectID strin
 	}
 	for rows.Next() {
 		var armedAt time.Time
-		m, err := s.scanMonitorNoSecrets(rows, &armedAt)
+		m, err := s.scanMonitorAs(rows, readSemantics, &armedAt)
 		if err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("store: scan declared member: %w", err)
@@ -1088,6 +1141,7 @@ func insertEpoch(ctx context.Context, tx pgx.Tx, rev domain.DefinitionRevision, 
 		Members: members, SnapshotHash: domain.EpochSnapshotHash(members),
 	}
 	if err := tx.QueryRow(ctx,
+		// lock-order: one service row, which the declaration holds FOR UPDATE.
 		`INSERT INTO service_evaluation_epochs
 		   (service_id, project_id, epoch_seq, revision_id, created_at, effective_at, snapshot, snapshot_hash)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
@@ -1112,46 +1166,96 @@ func dedupeIDs(in []string) []string {
 	return out
 }
 
-// resolveMonitorSlugTx picks the slug a new monitor gets.
+// resolveMonitorSlugTx picks the slug a new monitor gets, and the id the monitor is inserted with
+// when the slug was derived from it ("" lets the database choose one).
 //
 // An explicit slug is honoured and validated; an absent one is derived from the display
 // name by the SAME normalization the backfill migration performs, so a monitor created today
 // and one adopted from an old row land on the same shape. Uniqueness can only be answered by
 // the database, so the collision loop lives here — and its suffix comes from a counter
 // rather than a clock, because two runs of the same input must produce the same slug.
-func resolveMonitorSlugTx(ctx context.Context, tx pgx.Tx, m domain.Monitor) (string, error) {
+//
+// The counter stops after derivedSlugCounterMax. Past it the suffix is the NEW ROW'S OWN ID, drawn
+// here and inserted with the row (item 17, iter-0232, D-0297): it used to end in an error, answered
+// 500, for a project holding fifty-one monitors of one name. pastCounter takes that slug at once,
+// without the counter: insertMonitorTx asks for it on its last attempt (round 3, P3-1), when every
+// slug the counter resolved was taken by a concurrent create before this one's INSERT. Such a slug cannot collide with another
+// derived one — two derived slugs with the same id suffix would be two rows with the same primary
+// key — and every counter-derived slug ends in a decimal number of at most two digits, never in 32
+// hex digits. Only a slug spelled character for character `<base>-<the new id>` — an explicit one, or
+// one derived without a suffix from a name spelled so — could equal it, which needs the id before it
+// is drawn; the check below refuses even that instead of leaving it to the unique index.
+//
+// The answer is a read: a concurrent create of the same name that has not committed is invisible to
+// it, so two creates can resolve the same slug. insertMonitorTx settles that race at the unique index
+// and resolves again (iter-0232 round 2, defect 11).
+func resolveMonitorSlugTx(ctx context.Context, tx pgx.Tx, m domain.Monitor, pastCounter bool) (slug, id string, err error) {
 	if m.Slug != "" {
 		if !domain.ValidMonitorSlug(m.Slug) {
-			return "", fmt.Errorf("store: monitor slug %q must match %s", m.Slug, domain.MonitorSlugPattern())
+			return "", "", fmt.Errorf("store: monitor slug %q must match %s", m.Slug, domain.MonitorSlugPattern())
 		}
-		return m.Slug, nil
+		return m.Slug, "", nil
 	}
 	base := domain.NormalizeMonitorSlug(m.Name)
-	candidate := base
-	for n := 1; ; n++ {
+	taken := func(candidate string) (bool, error) {
 		var taken bool
 		if err := tx.QueryRow(ctx,
 			`SELECT EXISTS(SELECT 1 FROM monitors WHERE project_id = $1 AND slug = $2)`,
 			m.ProjectID, candidate).Scan(&taken); err != nil {
-			return "", fmt.Errorf("store: check monitor slug: %w", err)
+			return false, fmt.Errorf("store: check monitor slug: %w", err)
 		}
-		if !taken {
-			return candidate, nil
-		}
-		if n > 50 {
-			return "", fmt.Errorf("store: could not derive a free slug from %q", m.Name)
-		}
-		// The suffix must FIT: a base already at the 63-char shape limit (the digit-only
-		// name path yields exactly "monitor-" + 55) plus "-1" is 65 characters — an invalid
-		// slug this loop never re-validated, so the INSERT died on the shape constraint as
-		// a 500. Trim the base, not the suffix: the counter is what keeps candidates unique.
-		suffix := fmt.Sprintf("-%d", n)
-		trimmed := base
-		if maxLen := 63 - len(suffix); len(trimmed) > maxLen {
-			trimmed = strings.TrimRight(trimmed[:maxLen], "-")
-		}
-		candidate = trimmed + suffix
+		return taken, nil
 	}
+	candidate := base
+	for n := 1; n <= derivedSlugCounterMax+1 && !pastCounter; n++ {
+		t, err := taken(candidate)
+		if err != nil {
+			return "", "", err
+		}
+		if !t {
+			return candidate, "", nil
+		}
+		candidate = suffixedSlug(base, fmt.Sprintf("-%d", n))
+	}
+	if err := tx.QueryRow(ctx, `SELECT gen_random_uuid()::text`).Scan(&id); err != nil {
+		return "", "", fmt.Errorf("store: draw the monitor's id: %w", err)
+	}
+	candidate = suffixedSlug(base, "-"+strings.ReplaceAll(id, "-", ""))
+	if t, err := taken(candidate); err != nil {
+		return "", "", err
+	} else if t {
+		return "", "", fmt.Errorf("store: the slug derived from the new monitor's id is already taken")
+	}
+	return candidate, id, nil
+}
+
+// derivedSlugAttemptHook is a test seam, nil in production: called with each insert attempt of a
+// derived slug and the slug it resolved, before the INSERT.
+var derivedSlugAttemptHook func(attempt int, slug string)
+
+// derivedSlugCounterMax is the last counter suffix a derived slug tries before it takes the new row's
+// id instead.
+const derivedSlugCounterMax = 50
+
+// derivedSlugInsertAttempts bounds how often insertMonitorTx resolves a derived slug: after a
+// concurrent create committed the one it resolved, it resolves again, and its last attempt takes the
+// slug carrying its own id, past the counter, which no concurrent create can take — so the bound
+// holds whatever the other creates and deletes do. Without deletes each lost race leaves one more
+// slug of the sequence taken for good, and the counter reaches the id-derived slug within
+// derivedSlugCounterMax + 2 attempts on its own; the last attempt only forces what deletes can defer.
+const derivedSlugInsertAttempts = derivedSlugCounterMax + 3
+
+// suffixedSlug is base with suffix, the base trimmed so the whole fits the 63-character shape.
+//
+// The suffix must FIT: a base already at the 63-char shape limit (the digit-only name path yields
+// exactly "monitor-" + 55) plus "-1" is 65 characters — an invalid slug this loop never re-validated,
+// so the INSERT died on the shape constraint as a 500. Trim the base, not the suffix: the suffix is
+// what keeps candidates unique.
+func suffixedSlug(base, suffix string) string {
+	if maxLen := 63 - len(suffix); len(base) > maxLen {
+		base = strings.TrimRight(base[:maxLen], "-")
+	}
+	return base + suffix
 }
 
 // ServiceSummary is one row of the services list.

@@ -83,7 +83,13 @@ async function submitLocal() {
         "Sign in via SSO if it is enabled (then enroll 2FA under Settings → Security), or ask an administrator to temporarily relax the requirement.";
       return;
     }
-    error.value = "Invalid email or password.";
+    // iter-0232 item 12: only a 401 is about the credentials. Any other refusal — a 429 lock-out, a
+    // 400, a 500 — says the server's own sentence, or that the sign-in could not be completed.
+    if (res.status === 401) {
+      error.value = "Invalid email or password.";
+      return;
+    }
+    error.value = (typeof data?.error === "string" && data.error) || "Could not sign in.";
   } catch {
     error.value = "Could not reach the server.";
   } finally {

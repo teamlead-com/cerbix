@@ -41,6 +41,7 @@ type boundsDB struct {
 	orgID  string
 	projID string
 	seq    int
+	dsn    string // the test's own database
 }
 
 func newBoundsDB(t *testing.T) *boundsDB {
@@ -97,7 +98,7 @@ func newBoundsDB(t *testing.T) *boundsDB {
 	}
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 
-	d := &boundsDB{t: t, ctx: ctx, st: st, conn: conn}
+	d := &boundsDB{t: t, ctx: ctx, st: st, conn: conn, dsn: dsn}
 	d.h = api.New(st, slog.New(slog.NewTextHandler(io.Discard, nil)), 8).Router()
 	ga, err := st.CreateLocalUser(ctx, "ga@example.com", "Global Admin", "x", true)
 	if err != nil {
@@ -110,7 +111,7 @@ func newBoundsDB(t *testing.T) *boundsDB {
 		GenericHTTP: domain.TelephonyGenericHTTP{Method: "POST", URL: "https://sms.example/send",
 			ContentType: "application/x-www-form-urlencoded", BodyTemplate: "To={{to}}&Body={{text}}"}}
 	ts.Normalize()
-	if err := st.SaveTelephonySettings(ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := st.SaveTelephonySettings(ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureAuditActor); err != nil {
 		t.Fatalf("save telephony settings: %v", err)
 	}
 	org, err := st.CreateOrganization(ctx, "acme", "Acme")

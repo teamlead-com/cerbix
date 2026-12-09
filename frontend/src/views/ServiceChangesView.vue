@@ -30,6 +30,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 
 import { api } from "@/api/client";
+import { refused } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
 import {
@@ -80,7 +81,7 @@ import {
   terminalOf,
   transportFailure,
 } from "@/lib/changesTimeline";
-import { useWorkspace } from "@/stores/workspace";
+import { useWorkspace, workspaceFailure } from "@/stores/workspace";
 import { utcDayInputHint } from "@/lib/wallclock";
 
 type Detail = components["schemas"]["ServiceDetail"];
@@ -241,7 +242,7 @@ async function loadFirst() {
       signal: controller.signal,
     });
     if (stale(mine)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       failed(res);
       return;
     }
@@ -274,7 +275,7 @@ async function loadMore() {
       signal: controller.signal,
     });
     if (stale(mine)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       failed(res);
       return;
     }
@@ -378,7 +379,7 @@ async function loadService() {
       signal: controller.signal,
     });
     if (controller.signal.aborted || projectID !== ws.projectId || sid !== serviceId.value) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       // The service itself is the subject; without it the timeline has no header to sit under, and
       // the list request for the same service answers the same way — one line, no table.
       failed(res);
@@ -416,7 +417,14 @@ function start(fromRoute: boolean) {
 let booted = false;
 
 onMounted(async () => {
-  await ws.init();
+  // iter-0232 round 4, item 13: a failed workspace read is said in the page's error line — it was an
+  // unhandled rejection over an empty timeline.
+  try {
+    await ws.init();
+  } catch (e) {
+    setError(workspaceFailure(e), 0);
+    return;
+  }
   if (ws.projectId && !booted) start(true);
 });
 // iter-0223: the rows, their comparisons, the cursor, the header's service and the error line are

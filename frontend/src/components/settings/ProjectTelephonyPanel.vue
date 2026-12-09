@@ -19,6 +19,7 @@
 // lib/projectTelephony.ts.
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { api } from "@/api/client";
+import { refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import PhoneQuotaLimitsFields from "@/components/settings/PhoneQuotaLimitsFields.vue";
 import PhoneQuotaUsage from "@/components/settings/PhoneQuotaUsage.vue";
@@ -388,7 +389,7 @@ async function loadUsage() {
       params: { path: { projectID: props.projectId } },
     });
     if (seq !== usageSeq) return;
-    if (res.data?.sms_segments && res.data.call_minutes) {
+    if (!unread(res) && res.data?.sms_segments && res.data.call_minutes) {
       usage.value = res.data;
       usageFailed.value = false;
     } else {
@@ -557,7 +558,7 @@ async function send(body: SetBody, cause: SaveCause, formKey: string) {
       body,
     });
     if (!isCurrent(req)) return;
-    if (res.data) {
+    if (!refused(res) && res.data) {
       unroutable.value = null;
       testRefusal.value = "";
       testResult.value = null;
@@ -672,7 +673,7 @@ async function remove(confirmed: boolean) {
     });
     if (!isCurrent(req)) return;
     const status = res.response?.status ?? 0;
-    if (!res.error && (status === 204 || res.response?.ok)) {
+    if (!refused(res)) {
       await load(); // ends on 10a: the project is back on the instance's provider
       return;
     }
@@ -723,7 +724,7 @@ async function sendTest() {
       params: { path: { projectID: req.pid } },
     });
     if (!isCurrent(req)) return;
-    if (res.data) {
+    if (!refused(res) && res.data) {
       testResult.value = testSmsMessage(
         res.data as TelephonyTestSMSResult,
         own.value?.provider ?? "",

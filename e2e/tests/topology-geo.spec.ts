@@ -208,3 +208,60 @@ test("a credential sealed for a region is opened by that region's executor, on b
     await apiSend(page, "delete", `${base}/${c.secret}`);
   }
 });
+
+// D-0297's amendment of func-multi-region-quorum.md (iter-0232 round 5): the "Multi-region set"
+// wizard creates the set through the UI in ONE request — POST …/monitor-sets — which the server writes
+// in one transaction. Only this stack has two live remote regions for the wizard's picker. The members
+// probe the API from geo1 and geo2; the composite is quorum 2 of 2 over them, in their order.
+test("the multi-region wizard creates the set in one request", async ({ page }) => {
+  await waitForLiveRegions(page, ["geo1", "geo2"]);
+  const monitorCreates: string[] = [];
+  page.on("request", (req) => {
+    if (req.method() === "POST" && /\/api\/v1\/projects\/[^/]+\/monitors$/.test(new URL(req.url()).pathname)) {
+      monitorCreates.push(req.url());
+    }
+  });
+  await page.goto("/monitors/new");
+  await page.locator('input[placeholder="payments-callback"]').fill("e2e-mr-set");
+  await page.locator('input[placeholder="https://api.internal/health"]').fill("http://api:8080/healthz");
+  const section = page.locator("section", { hasText: "Multi-region set" });
+  await section.locator('button[role="switch"]').click();
+  await section.getByRole("button", { name: "geo1", exact: true }).click();
+  await section.getByRole("button", { name: "geo2", exact: true }).click();
+  const answered = page.waitForResponse(
+    (res) => res.request().method() === "POST" && /\/api\/v1\/projects\/[^/]+\/monitor-sets$/.test(new URL(res.url()).pathname),
+  );
+  await page.getByRole("button", { name: "Create monitor" }).click();
+  const res = await answered;
+  expect(res.status(), await res.text()).toBe(201);
+  const set = await res.json();
+  try {
+    await expectTheSet(page, set, monitorCreates);
+  } finally {
+    // Whatever project the workspace holds, the set's own monitors go: the composite first.
+    for (const id of [set.composite.id, ...set.members.map((m: any) => m.id)]) {
+      await apiSend(page, "delete", `/api/v1/monitors/${id}`);
+    }
+  }
+});
+
+async function expectTheSet(page: any, set: any, monitorCreates: string[]) {
+  expect(monitorCreates, "no monitor is created on its own").toEqual([]);
+  expect(set.members.map((m: any) => [m.name, m.region])).toEqual([
+    ["e2e-mr-set @ geo1", "geo1"],
+    ["e2e-mr-set @ geo2", "geo2"],
+  ]);
+  await expect(page).toHaveURL(new RegExp(`/monitors/${set.composite.id}$`));
+
+  const composite = await apiGet(page, `/api/v1/monitors/${set.composite.id}`);
+  expect(composite.type).toBe("composite");
+  expect(composite.config).toMatchObject({
+    children: set.members.map((m: any) => m.id).join(","),
+    mode: "quorum",
+    quorum: "2",
+  });
+  for (const m of set.members) {
+    const member = await apiGet(page, `/api/v1/monitors/${m.id}`);
+    expect(member.project_id).toBe(composite.project_id);
+  }
+}

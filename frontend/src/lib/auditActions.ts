@@ -7,7 +7,8 @@
  * every status page, monitor, incident, service, gate and secret action before iter-0229 J. The guard
  * `TestEveryAuditActionTheServerWritesHasASPALabel` (internal/web/auditlabels_test.go) derives the
  * actions the server writes from the Go source and fails when one has no label here, so a new action
- * cannot ship unlabelled.
+ * cannot ship unlabelled — and, since iter-0232, when a label here names an action no server path
+ * writes, so no label describes an act that does not exist.
  *
  * Format, read by that guard: one `"action": "label",` entry per line, comments and blank lines
  * allowed between them.
@@ -112,10 +113,6 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   "outbox.replay_all": "replayed every dead outbox event",
   "agenttoken.create": "issued an agent token",
   "agenttoken.revoke": "revoked an agent token",
-  // Labelled since iter-0155, but no server path writes them: the API has no way to reload or
-  // disable a file provider (see the guard's log line). Kept so an older row would still read.
-  "provider.reload": "reloaded a file provider",
-  "provider.disable": "disabled a file provider",
 };
 
 /**
@@ -142,6 +139,5 @@ export const DESTRUCTIVE_AUDIT_ACTIONS: string[] = [
   "subscriber.remove",
   "user.delete",
   "user.phone.delete",
-  "provider.disable",
   "agenttoken.revoke",
 ];

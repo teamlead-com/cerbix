@@ -44,7 +44,7 @@ func TestRecoveredAndFellAgainKeepsTheNewOutagesCode(t *testing.T) {
 		w.setSeq(t, m, 4)
 		fresh := w.seed(t, ackSeed{monitorID: m, monitorSeq: 4, age: -time.Minute})
 
-		if _, err := w.st.AddIncidentUpdateBySystem(w.ctx, domain.IncidentUpdate{IncidentID: inc.ID,
+		if _, err := w.st.AddIncidentUpdateForTest(w.ctx, domain.IncidentUpdate{IncidentID: inc.ID,
 			Status: domain.IncidentResolved, Body: "monitor recovered", Author: "system"}); err != nil {
 			t.Fatal(err)
 		}

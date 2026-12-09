@@ -477,7 +477,10 @@ func (r *Registry) RecordResultOutcome(reason string) {
 		r.RecordResultQuarantined(reason)
 	case "out_of_order", "outside_retention":
 		r.RecordResultIgnored(reason)
-	case "missing_timestamp", "stale_revision", "missing_revision":
+	case "missing_timestamp", "stale_revision", "missing_revision",
+		// A result the consumer dropped alone because its canary_run_key cannot be held
+		// (domain.ResultDropUnstorableRunKey) — the label the agent door counts the same drop under.
+		"unstorable_canary_run_key":
 		r.RecordResultRejected(reason)
 	}
 }

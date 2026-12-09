@@ -7,6 +7,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api } from "@/api/client";
+import { unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import PastIncidentRow from "@/components/PastIncidentRow.vue";
 import PublicStatusHeader from "@/components/PublicStatusHeader.vue";
@@ -83,14 +84,14 @@ async function fetchHistory(month: string, cursor: string, signal: AbortSignal) 
       params: { path: { slug }, query: token ? { ...query, token } : query },
       signal,
     });
-    if (res.data) return { data: res.data, authed: false };
+    if (!unread(res) && res.data) return { data: res.data, authed: false };
     if (res.response?.status !== 404 || !previewID) return { error: res.error, status: res.response?.status };
   }
   const auth = await api.GET("/api/v1/status-pages/{pageID}/history", {
     params: { path: { pageID: previewID }, query },
     signal,
   });
-  if (auth.data) return { data: auth.data, authed: true };
+  if (!unread(auth) && auth.data) return { data: auth.data, authed: true };
   return { error: auth.error, status: auth.response?.status };
 }
 

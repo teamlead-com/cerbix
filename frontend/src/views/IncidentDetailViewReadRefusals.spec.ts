@@ -415,3 +415,14 @@ describe("IncidentDetailView: the postmortem part for a reader without write rig
     expect(v.text()).not.toContain("No postmortem yet.");
   });
 });
+
+// iter-0232 round 3 (follow-up, rule 3): the timeline read was judged with `refused()` and then taken as
+// `data ?? []`, so a 2xx WITHOUT a body was an empty timeline. It is unread; a JSON `null` is empty.
+describe("IncidentDetailView: a timeline answered 200 without a body (iter-0232 round 3, rule 3)", () => {
+  it("is said as unread, not \"No updates yet.\"", async () => {
+    updates.iA = { data: undefined, error: undefined, response: { ok: true, status: 200 } };
+    const v = await mountView("iA");
+    expect(norm(pageError(v).text())).toBe("Could not load the timeline.");
+    expect(v.text()).not.toContain("No updates yet.");
+  });
+});

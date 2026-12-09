@@ -102,7 +102,7 @@ func TestChangeCorrelationAnchorsTheRowItSelectedWhenAPhaseCommitsMidDelivery(t 
 		res, err := st.LinkPrecedingChanges(ctx, inc, time.Hour, 5)
 		done <- outcome{res, err}
 	}()
-	blocked := waitForBlockedBackends(t, st, ctx, 1)
+	blocked := waitForBlockedBackends(t, st, ctx, backendPID(t, ctx, park), 1)
 	// Parked after the candidate SELECT and before the link INSERT: at the key-share of the anchors'
 	// change rows that precedes the links (iter-0220 code review), or at the INSERT's own check.
 	if !strings.Contains(blocked[0].query, "INSERT INTO incident_changes") &&

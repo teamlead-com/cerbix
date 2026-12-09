@@ -403,7 +403,8 @@ func (s *Store) UpdateProjectSecret(ctx context.Context, actor SecretActor, proj
 
 // fenceSecretMonitors is the §4.5 rotation fence, inside the caller's rotate transaction.
 // It locks every monitor row referencing the secret in the fixed §4.3 order (monitor id
-// asc, after the secret row the caller already holds FOR UPDATE), then applies the SAME
+// asc, after the secret row the caller already holds FOR UPDATE — one pass of lock_order.go's
+// "Rows of monitors"), then applies the SAME
 // D-0142 stale-config semantics updateMonitorTx uses: execution_revision + 1 (fail-safe —
 // a missed bump would let an in-flight old-credential job's result land as current), and
 // the freshness-watermark reset (scheduled monitors NULL last_result_ts so the first
@@ -464,11 +465,11 @@ func (s *Store) fenceSecretMonitors(ctx context.Context, tx pgx.Tx, projectID, s
 	// and consulted nothing, which is a monitor whose semantics moved with no epoch to
 	// describe them.
 	//
-	// Services after monitors, per the §15.4 lock order; the ids are already ascending.
-	for _, id := range ids {
-		if err := s.BumpEpochsForMonitor(ctx, tx, projectID, id); err != nil {
-			return 0, err
-		}
+	// Services after monitors, per the §15.4 lock order, ALL of them in one pass in id order before
+	// the first epoch (lock_order.go, "Rows of services"): each monitor's services in turn took them
+	// out of id order across the monitors, with the epoch counter between two of them.
+	if err := s.bumpEpochsForMonitorsTx(ctx, tx, projectID, ids...); err != nil {
+		return 0, err
 	}
 	return int(ct.RowsAffected()), nil
 }
@@ -482,7 +483,24 @@ func (s *Store) fenceSecretMonitors(ctx context.Context, tx pgx.Tx, projectID, s
 // config does NOT carry the old name is a broken invariant — §4.3 guarantees the persisted
 // `*_ref` name and the ref row cannot diverge — so the whole rename fails and rolls back
 // rather than papering over corrupt state.
+//
+// Every referencing monitor is locked FIRST, in one pass in id order (lock_order.go, "Rows of
+// monitors"), and the references are read only then (iter-0232 round 5). Read before, they could name
+// a monitor a deletion removed meanwhile — its row then gone under the lock below, a 500 for the
+// rename — while the deletion's cascade waited for nothing the rename held. A monitor gets a new
+// reference to this secret only by a write that key-shares the secret's row, which the caller holds
+// FOR UPDATE, so the pass takes every monitor the list below can name.
 func repointSecretRefs(ctx context.Context, tx pgx.Tx, projectID, secretID, oldName, newName string) (int, error) {
+	if _, err := tx.Exec(ctx,
+		`SELECT 1 FROM monitors m
+		  WHERE m.project_id = $2
+		    AND m.id IN (SELECT r.monitor_id FROM monitor_secret_refs r
+		                  WHERE r.secret_id = $1 AND r.project_id = $2)
+		  ORDER BY m.id
+		    FOR UPDATE`,
+		secretID, projectID); err != nil {
+		return 0, fmt.Errorf("store: repoint secret refs: lock monitors: %w", err)
+	}
 	rows, err := tx.Query(ctx,
 		`SELECT r.monitor_id::text, r.setting_key FROM monitor_secret_refs r
 		  WHERE r.secret_id = $1 AND r.project_id = $2

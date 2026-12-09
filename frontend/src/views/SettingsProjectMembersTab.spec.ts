@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from "pinia";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import ProjectMembersPanel from "@/components/settings/ProjectMembersPanel.vue";
+import * as apiResult from "@/lib/apiResult";
 import { useSession } from "@/stores/session";
 import SettingsView from "@/views/SettingsView.vue";
 
@@ -16,6 +17,8 @@ const wsState = vi.hoisted(() => ({
   ws: null as null | { projectId: string; orgId: string },
   loadProject: true,
   initCalls: [] as boolean[],
+  /** A forced re-read fails with this error (iter-0232 round 4, item 13). */
+  forcedFailure: null as null | Error,
 }));
 vi.mock("@/api/client", () => ({ api: apiMock }));
 vi.mock("vue-router", () => ({
@@ -26,9 +29,10 @@ vi.mock("vue-router", () => ({
 vi.mock("@/components/AppShell.vue", () => ({
   default: { name: "AppShell", template: "<div><slot name='actions' /><slot /></div>" },
 }));
-vi.mock("@/stores/workspace", async () => {
+vi.mock("@/stores/workspace", async (importOriginal) => {
   const { reactive } = await vi.importActual<typeof import("vue")>("vue");
   return {
+    ...(await importOriginal<Record<string, unknown>>()),
     useWorkspace: () => {
       if (!wsState.ws) {
         const ws = reactive({
@@ -39,6 +43,7 @@ vi.mock("@/stores/workspace", async () => {
           projects: [{ id: "p1", name: "API", slug: "api" }],
           init: async (force = false) => {
             wsState.initCalls.push(force);
+            if (force && wsState.forcedFailure) throw wsState.forcedFailure;
             ws.projectId = "p1";
           },
         });
@@ -50,12 +55,17 @@ vi.mock("@/stores/workspace", async () => {
 });
 vi.mock("@/stores/branding", () => ({ useBranding: () => ({ load: () => Promise.resolve() }) }));
 
+// The store's own error (a sentence for the person); looked up so that this file also runs on a tree
+// that has none (the red run on the old code).
+const SAID = (apiResult as Record<string, unknown>).UserFacingError as (new (m: string) => Error) | undefined;
+
 beforeEach(() => {
   setActivePinia(createPinia());
   routeState.query = {};
   wsState.ws = null;
   wsState.loadProject = true;
   wsState.initCalls = [];
+  wsState.forcedFailure = null;
   apiMock.GET.mockReset();
   apiMock.GET.mockResolvedValue({ data: [] });
 });
@@ -128,6 +138,33 @@ describe("after the user changes their own project membership", () => {
     expect(wsState.initCalls, "the workspace is re-read with force").toEqual([true]);
     expect(w.get('[data-testid="self-notice"]').text()).toContain("You no longer have access to API.");
     expect(projectTabs(w).includes("Members")).toBe(false);
+  });
+
+  // iter-0232 round 4, item 13: the forced re-read was awaited bare — its failure was an unhandled
+  // rejection that left the notice unsaid. It is said with the notice, in the store's sentence.
+  it("says a failed re-read of the workspace with the notice, never in the browser's words", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      for (const [failure, said] of [
+        [new TypeError("Failed to fetch"), "Could not load the workspace."],
+        [SAID ? new SAID("Could not load organizations.") : new Error("Could not load organizations."), "Could not load organizations."],
+      ] as [Error, string][]) {
+        wsState.ws = null;
+        wsState.forcedFailure = failure;
+        const w = await mountAsProjectAdmin([]);
+        await new Promise((r) => setTimeout(r, 0));
+        expect(unhandled, "no unhandled rejection").toEqual([]);
+        expect(wsState.initCalls, "the workspace is re-read with force").toEqual([true]);
+        expect(w.find('[data-testid="self-notice"]').exists(), "the notice is said").toBe(true);
+        expect(w.get('[data-testid="self-notice"]').text()).toContain(`You no longer have access to API. ${said}`);
+        expect(w.text()).not.toContain("Failed to fetch");
+        w.unmount();
+      }
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 
   it("keeps the workspace and says other access is unchanged when the project is still visible", async () => {

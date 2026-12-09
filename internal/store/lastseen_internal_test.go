@@ -24,7 +24,7 @@ func TestLastActiveSurvivesTheSessionsThatStampedIt(t *testing.T) {
 		if err != nil {
 			t.Fatalf("user: %v", err)
 		}
-		if _, err := st.CreateMembership(ctx, domain.Membership{UserID: u.ID, OrgID: org.ID, Role: domain.RoleViewer}); err != nil {
+		if _, err := st.CreateMembership(ctx, domain.Membership{UserID: u.ID, OrgID: org.ID, Role: domain.RoleViewer}, fixtureActor); err != nil {
 			t.Fatalf("membership: %v", err)
 		}
 		return u

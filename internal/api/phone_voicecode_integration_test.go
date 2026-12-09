@@ -170,7 +170,7 @@ func (d *voiceCodeDB) saveTelephony(from string) {
 				ContentType: "application/x-www-form-urlencoded", BodyTemplate: "To={{to}}&Body={{text}}"}}
 	}
 	ts.Normalize()
-	if err := d.st.SaveTelephonySettings(d.ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := d.st.SaveTelephonySettings(d.ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureAuditActor); err != nil {
 		d.t.Fatalf("save telephony settings: %v", err)
 	}
 }

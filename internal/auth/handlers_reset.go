@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
 )
 
@@ -32,6 +33,12 @@ func (a *Authenticator) ResetRequestHandler(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	// The email is looked up as text: a NUL or bytes that are not UTF-8 are the request's, refused
+	// before the database is asked (iter-0232 round 4). The answer tells nothing of any account.
+	if domain.UnstorableText(body.Email) {
+		writeJSONError(w, http.StatusBadRequest, domain.UnstorableTextSentence)
+		return
+	}
 	if !a.limits.perIPEmail.allow("reset|"+ip+"|"+normalizeEmail(body.Email), time.Now()) {
 		writeJSONError(w, http.StatusTooManyRequests, "too many requests, try again later")
 		return
@@ -48,7 +55,7 @@ func (a *Authenticator) ResetRequestHandler(w http.ResponseWriter, r *http.Reque
 	cred, err := a.store.LocalCredentialByEmail(r.Context(), email)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
-			a.logger.Error("reset_lookup_failed", "error", err.Error())
+			a.logStoreError("reset_lookup", err)
 		}
 		return // unknown/non-local email → silent (no enumeration)
 	}
@@ -58,7 +65,13 @@ func (a *Authenticator) ResetRequestHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if err := a.store.CreatePasswordResetToken(r.Context(), cred.UserID, store.HashToken(token), time.Now().Add(resetTokenTTL)); err != nil {
-		a.logger.Error("reset_token_store_failed", "error", err.Error())
+		if errors.Is(err, store.ErrNotFound) {
+			// The person was deleted after their credential was read (iter-0232 round 7): no one to
+			// reset, as for an unknown address — not a store failure.
+			a.logger.Info("reset_user_deleted_meanwhile", "user_id", cred.UserID)
+			return
+		}
+		a.logStoreError("reset_token_store", err)
 		return
 	}
 	link := strings.TrimRight(a.mailer.BaseURL(), "/") + "/reset?token=" + token
@@ -117,8 +130,7 @@ func (a *Authenticator) ResetConfirmHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if err != nil {
-		a.logger.Error("reset_password_failed", "error", err.Error())
-		writeJSONError(w, http.StatusInternalServerError, "internal error")
+		a.storeFailed(w, "reset_password", err)
 		return
 	}
 	a.logger.Info("password_reset_completed", "user_id", userID)

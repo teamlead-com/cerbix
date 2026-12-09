@@ -36,7 +36,7 @@ func decodeDesc(t *testing.T, desc string, omit bool) *fileprovider.DesiredProje
 
 func applyDesc(st *Store, t *testing.T, dp *fileprovider.DesiredProject) (ApplyResult, error) {
 	t.Helper()
-	return st.ApplyFileManagedBundle(t.Context(), "payments-bundle", dp, "/bundles/payments.yaml", time.Hour, 100, true)
+	return st.ApplyFileManagedBundleForTest(t.Context(), "payments-bundle", dp, "/bundles/payments.yaml", time.Hour, 100, true)
 }
 
 func wantDescRefusal(t *testing.T, label string, err error) {

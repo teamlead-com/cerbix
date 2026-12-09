@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -447,6 +449,22 @@ func TestLeadClassifiesASliceFailure(t *testing.T) {
 		{name: "another failure",
 			slice: func(context.Context, context.CancelFunc) (bool, error) {
 				return true, errors.New("store: claim repair range: relation is broken")
+			},
+			want: want{level: "ERROR", event: "service_slice_failed", outcome: "error"}},
+		// iter-0232 round 2, defect 23: a write cut at the socket. The store answers one its own
+		// deadline cut with context.DeadlineExceeded beside the socket's error (cutByOwnDeadline,
+		// held on a real slice by the store's TestASliceWriteCutByItsOwnDeadlineIsABudgetRefusal);
+		// one cut while that deadline lived comes up as the socket's error alone.
+		{name: "a write its own deadline cut at the socket",
+			slice: func(context.Context, context.CancelFunc) (bool, error) {
+				return true, fmt.Errorf("store: claim repair range: write failed: %w (the statement's deadline had passed): %w",
+					&net.OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}, context.DeadlineExceeded)
+			},
+			want: want{level: "WARN", event: "service_slice_budget", outcome: "budget"}},
+		{name: "a write cut at the socket while its deadline lived",
+			slice: func(context.Context, context.CancelFunc) (bool, error) {
+				return true, fmt.Errorf("store: claim repair range: write failed: %w",
+					&net.OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded})
 			},
 			want: want{level: "ERROR", event: "service_slice_failed", outcome: "error"}},
 		{name: "a lost leadership",

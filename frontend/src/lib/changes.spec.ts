@@ -26,6 +26,7 @@ import {
   kindClip,
   kindGlyph,
   kindLabel,
+  requestScope,
   stripMarksOf,
   terminalOf,
   type ChangeCompareSide,
@@ -296,11 +297,11 @@ describe("changes — one refusal reader (D6, D8, §5a)", () => {
     expect(describeChangeFailure(failure({ status: 404, code: "not found" }))).toBe("not found");
   });
 
-  it("an unfamiliar code is shown verbatim — never swallowed; the transport keeps its own words", () => {
+  it("an unfamiliar code is shown verbatim — never swallowed; a network failure is one fixed sentence (iter-0232 round 4, item 8)", () => {
     expect(describeChangeFailure(failure({ status: 400, code: "brand_new_code: a rule this SPA has never seen" }))).toBe("brand_new_code: a rule this SPA has never seen");
     const net = describeChangeFailure(transportFailureOf(new Error("Failed to fetch")));
-    expect(net).toBe("Could not reach the server: Failed to fetch");
-    expect(describeChangeFailure(transportFailureOf(new Error("")))).toBe("Could not reach the server: network error");
+    expect(net).toBe("Could not reach the server.");
+    expect(describeChangeFailure(transportFailureOf(new Error("")))).toBe("Could not reach the server.");
     expect(describeChangeFailure(failure({ status: 500, code: "" }))).toBe("The server answered HTTP 500.");
   });
 });
@@ -354,5 +355,27 @@ describe("changes — the strip marks: one per TERMINAL phase (D14, invariant 19
     expect(marks.map((m) => m.selected)).toEqual([false, true]);
     expect(stripMarksOf([succeeded, failedOnly], "").every((m) => m.selected === false)).toBe(true);
     expect(stripMarksOf([succeeded, failedOnly], groupKey(startedOnly)).every((m) => m.selected === false)).toBe(true);
+  });
+});
+
+// iter-0232 round 4, item 14: the scope's door judged every answer by refused() alone, so a 2xx without a
+// body was `ok` with no data — the change list drew it as "no changes", a comparison as nothing. Every
+// request of the scope is a read: a body-less 2xx fails with no status, so the caller's fallback says it.
+describe("changes — the request scope judges a read's body", () => {
+  it("a 200 without a body is a failure with no status; a JSON null and a body are answers", async () => {
+    const scope = requestScope();
+    const g = scope.begin();
+    const noBody = await scope.request<unknown>(g, () => Promise.resolve({ data: undefined, response: { status: 200 } }));
+    expect(noBody.kind).toBe("failed");
+    if (noBody.kind === "failed") {
+      expect(noBody.failure.status).toBe(0);
+      expect(describeChangeFailure(noBody.failure, { fallback: "Could not load the changes." })).toBe("Could not load the changes.");
+    }
+    const nullBody = await scope.request<unknown>(g, () => Promise.resolve({ data: null, response: { status: 200 } }));
+    expect(nullBody).toEqual({ kind: "ok", data: null });
+    const body = await scope.request<unknown>(g, () => Promise.resolve({ data: { items: [] }, response: { status: 200 } }));
+    expect(body).toEqual({ kind: "ok", data: { items: [] } });
+    const refusedOne = await scope.request<unknown>(g, () => Promise.resolve({ error: undefined, response: { status: 502 } }));
+    expect(refusedOne.kind).toBe("failed");
   });
 });

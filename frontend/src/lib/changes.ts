@@ -23,6 +23,7 @@ import { CHIP_DOWN, CHIP_PLAIN, describeFailure, failureOf, fmtPercent, shortId,
 import { humanDuration, sealedLabel } from "@/lib/services";
 import { utcCompactInstantLabel } from "@/lib/wallclock";
 import { isoInstant } from "@/lib/datekeys";
+import { refused, unread } from "@/lib/apiResult";
 
 type Schemas = components["schemas"];
 export type ChangeKind = Schemas["ChangeKind"];
@@ -357,7 +358,7 @@ export function changeCode(body: string): string {
  * One sentence for a change refusal. 401/403 are one line (the caller shows no controls); a 404
  * with a closed code (`no_terminal_phase`) is that code's sentence and a bare `not found` is the
  * caller's own; 429 carries Retry-After; a known code its sentence; an unknown body verbatim; the
- * transport's own words for a network failure.
+ * fixed sentence of `transportFailure` for a network failure.
  */
 export function describeChangeFailure(f: GateFailure, opts: { notFound?: string; denied?: string; fallback?: string } = {}): string {
   const code = changeCode(f.code);
@@ -472,6 +473,9 @@ export const REQUEST_TIMEOUT_MS = 10_000;
  * outlives the deadline aborts, releases its slot and reports `failed`, which is a cell the reader
  * can see rather than a spinner that never ends.
  */
+/** A 2xx without a body, as a failure: no status, no code — the caller's fallback sentence says it. */
+const NO_BODY: GateFailure = { status: 0, code: "", retryAfter: null };
+
 export function requestScope() {
   let gen = 0;
   const inflight = new Set<AbortController>();
@@ -515,10 +519,13 @@ export function requestScope() {
         });
         const res = (await Promise.race([run(controller.signal), timeout])) as ScopeRes<T>;
         if (g !== gen) return { kind: "stale" };
-        const status = res.response?.status;
-        if (res.error !== undefined || (typeof status === "number" && status >= 400)) {
+        if (refused(res)) {
           return { kind: "failed", failure: failureOf(res) };
         }
+        // iter-0232 round 4, item 14: every request of this scope is a read, and a 2xx without a body
+        // is no answer to one — it was `ok` with no data, which a list drew as "no changes". It fails
+        // with no status, so the caller's own sentence (`fallback`) says it.
+        if (unread(res)) return { kind: "failed", failure: NO_BODY };
         return { kind: "ok", data: res.data };
       } catch (e) {
         if (g !== gen) return { kind: "stale" };

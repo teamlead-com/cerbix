@@ -112,15 +112,20 @@ func (s *Store) AcknowledgeIncidentByPrincipal(ctx context.Context, id, by strin
 //
 // It used to take a pointer with a live `actor != nil` branch, while its only caller passed the
 // address of a value parameter — so the branch was unreachable and the guard that enumerates system
-// doors could not see it, because that guard counts DECLARATIONS and there is no
+// doors could not see it, because that guard then counted DECLARATIONS and there was no
 // `AcknowledgeIncidentBySystem` to count. An unaudited acknowledgement was one in-package caller
-// away, and review is what stood between them.
+// away, and review is what stood between them. (Since iter-0232 round 5 the guard reads what an
+// exported entry does and what it demands, with go/types: one that writes `incidents` or
+// `incident_updates` — by its own statement, through a helper, through a named constant, on its
+// caller's transaction — and takes no AuditActor, or that hands a writer anything but its own
+// caller's actor, a nil kept in a variable included, is a system door by any name.)
 //
 // Deleting the branch would have earned nothing: the parameter would still accept `nil`, the future
 // caller would still compile, and the failure would move from an unaudited write to a nil
 // dereference. With the value parameter `nil` is a compile error, which is what makes this a
-// property rather than a promise. Its two siblings keep the pointer because their `…BySystem` doors
-// are real callers that legitimately pass none.
+// property rather than a promise. Its two siblings keep the pointer because the reconciler's system
+// doors (OpenAutoIncidentOfTransition, ResolveAutoIncidentOfTransition) are real callers that
+// legitimately pass none.
 //
 // phone is the one pointer here, and it is not an attribution: nil is the API's door, exactly as it
 // was; a ref is the phone's (FR-041b §5.2), which audits the channel, writes the phone_actions row
@@ -272,29 +277,45 @@ func (s *Store) CreateIncidentByPrincipal(ctx context.Context, inc domain.Incide
 	if inc.Impact == "" {
 		return domain.Incident{}, fmt.Errorf("%w: a %s incident states its impact", ErrWrongIncidentDoor, basis)
 	}
-	return s.createIncident(ctx, inc, basis, openingBody, author, &actor)
+	return s.createIncident(ctx, inc, basis, openingBody, author, &actor, 0)
 }
 
-// CreateIncidentBySystem is the door the reconciler comes through. It takes no actor and writes no
+// OpenAutoIncidentOfTransition is the system door of the reconciler (iter-0232 round 3, D-0297), and
+// the only one an automatic incident of a monitor opens through (round 4: the door that did the work
+// of no transition is gone, its fixtures moved to test helpers). It takes no actor and writes no
 // audit row — a machine incident's record is its own timeline, and auditing a flapping service would
 // bury the log under its own heartbeat (D1, owner 2026-09-01). It takes ONE kind of incident: a
-// monitor-anchored `auto` incident with no impact, which opens at its project's default impact,
-// read in the inserting statement. A service auto-incident opens only through OpenServiceIncidentTx.
-func (s *Store) CreateIncidentBySystem(ctx context.Context, inc domain.Incident, openingBody, author string) (domain.Incident, error) {
+// monitor-anchored `auto` incident with no impact, which opens at its project's default impact, read
+// in the inserting statement; a service auto-incident opens only through OpenServiceIncidentTx. It
+// opens the monitor's automatic incident for the monitor's transition into down whose state_sequence
+// is seq — and only while that transition still owes it, judged
+// in the opening's own transaction under the monitor's row lock (lockOwedTransitionTx): the transition
+// is still the monitor's latest, its owed reconcile still stands, and no automatic incident of this
+// outage or a later one exists, open or resolved by a person since. Otherwise it opens nothing, settles
+// the debt and answers ErrTransitionNotOwed. An opening, or an open incident of an earlier outage that
+// goes on covering this one (ErrAlreadyOpen, as from the unique index), settles the debt in the same
+// transaction.
+func (s *Store) OpenAutoIncidentOfTransition(ctx context.Context, inc domain.Incident, openingBody, author string,
+	seq int64) (domain.Incident, error) {
 	if inc.Source != domain.SourceAuto || inc.MonitorID == "" || inc.ServiceID != "" || inc.Impact != "" {
 		return domain.Incident{}, fmt.Errorf("%w: the system door takes a monitor-anchored auto incident with no impact",
 			ErrWrongIncidentDoor)
+	}
+	if seq <= 0 {
+		return domain.Incident{}, errors.New("store: an automatic incident of a transition names the transition's sequence")
 	}
 	// FR-044 D2: what the system composes (`<monitor> is down`, `Automatically opened: <message>`) is
 	// cut, never refused — a refusal here would leave an outage without its incident. A value within
 	// its limit is stored as it is.
 	inc.Title = alerttext.Cut(inc.Title, alerttext.TitleMax)
 	openingBody = alerttext.Cut(openingBody, alerttext.BodyMax)
-	return s.createIncident(ctx, inc, domain.ImpactBasisProjectDefault, openingBody, author, nil)
+	return s.createIncident(ctx, inc, domain.ImpactBasisProjectDefault, openingBody, author, nil, seq)
 }
 
+// createIncident writes an incident. owed is the monitor transition a system opening does the work of
+// (OpenAutoIncidentOfTransition), 0 for every other opening.
 func (s *Store) createIncident(ctx context.Context, inc domain.Incident, basis domain.ImpactBasisSource,
-	openingBody, author string, actor *AuditActor) (domain.Incident, error) {
+	openingBody, author string, actor *AuditActor, owed int64) (domain.Incident, error) {
 	if err := inc.Validate(); err != nil {
 		return domain.Incident{}, fmt.Errorf("store: invalid incident: %w", err)
 	}
@@ -308,6 +329,25 @@ func (s *Store) createIncident(ctx context.Context, inc domain.Incident, basis d
 	if actor != nil {
 		if err := keyShareTenantTx(ctx, tx, inc.ProjectID); err != nil {
 			return domain.Incident{}, err
+		}
+		// Then the monitor the incident names, FOR KEY SHARE (step 4, before the incident's row; iter-0232
+		// round 6, item 10). The handler checked it with a read of its own and the insert met it again
+		// only at its foreign key: a deletion of the monitor that committed in between made the insert
+		// 23503, answered 500. Gone, or not of the project, it is the refusal the handler gives a monitor
+		// that is not in the project.
+		if inc.MonitorID != "" {
+			if !pgUUIDText(inc.MonitorID) || !pgUUIDText(inc.ProjectID) {
+				return domain.Incident{}, ErrIncidentMonitorNotInProject
+			}
+			var one int
+			err := tx.QueryRow(ctx, `SELECT 1 FROM monitors WHERE id = $1 AND project_id = $2 FOR KEY SHARE`,
+				inc.MonitorID, inc.ProjectID).Scan(&one)
+			if noRows(err) {
+				return domain.Incident{}, ErrIncidentMonitorNotInProject
+			}
+			if err != nil {
+				return domain.Incident{}, fmt.Errorf("store: key-share the incident's monitor: %w", err)
+			}
 		}
 	}
 
@@ -330,11 +370,33 @@ func (s *Store) createIncident(ctx context.Context, inc domain.Incident, basis d
 		if err := keyShareTenantTx(ctx, tx, inc.ProjectID); err != nil {
 			return domain.Incident{}, err
 		}
+		// The transition this opening does the work of is judged here, under the monitor's row lock
+		// held to the commit (iter-0232 round 3): no flip of the monitor commits between this judgement
+		// and the opening. The monitor's row comes after its tenant and before its incident — the order
+		// raiseMonitorAutoIncidentTx and a deletion of the monitor take them in.
+		if owed > 0 {
+			due, err := owedOpeningTx(ctx, tx, inc.MonitorID, owed)
+			if err != nil {
+				return domain.Incident{}, err
+			}
+			if !due {
+				if err := settleOwedTx(ctx, tx, inc.MonitorID, owed); err != nil {
+					return domain.Incident{}, err
+				}
+				if err := tx.Commit(ctx); err != nil {
+					return domain.Incident{}, fmt.Errorf("store: commit a settled transition: %w", err)
+				}
+				return domain.Incident{}, ErrTransitionNotOwed
+			}
+		}
 		covered, err := raiseMonitorAutoIncidentTx(ctx, tx, inc.MonitorID)
 		if err != nil {
 			return domain.Incident{}, err
 		}
 		if covered {
+			if err := settleOwedTx(ctx, tx, inc.MonitorID, owed); err != nil {
+				return domain.Incident{}, err
+			}
 			if err := tx.Commit(ctx); err != nil {
 				return domain.Incident{}, fmt.Errorf("store: commit the open auto-incident's outage: %w", err)
 			}
@@ -373,6 +435,7 @@ func (s *Store) createIncident(ctx context.Context, inc domain.Incident, basis d
 		// in this statement under the D32 lock taken above: the outage its unattached DOWN rows belong to
 		// (FR-041b §5.2, §8 revision 13), raised later only while it stays open over a new outage (D32
 		// revision 14, raiseMonitorAutoIncidentTx). Every other incident stores NULL.
+		// lock-order: one service row, the incident's.
 		`INSERT INTO incidents (project_id, monitor_id, service_id, title, status, impact, source, external_key,
 		                        resolved_at, impact_basis, monitor_seq)
 		 SELECT p.id, $2, $3, $4, $5, COALESCE($6::text, p.default_incident_impact), $7, $8,
@@ -464,6 +527,10 @@ func (s *Store) createIncident(ctx context.Context, inc domain.Incident, basis d
 			return domain.Incident{}, err
 		}
 	}
+	// The transition's debt is settled with the incident that pays it: one commit, or neither.
+	if err := settleOwedTx(ctx, tx, inc.MonitorID, owed); err != nil {
+		return domain.Incident{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.Incident{}, fmt.Errorf("store: commit create incident: %w", err)
 	}
@@ -552,8 +619,8 @@ const (
 )
 
 // openMonitorAutoIncidentFrom selects the monitor's open auto-incident ($1 = the monitor id): source
-// auto, not yet resolved, the newest. The reconciler's dedupe (FindOpenAutoIncidentByMonitor), the
-// phone deliveries' attachment and lookup (openMonitorAutoIncidentTx, FR-041a D32), the opener's raise
+// auto, not yet resolved, the newest. The lookup (FindOpenAutoIncidentByMonitor) and the reconciler's
+// resolve (addIncidentUpdate under a transition fence), the phone deliveries' attachment and lookup (openMonitorAutoIncidentTx, FR-041a D32), the opener's raise
 // (raiseMonitorAutoIncidentTx) and the phone link (autoIncidentLink) must mean the SAME incident —
 // were one copy edited alone, a DOWN's phone rows would silently stop attaching, or its message link
 // another incident — so the first three read this one text and the fourth its two fragments. A DOWN's
@@ -641,35 +708,99 @@ func scanIncidentUpdate(row pgx.Row) (domain.IncidentUpdate, error) {
 // AddIncidentUpdate appends a timeline update and syncs the incident's status to
 // it, stamping resolved_at when the incident first reaches Resolved — all in one
 // transaction.
-// AddIncidentUpdateByPrincipal and …BySystem split the writer the API and the reconciler share. At
-// the call site they looked identical, which is exactly why an actor ARGUMENT was the wrong shape:
-// review cannot reliably catch a forgotten one, and a compiler can (D3).
+// AddIncidentUpdateByPrincipal and ResolveAutoIncidentOfTransition split the writer the API and the
+// reconciler share. At the call site they looked identical, which is exactly why an actor ARGUMENT
+// was the wrong shape: review cannot reliably catch a forgotten one, and a compiler can (D3). The
+// reconciler's only update is that resolve; a system door for any other update had no machine caller
+// and is gone (iter-0232 round 4 item 6).
 func (s *Store) AddIncidentUpdateByPrincipal(ctx context.Context, upd domain.IncidentUpdate, actor AuditActor) (domain.IncidentUpdate, error) {
-	return s.addIncidentUpdate(ctx, upd, &actor)
+	return s.addIncidentUpdate(ctx, upd, &actor, nil)
 }
 
-func (s *Store) AddIncidentUpdateBySystem(ctx context.Context, upd domain.IncidentUpdate) (domain.IncidentUpdate, error) {
-	// FR-044 D2: a body the system composes is cut to alerttext.BodyMax, never refused.
-	upd.Body = alerttext.Cut(upd.Body, alerttext.BodyMax)
-	return s.addIncidentUpdate(ctx, upd, nil)
+// ResolveAutoIncidentOfTransition is the reconciler's resolve (iter-0232 round 3, D-0297): it resolves
+// the monitor's open automatic incident for the monitor's transition into up whose state_sequence is
+// seq — only while that transition still owes it, judged in the resolve's own transaction under the
+// monitor's row lock (lockOwedTransitionTx): the transition is still the monitor's latest and its owed
+// reconcile still stands. Otherwise it resolves nothing, settles the debt and answers
+// ErrTransitionNotOwed. It answers the resolved incident's id, or "" when no automatic incident is
+// open — none was, or a person resolved it first: the work is done either way — and settles the debt
+// in the same transaction.
+func (s *Store) ResolveAutoIncidentOfTransition(ctx context.Context, monitorID string, seq int64, body, author string) (string, error) {
+	if seq <= 0 {
+		return "", errors.New("store: a resolve of a transition names the transition's sequence")
+	}
+	upd := domain.IncidentUpdate{Status: domain.IncidentResolved, Body: alerttext.Cut(body, alerttext.BodyMax), Author: author}
+	created, err := s.addIncidentUpdate(ctx, upd, nil, &transitionFence{monitorID: monitorID, seq: seq})
+	if err != nil {
+		return "", err
+	}
+	return created.IncidentID, nil
 }
 
-func (s *Store) addIncidentUpdate(ctx context.Context, upd domain.IncidentUpdate, actor *AuditActor) (domain.IncidentUpdate, error) {
-	if err := upd.Validate(); err != nil {
-		return domain.IncidentUpdate{}, fmt.Errorf("store: invalid incident update: %w", err)
+// transitionFence is the monitor transition a system resolve does the work of.
+type transitionFence struct {
+	monitorID string
+	seq       int64
+}
+
+// addIncidentUpdate writes an incident update. fence, for the reconciler's resolve only, names the
+// transition it does the work of: the incident is then the monitor's open automatic incident, found
+// under the monitor's row lock, and upd.IncidentID is not read.
+func (s *Store) addIncidentUpdate(ctx context.Context, upd domain.IncidentUpdate, actor *AuditActor,
+	fence *transitionFence) (domain.IncidentUpdate, error) {
+	if fence == nil {
+		if err := upd.Validate(); err != nil {
+			return domain.IncidentUpdate{}, fmt.Errorf("store: invalid incident update: %w", err)
+		}
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return domain.IncidentUpdate{}, fmt.Errorf("store: begin add update: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// settled ends a fenced resolve that has nothing to resolve: the transition's debt is settled and
+	// the transaction commits with that alone.
+	settled := func(err error) (domain.IncidentUpdate, error) {
+		if serr := settleOwedTx(ctx, tx, fence.monitorID, fence.seq); serr != nil {
+			return domain.IncidentUpdate{}, serr
+		}
+		if cerr := tx.Commit(ctx); cerr != nil {
+			return domain.IncidentUpdate{}, fmt.Errorf("store: commit a settled transition: %w", cerr)
+		}
+		return domain.IncidentUpdate{}, err
+	}
+	if fence != nil {
+		// The monitor's tenant, then the monitor's row — held to the commit, so no flip of the monitor
+		// commits between the judgement below and the resolve — then its incident: the order of the
+		// opener (createIncident) and of a deletion of the monitor (iter-0232 round 3).
+		if err := keyShareMonitorTenantTx(ctx, tx, fence.monitorID); err != nil {
+			return domain.IncidentUpdate{}, err
+		}
+		owed, err := lockOwedTransitionTx(ctx, tx, fence.monitorID, fence.seq)
+		if err != nil {
+			return domain.IncidentUpdate{}, err
+		}
+		if !owed {
+			return settled(ErrTransitionNotOwed)
+		}
+		err = tx.QueryRow(ctx, `SELECT id::text `+openMonitorAutoIncidentFrom, fence.monitorID).Scan(&upd.IncidentID)
+		if noRows(err) {
+			return settled(nil)
+		}
+		if err != nil {
+			return domain.IncidentUpdate{}, fmt.Errorf("store: find the open auto-incident: %w", err)
+		}
+		if err := upd.Validate(); err != nil {
+			return domain.IncidentUpdate{}, fmt.Errorf("store: invalid incident update: %w", err)
+		}
+	}
 	// An audited update takes its tenant before the incident: its audit row needs the organization
 	// (lock_order.go). So does a resolve by the system's door: it closes the incident's ACK codes,
 	// phone_deliveries rows under the project that a deletion's cascade may reach before the incident
 	// (an upgraded database's trigger order), while this transaction holds the incident. Any other
 	// system update writes no audit row and locks nothing above the incident — the reconciler's
 	// notes stay as cheap as they were.
-	if actor != nil || upd.Status == domain.IncidentResolved {
+	if fence == nil && (actor != nil || upd.Status == domain.IncidentResolved) {
 		if err := keyShareIncidentTenantTx(ctx, tx, upd.IncidentID); err != nil {
 			return domain.IncidentUpdate{}, err
 		}
@@ -701,6 +832,9 @@ func (s *Store) addIncidentUpdate(ctx context.Context, upd domain.IncidentUpdate
 		next = current
 	}
 	switch {
+	case current.Terminal() && fence != nil:
+		// A person resolved it while this resolve waited for its row: the recovery's work is done.
+		return settled(nil)
 	case current.Terminal():
 		return domain.IncidentUpdate{}, ErrIncidentTerminal
 	case !next.CanFollow(current):
@@ -785,6 +919,12 @@ func (s *Store) addIncidentUpdate(ctx context.Context, upd domain.IncidentUpdate
 			target = IncidentStatusTarget(*actor, upd.IncidentID, current, next)
 		}
 		if err := insertIncidentAudit(ctx, tx, evInc.ProjectID, *actor, action, target); err != nil {
+			return domain.IncidentUpdate{}, err
+		}
+	}
+	// A fenced resolve settles the transition's debt with the resolve that pays it.
+	if fence != nil {
+		if err := settleOwedTx(ctx, tx, fence.monitorID, fence.seq); err != nil {
 			return domain.IncidentUpdate{}, err
 		}
 	}

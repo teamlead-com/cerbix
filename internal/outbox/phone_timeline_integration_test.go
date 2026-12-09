@@ -31,6 +31,7 @@ import (
 	"github.com/teamlead-com/cerbix/internal/notify"
 	"github.com/teamlead-com/cerbix/internal/store"
 	"github.com/teamlead-com/cerbix/internal/telephony"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 	"github.com/teamlead-com/cerbix/internal/webhook"
 )
 
@@ -106,7 +107,7 @@ func newTLRig(t *testing.T) *tlRig {
 		PublicBaseURL: tlBase, VoiceLanguage: "en-US",
 		Storm: domain.TelephonyStorm{PerIncidentPerHour: 1000, PerNumberPerHour: 1000}}
 	r.ts.Normalize()
-	if err := r.st.SaveTelephonySettings(r.ctx, r.ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := r.st.SaveTelephonySettings(r.ctx, r.ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureAuditActor); err != nil {
 		t.Fatalf("save telephony settings: %v", err)
 	}
 	in, err := r.st.TelephonyInbound(r.ctx)
@@ -134,14 +135,14 @@ func (r *tlRig) person(email, name, number string) tlPerson {
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	if _, err := r.st.CreateProjectMembership(r.ctx, r.project, u.ID, domain.RoleEditor); err != nil {
+	if _, err := r.st.CreateProjectMembership(r.ctx, r.project, u.ID, domain.RoleEditor, fixtureAuditActor); err != nil {
 		r.t.Fatal(err)
 	}
-	_, code, err := r.st.SetUserPhone(r.ctx, u.ID, number)
+	_, code, err := r.st.SetUserPhone(r.ctx, u.ID, number, fixtureAuditActor)
 	if err != nil {
 		r.t.Fatalf("set phone: %v", err)
 	}
-	if _, err := r.st.VerifyUserPhone(r.ctx, u.ID, code); err != nil {
+	if _, err := r.st.VerifyUserPhone(r.ctx, u.ID, code, fixtureAuditActor); err != nil {
 		r.t.Fatalf("verify phone: %v", err)
 	}
 	p := tlPerson{id: u.ID, name: name, email: email, number: number}
@@ -298,16 +299,16 @@ func TestPhoneActionsNeverReachTheTimeline(t *testing.T) {
 		t.Fatalf("policy: %v", err)
 	}
 	if _, err := r.st.CreateWebhook(r.ctx, domain.Webhook{OrgID: r.org, ProjectID: r.project, URL: r.hookURL + "/project",
-		Secret: "whs-" + strings.Repeat("x", 8), Enabled: true}); err != nil {
+		Secret: "whs-" + strings.Repeat("x", 8), Enabled: true}, fixtureAuditActor); err != nil {
 		t.Fatalf("project webhook: %v", err)
 	}
 	if _, err := r.st.CreateStatusPage(r.ctx, domain.StatusPage{OrgID: r.org, ProjectID: r.project, Slug: "status",
-		Title: "Status", Visibility: domain.VisibilityPublic}); err != nil {
+		Title: "Status", Visibility: domain.VisibilityPublic}, fixtureAuditActor); err != nil {
 		t.Fatalf("status page: %v", err)
 	}
 	m := r.monitor("payments-api", true, 3, ada.sms, ada.voice, hookCh.ID)
 	r.exec(`UPDATE monitors SET escalation_policy_id = $2 WHERE id = $1`, m.ID, policy.ID)
-	inc, err := r.st.CreateIncidentBySystem(r.ctx, domain.Incident{ProjectID: r.project, MonitorID: m.ID,
+	inc, err := testdb.OpenAutoIncident(r.ctx, r.conn, r.st, domain.Incident{ProjectID: r.project, MonitorID: m.ID,
 		Title: "payments-api is down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "payments-api is down", "system")
 	if err != nil {
 		t.Fatalf("open incident: %v", err)
@@ -505,7 +506,7 @@ func TestPhoneDeliveryOnPostgresNoCodeForAnAcknowledgedIncident(t *testing.T) {
 	ada := r.person("ada.settled@example.com", "Ada Settled", "+447700900458")
 	open := func(m domain.Monitor) domain.Incident {
 		t.Helper()
-		inc, err := r.st.CreateIncidentBySystem(r.ctx, domain.Incident{ProjectID: r.project, MonitorID: m.ID,
+		inc, err := testdb.OpenAutoIncident(r.ctx, r.conn, r.st, domain.Incident{ProjectID: r.project, MonitorID: m.ID,
 			Title: m.Name + " is down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, m.Name+" is down", "system")
 		if err != nil {
 			t.Fatalf("open incident: %v", err)
@@ -514,6 +515,11 @@ func TestPhoneDeliveryOnPostgresNoCodeForAnAcknowledgedIncident(t *testing.T) {
 	}
 	acked := r.monitor("ledger-api", true, 3, ada.sms)
 	ackedInc := open(acked)
+	// A reference with ACK inside it, as a random draw can give (iter-0232 item 27): the SMS below
+	// carries it, and the absence of the suffix must be read from the suffix, not from the letters.
+	if _, err := r.conn.Exec(r.ctx, `UPDATE incidents SET ref = 'MYACKV7N' WHERE id = $1`, ackedInc.ID); err != nil {
+		t.Fatalf("set the reference: %v", err)
+	}
 	if _, err := r.st.AcknowledgeIncidentByPrincipal(r.ctx, ackedInc.ID, ada.id, r.actor); err != nil {
 		t.Fatalf("acknowledge: %v", err)
 	}
@@ -541,7 +547,9 @@ func TestPhoneDeliveryOnPostgresNoCodeForAnAcknowledgedIncident(t *testing.T) {
 	if len(texts) != 2 {
 		t.Fatalf("SMS handed to the provider: %q; want two", texts)
 	}
-	if strings.Contains(texts[1], "ACK") || strings.Contains(texts[1], "SNOOZE") {
+	// The suffix itself (" ACK <code>" or " ACK or SNOOZE <code>"), as ackCodeInText reads it: the
+	// letters ACK alone also occur inside a reference.
+	if ackCodeInText.MatchString(texts[1]) {
 		t.Fatalf("the SMS for the acknowledged incident = %q; want no ACK suffix", texts[1])
 	}
 

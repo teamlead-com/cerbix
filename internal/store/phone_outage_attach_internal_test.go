@@ -156,7 +156,7 @@ func TestAnAlreadyOpenIncidentTakesTheNewOutage(t *testing.T) {
 		}
 	}
 
-	if _, err := w.st.CreateIncidentBySystem(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: m, Title: "down",
+	if _, err := w.st.OpenAutoIncidentForTest(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: m, Title: "down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "system"); !errors.Is(err, ErrAlreadyOpen) {
 		t.Fatalf("the second opening: %v; want ErrAlreadyOpen", err)
 	}
@@ -181,7 +181,7 @@ func TestAnAlreadyOpenIncidentTakesTheNewOutage(t *testing.T) {
 		t.Fatalf("a DOWN of the covered outage joined %q; want %s", again.IncidentID, inc.ID)
 	}
 	// The same outage's opener again: nothing moves.
-	if _, err := w.st.CreateIncidentBySystem(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: m, Title: "down",
+	if _, err := w.st.OpenAutoIncidentForTest(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: m, Title: "down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "system"); !errors.Is(err, ErrAlreadyOpen) {
 		t.Fatalf("the same outage's opener again: %v; want ErrAlreadyOpen", err)
 	}
@@ -251,7 +251,7 @@ func TestAnOpenerThatMeetsAResolveInFlightOpensANewIncident(t *testing.T) {
 			var oerr error
 			go func() {
 				defer close(done)
-				opened, oerr = w.st.CreateIncidentBySystem(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: m,
+				opened, oerr = w.st.OpenAutoIncidentForTest(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: m,
 					Title: "down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "system")
 			}()
 			w.doneOrWaitingOn(t, done, resolve)
@@ -324,7 +324,7 @@ func TestAnOpenerThatMeetsAResolveAgainstADeleteOfItsMonitor(t *testing.T) {
 	var oerr error
 	go func() {
 		defer close(openerDone)
-		_, oerr = w.st.CreateIncidentBySystem(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: m,
+		_, oerr = w.st.OpenAutoIncidentForTest(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: m,
 			Title: "down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "system")
 	}()
 	w.doneOrWaitingOn(t, openerDone, resolve)
@@ -402,7 +402,7 @@ func TestAnIncidentWithoutMonitorSeqAttachesAsBefore(t *testing.T) {
 		t.Fatalf("a DOWN joined %q; want the incident without a number %s", res.IncidentID, inc.ID)
 	}
 	w.wantCode(t, "a DOWN of an incident without a number", res)
-	if _, err := w.st.CreateIncidentBySystem(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: m, Title: "down",
+	if _, err := w.st.OpenAutoIncidentForTest(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: m, Title: "down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "system"); !errors.Is(err, ErrAlreadyOpen) {
 		t.Fatalf("the opener: %v; want ErrAlreadyOpen", err)
 	}
@@ -459,7 +459,7 @@ func TestUncodedRowGainingAnIncidentAgainstADeleteOfItsProject(t *testing.T) {
 			w, in, rowID := setup(t)
 			deleted := make(chan error, 1)
 			startDelete := func() {
-				go func() { deleted <- w.st.deleteProjectOnce(w.ctx, w.org, w.project) }()
+				go func() { deleted <- w.st.deleteProjectOnce(w.ctx, w.org, w.project, fixtureActor) }()
 				waitLockWaitOf(t, w.st, w.ctx, `DELETE FROM projects WHERE`, deleteProjectLockSQL)
 			}
 			wrote := make(chan error, 1)

@@ -124,7 +124,7 @@ func TestFR045I1I9OnPostgresChannelsAndWebhooks(t *testing.T) {
 		if i == 2 {
 			h.ProjectID = ""
 		}
-		created, err := p.st.CreateWebhook(p.ctx, h)
+		created, err := p.st.CreateWebhook(p.ctx, h, fixtureAuditActor)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -164,13 +164,13 @@ func TestFR045I1I9OnPostgresChannelsAndWebhooks(t *testing.T) {
 
 	edge.setRefuse("ch-b", false)
 	edge.setRefuse("wh-b", false)
-	if _, err := p.st.ReplayDeadOutbox(p.ctx, down); err != nil {
+	if _, err := p.st.ReplayDeadOutbox(p.ctx, down, fixtureAuditActor); err != nil {
 		t.Fatal(err)
 	}
 	if status, _ := fr045UntilSettled(p, down); status != "delivered" {
 		t.Fatalf("replayed DOWN: %s", status)
 	}
-	if n, err := p.st.ReplayAllDeadOutbox(p.ctx); err != nil || n != 1 {
+	if n, err := p.st.ReplayAllDeadOutbox(p.ctx, fixtureAuditActor); err != nil || n != 1 {
 		t.Fatalf("replay all: %d, %v; want the incident event", n, err)
 	}
 	if status, _ := fr045UntilSettled(p, inc); status != "delivered" {
@@ -221,11 +221,11 @@ func TestFR045I4I5OnPostgresIncidentEvent(t *testing.T) {
 	p.w = New(p.st, incidentfanout.New(webhook.New(p.st, nil), subscribe.New(p.st, mailer), logger), p.d, &fr045Metrics{}, logger)
 
 	if _, err := p.st.CreateWebhook(p.ctx, domain.Webhook{OrgID: proj.OrgID, ProjectID: p.project, URL: edge.url("wh"),
-		Secret: "s", Enabled: true}); err != nil {
+		Secret: "s", Enabled: true}, fixtureAuditActor); err != nil {
 		t.Fatal(err)
 	}
 	page, err := p.st.CreateStatusPage(p.ctx, domain.StatusPage{OrgID: proj.OrgID, ProjectID: p.project, Slug: "fr045",
-		Title: "Status", Visibility: domain.VisibilityPublic})
+		Title: "Status", Visibility: domain.VisibilityPublic}, fixtureAuditActor)
 	if err != nil {
 		t.Fatal(err)
 	}

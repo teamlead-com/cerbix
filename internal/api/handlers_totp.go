@@ -44,6 +44,11 @@ func (h *Handler) totpEnroll(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "two-factor auth is already enabled; disable it before re-enrolling")
 			return
 		}
+		// The person was deleted while enrolling (iter-0232 round 7): as GET /me answers it.
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
 		h.serverError(w, "totp_set_secret", err)
 		return
 	}
@@ -107,6 +112,12 @@ func (h *Handler) totpEnable(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, store.ErrTOTPSecretChanged) {
 			writeError(w, http.StatusBadRequest, "the pending two-factor setup changed — start enrollment again")
+			return
+		}
+		// The person was deleted after the read above (iter-0232 round 6, item 10): nothing is
+		// pending for them any more — the answer the read itself gives a person it does not find.
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusBadRequest, "start enrollment first")
 			return
 		}
 		h.serverError(w, "totp_enable", err)

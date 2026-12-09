@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { api } from "@/api/client";
+import { refusalText, refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
 import { useSession } from "@/stores/session";
@@ -43,6 +44,7 @@ interface ProjectScope {
   pid: string;
   epoch: number;
 }
+const LOAD_FAILED = "Could not load escalation policies and on-call schedules.";
 const projectScope = (): ProjectScope => ({ pid: ws.projectId, epoch: projectEpoch });
 const isCurrentProject = (s: ProjectScope) => s.epoch === projectEpoch && s.pid === ws.projectId;
 // Only the newest read writes the lists and owns the loading flag: a mutation's re-read and a
@@ -73,13 +75,19 @@ async function loadAll() {
       api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: scope.pid } } }),
     ]);
     if (!current()) return;
+    // iter-0232 round 3 (rule 3): a refused read — with or without a body, a 2xx without one — is the
+    // page's read error, never an empty list ("No policies yet."); a JSON null list is an empty list.
+    if (unread(ch) || unread(pol) || unread(sch) || unread(mons)) {
+      error.value = LOAD_FAILED;
+      return;
+    }
     channels.value = ch.data ?? [];
     policies.value = pol.data ?? [];
     schedules.value = sch.data ?? [];
     projectMonitors.value = mons.data ?? [];
-    await loadScheduleExtras(current);
+    if (!(await loadScheduleExtras(current)) && current()) error.value = LOAD_FAILED;
   } catch {
-    if (current()) error.value = "Could not load escalation policies and on-call schedules.";
+    if (current()) error.value = LOAD_FAILED;
   } finally {
     // An older read never ends the current one's loading.
     if (seq === loadSeq) loading.value = false;
@@ -95,9 +103,11 @@ function ovDraft(id: string) {
   if (!ovForm[id]) ovForm[id] = { channel_id: "", starts_at: "", ends_at: "" };
   return ovForm[id];
 }
-async function loadScheduleExtras(current: () => boolean) {
+/** Covers and who is on call, per schedule. Answers false when one of the reads was refused. */
+async function loadScheduleExtras(current: () => boolean): Promise<boolean> {
   const ov: Record<string, Override[]> = {};
   const cur: Record<string, string> = {};
+  let read = true;
   await Promise.all(
     schedules.value.map(async (s) => {
       const id = s.id ?? "";
@@ -106,31 +116,60 @@ async function loadScheduleExtras(current: () => boolean) {
         api.GET("/api/v1/oncall-schedules/{scheduleID}/overrides", { params: { path: { scheduleID: id } } }),
         api.GET("/api/v1/oncall-schedules/{scheduleID}/current", { params: { path: { scheduleID: id } } }),
       ]);
+      if (unread(o) || unread(c)) {
+        read = false;
+        return;
+      }
       ov[id] = o.data ?? [];
       cur[id] = c.data?.channel_id ?? "";
     }),
   );
-  if (!current()) return;
+  if (!current()) return true;
   overrides.value = ov;
   onCallNow.value = cur;
+  return read;
 }
+// iter-0232 round 3, item 8: adding or deleting a cover, and deleting a policy or a schedule, threw
+// their answers away — a refusal (with or without a body) cleared the form or the confirmation as if
+// it had been done, and a rejected request was an unhandled rejection. Each now says its failure in
+// the error line of its section (the schedule form's, the policy form's) and keeps what it showed.
 async function addOverride(id: string) {
   const f = ovDraft(id);
   if (!f.channel_id || !f.starts_at || !f.ends_at) return;
   const scope = projectScope();
   if (!scope.pid) return;
-  await api.POST("/api/v1/oncall-schedules/{scheduleID}/overrides", {
-    params: { path: { scheduleID: id } },
-    body: { channel_id: f.channel_id, starts_at: isoInstant(new Date(f.starts_at)), ends_at: isoInstant(new Date(f.ends_at)) },
-  });
-  if (!isCurrentProject(scope)) return;
+  scheduleError.value = "";
+  try {
+    const res = await api.POST("/api/v1/oncall-schedules/{scheduleID}/overrides", {
+      params: { path: { scheduleID: id } },
+      body: { channel_id: f.channel_id, starts_at: isoInstant(new Date(f.starts_at)), ends_at: isoInstant(new Date(f.ends_at)) },
+    });
+    if (!isCurrentProject(scope)) return;
+    if (refused(res)) {
+      scheduleError.value = refusalText(res, "Could not add the vacation cover.");
+      return;
+    }
+  } catch {
+    if (isCurrentProject(scope)) scheduleError.value = "Could not add the vacation cover.";
+    return;
+  }
   ovForm[id] = { channel_id: "", starts_at: "", ends_at: "" };
   await loadAll();
 }
 async function deleteOverride(oid: string) {
   const scope = projectScope();
-  await api.DELETE("/api/v1/oncall-overrides/{overrideID}", { params: { path: { overrideID: oid } } });
-  if (!isCurrentProject(scope)) return;
+  scheduleError.value = "";
+  try {
+    const res = await api.DELETE("/api/v1/oncall-overrides/{overrideID}", { params: { path: { overrideID: oid } } });
+    if (!isCurrentProject(scope)) return;
+    if (refused(res)) {
+      scheduleError.value = refusalText(res, "Could not delete the vacation cover.");
+      return;
+    }
+  } catch {
+    if (isCurrentProject(scope)) scheduleError.value = "Could not delete the vacation cover.";
+    return;
+  }
   await loadAll();
 }
 // NFR-025b: an override window is two INSTANTS an operator chose, and both used to render with no
@@ -230,13 +269,13 @@ async function createPolicy() {
       ? await api.PUT("/api/v1/escalation-policies/{policyID}", { params: { path: { policyID: editingPolicyId.value } }, body })
       : await api.POST("/api/v1/projects/{projectID}/escalation-policies", { params: { path: { projectID: scope.pid } }, body });
   } catch {
-    res = { error: { error: "Could not save the policy." } };
+    res = { error: {} };
   }
   // Saved for the previous project: its result, error and Saving… are not this project's.
   if (!isCurrentProject(scope)) return;
   savingPolicy.value = false;
-  if (res.error) {
-    policyError.value = (res.error as { error?: string })?.error || "Could not save the policy.";
+  if (refused(res)) {
+    policyError.value = refusalText(res, "Could not save the policy.");
     return;
   }
   resetPolicyForm();
@@ -246,8 +285,18 @@ async function createPolicy() {
 const confirmDeletePolicyId = ref("");
 async function deletePolicy(id: string) {
   const scope = projectScope();
-  await api.DELETE("/api/v1/escalation-policies/{policyID}", { params: { path: { policyID: id } } });
-  if (!isCurrentProject(scope)) return;
+  policyError.value = "";
+  try {
+    const res = await api.DELETE("/api/v1/escalation-policies/{policyID}", { params: { path: { policyID: id } } });
+    if (!isCurrentProject(scope)) return;
+    if (refused(res)) {
+      policyError.value = refusalText(res, "Could not delete the policy.");
+      return;
+    }
+  } catch {
+    if (isCurrentProject(scope)) policyError.value = "Could not delete the policy.";
+    return;
+  }
   confirmDeletePolicyId.value = "";
   if (editingPolicyId.value === id) resetPolicyForm();
   await loadAll();
@@ -323,12 +372,12 @@ async function createSchedule() {
       ? await api.PUT("/api/v1/oncall-schedules/{scheduleID}", { params: { path: { scheduleID: editingScheduleId.value } }, body })
       : await api.POST("/api/v1/projects/{projectID}/oncall-schedules", { params: { path: { projectID: scope.pid } }, body });
   } catch {
-    res = { error: { error: "Could not save the schedule." } };
+    res = { error: {} };
   }
   if (!isCurrentProject(scope)) return;
   savingSchedule.value = false;
-  if (res.error) {
-    scheduleError.value = (res.error as { error?: string })?.error || "Could not save the schedule.";
+  if (refused(res)) {
+    scheduleError.value = refusalText(res, "Could not save the schedule.");
     return;
   }
   resetScheduleForm();
@@ -337,8 +386,18 @@ async function createSchedule() {
 const confirmDeleteScheduleId = ref("");
 async function deleteSchedule(id: string) {
   const scope = projectScope();
-  await api.DELETE("/api/v1/oncall-schedules/{scheduleID}", { params: { path: { scheduleID: id } } });
-  if (!isCurrentProject(scope)) return;
+  scheduleError.value = "";
+  try {
+    const res = await api.DELETE("/api/v1/oncall-schedules/{scheduleID}", { params: { path: { scheduleID: id } } });
+    if (!isCurrentProject(scope)) return;
+    if (refused(res)) {
+      scheduleError.value = refusalText(res, "Could not delete the schedule.");
+      return;
+    }
+  } catch {
+    if (isCurrentProject(scope)) scheduleError.value = "Could not delete the schedule.";
+    return;
+  }
   confirmDeleteScheduleId.value = "";
   if (editingScheduleId.value === id) resetScheduleForm();
   await loadAll();
@@ -407,7 +466,7 @@ const selectCls =
       </div>
 
       <div v-if="loading" class="text-[13px] text-ink-3">Loading…</div>
-      <div v-else class="grid gap-5 lg:grid-cols-2">
+      <div v-else-if="!error" class="grid gap-5 lg:grid-cols-2">
         <!-- Escalation policies -->
         <section class="rounded border border-border bg-surface shadow-card">
           <div class="border-b border-border px-4 py-[13px] text-[13px] font-semibold">Escalation policies</div>

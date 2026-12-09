@@ -842,9 +842,10 @@ func (d *AMQP) RunJobTest(ctx context.Context, job CheckJob) (domain.Heartbeat, 
 	case <-ctx.Done():
 		return domain.Heartbeat{}, ctx.Err()
 	case returned := <-returns:
-		return domain.Heartbeat{}, fmt.Errorf("no worker queue for region %q (AMQP %d %s)", region, returned.ReplyCode, returned.ReplyText)
+		return domain.Heartbeat{}, fmt.Errorf("%w: no worker queue for region %q (AMQP %d %s)",
+			ErrTestUnanswered, region, returned.ReplyCode, returned.ReplyText)
 	case <-time.After(timeout):
-		return domain.Heartbeat{}, fmt.Errorf("no worker responded in region %q", region)
+		return domain.Heartbeat{}, fmt.Errorf("%w: no worker responded in region %q", ErrTestUnanswered, region)
 	case msg, ok := <-replies:
 		if !ok {
 			return domain.Heartbeat{}, fmt.Errorf("dispatch: reply channel closed")

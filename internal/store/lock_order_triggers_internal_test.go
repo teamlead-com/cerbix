@@ -156,7 +156,7 @@ func TestSiblingWritersDoNotDeadlockUnderAnotherCascadeOrder(t *testing.T) {
 			lt := newLockOrderTenant(t, st, ctx, "")
 			m := newLockOrderMonitor(t, st, ctx, lt.project, "web")
 			svc := newLockOrderService(t, st, ctx, lt.project, "checkout")
-			inc, err := st.CreateIncidentBySystem(ctx, domain.Incident{ProjectID: lt.project, MonitorID: m.ID,
+			inc, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{ProjectID: lt.project, MonitorID: m.ID,
 				Title: "web is down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "system")
 			if err != nil {
 				t.Fatal(err)
@@ -262,7 +262,7 @@ func TestTenantInsertsDoNotDeadlockUnderAnotherCheckOrder(t *testing.T) {
 			lt := newLockOrderTenant(t, st, ctx, "")
 			u := phoneUser(t, st, ctx, "member@example.com")
 			return lt.rig(func(ctx context.Context) error {
-				_, err := st.CreateMembership(ctx, domain.Membership{UserID: u, OrgID: lt.org, ProjectID: lt.project, Role: domain.RoleEditor})
+				_, err := st.CreateMembership(ctx, domain.Membership{UserID: u, OrgID: lt.org, ProjectID: lt.project, Role: domain.RoleEditor}, fixtureActor)
 				return err
 			})
 		}},
@@ -270,7 +270,7 @@ func TestTenantInsertsDoNotDeadlockUnderAnotherCheckOrder(t *testing.T) {
 			lt := newLockOrderTenant(t, st, ctx, "")
 			u := phoneUser(t, st, ctx, "member@example.com")
 			return lt.rig(func(ctx context.Context) error {
-				_, err := st.CreateProjectMembership(ctx, lt.project, u, domain.RoleEditor)
+				_, err := st.CreateProjectMembership(ctx, lt.project, u, domain.RoleEditor, fixtureActor)
 				return err
 			})
 		}},
@@ -278,7 +278,7 @@ func TestTenantInsertsDoNotDeadlockUnderAnotherCheckOrder(t *testing.T) {
 			lt := newLockOrderTenant(t, st, ctx, "")
 			return lt.rig(func(ctx context.Context) error {
 				_, err := st.CreateApiToken(ctx, domain.ApiToken{OrgID: lt.org, ProjectID: lt.project, Name: "deploy",
-					Role: domain.RoleProjectAdmin, CreatedBy: lt.user}, "hash-of-a-secret")
+					Role: domain.RoleProjectAdmin, CreatedBy: lt.user}, "hash-of-a-secret", fixtureActor)
 				return err
 			})
 		}},
@@ -286,7 +286,7 @@ func TestTenantInsertsDoNotDeadlockUnderAnotherCheckOrder(t *testing.T) {
 			lt := newLockOrderTenant(t, st, ctx, "")
 			return lt.rig(func(ctx context.Context) error {
 				_, err := st.CreateWebhook(ctx, domain.Webhook{OrgID: lt.org, ProjectID: lt.project,
-					URL: "https://hooks.example.com/in", Secret: "s3cret-s3cret", Enabled: true, CreatedBy: lt.user})
+					URL: "https://hooks.example.com/in", Secret: "s3cret-s3cret", Enabled: true, CreatedBy: lt.user}, fixtureActor)
 				return err
 			})
 		}},
@@ -294,7 +294,7 @@ func TestTenantInsertsDoNotDeadlockUnderAnotherCheckOrder(t *testing.T) {
 			lt := newLockOrderTenant(t, st, ctx, "")
 			return lt.rig(func(ctx context.Context) error {
 				_, err := st.CreateStatusPage(ctx, domain.StatusPage{OrgID: lt.org, ProjectID: lt.project, Slug: "lo-page",
-					Title: "Page", Visibility: domain.VisibilityPublic})
+					Title: "Page", Visibility: domain.VisibilityPublic}, fixtureActor)
 				return err
 			})
 		}},
@@ -358,12 +358,15 @@ func TestSiblingInsertsDoNotDeadlockUnderAnotherCheckOrder(t *testing.T) {
 	})
 	both := []string{byOrgDeletion, byProjectDeletion}
 	runLockOrderCasesOn(t, storeFor, []lockOrderCase{
-		{"CreateIncidentBySystem", both, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
+		// The reconciler's door (iter-0232 round 3) takes the monitor's row after the tenant and
+		// before the insert.
+		{"OpenAutoIncidentOfTransition", both, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
 			lt := newLockOrderTenant(t, st, ctx, "")
 			m := newLockOrderMonitor(t, st, ctx, lt.project, "web")
+			seq := owedTransition(t, st, ctx, st.pool, m.ID, domain.StatusDown)
 			r := lt.rig(func(ctx context.Context) error {
-				_, err := st.CreateIncidentBySystem(ctx, domain.Incident{ProjectID: lt.project, MonitorID: m.ID,
-					Title: "web is down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "auto")
+				_, err := st.OpenAutoIncidentOfTransition(ctx, domain.Incident{ProjectID: lt.project, MonitorID: m.ID,
+					Title: "web is down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "auto", seq)
 				return err
 			})
 			r.holds = map[string]lockOrderHold{byOrgDeletion: holdProject(lt.project), byProjectDeletion: holdProject(lt.project)}

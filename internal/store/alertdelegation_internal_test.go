@@ -50,7 +50,7 @@ func armedService(t *testing.T, st *Store, ctx context.Context) armFixture {
 	}
 	if _, _, err := st.PutServiceDeclaration(ctx, proj.ID, svc.ID, domain.ServiceDeclaration{
 		Monitors: []string{mon.ID}, SLI: []string{mon.ID},
-	}, 0, DeclarationOptions{CreatedBy: "test"}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "test"}, fixtureActor); err != nil {
 		t.Fatalf("declaration: %v", err)
 	}
 	// A declaration and its EPOCH both take effect at the next bucket boundary, which §16.2 makes
@@ -316,7 +316,7 @@ func TestDelegationUsesTheEffectiveRevision(t *testing.T) {
 	}
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.monitorID, newMon.ID}, SLI: []string{f.monitorID, newMon.ID},
-	}, 1, DeclarationOptions{CreatedBy: "test"}); err != nil {
+	}, 1, DeclarationOptions{CreatedBy: "test"}, fixtureActor); err != nil {
 		t.Fatalf("second declaration: %v", err)
 	}
 	// The refs already contain the new monitor; the revision is future-effective.
@@ -372,7 +372,7 @@ func TestRevisionChangeDisarmsUntilReevaluated(t *testing.T) {
 	// stamp is the only thing that can.
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.monitorID}, SLI: []string{f.monitorID},
-	}, 1, DeclarationOptions{CreatedBy: "test"}); err != nil {
+	}, 1, DeclarationOptions{CreatedBy: "test"}, fixtureActor); err != nil {
 		t.Fatalf("second declaration: %v", err)
 	}
 	if _, err := st.pool.Exec(ctx, `
@@ -404,7 +404,7 @@ func TestRecordSuppressionIsIdempotent(t *testing.T) {
 	f := armedService(t, st, ctx)
 
 	// An open auto-incident to annotate.
-	inc, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+	inc, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 		ProjectID: f.projectID, MonitorID: f.monitorID, Title: "checkout-http is down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, "monitor reported down", "system")
@@ -1171,7 +1171,7 @@ func TestSeveralCandidatesReportTheFurthestMiss(t *testing.T) {
 	}
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, second.ID, domain.ServiceDeclaration{
 		Monitors: []string{f.monitorID}, SLI: []string{f.monitorID},
-	}, 0, DeclarationOptions{CreatedBy: "test"}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "test"}, fixtureActor); err != nil {
 		t.Fatalf("second declaration: %v", err)
 	}
 	exec(t, st, ctx, `UPDATE service_definition_revisions SET effective_at = now() - interval '1 hour'
@@ -1216,7 +1216,7 @@ func TestSeveralCandidatesReportTheFurthestBurnMiss(t *testing.T) {
 	}
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, second.ID, domain.ServiceDeclaration{
 		Monitors: []string{f.monitorID}, SLI: []string{f.monitorID},
-	}, 0, DeclarationOptions{CreatedBy: "test"}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "test"}, fixtureActor); err != nil {
 		t.Fatalf("second declaration: %v", err)
 	}
 	exec(t, st, ctx, `UPDATE service_definition_revisions SET effective_at = now() - interval '1 hour'
@@ -1409,7 +1409,7 @@ func TestTheRankOrderIsTheOneTheSpecPublishes(t *testing.T) {
 	}
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, second.ID, domain.ServiceDeclaration{
 		Monitors: []string{f.monitorID}, SLI: []string{f.monitorID},
-	}, 0, DeclarationOptions{CreatedBy: "test"}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "test"}, fixtureActor); err != nil {
 		t.Fatalf("second declaration: %v", err)
 	}
 	exec(t, st, ctx, `UPDATE service_definition_revisions SET effective_at = now() - interval '1 hour'

@@ -66,14 +66,14 @@ func TestAStatusPageIsNotCreatedOnAnotherOrganizationsProject(t *testing.T) {
 
 	foreign, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: tt.orgB, ProjectID: tt.projA, Slug: "b-on-a", Title: "B on A", Visibility: domain.VisibilityPublic,
-	})
+	}, fixtureActor)
 	if err == nil {
 		t.Fatalf("organization B created a page on organization A's project: %+v", foreign)
 	}
 	_, missingErr := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: tt.orgB, ProjectID: "00000000-0000-4000-8000-0000000000aa", Slug: "b-on-none", Title: "B on none",
 		Visibility: domain.VisibilityPublic,
-	})
+	}, fixtureActor)
 	for name, e := range map[string]error{"foreign": err, "nonexistent": missingErr} {
 		if !errors.Is(e, ErrStatusPageProjectNotFound) {
 			t.Errorf("%s project: err = %v, want ErrStatusPageProjectNotFound — a foreign project and "+
@@ -91,13 +91,13 @@ func TestAStatusPageIsNotCreatedOnAnotherOrganizationsProject(t *testing.T) {
 	// What must keep working: a page of the organization's own project, and an organization page.
 	own, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: tt.orgB, ProjectID: tt.projB, Slug: "b-own", Title: "B own", Visibility: domain.VisibilityPublic,
-	})
+	}, fixtureActor)
 	if err != nil || own.ProjectID != tt.projB {
 		t.Fatalf("a page on the organization's own project = %+v, %v", own, err)
 	}
 	orgPage, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: tt.orgB, Slug: "b-org", Title: "B org", Visibility: domain.VisibilityPublic,
-	})
+	}, fixtureActor)
 	if err != nil || orgPage.ProjectID != "" {
 		t.Fatalf("an organization page = %+v, %v", orgPage, err)
 	}
@@ -122,7 +122,7 @@ func TestAStoredForeignPageReportsNothingOfTheForeignProject(t *testing.T) {
 	foreign := plantForeignPage(t, st, tt, "planted")
 	ownPage, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: tt.orgA, ProjectID: tt.projA, Slug: "a-own", Title: "A own", Visibility: domain.VisibilityPublic,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("own page: %v", err)
 	}
@@ -166,7 +166,7 @@ func TestAComponentCannotBeStoredWithAnotherOrganizationsBinding(t *testing.T) {
 	tt := seedTwoTenants(t, st)
 	pageB, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: tt.orgB, Slug: "b-org", Title: "B org", Visibility: domain.VisibilityPublic,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("page B: %v", err)
 	}
@@ -254,15 +254,15 @@ func TestTheForeignPageBindingQueryFindsExactlyThePlantedRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("service B: %v", err)
 	}
-	pageA, err := st.CreateStatusPage(ctx, domain.StatusPage{OrgID: tt.orgA, ProjectID: tt.projA, Slug: "a-own", Title: "A", Visibility: domain.VisibilityPublic})
+	pageA, err := st.CreateStatusPage(ctx, domain.StatusPage{OrgID: tt.orgA, ProjectID: tt.projA, Slug: "a-own", Title: "A", Visibility: domain.VisibilityPublic}, fixtureActor)
 	if err != nil {
 		t.Fatalf("page A: %v", err)
 	}
-	pageBOrg, err := st.CreateStatusPage(ctx, domain.StatusPage{OrgID: tt.orgB, Slug: "b-org", Title: "B", Visibility: domain.VisibilityPublic})
+	pageBOrg, err := st.CreateStatusPage(ctx, domain.StatusPage{OrgID: tt.orgB, Slug: "b-org", Title: "B", Visibility: domain.VisibilityPublic}, fixtureActor)
 	if err != nil {
 		t.Fatalf("page B org: %v", err)
 	}
-	pageBProj, err := st.CreateStatusPage(ctx, domain.StatusPage{OrgID: tt.orgB, ProjectID: tt.projB, Slug: "b-proj", Title: "B", Visibility: domain.VisibilityPublic})
+	pageBProj, err := st.CreateStatusPage(ctx, domain.StatusPage{OrgID: tt.orgB, ProjectID: tt.projB, Slug: "b-proj", Title: "B", Visibility: domain.VisibilityPublic}, fixtureActor)
 	if err != nil {
 		t.Fatalf("page B project: %v", err)
 	}
@@ -272,7 +272,7 @@ func TestTheForeignPageBindingQueryFindsExactlyThePlantedRows(t *testing.T) {
 		{StatusPageID: pageBOrg.ID, Name: "B by hand"},
 		{StatusPageID: pageBProj.ID, Name: "B svc", ServiceID: svcB.ID},
 	} {
-		if _, err := st.CreateComponent(ctx, c); err != nil {
+		if _, err := st.CreateComponent(ctx, c, fixtureActor); err != nil {
 			t.Fatalf("component %s: %v", c.Name, err)
 		}
 	}
@@ -353,10 +353,10 @@ func TestCreateStatusPageRechecksAProjectMovedMeanwhile(t *testing.T) {
 	go func() {
 		_, err := st.CreateStatusPage(ctx, domain.StatusPage{
 			OrgID: tt.orgB, ProjectID: tt.projB, Slug: "b-moving", Title: "B", Visibility: domain.VisibilityPublic,
-		})
+		}, fixtureActor)
 		done <- err
 	}()
-	waitForBlockedBackends(t, st, ctx, 1)
+	waitForBlockedBackends(t, st, ctx, backendPID(t, ctx, mover), 1)
 	if err := mover.Commit(ctx); err != nil {
 		t.Fatalf("commit the move: %v", err)
 	}

@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"errors"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -212,66 +214,130 @@ func TestGateMaintReleaseLeavesNoSessionSettingBehind(t *testing.T) {
 	old := today.AddDate(0, 0, -9)
 	for _, tc := range []struct {
 		name string
-		// setup takes the SUBTEST's t so the lock it holds is released with the subtest, not
-		// with the whole test (a holder outliving its subtest blocks the next one's reset). It
-		// returns how far into the timeline the pass is acquired: passStart = now − offset.
-		setup func(t *testing.T) (offset time.Duration)
+		// setup takes the SUBTEST's t and returns the release of the lock it holds, which the
+		// attempt calls at its end (a holder outliving its attempt blocks the next one's reset),
+		// and how far into the timeline the pass's DETACH begins (detachAt): 0 is wherever the real
+		// clock has got to by then.
+		setup func(t *testing.T) (release func(), detachAt time.Duration)
 		kind  string
 	}{
-		{"clean", func(*testing.T) time.Duration { return 0 }, ""},
-		{"lock_timeout", func(t *testing.T) time.Duration {
-			holdLock(t, st, ctx, "SHARE UPDATE EXCLUSIVE", gateRelname(old))
-			return 0
+		{"clean", func(*testing.T) (func(), time.Duration) { return func() {}, 0 }, ""},
+		{"lock_timeout", func(t *testing.T) (func(), time.Duration) {
+			return holdLock(t, st, ctx, "SHARE UPDATE EXCLUSIVE", gateRelname(old)), 0
 		}, "lock_timeout"},
-		{"statement_timeout", func(t *testing.T) time.Duration {
-			holdLock(t, st, ctx, "ACCESS SHARE", "service_gate_decisions")
-			return 25500 * time.Millisecond // ~1.4 s of removal slice left: st = lt = the remainder
+		{"statement_timeout", func(t *testing.T) (func(), time.Duration) {
+			// 1.5 s of removal slice left: st = lt = the remainder.
+			return holdLock(t, st, ctx, "ACCESS SHARE", "service_gate_decisions"), 25500 * time.Millisecond
 		}, "statement_timeout"},
 	} {
+		// An attempt whose DETACH the client net cut before the server's statement_timeout did is the
+		// host's miss (netFirst), and the subtest runs again (untilTheHostKeepsUp): the net is the
+		// client's own timer, gateContextNet after the remainder the bounds were read with, while the
+		// server's timer starts with the statement — two SETs and the hook's two SHOWs later — and fires
+		// on a backend that may wait for a core. A pass whose server bound were missing, or not before
+		// the net, is cut by the net on every attempt and fails.
 		t.Run(tc.name, func(t *testing.T) {
-			resetGateLedger(t, st, ctx)
-			plantGateDay(t, st, ctx, old, "attached", nil)
-			offset := tc.setup(t)
-			clock := offsetClock(offset)
-			passStart := clock().Add(-offset)
-			var pid int
-			log := &stageLog{}
-			capture := pidCapture(&pid)
-			rec := recordingHooks(log)
-			hooks := &gateMaintenanceHooks{beforeStatement: func(ctx context.Context, stage string, conn dbConn) error {
-				if err := capture(ctx, stage, conn); err != nil {
-					return err
+			untilTheHostKeepsUp(t, func(int) string {
+				resetGateLedger(t, st, ctx)
+				plantGateDay(t, st, ctx, old, "attached", nil)
+				release, detachAt := tc.setup(t)
+				defer release()
+				passStart := time.Now()
+				clock := &detachClock{at: passStart.Add(detachAt)}
+				var pid int
+				log := &stageLog{}
+				capture := pidCapture(&pid)
+				rec := recordingHooks(log)
+				hooks := &gateMaintenanceHooks{beforeStatement: func(ctx context.Context, stage string, conn dbConn) error {
+					if err := capture(ctx, stage, conn); err != nil {
+						return err
+					}
+					if stage == "detaching.commit" && detachAt > 0 {
+						clock.arm()
+					}
+					return rec.beforeStatement(ctx, stage, conn)
+				}}
+				m := &gateMetricsFake{}
+				rep, acquired, err := st.runGateLedgerMaintenancePass(ctx, passStart, gateMaintCfg, clock.now, m, hooks)
+				if tc.kind == "statement_timeout" && errors.Is(err, context.DeadlineExceeded) &&
+					strings.Contains(err.Error(), "gate maintenance detach: ") {
+					return netFirst(clock.sinceMoved(), err)
 				}
-				return rec.beforeStatement(ctx, stage, conn)
-			}}
-			m := &gateMetricsFake{}
-			rep, acquired, err := st.runGateLedgerMaintenancePass(ctx, passStart, gateMaintCfg, clock, m, hooks)
-			if err != nil || !acquired {
-				t.Fatalf("pass: acquired=%v err=%v", acquired, err)
-			}
-			if tc.kind != "" && m.get(tc.kind) != 1 {
-				det, _ := log.last("detach")
-				t.Fatalf("%s counted %d times (counts %v); failures=%v; day=%+v; bounds at DETACH: st=%s lt=%s",
-					tc.kind, m.get(tc.kind), m.counts, rep.Failures, gateLookup(t, st, ctx, old), det.st, det.lt)
-			}
-			if tc.kind == "statement_timeout" {
-				if c := gateLookup(t, st, ctx, old); !c.pending || c.state != "detaching" {
-					t.Fatalf("the statement-timed-out detach did not leave a detach-pending partition under a detaching intent: %+v", c)
+				if err != nil || !acquired {
+					t.Fatalf("pass: acquired=%v err=%v", acquired, err)
 				}
-				// The clamp was the mechanism: both bounds were the slice remainder, under 2 s.
-				if det, ok := log.last("detach"); !ok || det.st != det.lt || det.st >= gateLockTimeoutMax {
-					t.Fatalf("bounds at the DETACH: st=%s lt=%s, want equal and clamped below 2 s", det.st, det.lt)
+				if detachAt > 0 && !clock.jumped() {
+					t.Fatalf("the pass never reached its DETACH's bounds after the detaching intent: failures=%v", rep.Failures)
 				}
-			}
-			if pid == 0 {
-				t.Fatal("no pid captured")
-			}
-			found, seen := reacquirePid(t, st, ctx, pid, 50)
-			if !found {
-				t.Fatalf("the released backend %d was never handed out again over 50 acquisitions (%v); it should have been returned clean", pid, seen)
-			}
+				if tc.kind != "" && m.get(tc.kind) != 1 {
+					det, _ := log.last("detach")
+					t.Fatalf("%s counted %d times (counts %v); failures=%v; day=%+v; bounds at DETACH: st=%s lt=%s",
+						tc.kind, m.get(tc.kind), m.counts, rep.Failures, gateLookup(t, st, ctx, old), det.st, det.lt)
+				}
+				if tc.kind == "statement_timeout" {
+					if c := gateLookup(t, st, ctx, old); !c.pending || c.state != "detaching" {
+						t.Fatalf("the statement-timed-out detach did not leave a detach-pending partition under a detaching intent: %+v", c)
+					}
+					// The clamp was the mechanism: both bounds were the slice remainder, under 2 s.
+					if det, ok := log.last("detach"); !ok || det.st != det.lt || det.st >= gateLockTimeoutMax {
+						t.Fatalf("bounds at the DETACH: st=%s lt=%s, want equal and clamped below 2 s", det.st, det.lt)
+					}
+				}
+				if pid == 0 {
+					t.Fatal("no pid captured")
+				}
+				found, seen := reacquirePid(t, st, ctx, pid, 50)
+				if !found {
+					t.Fatalf("the released backend %d was never handed out again over 50 acquisitions (%v); it should have been returned clean", pid, seen)
+				}
+				return ""
+			})
 		})
 	}
+}
+
+// detachClock is the pass's clock in TestGateMaintReleaseLeavesNoSessionSettingBehind: the real time
+// until it is armed — by the hook of the `detaching` intent's COMMIT, the pass's last statement before
+// its DETACH — and from its next reading on, which is the DETACH's bounds (gatePass.guardedImpl), `at`
+// advancing with the real time. The DETACH is so given exactly the slice remainder the test means,
+// whatever this host spent on acquisition, the preamble, the inspection and the intent before it: on
+// a busy host a timeline set at acquisition spent that remainder before the DETACH and the pass skipped
+// it for its budget (iter-0232 round 5, open defect 9).
+type detachClock struct {
+	at time.Time
+
+	mu           sync.Mutex
+	armed, moved bool
+	shift        time.Duration
+	movedAt      time.Time
+}
+
+func (c *detachClock) arm() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.armed = true
+}
+
+func (c *detachClock) jumped() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.moved
+}
+
+// sinceMoved is the real time since the clock moved: since the DETACH's bounds were read.
+func (c *detachClock) sinceMoved() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return time.Since(c.movedAt)
+}
+
+func (c *detachClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.armed && !c.moved {
+		c.shift, c.moved, c.movedAt = time.Until(c.at), true, time.Now()
+	}
+	return time.Now().Add(c.shift)
 }
 
 // §7 Release — after a dead-connection release the poisoned backend's pid is never handed out
@@ -404,25 +470,44 @@ func TestGateMaintUnprovenReleaseHijacksWithinTheDeadline(t *testing.T) {
 	}
 }
 
+// gateLockStore is a store for the tests of the gate maintenance session alone — its lock and its
+// release, no ledger: it empties no table and resets no ledger, so a second test process on the same
+// database (whose TruncateAll and ledger reset would race this one's) cannot fail it.
+func gateLockStore(t *testing.T) (*Store, context.Context) {
+	t.Helper()
+	dsn := os.Getenv("CERBIX_TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("set CERBIX_TEST_DATABASE_DSN to run gate maintenance tests")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	t.Cleanup(cancel)
+	if err := Migrate(ctx, dsn); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	return openOwnedStore(t, ctx, dsn), ctx
+}
+
 // ReleaseProved is the exported shape the scheduler-independent callers get: a clean release
 // returns the connection and the lock, and a second acquisition of the key succeeds at once.
 func TestGateMaintReleaseProvedExportedPath(t *testing.T) {
-	st, ctx := gateMaintStore(t)
-	ls, ok, err := leaderSessionForTest(t, st, ctx, GateMaintenanceLockKey)
+	st, ctx := gateLockStore(t)
+	ls, ok, err := leaderSessionForTest(t, st, ctx, st.lockKeys.gateMaintenance)
 	if err != nil || !ok {
 		t.Fatalf("acquire: ok=%v err=%v", ok, err)
 	}
-	if _, _, err := leaderSessionForTest(t, st, ctx, GateMaintenanceLockKey); err != nil {
+	if _, _, err := leaderSessionForTest(t, st, ctx, st.lockKeys.gateMaintenance); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok2, _ := leaderSessionForTest(t, st, ctx, GateMaintenanceLockKey); ok2 {
+	if _, ok2, err := leaderSessionForTest(t, st, ctx, st.lockKeys.gateMaintenance); err != nil {
+		t.Fatalf("a third acquisition: %v", err)
+	} else if ok2 {
 		t.Fatal("the gate lock was acquired twice")
 	}
 	ls.handOver() // ReleaseProved gives the connection back itself, proven or not
 	if err := ls.ReleaseProved(time.Now().Add(gateReleaseBudget)); err != nil {
 		t.Fatalf("ReleaseProved: %v", err)
 	}
-	ls2, ok, err := leaderSessionForTest(t, st, ctx, GateMaintenanceLockKey)
+	ls2, ok, err := leaderSessionForTest(t, st, ctx, st.lockKeys.gateMaintenance)
 	if err != nil || !ok {
 		t.Fatalf("reacquire after a proven release: ok=%v err=%v", ok, err)
 	}
@@ -434,8 +519,8 @@ func TestGateMaintReleaseProvedExportedPath(t *testing.T) {
 // absolute: with a 400 ms budget and a RESET that never answers, release must return by the
 // deadline plus scheduling slack — the old floor puts it at ≥ 600 ms and fails this.
 func TestGateMaintUnprovenReleaseEndsAtTheAbsoluteDeadline(t *testing.T) {
-	st, ctx := gateMaintStore(t)
-	ls, acquired, err := leaderSessionForTest(t, st, ctx, GateMaintenanceLockKey)
+	st, ctx := gateLockStore(t)
+	ls, acquired, err := leaderSessionForTest(t, st, ctx, st.lockKeys.gateMaintenance)
 	if err != nil || !acquired {
 		t.Fatalf("acquire gate session: acquired=%v err=%v", acquired, err)
 	}

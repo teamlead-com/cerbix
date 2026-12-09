@@ -10,8 +10,14 @@ import (
 
 func TestIncidentContextAndAppend(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mk := func(name, region string) domain.Monitor {
 		m, err := st.CreateMonitor(ctx, domain.Monitor{
 			RecoveryThreshold: 1,
@@ -59,12 +65,14 @@ func TestIncidentContextAndAppend(t *testing.T) {
 	// Mixed regions → no single-region hint.
 	other := mk("elsewhere", "core")
 	fail(other, now, "connect: connection refused", 0)
-	if ictx2, _ := st.IncidentContext(ctx, inc); ictx2.Region != "" {
+	if ictx2, err := st.IncidentContext(ctx, inc); err != nil {
+		t.Fatalf("IncidentContext: %v", err)
+	} else if ictx2.Region != "" {
 		t.Fatalf("mixed regions must clear the hint, got %q", ictx2.Region)
 	}
 
 	// Append is idempotent per incident.
-	created, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+	created, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 		ProjectID: proj.ID, MonitorID: parent.ID, Title: "postgres-main is down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, "auto-opened", "system")

@@ -129,7 +129,7 @@ describe("GateOverridesView", () => {
     expect(t(w, "gate-overrides-error").attributes("data-status")).toBe("403");
     w = mountView(SERVICE, Promise.reject(new Error("Failed to fetch")) as never);
     await settle();
-    expect(t(w, "gate-overrides-error").text()).toBe("Could not reach the server: Failed to fetch");
+    expect(t(w, "gate-overrides-error").text()).toBe("Could not reach the server.");
   });
 
   it("unmount aborts the pending reads", async () => {

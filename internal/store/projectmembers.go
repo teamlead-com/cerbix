@@ -96,21 +96,33 @@ func (s *Store) ListProjectInheritedMembers(ctx context.Context, projectID strin
 // project's own. Failures are told apart: the project is gone → ErrNotFound; the user already has
 // a membership in this project → ErrConflict; the user does not exist → ErrUnknownUser. A role
 // that is not a project role is refused by the domain check and, behind it, by the schema.
-func (s *Store) CreateProjectMembership(ctx context.Context, projectID, userID string, role domain.Role) (domain.Membership, error) {
+//
+// The grant's `member.add` audit row is written in its transaction, naming the actor (iter-0232
+// round 7, step 13).
+func (s *Store) CreateProjectMembership(ctx context.Context, projectID, userID string, role domain.Role, actor AuditActor) (domain.Membership, error) {
 	if !role.ValidForScope(domain.ScopeProject) {
 		return domain.Membership{}, fmt.Errorf("store: %q is not a project role", role)
+	}
+	if err := actor.valid(); err != nil {
+		return domain.Membership{}, err
 	}
 	// The project's organization first (iter-0220, insertUnderOrgTx): the grant checks the
 	// organization and the project in one statement.
 	var m domain.Membership
 	err := s.insertUnderOrgTx(ctx, "", projectID, func(tx pgx.Tx) error {
+		if err := keyShareActorTx(ctx, tx, actor); err != nil {
+			return err
+		}
 		var err error
 		m, err = scanMembership(tx.QueryRow(ctx,
 			`INSERT INTO memberships (user_id, org_id, project_id, role)
 			 SELECT $2, p.org_id, p.id, $3 FROM projects p WHERE p.id = $1
 			 RETURNING `+membershipColumns,
 			projectID, userID, string(role)))
-		return err
+		if err != nil {
+			return err
+		}
+		return insertAuditTx(ctx, tx, m.OrgID, actor, "member.add", MemberAuditTarget(m))
 	})
 	switch {
 	case noRows(err):
@@ -119,6 +131,8 @@ func (s *Store) CreateProjectMembership(ctx context.Context, projectID, userID s
 		return domain.Membership{}, ErrConflict
 	case isUnknownUserError(err):
 		return domain.Membership{}, ErrUnknownUser
+	case ActingUserGone(err):
+		return domain.Membership{}, fmt.Errorf("store: create project membership: %w", err)
 	case isForeignKeyViolation(err):
 		// The project row was read and is gone by the INSERT's FK check.
 		return domain.Membership{}, ErrNotFound
@@ -130,36 +144,66 @@ func (s *Store) CreateProjectMembership(ctx context.Context, projectID, userID s
 
 // UpdateProjectMembershipRole changes the role of a project-scoped membership OF THIS PROJECT, or
 // returns ErrNotFound — for an org-level row, another project's row, an unknown id, or a row that
-// vanished since the caller looked.
-func (s *Store) UpdateProjectMembershipRole(ctx context.Context, projectID, id string, role domain.Role) (domain.Membership, error) {
+// vanished since the caller looked. Its `member.role_change` audit row is written in its transaction,
+// naming the actor (iter-0232 round 7, step 13).
+func (s *Store) UpdateProjectMembershipRole(ctx context.Context, projectID, id string, role domain.Role, actor AuditActor) (domain.Membership, error) {
 	if !role.ValidForScope(domain.ScopeProject) {
 		return domain.Membership{}, fmt.Errorf("store: %q is not a project role", role)
 	}
-	row := s.pool.QueryRow(ctx,
-		`UPDATE memberships SET role = $3 WHERE id = $1 AND project_id = $2 RETURNING `+membershipColumns,
-		id, projectID, string(role))
-	m, err := scanMembership(row)
-	if noRows(err) || isInvalidTextRepresentation(err) {
-		return domain.Membership{}, ErrNotFound
-	}
-	if err != nil {
-		return domain.Membership{}, fmt.Errorf("store: update project membership role: %w", err)
-	}
-	return m, nil
+	return s.projectMembershipActTx(ctx, projectID, actor, "member.role_change", "update project membership role", func(tx pgx.Tx) (domain.Membership, string, error) {
+		m, err := scanMembership(tx.QueryRow(ctx,
+			`UPDATE memberships SET role = $3 WHERE id = $1 AND project_id = $2 RETURNING `+membershipColumns,
+			id, projectID, string(role)))
+		return m, MemberAuditTarget(m), err
+	})
 }
 
-// DeleteProjectMembership removes a project-scoped membership OF THIS PROJECT and returns it (for
-// the audit row), or ErrNotFound.
-func (s *Store) DeleteProjectMembership(ctx context.Context, projectID, id string) (domain.Membership, error) {
-	row := s.pool.QueryRow(ctx,
-		`DELETE FROM memberships WHERE id = $1 AND project_id = $2 RETURNING `+membershipColumns,
-		id, projectID)
-	m, err := scanMembership(row)
-	if noRows(err) || isInvalidTextRepresentation(err) {
+// DeleteProjectMembership removes a project-scoped membership OF THIS PROJECT and returns it, or
+// ErrNotFound. Its `member.remove` audit row is written in its transaction, naming the actor
+// (iter-0232 round 7, step 13).
+func (s *Store) DeleteProjectMembership(ctx context.Context, projectID, id string, actor AuditActor) (domain.Membership, error) {
+	return s.projectMembershipActTx(ctx, projectID, actor, "member.remove", "delete project membership", func(tx pgx.Tx) (domain.Membership, string, error) {
+		m, err := scanMembership(tx.QueryRow(ctx,
+			`DELETE FROM memberships WHERE id = $1 AND project_id = $2 RETURNING `+membershipColumns,
+			id, projectID))
+		return m, MemberRemoveAuditTarget(m), err
+	})
+}
+
+// projectMembershipActTx runs one write of a project's membership row and its audit row in one
+// transaction: the project's tenant, then the actor, then the row (lock_order.go). An id that names
+// no row of the project — or is not a uuid — is ErrNotFound.
+func (s *Store) projectMembershipActTx(ctx context.Context, projectID string, actor AuditActor, action, what string,
+	write func(tx pgx.Tx) (domain.Membership, string, error)) (domain.Membership, error) {
+	if err := actor.valid(); err != nil {
+		return domain.Membership{}, err
+	}
+	var m domain.Membership
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
+			return err
+		}
+		if err := keyShareActorTx(ctx, tx, actor); err != nil {
+			return err
+		}
+		var (
+			target string
+			err    error
+		)
+		m, target, err = write(tx)
+		if noRows(err) || isInvalidTextRepresentation(err) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		return insertAuditTx(ctx, tx, m.OrgID, actor, action, target)
+	})
+	if errors.Is(err, ErrNotFound) {
 		return domain.Membership{}, ErrNotFound
 	}
 	if err != nil {
-		return domain.Membership{}, fmt.Errorf("store: delete project membership: %w", err)
+		return domain.Membership{}, fmt.Errorf("store: %s: %w", what, err)
 	}
 	return m, nil
 }

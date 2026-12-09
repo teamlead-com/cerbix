@@ -161,6 +161,19 @@ func (s *Store) ReplaceServiceDependencies(
 	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
 		return ServiceGraphView{}, err
 	}
+	// Then the service and the parents it names, in ONE pass in id order (lock_order.go, "Rows of
+	// services"): the service FOR UPDATE, each parent FOR KEY SHARE — the lock each edge's foreign key
+	// takes at its insert. Taking the service first and the parents at their inserts, in the request's
+	// order, closed a cycle with every path that takes the same services in id order (iter-0232 round
+	// 7). A parent beyond the edge cap is not locked: the mutator refuses the set before any insert.
+	locks := serviceLocks{}
+	locks.add(serviceUpdate, serviceID)
+	if named := dedupe(parents); len(named) <= domain.MaxServiceDependencies {
+		locks.add(serviceKeyShare, named...)
+	}
+	if _, err := lockServiceRowsTx(ctx, tx, projectID, locks); err != nil {
+		return ServiceGraphView{}, err
+	}
 	var gen int64
 	err = tx.QueryRow(ctx,
 		`SELECT graph_generation FROM services WHERE id = $1 AND project_id = $2 FOR UPDATE`,
@@ -320,6 +333,8 @@ func applyServiceDependenciesTx(
 		return false, fmt.Errorf("store: clear service dependencies: %w", err)
 	}
 	for _, p := range parents {
+		// lock-order: the service and its parents, held by the caller's pass of "Rows of services"
+		// (ReplaceServiceDependencies, CreateServiceWithDependencies) before the first insert.
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO service_dependencies (service_id, depends_on_id, project_id, created_by)
 			SELECT $1, $2, project_id, $3 FROM services WHERE id = $1`,

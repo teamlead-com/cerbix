@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/teamlead-com/cerbix/internal/api"
+	"github.com/teamlead-com/cerbix/internal/auth"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
 )
@@ -48,7 +49,7 @@ type updateComponentErrStore struct {
 	err error
 }
 
-func (s updateComponentErrStore) UpdateComponent(context.Context, string, domain.Component) (domain.Component, error) {
+func (s updateComponentErrStore) UpdateComponent(context.Context, string, domain.Component, store.AuditActor) (domain.Component, error) {
 	if errors.Is(s.err, store.ErrNotFound) {
 		return domain.Component{}, s.err
 	}
@@ -81,7 +82,8 @@ func TestUpdateComponentStoreErrors(t *testing.T) {
 	}{
 		{"connection reset", errors.New("connection reset by peer"), `{"name":"API"}`, http.StatusInternalServerError, "internal error"},
 		{"admin shutdown", &pgconn.PgError{Severity: "FATAL", Code: "57P01", Message: "terminating connection due to administrator command"}, `{"name":"API"}`, http.StatusInternalServerError, "internal error"},
-		{"deadlock", &pgconn.PgError{Severity: "ERROR", Code: "40P01", Message: "deadlock detected"}, `{"name":"API"}`, http.StatusInternalServerError, "internal error"},
+		// A deadlock victim is serverError's net since iter-0232 round 7: 503, try again.
+		{"deadlock", &pgconn.PgError{Severity: "ERROR", Code: "40P01", Message: "deadlock detected"}, `{"name":"API"}`, http.StatusServiceUnavailable, auth.DeadlockSentence},
 		{"deadline", context.DeadlineExceeded, `{"name":"API"}`, http.StatusInternalServerError, "internal error"},
 		{"canceled", context.Canceled, `{"name":"API"}`, http.StatusInternalServerError, "internal error"},
 		// An encode failure with a position PostgreSQL can hold is not the request's: 500.
@@ -132,11 +134,15 @@ func TestComponentPageDeletedBetweenReads(t *testing.T) {
 // read: the write itself answers the real store's not-found.
 type writeGoneStore struct{ *fakeStore }
 
-func (writeGoneStore) DeleteComponent(context.Context, string) error { return store.ErrNotFound }
-func (writeGoneStore) UpdateStatusPage(context.Context, domain.StatusPage) (domain.StatusPage, error) {
+func (writeGoneStore) DeleteComponent(context.Context, string, store.AuditActor) error {
+	return store.ErrNotFound
+}
+func (writeGoneStore) UpdateStatusPage(context.Context, domain.StatusPage, store.AuditActor) (domain.StatusPage, error) {
 	return domain.StatusPage{}, store.ErrNotFound
 }
-func (writeGoneStore) DeleteStatusPage(context.Context, string) error { return store.ErrNotFound }
+func (writeGoneStore) DeleteStatusPage(context.Context, string, store.AuditActor) error {
+	return store.ErrNotFound
+}
 
 // TestStatusPageWriteAfterDeletion: a component or page deleted between the handler's read and its
 // write — deleteComponent, updateStatusPage, deleteStatusPage — is 404 "not found", not 500.
@@ -218,19 +224,19 @@ func (s *raceStore) GetStatusPage(ctx context.Context, id string) (domain.Status
 	return s.Store.GetStatusPage(ctx, id)
 }
 
-func (s *raceStore) UpdateStatusPage(ctx context.Context, sp domain.StatusPage) (domain.StatusPage, error) {
+func (s *raceStore) UpdateStatusPage(ctx context.Context, sp domain.StatusPage, actor store.AuditActor) (domain.StatusPage, error) {
 	once(&s.beforeUpdateStatusPage, sp.ID)
-	return s.Store.UpdateStatusPage(ctx, sp)
+	return s.Store.UpdateStatusPage(ctx, sp, actor)
 }
 
-func (s *raceStore) DeleteStatusPage(ctx context.Context, id string) error {
+func (s *raceStore) DeleteStatusPage(ctx context.Context, id string, actor store.AuditActor) error {
 	once(&s.beforeDeleteStatusPage, id)
-	return s.Store.DeleteStatusPage(ctx, id)
+	return s.Store.DeleteStatusPage(ctx, id, actor)
 }
 
-func (s *raceStore) DeleteComponent(ctx context.Context, id string) error {
+func (s *raceStore) DeleteComponent(ctx context.Context, id string, actor store.AuditActor) error {
 	once(&s.beforeDeleteComponent, id)
-	return s.Store.DeleteComponent(ctx, id)
+	return s.Store.DeleteComponent(ctx, id, actor)
 }
 
 func (s *raceStore) CreateSubscriber(ctx context.Context, sub domain.Subscriber) (domain.Subscriber, error) {
@@ -238,11 +244,11 @@ func (s *raceStore) CreateSubscriber(ctx context.Context, sub domain.Subscriber)
 	return s.Store.CreateSubscriber(ctx, sub)
 }
 
-func (s *raceStore) UpdateComponent(ctx context.Context, orgID string, c domain.Component) (domain.Component, error) {
+func (s *raceStore) UpdateComponent(ctx context.Context, orgID string, c domain.Component, actor store.AuditActor) (domain.Component, error) {
 	if s.updateComponentCtx != nil {
 		ctx = s.updateComponentCtx(ctx)
 	}
-	return s.Store.UpdateComponent(ctx, orgID, c)
+	return s.Store.UpdateComponent(ctx, orgID, c, actor)
 }
 
 // page creates a status page (public, so the public routes reach it) with one manual component,
@@ -290,12 +296,12 @@ func TestUpdateComponentStoreErrorsRealStore(t *testing.T) {
 func TestStatusPageDeletedBetweenReadsRealStore(t *testing.T) {
 	d := newBoundsDB(t)
 	deletePage := func(id string) {
-		if err := d.st.DeleteStatusPage(d.ctx, id); err != nil {
+		if err := d.st.DeleteStatusPage(d.ctx, id, fixtureAuditActor); err != nil {
 			t.Fatalf("delete page %s: %v", id, err)
 		}
 	}
 	deleteComponent := func(id string) {
-		if err := d.st.DeleteComponent(d.ctx, id); err != nil {
+		if err := d.st.DeleteComponent(d.ctx, id, fixtureAuditActor); err != nil {
 			t.Fatalf("delete component %s: %v", id, err)
 		}
 	}
@@ -384,10 +390,10 @@ func TestStatusPageDoorsRefuseRequestValues(t *testing.T) {
 		{"update component: malformed id", http.MethodPatch, "/api/v1/components/not-a-uuid", `{"name":"Web"}`, malformedIDSentence},
 		{"delete component: malformed id", http.MethodDelete, "/api/v1/components/not-a-uuid", "", malformedIDSentence},
 		{"delete subscriber: malformed id", http.MethodDelete, "/api/v1/status-pages/" + pageID + "/subscribers/not-a-uuid", "", malformedIDSentence},
-		{"preview: malformed service_id", http.MethodPost, "/api/v1/components/" + cid + "/conversion/preview", `{"source":"service","service_id":"not-a-uuid"}`, "service_id must be a UUID"},
-		{"preview: malformed monitor_id", http.MethodPost, "/api/v1/components/" + cid + "/conversion/preview", `{"source":"monitor","monitor_id":"not-a-uuid"}`, "monitor_id must be a UUID"},
-		{"confirm: malformed service_id", http.MethodPost, "/api/v1/components/" + cid + "/conversion", `{"source":"service","service_id":"not-a-uuid","revision":1,"page_generation":1}`, "service_id must be a UUID"},
-		{"confirm: malformed monitor_id", http.MethodPost, "/api/v1/components/" + cid + "/conversion", `{"source":"monitor","monitor_id":"not-a-uuid","revision":1,"page_generation":1}`, "monitor_id must be a UUID"},
+		{"preview: malformed service_id", http.MethodPost, "/api/v1/components/" + cid + "/conversion/preview", `{"source":"service","service_id":"not-a-uuid"}`, "an id in the request is not a UUID"},
+		{"preview: malformed monitor_id", http.MethodPost, "/api/v1/components/" + cid + "/conversion/preview", `{"source":"monitor","monitor_id":"not-a-uuid"}`, "an id in the request is not a UUID"},
+		{"confirm: malformed service_id", http.MethodPost, "/api/v1/components/" + cid + "/conversion", `{"source":"service","service_id":"not-a-uuid","revision":1,"page_generation":1}`, "an id in the request is not a UUID"},
+		{"confirm: malformed monitor_id", http.MethodPost, "/api/v1/components/" + cid + "/conversion", `{"source":"monitor","monitor_id":"not-a-uuid","revision":1,"page_generation":1}`, "an id in the request is not a UUID"},
 	} {
 		wantError(t, tc.name, d.do(tc.method, tc.path, tc.body), http.StatusBadRequest, tc.want)
 	}

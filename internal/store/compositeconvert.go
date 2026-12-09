@@ -37,6 +37,15 @@ var ErrCompositeNotComposite = errors.New("store: monitor is not a composite")
 var ErrCompositeQuorumNotTranslatable = errors.New(
 	"store: a quorum composite with children in more than one region cannot be translated automatically")
 
+// ErrCompositeQuorumOutOfRange is returned when a quorum composite's quorum M is not between 1 and
+// the number of children chosen as the service's reliability inputs: `degraded_min = n - M + 1`
+// would then be below 1 or above n, a rule no set of members can meet as the composite did. It is
+// its own refusal, not the multi-region one, because it says nothing about regions: a composite
+// whose children all sit in one region meets it when fewer children are chosen than its quorum
+// (iter-0232 round 7, step 11).
+var ErrCompositeQuorumOutOfRange = errors.New(
+	"store: a quorum composite's quorum must be between 1 and the number of children chosen as reliability inputs")
+
 // ErrCompositeChildMissing is returned when a declared child of the composite no longer exists.
 // Converting on the survivors would silently change what the aggregation MEANS — a 3-child `all`
 // becomes a 2-child `all`, and a quorum's threshold moves relative to a different N. The operator
@@ -85,7 +94,38 @@ type CompositeConversion struct {
 // reliability inputs. It is a REQUIRED argument with no default: the children are always the
 // operational context, but what availability MEANS is a declaration, and §15.5 requires it to be
 // confirmed rather than inferred.
+//
+// The composite and its children are locked in ONE pass in id order (lock_order.go, "Rows of
+// monitors"): the composite FOR UPDATE, the children FOR KEY SHARE. The children are the composite's
+// stored configuration, so they are read before the pass and again under it; an edit that changed them
+// in between restarts the conversion, at most compositeConvertAttempts runs in all, and after the last
+// one the conversion is refused with ErrCompositeChangedDuringConversion (the API's 409). Locking the
+// composite first and the children after closed a cycle with an edit of a child that depends on the
+// composite (iter-0232 round 5).
 func (s *Store) ConvertCompositeToService(
+	ctx context.Context, projectID, monitorID string, sli []string, actor GraphActor,
+) (CompositeConversion, error) {
+	for attempt := 1; ; attempt++ {
+		got, err := s.convertCompositeToServiceOnce(ctx, projectID, monitorID, sli, actor)
+		if !errors.Is(err, ErrCompositeChangedDuringConversion) || attempt >= compositeConvertAttempts || ctx.Err() != nil {
+			return got, err
+		}
+	}
+}
+
+// compositeConvertAttempts bounds the runs of a conversion whose composite's children an edit changed
+// between the read before the pass and the read under it. Each further run needs another such edit
+// committed in that gap.
+const compositeConvertAttempts = 3
+
+// ErrCompositeChangedDuringConversion: the composite's children changed between a run's read before its
+// lock pass and its read under it, in every one of compositeConvertAttempts runs — each time an edit of
+// the composite committed in that gap. Nothing was written; the caller may try again. The API answers
+// 409 with this sentence: a concurrent change, as a service declaration changed since it was read.
+var ErrCompositeChangedDuringConversion = errors.New("store: the composite's children changed while it was being converted; try again")
+
+// convertCompositeToServiceOnce is one run of ConvertCompositeToService: its whole transaction.
+func (s *Store) convertCompositeToServiceOnce(
 	ctx context.Context, projectID, monitorID string, sli []string, actor GraphActor,
 ) (CompositeConversion, error) {
 	tx, err := s.pool.Begin(ctx)
@@ -105,6 +145,18 @@ func (s *Store) ConvertCompositeToService(
 	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
 		return CompositeConversion{}, err
 	}
+	// The children as stored now, unlocked; then the composite and those children in one pass.
+	before, err := s.scanMonitorNoSecrets(tx.QueryRow(ctx,
+		`SELECT `+monitorColumns+` FROM monitors WHERE id = $1 AND project_id = $2`, monitorID, projectID))
+	if noRows(err) {
+		return CompositeConversion{}, ErrNotFound
+	}
+	if err != nil {
+		return CompositeConversion{}, fmt.Errorf("store: read composite: %w", err)
+	}
+	if _, err := lockMonitorRowsTx(ctx, tx, projectID, []string{monitorID}, before.ChildIDs()); err != nil {
+		return CompositeConversion{}, err
+	}
 	row := tx.QueryRow(ctx,
 		`SELECT `+monitorColumns+` FROM monitors WHERE id = $1 AND project_id = $2 FOR UPDATE`,
 		monitorID, projectID)
@@ -114,6 +166,10 @@ func (s *Store) ConvertCompositeToService(
 	}
 	if err != nil {
 		return CompositeConversion{}, fmt.Errorf("store: lock composite: %w", err)
+	}
+	// A child the pass did not take would be locked after it: run again with the children as they are.
+	if !sameIDs(before.ChildIDs(), composite.ChildIDs()) {
+		return CompositeConversion{}, ErrCompositeChangedDuringConversion
 	}
 	if composite.Type != domain.MonitorComposite {
 		return CompositeConversion{}, fmt.Errorf("%w: %s is a %s monitor",
@@ -222,6 +278,7 @@ func (s *Store) ConvertCompositeToService(
 		return CompositeConversion{}, err
 	}
 	linkRow := tx.QueryRow(ctx,
+		// lock-order: one service row, the one this transaction created.
 		`UPDATE monitors SET superseded_by_service_id = $3, updated_at = now()
 		  WHERE id = $1 AND project_id = $2 RETURNING `+monitorColumns,
 		monitorID, projectID, svc.ID)
@@ -241,8 +298,8 @@ func (s *Store) ConvertCompositeToService(
 }
 
 // liveChildrenTx returns the children that still exist in the project, id-ascending and locked
-// FOR KEY SHARE, plus their region distribution. Ascending order is the project-wide monitor lock
-// order — the same one putServiceDeclarationTx takes, so the two cannot deadlock.
+// FOR KEY SHARE, plus their region distribution. The conversion's pass already holds them
+// (lock_order.go, "Rows of monitors"); the lock here takes nothing new.
 func liveChildrenTx(ctx context.Context, tx pgx.Tx, projectID string, children []string) ([]string, map[string]int, error) {
 	rows, err := tx.Query(ctx,
 		`SELECT id, region FROM monitors WHERE id = ANY($1) AND project_id = $2 ORDER BY id FOR KEY SHARE`,
@@ -290,7 +347,7 @@ func compositePolicies(composite domain.Monitor, members int, regions map[string
 		m := composite.CompositeQuorum()
 		if m < 1 || m > members {
 			return p, fmt.Errorf("%w: quorum %d is outside 1..%d",
-				ErrCompositeQuorumNotTranslatable, m, members)
+				ErrCompositeQuorumOutOfRange, m, members)
 		}
 		p.Aggregation.Mode = domain.AggQuorum
 		p.Aggregation.DegradedMin = members - m + 1
@@ -367,6 +424,22 @@ func (s *Store) ListMonitorsSupersededBy(ctx context.Context, projectID, service
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
 	return out, nil
+}
+
+// sameIDs reports whether a and b hold the same ids, in any order and counting each once.
+func sameIDs(a, b []string) bool {
+	in := make(map[string]bool, len(a))
+	for _, id := range a {
+		in[id] = true
+	}
+	seen := make(map[string]bool, len(b))
+	for _, id := range b {
+		if !in[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	return len(seen) == len(in)
 }
 
 // missingIDs returns the declared children that no longer exist, in declaration order.

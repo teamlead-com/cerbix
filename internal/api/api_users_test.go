@@ -148,14 +148,15 @@ func TestAdminUsersDelete(t *testing.T) {
 	}
 }
 
-// The user id in the path may be any spelling the database accepts for it. The self-check compares
-// the row's own id, and the deletion acts on that id (iter-0220 code review).
+// The user id in the path may be any spelling of a UUID the API takes for it (either case; iter-0232
+// round 3 refuses the other spellings PostgreSQL takes). The self-check compares the row's own id,
+// and the deletion acts on that id (iter-0220 code review).
 func TestAdminUsersDeleteActsOnTheStoredID(t *testing.T) {
 	fs := seededStore()
 	fs.users["ga"] = domain.User{ID: "ga", Email: "root@x.com", IsGlobalAdmin: true}
 	fs.users["ga2"] = domain.User{ID: "ga2", Email: "other@x.com", IsGlobalAdmin: true}
 	fs.users["u1"] = domain.User{ID: "u1", Email: "ada@x.com"}
-	fs.userAliases = map[string]string{"GA": "ga", "{u1}": "u1"}
+	fs.userAliases = map[string]string{"GA": "ga", "U1": "u1", "{u1}": "u1"}
 	h := newHandler(fs)
 
 	if rec := do(h, globalAdmin, http.MethodDelete, "/api/v1/admin/users/GA", ""); rec.Code != http.StatusBadRequest {
@@ -164,7 +165,15 @@ func TestAdminUsersDeleteActsOnTheStoredID(t *testing.T) {
 	if _, ok := fs.users["ga"]; !ok {
 		t.Fatal("the caller deleted their own account through another spelling of their id")
 	}
-	if rec := do(h, globalAdmin, http.MethodDelete, "/api/v1/admin/users/{u1}", ""); rec.Code != http.StatusNoContent {
+	// Braces are a spelling PostgreSQL takes and the API does not: one definition of a UUID on every
+	// route (iter-0232 round 3), so it is a malformed id, and nothing is deleted.
+	if rec := do(h, globalAdmin, http.MethodDelete, "/api/v1/admin/users/{u1}", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("delete by a spelling that is no UUID = %d, want 400", rec.Code)
+	}
+	if _, ok := fs.users["u1"]; !ok {
+		t.Fatal("a malformed id deleted a user")
+	}
+	if rec := do(h, globalAdmin, http.MethodDelete, "/api/v1/admin/users/U1", ""); rec.Code != http.StatusNoContent {
 		t.Fatalf("delete by another spelling = %d, want 204", rec.Code)
 	}
 	if _, ok := fs.users["u1"]; ok {

@@ -33,12 +33,9 @@ type Store interface {
 	// accompanies nothing that must land with it. It reports whether a window TOOK the claim, so
 	// one that arrived before its window was committed can be re-offered rather than dropped.
 	RecordRunClaim(ctx context.Context, hb domain.Heartbeat) (bool, error)
-	GetMonitor(ctx context.Context, id string) (domain.Monitor, error)
-	FindOpenAutoIncidentByMonitor(ctx context.Context, monitorID string) (domain.Incident, error)
-	CreateIncidentBySystem(ctx context.Context, inc domain.Incident, openingBody, author string) (domain.Incident, error)
-	// The SYSTEM door: the reconciler is a machine writer, so it takes no actor and writes no
-	// audit row. The name says which door it is, which is the point of the split (FR-026 D3).
-	AddIncidentUpdateBySystem(ctx context.Context, upd domain.IncidentUpdate) (domain.IncidentUpdate, error)
+	// ReconcileStore is the reconciler's: the monitor read, the system doors that open and resolve
+	// the automatic incident of a transition, and the settling of a transition's owed reconcile.
+	ReconcileStore
 }
 
 // Recorder records per-check metrics.
@@ -199,7 +196,28 @@ func (c *Consumer) clock() time.Time {
 	return time.Now()
 }
 
+// probeErrorReasonLogMax bounds the reason an executor sent outside the vocabulary that the WARN
+// probe_error_reason_unknown names: enough to recognise it, never a body.
+const probeErrorReasonLogMax = 64
+
 func (c *Consumer) handle(ctx context.Context, hb domain.Heartbeat) {
+	// A result whose canary_run_key cannot be held is dropped alone, whatever its transport, by the
+	// rule the agent door applies (domain.ResultDropReason; iter-0232 round 5): the store's canary
+	// release would refuse it and the result would be lost with an ERROR. The WARN is result_dropped,
+	// not the door's agent_result_dropped: the consumer cannot tell which transport a result came by,
+	// and a result the door drops never reaches it, so no drop is logged twice.
+	if reason := domain.ResultDropReason(hb); reason != "" {
+		c.logger.Warn("result_dropped", "reason", reason, "monitor_id", hb.MonitorID)
+		if c.recorder != nil {
+			c.recorder.RecordResultOutcome(reason)
+		}
+		return
+	}
+	// The one place a result's text is made storable for every transport — the AMQP worker's, the
+	// in-process prober's, the pull agent's (iter-0232 round 5): a message or a probe error's reason
+	// with a NUL or bytes that are not UTF-8 would otherwise fail the insert below and the result
+	// would be lost (ERROR record_result_failed). Kept as said, with U+FFFD in their place.
+	hb = domain.StorableResult(hb)
 	if hb.ProbeError != nil {
 		c.handleProbeError(ctx, hb)
 		return
@@ -244,7 +262,7 @@ func (c *Consumer) handle(ctx context.Context, hb domain.Heartbeat) {
 	}
 	if o.Applied && o.Prev != o.Cur {
 		c.logger.Info("monitor_status_changed", "monitor_id", hb.MonitorID, "prev", string(o.Prev), "cur", string(o.Cur), "suppressed", o.Suppressed)
-		c.reconciler.Reconcile(ctx, hb, o.Prev, o.Cur, o.Suppressed, o.Recovery)
+		c.reconciler.ReconcileOutcome(ctx, hb, o)
 	}
 }
 
@@ -336,6 +354,17 @@ func (c *Consumer) retryRunClaims(ctx context.Context) {
 }
 
 func (c *Consumer) handleProbeError(ctx context.Context, hb domain.Heartbeat) {
+	// A reason outside the closed vocabulary — an executor newer than this core, or one that misspoke
+	// — is recorded as the vocabulary's unknown reason rather than refused by the store and lost
+	// (iter-0232 round 5). The reason sent is named once, cleaned and cut, so an operator can tell
+	// which executor speaks it; it never becomes a metric label or a stored value.
+	if !domain.ValidProbeErrorReason(hb.ProbeError.Reason) {
+		c.logger.Warn("probe_error_reason_unknown", "monitor_id", hb.MonitorID,
+			"sent_reason", domain.CutText(hb.ProbeError.Reason, probeErrorReasonLogMax))
+		pe := *hb.ProbeError
+		pe.Reason = domain.ProbeErrorUnknown
+		hb.ProbeError = &pe
+	}
 	o, err := c.store.RecordProbeError(ctx, hb)
 	if errors.Is(err, store.ErrNotFound) {
 		c.logger.Info("probe_error_for_deleted_monitor", "monitor_id", hb.MonitorID)

@@ -94,7 +94,7 @@ func (d *quotaAPI) limits(sms, minutes, projectSMS, projectMinutes *int) {
 		d.t.Fatal(err)
 	}
 	ts.QuotaSMSSegments, ts.QuotaCallMinutes, ts.ProjectQuotaSMSSegments, ts.ProjectQuotaCallMinutes = sms, minutes, projectSMS, projectMinutes
-	if err := d.st.SaveTelephonySettings(d.ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := d.st.SaveTelephonySettings(d.ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureAuditActor); err != nil {
 		d.t.Fatal(err)
 	}
 }
@@ -399,7 +399,7 @@ func TestQuotaUsageReadsOnPostgres(t *testing.T) {
 		t.Fatalf("a non-admin read the instance's usage: %d", rec.Code)
 	}
 
-	if _, err := d.st.CreateProjectMembership(d.ctx, plain.ID, viewer.UserID, domain.RoleViewer); err != nil {
+	if _, err := d.st.CreateProjectMembership(d.ctx, plain.ID, viewer.UserID, domain.RoleViewer, fixtureAuditActor); err != nil {
 		t.Fatal(err)
 	}
 	viewer.Memberships = []domain.Membership{{UserID: viewer.UserID, OrgID: org.ID, ProjectID: plain.ID, Role: domain.RoleViewer}}
@@ -424,11 +424,11 @@ func storeActor(p authz.Principal) store.AuditActor {
 // verifyOwn stores and verifies the person's own number.
 func (d *quotaAPI) verifyOwn(userID, number string) {
 	d.t.Helper()
-	_, code, err := d.st.SetUserPhone(d.ctx, userID, number)
+	_, code, err := d.st.SetUserPhone(d.ctx, userID, number, fixtureAuditActor)
 	if err != nil {
 		d.t.Fatal(err)
 	}
-	if _, err := d.st.VerifyUserPhone(d.ctx, userID, code); err != nil {
+	if _, err := d.st.VerifyUserPhone(d.ctx, userID, code, fixtureAuditActor); err != nil {
 		d.t.Fatal(err)
 	}
 }

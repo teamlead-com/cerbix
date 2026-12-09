@@ -16,14 +16,16 @@ import (
 // instant its transaction queued.
 
 // holdServiceRow takes the service row FOR UPDATE on a dedicated connection and returns the
-// release function. Every gate write serializes on this row (lockServiceRowTx).
-func holdServiceRow(t *testing.T, st *Store, ctx context.Context, serviceID string) (release func()) {
+// release function and the connection's backend, the blocker a lock-wait probe is bound to. Every
+// gate write serializes on this row (lockServiceRowTx).
+func holdServiceRow(t *testing.T, st *Store, ctx context.Context, serviceID string) (release func(), pid int) {
 	t.Helper()
 	// The holder is given back by t.Cleanup too, registered before anything here can stop the test:
 	// a stop while it is held would keep the connection out of the pool, and the store's Close would
 	// wait for it until the package timeout (iter-0229 F).
 	conn := acquireForTest(t, st.pool, ctx)
 	tx := beginForTest(t, conn, ctx)
+	pid = backendPID(t, ctx, tx)
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM services WHERE id = $1 FOR UPDATE`, serviceID); err != nil {
 		t.Fatal(err)
 	}
@@ -35,29 +37,14 @@ func holdServiceRow(t *testing.T, st *Store, ctx context.Context, serviceID stri
 		once = true
 		_ = tx.Rollback(ctx)
 		conn.Release()
-	}
+	}, pid
 }
 
-// waitForRowLockWaiter polls pg_stat_activity until a backend waits on a lock while running a
-// statement containing `fragment`.
-func waitForRowLockWaiter(t *testing.T, st *Store, ctx context.Context, fragment string, within time.Duration) {
+// waitForRowLockWaiter polls until a backend waits behind blockerPID (the row's holder) while
+// running a statement containing `fragment`.
+func waitForRowLockWaiter(t *testing.T, st *Store, ctx context.Context, blockerPID int, fragment string) {
 	t.Helper()
-	deadline := time.Now().Add(within)
-	for {
-		var n int
-		if err := st.pool.QueryRow(ctx, `
-			SELECT count(*) FROM pg_stat_activity
-			 WHERE wait_event_type = 'Lock' AND query LIKE '%' || $1 || '%'`, fragment).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		if n >= 1 {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("no backend waited on a lock while running %q within %s", fragment, within)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForLockWaitersBehind(t, ctx, st, blockerPID, 1, `strpos(a.query, $2) > 0`, fragment)
 }
 
 // sleepPastOnDBClock waits until the database clock is past `t` by `margin`.
@@ -90,7 +77,7 @@ func TestGateBOverrideExpiringDuringALockWaitReleasesItsSlotToTheWaitingCreate(t
 		t.Fatalf("A must be active at creation: %+v %v", got, err)
 	}
 
-	release := holdServiceRow(t, st, ctx, f.serviceID)
+	release, holder := holdServiceRow(t, st, ctx, f.serviceID)
 	defer release()
 	type res struct {
 		id  string
@@ -102,7 +89,7 @@ func TestGateBOverrideExpiringDuringALockWaitReleasesItsSlotToTheWaitingCreate(t
 		id, err := st.CreateGateOverride(ctx, f.projectID, f.serviceID, rev, "B: waited behind the lock", longLived, gateActorToken)
 		done <- res{id, err}
 	}()
-	waitForRowLockWaiter(t, st, ctx, "FOR UPDATE", 3*time.Second)
+	waitForRowLockWaiter(t, st, ctx, holder, "FOR UPDATE")
 	sleepPastOnDBClock(t, st, ctx, shortLived, 200*time.Millisecond) // A expires while B is queued
 	release()
 
@@ -149,12 +136,12 @@ func TestGateBRevokeAfterALockWaitOnAnOverrideThatExpiredDuringTheWaitIsNotActiv
 	}
 	audits := gateAuditCount(t, st, ctx)
 
-	release := holdServiceRow(t, st, ctx, f.serviceID)
+	release, holder := holdServiceRow(t, st, ctx, f.serviceID)
 	defer release()
 	done := make(chan error, 1)
 	revoker := GateActor{ViaToken: true, Label: "token:late-revoker"}
 	go func() { done <- st.RevokeGateOverride(ctx, f.projectID, f.serviceID, a, revoker) }()
-	waitForRowLockWaiter(t, st, ctx, "FOR UPDATE", 3*time.Second)
+	waitForRowLockWaiter(t, st, ctx, holder, "FOR UPDATE")
 	sleepPastOnDBClock(t, st, ctx, shortLived, 200*time.Millisecond) // A expires while the revoke is queued
 	release()
 
@@ -191,7 +178,7 @@ func TestGateBOverrideAttributionByTokenSurvivesTokenDeletion(t *testing.T) {
 	if err := st.pool.QueryRow(ctx, `SELECT org_id FROM projects WHERE id = $1`, f.projectID).Scan(&orgID); err != nil {
 		t.Fatal(err)
 	}
-	tok, err := st.CreateApiToken(ctx, domain.ApiToken{OrgID: orgID, ProjectID: f.projectID, Name: "release-bot", Role: domain.RoleProjectAdmin}, "hash-"+f.serviceID)
+	tok, err := st.CreateApiToken(ctx, domain.ApiToken{OrgID: orgID, ProjectID: f.projectID, Name: "release-bot", Role: domain.RoleProjectAdmin}, "hash-"+f.serviceID, fixtureActor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +192,7 @@ func TestGateBOverrideAttributionByTokenSurvivesTokenDeletion(t *testing.T) {
 		t.Fatalf("the override did not apply: state=%s override=%+v", dec.State, dec.Override)
 	}
 
-	if err := st.DeleteApiToken(ctx, tok.ID); err != nil {
+	if err := st.DeleteApiToken(ctx, tok.ID, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	var tokens int

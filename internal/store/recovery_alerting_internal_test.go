@@ -104,7 +104,7 @@ func escalatingRecoveryMonitor(t *testing.T, st *Store, ctx context.Context, slu
 		t.Fatal(err)
 	}
 	m.feed(false)
-	inc, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+	inc, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 		ProjectID: projectID, MonitorID: m.ID, Title: slug + " is down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, "auto opened", "system")
@@ -324,7 +324,7 @@ func TestRecoveryFirstOKFollowsTheIncidentOnTheSequentialPath(t *testing.T) {
 	projectID := recoveryProject(t, st, ctx, "rt-seq")
 	m := newRecoveryMonitor(t, st, ctx, projectID, "rt-seq", 3, 1)
 	m.feed(false)
-	inc, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+	inc, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 		ProjectID: projectID, MonitorID: m.ID, Title: "rt-seq is down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, "auto opened", "system")

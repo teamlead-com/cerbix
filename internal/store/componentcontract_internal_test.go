@@ -28,7 +28,7 @@ func TestPostgreSQLStoreComponentCreateContract(t *testing.T) {
 				MonitorID:    fixture.monitorIDs[contract.Monitor],
 				ServiceID:    fixture.serviceIDs[contract.Service],
 			}
-			created, err := st.CreateComponent(ctx, component)
+			created, err := st.CreateComponent(ctx, component, fixtureActor)
 			if got := storeComponentContractError(err); got != contract.WantError {
 				t.Fatalf("error class = %q, want %q: %v", got, contract.WantError, err)
 			}
@@ -93,13 +93,13 @@ func seedComponentContractFixture(t *testing.T, st *Store) componentContractFixt
 	}
 	orgPage, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: org.ID, Slug: "component-contract-org", Title: "Org", Visibility: domain.VisibilityInternal,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("create org page: %v", err)
 	}
 	projectPage, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: org.ID, ProjectID: projectIDs[contracttest.RefLocalA], Slug: "component-contract-project", Title: "Project", Visibility: domain.VisibilityInternal,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("create project page: %v", err)
 	}

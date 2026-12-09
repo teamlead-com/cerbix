@@ -28,9 +28,43 @@ import (
 
 // systemDoors are the writers that legitimately have one. The set is written out HERE so widening it
 // is an edit a reviewer sees, rather than a method that quietly appears in `internal/store`.
+//
+// A door is found two ways, and a guard that knew only one was blind to the other: by NAME — listed
+// here, or ending in `BySystem` — and, in internal/store, by what it DOES and DEMANDS (guard 2,
+// incidentDoorsOf): an exported entry that writes an incident or a line of its timeline and takes no
+// AuditActor is a door whatever it is called. The reconciler's two doors end in no suffix (iter-0232
+// round 4 item 6); the service evaluator's two and the machine notes take no actor at all and were
+// invisible to all three guards until round 5 (item 11, review P2-3).
+//
+// Each has a machine caller (guard 2b): the reconciler (internal/ingest), the outbox worker, the
+// scheduler, a file provider's leader — or, for the service evaluator's two, the evaluator inside
+// internal/store that the scheduler drives.
 var systemDoors = map[string]bool{
-	"CreateIncidentBySystem":    true,
-	"AddIncidentUpdateBySystem": true,
+	"AdvanceEscalations":              true, // the scheduler's escalation tick
+	"AppendIncidentContext":           true, // the outbox worker: the ⚡ Context: note
+	"AppendSuppressionNote":           true, // the outbox worker: the ⏸ Suppressed: note, dependency flavour
+	"ApplyFileManagedBundle":          true, // a file provider's leader; may resolve a service incident (§16.4a)
+	"CorrelateIncident":               true, // the outbox worker: the impact links and the 🕸 Impact: note
+	"EvaluateServiceAlerts":           true, // the scheduler: opens and resolves service incidents
+	"LinkPrecedingChanges":            true, // the outbox worker: the 🚀 Changes: note
+	"OpenAutoIncidentOfTransition":    true, // the reconciler
+	"OpenServiceIncidentTx":           true, // EvaluateServiceAlerts, in internal/store
+	"RecordSuppression":               true, // the outbox worker: the ⏸ Suppressed: note, delegation flavour
+	"ResolveAutoIncidentOfTransition": true, // the reconciler
+	"ResolveServiceIncidentTx":        true, // EvaluateServiceAlerts, in internal/store
+}
+
+// There is no third kind. Round 5 pinned three entries a principal calls that resolved a service's
+// auto-incident with nobody audited (DeleteService, UpdateServiceAlertPolicy, and SetServiceBurnAlerting
+// as the rule's over-report); round 6 (item 13) gave the first two the principal, whose incident.status
+// row they now write (closeServiceEpisodesTx hands it to the resolve), and taught guard 2 to follow a
+// constant argument into the branch that writes, which a burn-only close cannot reach. An entry a
+// principal calls that writes an incident takes an AuditActor; guard 2 admits nothing else.
+
+// isSystemDoor reports whether a method of that name is a system door by its name: listed, or
+// named `…BySystem`.
+func isSystemDoor(name string) bool {
+	return systemDoors[name] || strings.HasSuffix(name, "BySystem")
 }
 
 func parseNonTestGoFiles(t *testing.T, dir string, mode parser.Mode) map[string]*ast.File {
@@ -68,7 +102,7 @@ func systemDoorCallsIn(file *ast.File) []string {
 		if !ok {
 			return true
 		}
-		if systemDoors[sel.Sel.Name] {
+		if isSystemDoor(sel.Sel.Name) {
 			hits = append(hits, sel.Sel.Name)
 		}
 		return true
@@ -102,38 +136,28 @@ func (h *Handler) openSomething() error {
 	}
 }
 
-// declaredSystemDoors is guard 2: the `…BySystem` methods a package declares.
-func declaredSystemDoors(files []*ast.File) []string {
-	declared := map[string]bool{}
-	for _, file := range files {
-		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Recv == nil {
-				continue
-			}
-			if strings.HasSuffix(fn.Name.Name, "BySystem") {
-				declared[fn.Name.Name] = true
-			}
-		}
-	}
-	var got []string
-	for name := range declared {
-		got = append(got, name)
-	}
-	sort.Strings(got)
-	return got
-}
-
 // GUARD 2 — what EXISTS. Guard 1 is blind to a system door nobody calls yet: `AcknowledgeIncidentBySystem`
 // declared in internal/store and called by nobody passes an internal/api scan cleanly, and the next
-// handler to want it finds an unaudited door already built.
+// handler to want it finds an unaudited door already built. The doors are found by what they do and
+// what they demand (incidentDoorsOf, go/types over the store's source); the set must be exactly the
+// listed system doors, and no two may share a name — guards 1, 2b and 3 match a door by its name.
 func TestTheStoreDeclaresExactlyTheSystemDoorsThatHaveMachineCallers(t *testing.T) {
-	parsed := parseNonTestGoFiles(t, "../store", 0)
-	var files []*ast.File
-	for _, file := range parsed {
-		files = append(files, file)
+	doors := incidentDoorsOf(typeCheckStore(t))
+	seen := map[string]int{}
+	var got []string
+	for _, d := range doors {
+		if seen[d.name]++; seen[d.name] == 1 {
+			got = append(got, d.name)
+		}
+		t.Logf("door %s: %s", d.name, d.why)
 	}
-	got := declaredSystemDoors(files)
+	for name, n := range seen {
+		if n > 1 {
+			t.Errorf("%d exported entries named %s are doors: guards 1, 2b and 3 match a door by its name, so "+
+				"one of them would pass under the other's caller — keep one door per name", n, name)
+		}
+	}
+	sort.Strings(got)
 
 	var want []string
 	for name := range systemDoors {
@@ -142,9 +166,9 @@ func TestTheStoreDeclaresExactlyTheSystemDoorsThatHaveMachineCallers(t *testing.
 	sort.Strings(want)
 
 	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("system doors declared in internal/store = %v, want exactly %v.\n"+
-			"A new one means a machine caller exists: add it to `systemDoors` in the same change that adds the caller.",
-			got, want)
+		t.Fatalf("incident doors declared in internal/store = %v, want exactly %v.\n"+
+			"A new one writes an incident with nobody to audit: give it an AuditActor, or add it to `systemDoors` "+
+			"in the same change that adds its machine caller.", got, want)
 	}
 }
 
@@ -269,7 +293,7 @@ func TestTheAPIStoreInterfaceDeclaresNoSystemDoor(t *testing.T) {
 		t.Fatalf("the Store interface embeds %v, which this guard cannot resolve — it cannot claim "+
 			"the contract declares no system door until it can read all of it", unresolved)
 	}
-	got, _ := interfaceMethodsNamed(files, "Store", "BySystem")
+	got, _ := systemDoorMethodsOf(files, "Store")
 	if len(got) != 0 {
 		t.Errorf("internal/api's Store interface declares the system door(s) %v. The API may not "+
 			"call one (guard 1), so declaring one puts an unaudited door in its contract and makes "+
@@ -439,17 +463,217 @@ type B interface {
 }
 
 func TestGuardTwoFailsOnAFixtureThatViolatesIt(t *testing.T) {
-	const violation = `package store
-func (s *Store) AcknowledgeIncidentBySystem(ctx context.Context, id string) error { return nil }`
-	file, err := parser.ParseFile(token.NewFileSet(), "fixture.go", violation, 0)
-	if err != nil {
-		t.Fatalf("parse fixture: %v", err)
-	}
-	got := declaredSystemDoors([]*ast.File{file})
+	const violation = storeFixturePrelude + `
+func (s *Store) AcknowledgeIncidentBySystem(ctx Context, id string) error { return nil }`
+	got := declaredSystemDoorsIn(typeCheckFixture(t, violation))
 	if len(got) != 1 || got[0] != "AcknowledgeIncidentBySystem" {
 		t.Fatalf("the guard did not see the door it exists to catch: %v", got)
 	}
 	if systemDoors[got[0]] {
 		t.Fatal("the fixture's door is in the allowed set — the fixture no longer violates anything")
 	}
+}
+
+// ── iter-0232 round 4 item 6 (review P2-5): the transition doors, and a door without the suffix ──
+
+// systemDoorMethodsOf is guard 3's question: the system doors the interface iface offers — every
+// method of it, embedded ones included, that isSystemDoor names.
+func systemDoorMethodsOf(files []*ast.File, iface string) (got []string, unresolved []string) {
+	all, unresolved := interfaceMethodsNamed(files, iface, "")
+	for _, name := range all {
+		if isSystemDoor(name) {
+			got = append(got, name)
+		}
+	}
+	return got, unresolved
+}
+
+// The reconciler's two doors are system doors: they take no actor and write no audit row. Guard 1
+// must see a handler reaching either of them.
+func TestGuardOneSeesTheTransitionDoors(t *testing.T) {
+	const violation = `package api
+func (h *Handler) openSomething() error {
+	_, err := h.store.OpenAutoIncidentOfTransition(ctx, inc, "body", "author", 7)
+	return err
+}
+func (h *Handler) resolveSomething() error {
+	_, err := h.store.ResolveAutoIncidentOfTransition(ctx, monitorID, 8, "body", "author")
+	return err
+}`
+	file, err := parser.ParseFile(token.NewFileSet(), "fixture.go", violation, 0)
+	if err != nil {
+		t.Fatalf("parse fixture: %v", err)
+	}
+	hits := systemDoorCallsIn(file)
+	sort.Strings(hits)
+	if strings.Join(hits, ",") != "OpenAutoIncidentOfTransition,ResolveAutoIncidentOfTransition" {
+		t.Fatalf("guard 1 saw %v in a handler calling both transition doors; want both", hits)
+	}
+}
+
+// A door named by the suffix and missing from the list is still a door: the suffix is one way the
+// guard finds a door, the list another.
+func TestGuardOneSeesASuffixedDoorTheListDoesNotName(t *testing.T) {
+	const violation = `package api
+func (h *Handler) ack() error { return h.store.AcknowledgeIncidentBySystem(ctx, id) }`
+	file, err := parser.ParseFile(token.NewFileSet(), "fixture.go", violation, 0)
+	if err != nil {
+		t.Fatalf("parse fixture: %v", err)
+	}
+	if hits := systemDoorCallsIn(file); len(hits) != 1 || hits[0] != "AcknowledgeIncidentBySystem" {
+		t.Fatalf("guard 1 saw %v; want AcknowledgeIncidentBySystem", hits)
+	}
+}
+
+func TestGuardThreeSeesTheTransitionDoors(t *testing.T) {
+	const violation = `package api
+type Store interface {
+	GetIncident(ctx context.Context, id string) (domain.Incident, error)
+	OpenAutoIncidentOfTransition(ctx context.Context, inc domain.Incident, openingBody, author string, seq int64) (domain.Incident, error)
+	interface {
+		ResolveAutoIncidentOfTransition(ctx context.Context, monitorID string, seq int64, body, author string) (string, error)
+	}
+}`
+	file, err := parser.ParseFile(token.NewFileSet(), "fixture.go", violation, 0)
+	if err != nil {
+		t.Fatalf("parse fixture: %v", err)
+	}
+	got, unresolved := systemDoorMethodsOf([]*ast.File{file}, "Store")
+	if len(unresolved) != 0 {
+		t.Fatalf("the fixture resolves fully; %v says the walk is broken", unresolved)
+	}
+	if strings.Join(got, ",") != "OpenAutoIncidentOfTransition,ResolveAutoIncidentOfTransition" {
+		t.Fatalf("guard 3 saw %v on a Store offering both transition doors; want both", got)
+	}
+}
+
+// GUARD 2b — every door has a MACHINE caller: a call in a non-test file of the module outside
+// internal/store, internal/api and internal/testdb, or a call inside internal/store from a function
+// that another door WITH such a caller reaches (the service evaluator's two doors, which only the
+// evaluator calls). A door only tests call is an unaudited door already built for the next handler
+// (CreateIncidentBySystem, kept for fixtures after the reconciler moved to the transition doors).
+func TestEverySystemDoorHasAMachineCaller(t *testing.T) {
+	callers := machineCallsOf(t, filepath.Join("..", ".."))
+	missing, via := doorsWithoutAMachineCaller(analyzeStore(typeCheckStore(t)), systemDoors, callers)
+	for _, name := range missing {
+		t.Errorf("the system door %s has no caller outside internal/store and the tests: remove it, and give "+
+			"the tests a helper of their own", name)
+	}
+	var doors []string
+	for name := range systemDoors {
+		doors = append(doors, name)
+	}
+	sort.Strings(doors)
+	for _, name := range doors {
+		if len(callers[name]) > 0 {
+			t.Logf("%s ← %s", name, strings.Join(callers[name], ", "))
+		} else if via[name] != "" {
+			t.Logf("%s ← internal/store, under %s", name, via[name])
+		}
+	}
+}
+
+// doorsWithoutAMachineCaller reports the doors with no machine caller, and for each door reached only
+// inside the store, the door with a machine caller it is reached under.
+func doorsWithoutAMachineCaller(a *storeAnalysis, doors map[string]bool, callers map[string][]string) (missing []string, via map[string]string) {
+	via = map[string]string{}
+	var names []string
+	for name := range doors {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if len(callers[name]) > 0 {
+			continue
+		}
+		for _, other := range names {
+			if other == name || len(callers[other]) == 0 {
+				continue
+			}
+			for f := range a.reachedFrom(map[string]bool{other: true}) {
+				if f.Name() == name && f.Exported() {
+					via[name] = other
+				}
+			}
+			if via[name] != "" {
+				break
+			}
+		}
+		if via[name] == "" {
+			missing = append(missing, name)
+		}
+	}
+	return missing, via
+}
+
+// The rule of 2b on a store in miniature: a door the evaluator calls counts when the evaluator is a
+// door with a machine caller, and does not when nothing with a machine caller reaches it.
+func TestGuardTwoBFollowsADoorCalledOnlyInsideTheStore(t *testing.T) {
+	a := analyzeStore(typeCheckFixture(t, storeFixturePrelude+`
+func (s *Store) Evaluate(ctx Context, tx Tx) error { return s.evaluateOn(ctx, tx) }
+func (s *Store) evaluateOn(ctx Context, tx Tx) error { return s.OpenTx(ctx, tx) }
+func (s *Store) OpenTx(ctx Context, tx Tx) error {
+	return tx.Exec(ctx, "INSERT INTO incidents (id) VALUES ($1)", "x")
+}
+func (s *Store) Orphan(ctx Context, tx Tx) error {
+	return tx.Exec(ctx, "UPDATE incidents SET status = 'resolved'")
+}`))
+	doors := map[string]bool{"Evaluate": true, "OpenTx": true, "Orphan": true}
+	missing, via := doorsWithoutAMachineCaller(a, doors, map[string][]string{"Evaluate": {"internal/scheduler/scheduler.go"}})
+	if strings.Join(missing, ",") != "Orphan" || via["OpenTx"] != "Evaluate" {
+		t.Fatalf("guard 2b found %v without a machine caller and OpenTx under %q; want [Orphan] and Evaluate", missing, via["OpenTx"])
+	}
+	missing, _ = doorsWithoutAMachineCaller(a, doors, map[string][]string{})
+	if strings.Join(missing, ",") != "Evaluate,OpenTx,Orphan" {
+		t.Fatalf("guard 2b found %v without a machine caller when nothing calls the store; want all three", missing)
+	}
+}
+
+// machineCallsOf maps a called method or function name to the non-test files outside internal/store
+// (and outside internal/api, which guard 1 holds to calling none) that call it.
+func machineCallsOf(t *testing.T, root string) map[string][]string {
+	t.Helper()
+	out := map[string][]string{}
+	fset := token.NewFileSet()
+	for _, top := range []string{"cmd", "internal"} {
+		err := filepath.WalkDir(filepath.Join(root, top), func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				rel, _ := filepath.Rel(root, path)
+				switch filepath.ToSlash(rel) {
+				case "internal/store", "internal/api", "internal/testdb":
+					return filepath.SkipDir
+				}
+				if d.Name() == "testdata" || d.Name() == "node_modules" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			f, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				return err
+			}
+			rel, _ := filepath.Rel(root, path)
+			ast.Inspect(f, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+					out[sel.Sel.Name] = append(out[sel.Sel.Name], filepath.ToSlash(rel))
+				}
+				return true
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out
 }

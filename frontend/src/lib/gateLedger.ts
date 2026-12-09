@@ -3,7 +3,7 @@
 //
 // Everything the views share with the service card — how a state is said (statePill, PILL_*),
 // how a chip is drawn (CHIP_*), how a reason's tone follows the algebra, how a refusal is spelled
-// (GATE_ERROR_TEXT, failureOf, describeFailure), the transport's words, shortId — lives ONCE in
+// (GATE_ERROR_TEXT, failureOf, describeFailure), the network failure's sentence, shortId — lives ONCE in
 // lib/gate.ts and is re-exported here so the views keep one import. What stays in this module is
 // what only the ledger needs:
 //

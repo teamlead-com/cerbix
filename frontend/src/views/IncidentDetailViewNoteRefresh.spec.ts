@@ -344,6 +344,21 @@ describe("IncidentDetailView: a rejected part of the re-read after a note does n
     expect(updateError(v).exists(), "the post itself did not fail").toBe(false);
   });
 
+  // iter-0232 round 4, item 14: the timeline re-read was judged by refused() alone, so a 200 without a
+  // body emptied the timeline on screen and said nothing.
+  it("the timeline re-read answered 200 without a body: the timeline is kept and the page says it", async () => {
+    const v = await mountView("iP");
+    await postNote(v, "iP");
+    take("GET", UPDATES, "iP").resolve({ data: undefined, error: undefined, response: { ok: true, status: 200 } });
+    take("GET", INCIDENT, "iP").resolve(ok({ ...incidents.iP, title: "Alpha with a postmortem, identified" }));
+    take("GET", POSTMORTEM, "iP").resolve(ok(storedPm("## Summary\nalpha newer summary")));
+    await settle();
+    expect(v.text(), "the incident's answer is applied").toContain("Alpha with a postmortem, identified");
+    expect(v.text(), "the timeline shown is kept").toContain("first alpha note");
+    expect(pageError(v).exists(), "the failed re-read is said").toBe(true);
+    expect(norm(pageError(v).text())).toBe(REFRESH_FAILED);
+  });
+
   it("the postmortem re-read rejected: the incident and the timeline are applied, the postmortem is kept", async () => {
     const v = await mountView("iP");
     await postNote(v, "iP");

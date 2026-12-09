@@ -36,6 +36,12 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, err := h.store.GetUser(r.Context(), p.UserID)
+	if errors.Is(err, store.ErrNotFound) {
+		// The person was deleted after the session named them (iter-0232 round 7): what their next
+		// request gets, whose session went with them.
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	if err != nil {
 		h.serverError(w, "get_user", err)
 		return
@@ -44,7 +50,7 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 	// FR-041a §4.2: writeMe adds the phone (masked, D35) and telephony_enabled.
 	h.writeMe(w, r, map[string]any{
 		"user":         user,
-		"memberships":  p.Memberships,
+		"memberships":  emptyIfNil(p.Memberships),
 		"totp_enabled": totpEnabled,
 	})
 }
@@ -86,6 +92,9 @@ func (h *Handler) listOrganizations(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.serverError(w, "list_organizations", err)
 		return
+	}
+	if orgs == nil {
+		orgs = []domain.Organization{} // a user of no organization: [], never null (iter-0232 round 4)
 	}
 	writeJSON(w, http.StatusOK, orgs)
 }
@@ -167,12 +176,10 @@ func (h *Handler) deleteOrganization(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	orgID := r.PathValue("orgID")
-	// Read first: its slug and name go into the audit row (iter-0230 D). A not-found of the read or
-	// of the delete is 404, any other failure of either a server error.
-	org, err := h.store.GetOrganization(r.Context(), orgID)
-	if err == nil {
-		err = h.store.DeleteOrganization(r.Context(), orgID)
-	}
+	// The store names the organization by slug and name in the audit row it writes with the deletion
+	// (iter-0232 round 7, step 13): an instance-level row (org_id NULL), so it survives the cascade
+	// that removes the organization's own audit rows.
+	err := h.store.DeleteOrganization(r.Context(), orgID, h.requestActor(r))
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not found")
@@ -184,10 +191,6 @@ func (h *Handler) deleteOrganization(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "delete_organization", err)
 		return
 	}
-	// Instance-level audit (org_id NULL) so the row survives the cascade that removes the
-	// org's own audit_logs. It names the organization by slug and name as well as by id: once
-	// the organization is gone, its id alone names nothing (iter-0230 D).
-	h.audit(r, "", "org.delete", "org "+org.Slug+" · "+org.Name+" · id "+orgID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -248,6 +251,10 @@ func (h *Handler) createProject(w http.ResponseWriter, r *http.Request) {
 	proj, err := h.store.CreateProject(r.Context(), orgID, body.Slug, body.Name)
 	if errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "a project with that slug already exists")
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) { // the organization: a global admin names any
+		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
 	if err != nil {
@@ -345,7 +352,7 @@ func (h *Handler) deleteProject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
-	switch err := h.store.DeleteProject(r.Context(), proj.OrgID, proj.ID); {
+	switch err := h.store.DeleteProject(r.Context(), proj.OrgID, proj.ID, h.requestActor(r)); {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not found")
 		return
@@ -356,7 +363,6 @@ func (h *Handler) deleteProject(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "delete_project", err)
 		return
 	}
-	h.audit(r, proj.OrgID, "project.delete", proj.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -377,7 +383,7 @@ func (h *Handler) listMembers(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "list_members", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, members)
+	writeJSON(w, http.StatusOK, emptyIfNil(members))
 }
 
 // memberAccess loads a membership and checks the caller may manage the org it
@@ -456,7 +462,7 @@ func (h *Handler) updateMember(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	updated, err := h.store.UpdateMembershipRole(r.Context(), m.ID, role)
+	updated, err := h.store.UpdateMembershipRole(r.Context(), m.ID, role, h.requestActor(r))
 	if errors.Is(err, store.ErrNotFound) {
 		// Removed (or cascaded with its project) between memberAccess and the write (iter-0206).
 		writeError(w, http.StatusNotFound, "not found")
@@ -466,7 +472,6 @@ func (h *Handler) updateMember(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "update_member", err)
 		return
 	}
-	h.audit(r, m.OrgID, "member.role_change", memberAuditTarget(updated))
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -490,7 +495,7 @@ func (h *Handler) removeMember(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := h.store.DeleteMembership(r.Context(), m.ID); errors.Is(err, store.ErrNotFound) {
+	if _, err := h.store.DeleteMembership(r.Context(), m.ID, h.requestActor(r)); errors.Is(err, store.ErrNotFound) {
 		// Removed (or cascaded with its project) between memberAccess and the write (iter-0206).
 		writeError(w, http.StatusNotFound, "not found")
 		return
@@ -498,7 +503,6 @@ func (h *Handler) removeMember(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "remove_member", err)
 		return
 	}
-	h.audit(r, m.OrgID, "member.remove", memberRemoveAuditTarget(m))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -521,6 +525,9 @@ func (h *Handler) addMember(w http.ResponseWriter, r *http.Request) {
 		Role      string `json:"role"`
 	}
 	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if !h.optionalIDs(w, &body.UserID, &body.ProjectID) {
 		return
 	}
 	// Add by email (an already-provisioned user) when no user_id is given.
@@ -547,13 +554,17 @@ func (h *Handler) addMember(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	created, err := h.store.CreateMembership(r.Context(), m)
-	if err != nil {
-		// FK/constraint violations (unknown user, cross-org project, duplicate).
+	created, err := h.store.CreateMembership(r.Context(), m, h.requestActor(r))
+	if errors.Is(err, store.ErrMembershipRefused) {
+		// The memberships table's own constraints: a duplicate, an unknown user, a project not of the
+		// organization (iter-0232 round 7, step 12). Any other error is the server's.
 		writeError(w, http.StatusBadRequest, "could not create membership")
 		return
 	}
-	h.audit(r, orgID, "member.add", memberAuditTarget(created))
+	if err != nil {
+		h.serverError(w, "create_membership", err)
+		return
+	}
 	h.logEvent(r, "member_added", "org_id", orgID, "target_user_id", created.UserID, "role", string(created.Role))
 	writeJSON(w, http.StatusCreated, created)
 }
@@ -713,6 +724,22 @@ func (h *Handler) serverError(w http.ResponseWriter, op string, err error) {
 	if sentence, sqlstate, ok := requestValueRefused(err); ok {
 		h.logger.Info("api_request_value_refused", "op", op, "sqlstate", sqlstate)
 		writeError(w, http.StatusBadRequest, sentence)
+		return
+	}
+	// iter-0232 round 6 (item 10): the person acting was deleted while the request ran, and the
+	// write's foreign key on its actor refused it (store.ActingUserGone). Nothing was kept, and the
+	// person no longer exists: the answer their next request gets, 401, not a server failure.
+	if store.ActingUserGone(err) {
+		h.logger.Info("api_actor_deleted_meanwhile", "op", op)
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	// iter-0232 round 7 (the owner's rule for every route): a deadlock victim (40P01) is 503 with
+	// Retry-After: 1, a foreign key that met its row deleted meanwhile (23503) is 409 — each with a
+	// sentence of its own and one WARN line naming the operation (and the constraint), never the
+	// database's value or text. Nothing of the request was kept. A door that answers either itself
+	// (above, or in its handler) keeps its answer; this is what no door claimed.
+	if auth.WriteStoreConflict(w, h.logger, op, err) {
 		return
 	}
 	h.logger.Error("api_error", "op", op, "error", err.Error())

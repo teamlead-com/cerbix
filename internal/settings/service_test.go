@@ -9,8 +9,12 @@ import (
 	"time"
 
 	"github.com/teamlead-com/cerbix/internal/domain"
+	"github.com/teamlead-com/cerbix/internal/store"
 	"github.com/teamlead-com/cerbix/internal/telephony"
 )
+
+// fixtureAuditActor is the principal a test's save names (iter-0232 round 7, step 13).
+var fixtureAuditActor = store.AuditActor{ViaToken: true, Label: "token:fixture"}
 
 type fakeStore struct {
 	s             domain.InstanceSettings
@@ -21,7 +25,7 @@ type fakeStore struct {
 }
 
 func (f *fakeStore) EncryptionKeyConfigured() bool { return !f.noKey }
-func (f *fakeStore) SaveTelephonySettings(_ context.Context, ts domain.TelephonySettings, opts domain.TelephonySaveOptions) error {
+func (f *fakeStore) SaveTelephonySettings(_ context.Context, ts domain.TelephonySettings, opts domain.TelephonySaveOptions, _ store.AuditActor) error {
 	f.telephonySave = append(f.telephonySave, opts)
 	if f.telephonyErr != nil {
 		return f.telephonyErr
@@ -141,10 +145,10 @@ func TestSaveTelephonyValidatesPersistsAndRefreshes(t *testing.T) {
 	bad := domain.TelephonySettings{Enabled: true, Provider: domain.TelephonyProviderGenericHTTP,
 		GenericHTTP: domain.TelephonyGenericHTTP{Method: "POST", URL: "https://sms.example/send",
 			ContentType: "application/json", BodyTemplate: `{"to":"{{to}}"}`}}
-	if err := svc.SaveTelephony(ctx, bad, domain.TelephonySaveOptions{}); !errors.Is(err, telephony.ErrTemplate) {
+	if err := svc.SaveTelephony(ctx, bad, domain.TelephonySaveOptions{}, fixtureAuditActor); !errors.Is(err, telephony.ErrTemplate) {
 		t.Fatalf("bad template: err = %v", err)
 	}
-	if err := svc.SaveTelephony(ctx, domain.TelephonySettings{SMSMaxSegments: 7}, domain.TelephonySaveOptions{}); !errors.Is(err, domain.ErrInvalidTelephonySettings) {
+	if err := svc.SaveTelephony(ctx, domain.TelephonySettings{SMSMaxSegments: 7}, domain.TelephonySaveOptions{}, fixtureAuditActor); !errors.Is(err, domain.ErrInvalidTelephonySettings) {
 		t.Fatalf("bad segments: err = %v", err)
 	}
 	if len(fs.telephonySave) != 0 {
@@ -156,7 +160,7 @@ func TestSaveTelephonyValidatesPersistsAndRefreshes(t *testing.T) {
 	good.GenericHTTP.BodyTemplate = `{"to":"{{to}}","text":"{{text}}"}`
 	good.GenericHTTP.Method = "post"
 	opts := domain.TelephonySaveOptions{ConfirmUnroutable: true}
-	if err := svc.SaveTelephony(ctx, good, opts); err != nil {
+	if err := svc.SaveTelephony(ctx, good, opts, fixtureAuditActor); err != nil {
 		t.Fatalf("save: %v", err)
 	}
 	if got := svc.Telephony(); !got.Configured || !got.Enabled || got.GenericHTTP.Method != "POST" || got.VoiceLanguage != "en-US" {
@@ -171,7 +175,7 @@ func TestSaveTelephonyValidatesPersistsAndRefreshes(t *testing.T) {
 	off := good
 	off.Enabled = false
 	var sw *domain.ServicesWithoutRouteError
-	if err := svc.SaveTelephony(ctx, off, domain.TelephonySaveOptions{}); !errors.As(err, &sw) {
+	if err := svc.SaveTelephony(ctx, off, domain.TelephonySaveOptions{}, fixtureAuditActor); !errors.As(err, &sw) {
 		t.Fatalf("store refusal: err = %v", err)
 	}
 	if !svc.Telephony().Enabled {
@@ -199,7 +203,7 @@ func TestSaveTelephonySavesADisabledGenericHTTPDraftTemplate(t *testing.T) {
 	draft := domain.TelephonySettings{Enabled: false, Provider: domain.TelephonyProviderGenericHTTP,
 		GenericHTTP: domain.TelephonyGenericHTTP{Method: "POST", URL: "https://sms.example/send",
 			BodyTemplate: `{"to":"{{to}}","text":"{{text}}"}`}}
-	if err := svc.SaveTelephony(ctx, draft, domain.TelephonySaveOptions{}); err != nil {
+	if err := svc.SaveTelephony(ctx, draft, domain.TelephonySaveOptions{}, fixtureAuditActor); err != nil {
 		t.Fatalf("disabled generic_http with a draft template: %v; want saved", err)
 	}
 	if got := svc.Telephony(); got.Enabled || got.GenericHTTP.ContentType != "" ||
@@ -224,7 +228,7 @@ func TestCurrentTelephonyProviderReadsTheStoreNotTheSnapshot(t *testing.T) {
 	saved := domain.TelephonySettings{Enabled: true, Provider: domain.TelephonyProviderGenericHTTP,
 		GenericHTTP: domain.TelephonyGenericHTTP{Method: "POST", URL: "https://sms.example/send",
 			ContentType: telephony.ContentTypeJSON, BodyTemplate: `{"to":"{{to}}","text":"{{text}}"}`}}
-	if err := replica1.SaveTelephony(ctx, saved, domain.TelephonySaveOptions{}); err != nil {
+	if err := replica1.SaveTelephony(ctx, saved, domain.TelephonySaveOptions{}, fixtureAuditActor); err != nil {
 		t.Fatalf("save on replica 1: %v", err)
 	}
 
@@ -301,7 +305,7 @@ func TestSaveTelephonyQuotaLimits(t *testing.T) {
 	} {
 		ts := base
 		set(&ts)
-		if err := svc.SaveTelephony(ctx, ts, domain.TelephonySaveOptions{}); !errors.Is(err, domain.ErrInvalidTelephonySettings) {
+		if err := svc.SaveTelephony(ctx, ts, domain.TelephonySaveOptions{}, fixtureAuditActor); !errors.Is(err, domain.ErrInvalidTelephonySettings) {
 			t.Fatalf("a 0 limit: err = %v", err)
 		}
 	}
@@ -310,7 +314,7 @@ func TestSaveTelephonyQuotaLimits(t *testing.T) {
 	}
 	limited := base
 	limited.QuotaSMSSegments, limited.ProjectQuotaCallMinutes = &one, &many
-	if err := svc.SaveTelephony(ctx, limited, domain.TelephonySaveOptions{}); err != nil {
+	if err := svc.SaveTelephony(ctx, limited, domain.TelephonySaveOptions{}, fixtureAuditActor); err != nil {
 		t.Fatalf("save: %v", err)
 	}
 	got := svc.Telephony()
@@ -319,7 +323,7 @@ func TestSaveTelephonyQuotaLimits(t *testing.T) {
 		t.Fatalf("snapshot quotas = %v %v %v %v", got.QuotaSMSSegments, got.QuotaCallMinutes,
 			got.ProjectQuotaSMSSegments, got.ProjectQuotaCallMinutes)
 	}
-	if err := svc.SaveTelephony(ctx, base, domain.TelephonySaveOptions{}); err != nil {
+	if err := svc.SaveTelephony(ctx, base, domain.TelephonySaveOptions{}, fixtureAuditActor); err != nil {
 		t.Fatalf("save without limits: %v", err)
 	}
 	if got := svc.Telephony(); got.QuotaSMSSegments != nil || got.ProjectQuotaCallMinutes != nil {

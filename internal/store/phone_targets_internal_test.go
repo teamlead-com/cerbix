@@ -112,7 +112,7 @@ func TestPhoneTargets(t *testing.T) {
 
 	// Telephony in effect: a voice channel under generic_http, then telephony off for everyone.
 	w.telephony(t, true, domain.TelephonyProviderGenericHTTP)
-	if _, err := w.st.CreateProjectMembership(w.ctx, w.project, a, domain.RoleViewer); err != nil {
+	if _, err := w.st.CreateProjectMembership(w.ctx, w.project, a, domain.RoleViewer, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	got = targets()

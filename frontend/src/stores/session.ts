@@ -1,6 +1,7 @@
 import { defineStore } from "pinia";
 
 import { api } from "@/api/client";
+import { refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import type { PhoneCodeSend } from "@/lib/phone";
 import { useLive } from "@/stores/live";
@@ -31,6 +32,16 @@ interface State {
   // know it, and a code sent from another tab or device would make a stored one a lie. It goes with
   // the number it belonged to.
   phoneCodeSend: PhoneCodeSend | null;
+}
+
+// iter-0232 round 4, item 19: reads of the session can overlap (the router's read, a re-read after a
+// telephony save or a sign-in). Each call takes the next number; only the call holding the newest one
+// applies its answer, so an older answer that arrives last changes nothing.
+let fetchMeGeneration = 0;
+
+/** A person is someone with an id: a user object whose `id` is a non-empty string. */
+function isPerson(u: unknown): u is User {
+  return typeof u === "object" && u !== null && typeof (u as { id?: unknown }).id === "string" && (u as { id: string }).id !== "";
 }
 
 export const useSession = defineStore("session", {
@@ -98,23 +109,49 @@ export const useSession = defineStore("session", {
     },
   },
   actions: {
-    async fetchMe() {
-      const { data, response } = await api.GET("/api/v1/me");
-      this.loaded = true;
-      if (response.status === 401 || !data) {
+    // Reads the session; answers whether the person is signed in as far as the store knows.
+    // iter-0232 (D-0297) item 11: only a 401 says the session is gone. Any other answer that does not
+    // carry the session — another refusal, with or without a body, a 2xx without a body — and a rejected
+    // request is a failed READ, not a sign-out: what the store knows stays as it was, and nothing is
+    // thrown. With no person known, `loaded` stays (or goes back to) false: the session is unknown, and
+    // the router reads it again instead of sending the visitor to the login page.
+    // Round 4, item 19: an answer to a call that is no longer the newest is not applied; that call
+    // answers what the store knows.
+    async fetchMe(): Promise<boolean> {
+      const generation = ++fetchMeGeneration;
+      let res;
+      try {
+        res = await api.GET("/api/v1/me");
+      } catch {
+        if (generation !== fetchMeGeneration) return this.user !== null;
+        return this.sessionReadFailed();
+      }
+      if (generation !== fetchMeGeneration) return this.user !== null;
+      const { data, response } = res;
+      if (response?.status === 401) {
+        this.loaded = true;
         this.user = null;
         this.memberships = [];
         this.totpEnabled = false;
         this.clearPhoneState();
         return false;
       }
-      this.user = data.user ?? null;
+      // iter-0232 round 3, item 14: a 200 whose body names no person is not the session either — a
+      // signed-out visitor is answered 401 — so it is a failed read, not a sign-out. Round 4, item 19: nor
+      // is a user without a non-empty string id, which names no one.
+      if (refused(res) || !data || !isPerson(data.user)) return this.sessionReadFailed();
+      this.loaded = true;
+      this.user = data.user;
       this.memberships = data.memberships ?? [];
       this.totpEnabled = data.totp_enabled ?? false;
       this.setPhone(data.phone ?? null);
       this.telephonyEnabled = data.telephony_enabled === true;
       this.telephonyCanCall = data.telephony_can_call === true;
       this.telephonyVoiceLanguage = data.telephony_voice_language ?? null;
+      return true;
+    },
+    sessionReadFailed(): boolean {
+      if (this.user === null) this.loaded = false;
       return this.user !== null;
     },
     // Account → Phone holds the answer of a phone write here, so the other surfaces see it at once.
@@ -136,9 +173,11 @@ export const useSession = defineStore("session", {
     // Build info for the sidebar footer — fetched once per session.
     async fetchVersion() {
       if (this.version) return;
-      const { data } = await api.GET("/api/v1/version");
-      this.version = data?.version ?? "";
-      this.commit = data?.commit ?? "";
+      // Best-effort: a refused or rejected read leaves the footer without a version, never a wrong one.
+      const res = await api.GET("/api/v1/version").catch(() => null);
+      if (res === null || unread(res) || !res.data) return;
+      this.version = res.data.version ?? "";
+      this.commit = res.data.commit ?? "";
     },
     // Sign out, then leave the SPA for the destination the server names (sec-hardening-2 H-9b).
     // POST /auth/logout answers 200 {"redirect_to": …}: fetch must not follow a redirect to an

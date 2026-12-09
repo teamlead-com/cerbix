@@ -40,6 +40,13 @@ func (h *Handler) routingReferenceError(w http.ResponseWriter, operation string,
 		writeError(w, http.StatusBadRequest, "routing reference is not in this project")
 		return true
 	}
+	// A participant that is not a channel id at all (item 18, iter-0232): the request's, answered with
+	// the sentence the handler's own check gives it, never as a server failure.
+	var participant *store.OnCallParticipantError
+	if errors.As(err, &participant) {
+		writeError(w, http.StatusBadRequest, participantNotChannelSentence(participant.Position))
+		return true
+	}
 	h.serverError(w, operation, err)
 	return true
 }

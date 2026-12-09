@@ -85,7 +85,8 @@ UPDATE monitor_schedule s
 // from the SAME transaction that creates the generation.
 //
 // It is deliberately paired with `writeRevisionTimeline` at the same FIVE sites — the four
-// `revisionFenceSetSQL` bumps plus `insertMonitorTx` — because both answer the same question about
+// `revisionFenceSetSQL` bumps plus `insertMonitorTx` (migration 00128 pairs its own copies of the
+// three, frozen at schema 128 since iter-0232 round 8) — because both answer the same question about
 // one write: phase A records what the new generation IS, and this records what the OLD one covered
 // and what the new one expects. A source scan holds the pairing
 // (`TestEveryGenerationCreatingSiteSyncsTheSchedule`), for the reason phase A's guard exists: the compiler

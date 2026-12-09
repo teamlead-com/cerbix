@@ -8,7 +8,8 @@ import { useWorkspace } from "@/stores/workspace";
 // iter-0223 review round 1. Three properties of the monitor form:
 // 1. A multi-region set is the set the person pressed Save on: every field the members and the quorum
 //    composite are sent with is read when Save is pressed, so an edit of the form, or the reset a
-//    workspace switch makes, while the members are being created changes nothing that is sent.
+//    workspace switch makes, while the set is being created changes nothing that is sent. Since
+//    iter-0232 round 5 the set is one request (POST …/monitor-sets), held here while the form changes.
 // 2. A workspace switch drops the project-secret choices of the scenario's and the canary's
 //    bindings and closes a half-filled binding, as it drops the credential's secret reference: the
 //    next project may hold a secret of the same name, and the binding would silently point at it.
@@ -69,6 +70,7 @@ let pending: Pending[] = [];
 let held = new Set<string>();
 let calls: { method: string; path: string; key: string; body: Obj | undefined }[] = [];
 const MONITORS = "/api/v1/projects/{projectID}/monitors";
+const SETS = "/api/v1/projects/{projectID}/monitor-sets";
 const POLICIES = "/api/v1/projects/{projectID}/escalation-policies";
 const SECRETS = "/api/v1/projects/{projectID}/secrets";
 
@@ -84,6 +86,7 @@ function answer(method: string, path: string, p: Record<string, string>): unknow
   // other project's secret without a word.
   if (path === SECRETS) return ok([{ id: `s-${p.projectID}`, name: "api-token" }]);
   if (method === "POST" && path === MONITORS) return ok({ id: `new-${p.projectID}` });
+  if (method === "POST" && path === SETS) return ok({ composite: { id: `set-${p.projectID}` }, members: [] });
   return ok([]);
 }
 function call(method: string) {
@@ -155,14 +158,14 @@ beforeEach(() => {
 });
 
 describe("a multi-region set is the set Save was pressed on", () => {
-  it("sends the later members and the quorum composite the fields read when Save was pressed, not edits made meanwhile", async () => {
-    held.add(`POST ${MONITORS}`);
+  it("sends the members and the quorum composite the fields read when Save was pressed, not edits made meanwhile", async () => {
+    held.add(`POST ${SETS}`);
     const w = await mountView();
     await fillMultiRegionSet(w);
     await w.find("form").trigger("submit");
-    const first = take("POST", MONITORS, "pA");
+    const set = take("POST", SETS, "pA");
 
-    // The person keeps editing while the first member is being created.
+    // The person keeps editing while the set is being created.
     await nameInput(w).setValue("renamed");
     await w.find('[data-testid="monitor-description"]').setValue("something else");
     const tag = w.find('input[placeholder="add tag…"]');
@@ -175,14 +178,13 @@ describe("a multi-region set is the set Save was pressed on", () => {
     await autoIncident.trigger("click");
     await w.findAll('button[role="switch"]')[0].trigger("click"); // Enabled → off
 
-    first.resolve(ok({ id: "m-geo1" }));
-    await flushPromises();
-    take("POST", MONITORS, "pA").resolve(ok({ id: "m-geo2" }));
-    await flushPromises();
-    take("POST", MONITORS, "pA").resolve(ok({ id: "m-group" }));
+    set.resolve(ok({ composite: { id: "m-group" }, members: [{ id: "m-geo1" }, { id: "m-geo2" }] }));
     await flushPromises();
 
-    const [m1, m2, comp] = monitorPosts().map((c) => c.body!);
+    expect(monitorPosts(), "the set is one request of its own").toEqual([]);
+    const body = set.body!;
+    const [m1, m2] = body.members;
+    const comp = body.composite;
     expect(m1.name).toBe("alpha-api @ geo1");
     expect(m2.name).toBe("alpha-api @ geo2");
     for (const m of [m1, m2]) {
@@ -200,27 +202,25 @@ describe("a multi-region set is the set Save was pressed on", () => {
     expect(comp.timeout_seconds).toBe(10);
     expect(comp.enabled).toBe(true);
     expect(comp.auto_incident).toBe(true);
-    expect(comp.config).toEqual({ children: "m-geo1,m-geo2", mode: "quorum", quorum: "1" });
+    expect(comp.config, "the server sets the composite's children, mode and quorum").toBeUndefined();
+    expect(body.quorum).toBe(1);
   });
 
   it("keeps the composite's escalation policy when a workspace switch resets the form during the set's creation", async () => {
-    held.add(`POST ${MONITORS}`);
+    held.add(`POST ${SETS}`);
     const w = await mountView();
     await fillMultiRegionSet(w);
     await w.find("form").trigger("submit");
-    take("POST", MONITORS, "pA").resolve(ok({ id: "m-geo1" }));
+    const set = take("POST", SETS, "pA");
 
     await switchTo("oB", "pB"); // the watcher empties form.escalation_policy_id
     await flushPromises();
-    take("POST", MONITORS, "pA").resolve(ok({ id: "m-geo2" }));
-    await flushPromises();
-    take("POST", MONITORS, "pA").resolve(ok({ id: "m-group" }));
+    set.resolve(ok({ composite: { id: "m-group" }, members: [{ id: "m-geo1" }, { id: "m-geo2" }] }));
     await flushPromises();
 
-    const comp = monitorPosts()[2];
-    expect(comp.key).toBe("pA");
-    expect(comp.body!.escalation_policy_id).toBe("ep-pA");
-    expect(comp.body!.config.quorum).toBe("1");
+    expect(set.key).toBe("pA");
+    expect(set.body!.composite.escalation_policy_id).toBe("ep-pA");
+    expect(set.body!.quorum).toBe(1);
     expect(push).not.toHaveBeenCalled();
   });
 });

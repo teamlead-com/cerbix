@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -461,7 +463,7 @@ func TestASameBoundaryDeclarationDoesNotDiscardUnrelatedWork(t *testing.T) {
 	for rev := int64(1); rev <= 2; rev++ {
 		if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 			Monitors: []string{f.http, f.redis}, SLI: []string{f.http},
-		}, rev, DeclarationOptions{CreatedBy: "op"}); err != nil {
+		}, rev, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 			t.Fatalf("declaration %d: %v", rev, err)
 		}
 	}
@@ -487,7 +489,8 @@ func TestASameBoundaryDeclarationDoesNotDiscardUnrelatedWork(t *testing.T) {
 // models a database where small batches fit and a 60-bucket one does not. drainRepair's generous
 // deadline hides this, so the slices here are the scheduler's own 250 ms.
 func TestLongRepairProgressesUnderProductionSlices(t *testing.T) {
-	st, ctx := declStore(t)
+	st, _ := declStore(t)
+	ctx := sliceLoopContext(t) // the slices and the reads after them: their wall time is the host's
 	f := adoptedService(t, st, ctx)
 	leaderSliceFor(t, st, ctx, 80)
 
@@ -509,61 +512,226 @@ func TestLongRepairProgressesUnderProductionSlices(t *testing.T) {
 		t.Fatalf("test setup: range %s is shorter than the hour-sized batch that cannot fit", to.Sub(from))
 	}
 
-	if _, err := st.pool.Exec(ctx, `
-		CREATE FUNCTION iter0198_slow_bucket() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN PERFORM pg_sleep(0.005); RETURN NEW; END $$;
-		CREATE TRIGGER iter0198_slow_bucket BEFORE UPDATE ON service_reliability_buckets
-		   FOR EACH ROW EXECUTE FUNCTION iter0198_slow_bucket()`); err != nil {
-		t.Fatalf("slow-bucket trigger: %v", err)
-	}
-	t.Cleanup(func() {
-		if _, err := st.pool.Exec(context.Background(), `
-			DROP TRIGGER IF EXISTS iter0198_slow_bucket ON service_reliability_buckets;
-			DROP FUNCTION IF EXISTS iter0198_slow_bucket()`); err != nil {
-			t.Errorf("drop slow-bucket trigger: %v", err)
-		}
-	})
+	// Every bucket write of the service bumps a counter first (nextval is not rolled back with the
+	// batch): a slice that wrote buckets and moved no cursor is the livelock's signature
+	// (progressingRepairSlice). The counter and the trigger are this test's own (testtrigger_internal_test.go).
+	seq, writes := slowReachCounter(t, st, ctx)
+	bucketWriteTrigger(t, st, ctx, f.serviceID, fmt.Sprintf(`PERFORM nextval(%s); PERFORM pg_sleep(0.005)`, sqlLiteral(seq)))
 
 	// The slices' own 250 ms is this test's subject; the claim and the closing lifecycle write each
 	// slice runs under lifecycleWriteBound are not. A refusal of either is run again on a fresh
-	// session from the durable cursor (budgetLeader); "no failure counted" is checked after every
-	// attempt, refused or not.
+	// session from the durable cursor (budgetLeader). A slice that moves no cursor is run again too
+	// when it is a host miss — the host did not fit even its first batch of one bucket — and only
+	// then (progressingRepairSlice). Every slice must move the cursor, so the range completes in at
+	// most one slice per bucket; the former bound of twelve slices was a throughput figure of an
+	// idle host (batch growth has its own test, TestBatchSizeAdapts), not the livelock.
+	ctx = sliceLoopContext(t)
 	leader := electBudgetLeader(t, st, ctx)
-	noFailureCounted := func(i int) func(bool, error) {
-		return func(bool, error) {
-			if _, attempts := repairRangeState(t, st, ctx, rid); attempts != 0 {
-				t.Fatalf("slice %d counted a failure (attempts=%d): running out of slice is a stop, not an error", i, attempts)
-			}
-		}
-	}
-
+	maxSlices := int(to.Sub(from) / domain.CanonicalBucket)
 	prev := from
 	state := ""
-	for i := 0; i < 12 && state != "complete"; i++ {
-		if _, err := leader.repairSlice(ctx, 250*time.Millisecond, claimOrLifecycleRefusals, noFailureCounted(i)); err != nil {
-			t.Logf("slice %d: %v", i, err)
+	for i := 0; state != "complete"; i++ {
+		if i >= maxSlices {
+			t.Fatalf("range not complete after %d slices that each moved the cursor (cursor %s of [%s, %s))", i, prev, from, to)
 		}
 		var cursor time.Time
-		var attempts int
+		cursor, state = progressingRepairSlice(t, st, ctx, leader, rid, i, 250*time.Millisecond, writes,
+			"running out of slice is a stop, not an error")
+		prev = cursor
+	}
+	if fact, ok := readFact(t, st, ctx, f.serviceID, base.Add(time.Minute)); !ok || fact.good != domain.CanonicalBucket.Microseconds() {
+		t.Errorf("first held minute after repair: %+v exists=%v, want GOOD", fact, ok)
+	}
+}
+
+// sliceLoopContext is the context a loop of production slices runs on: the store's 60 s test
+// context bounds a whole test, and a loaded host that needs one slice per bucket, some of them run
+// twice, can spend that on the loop alone. It only stops a hang; no assertion reads it.
+func sliceLoopContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// slowReachCounter creates a SEQUENCE of this test's own, which a bucket-write trigger bumps before
+// its slow or refusing statement, and returns its name and how often that statement was reached.
+// nextval is not rolled back with the batch, so the count survives the refusal it precedes.
+func slowReachCounter(t *testing.T, st *Store, ctx context.Context) (string, func() int64) {
+	t.Helper()
+	return testSequence(t, st, ctx, "test_slow_reached")
+}
+
+// sliceThatReaches runs slice i of the range rid under rule until an attempt reaches the statement
+// the test is about — reached() grows — at most maxRepairSliceTries times (a miss is never read
+// as a result, so the bound only stops the test), and returns that attempt's
+// answer. An attempt that did not reach it ran out between statements on this host: it sent the
+// statement nothing, so it is no result. Nor is one that reached it and answered what again
+// accepts (when set): a closing write the host did not fit into the slice's reserve. The queue is put back as it was before the slice — its
+// durable cursor included, which a batch committed before running out may have moved — and the
+// slice runs again on a fresh session (iter-0232 item 28).
+func sliceThatReaches(t *testing.T, st *Store, ctx context.Context, leader *budgetLeader, rid string, i int,
+	rule sliceRule, reached func() int64, again func(error) bool) error {
+	t.Helper()
+	cursor, _ := repairRangeState(t, st, ctx, rid)
+	var misses []string
+	for try := 1; try <= maxRepairSliceTries; try++ {
+		snap, err := snapshotRepairQueue(ctx, st)
+		if err != nil {
+			t.Fatalf("snapshot the repair queue: %v", err)
+		}
+		// Judged on the LAST attempt budgetLeader ran: an earlier one that reached the statement and
+		// was run again for a refused closing write says nothing about the answer of the last.
+		last, lastReached := reached(), false
+		_, err = leader.repairSlice(ctx, 250*time.Millisecond, rule, func(bool, error) {
+			now := reached()
+			lastReached, last = now > last, now
+		})
+		if lastReached && (again == nil || !again(err)) {
+			return err
+		}
+		misses = append(misses, fmt.Sprintf("attempt %d: %v", try, err))
+		t.Logf("slice %d, attempt %d: never reached the statement under test, run again: %v", i, try, err)
+		if err := rearmRepairQueue(ctx, st, snap); err != nil {
+			t.Fatalf("re-arm the repair queue: %v", err)
+		}
+		if _, err := st.pool.Exec(ctx, `UPDATE service_repair_ranges SET cursor_at = $2 WHERE id = $1`, rid, cursor); err != nil {
+			t.Fatalf("put the cursor back: %v", err)
+		}
+		if err := leader.elect(ctx); err != nil {
+			t.Fatalf("re-elect: %v", err)
+		}
+	}
+	t.Fatalf("slice %d never reached the statement under test in %d attempts:\n%s", i, maxRepairSliceTries, strings.Join(misses, "\n"))
+	return nil
+}
+
+// isReleaseRefusal: the closing RELEASE of a slice refused for its budget. A slice whose answer
+// it is chose release — the classification under test — and the host did not fit the write into
+// the slice's reserve; a slice that chose to fail the range answers a fail write's refusal or the
+// failure itself, never this.
+func isReleaseRefusal(err error) bool {
+	return isLifecycleWriteRefusal(err) && strings.HasPrefix(err.Error(), "store: release repair range:")
+}
+
+// repairSliceMissed reports whether a production repair slice that moved no cursor was a HOST
+// miss (iter-0232 item 28): it committed nothing because the host did not fit the slice's first
+// batch — one bucket — into what the slice had left, not because the code made no progress. Two
+// answers are that: nil, from a slice whose remainder was spent before it sent the batch (by the
+// claim, on a loaded host: errSliceBudget releases the range at its cursor), and the D-0267 fault
+// of a first batch of one bucket refused in flight (the range failed with the budget's own error).
+// The livelock this file guards opens with a batch that fits no slice — sixty 5 ms bucket writes
+// against the 210 ms a 250 ms slice gives its batches — and moves no cursor on any attempt, so a
+// bounded retry of a miss cannot hide it.
+func repairSliceMissed(err error) bool {
+	return err == nil || IsSliceBudgetRefusal(err) || (errors.Is(err, errRepairRangeFailed) && refusedInFlight(err))
+}
+
+// maxRepairSliceTries bounds every attempt of one slice (progressingRepairSlice) or of one reach
+// (sliceThatReaches), the host misses included: a host that fits nothing into a slice two hundred
+// times running is not one these tests can say anything on.
+const maxRepairSliceTries = 200
+
+// progressingRepairSlice runs slice i of the range rid — RunServiceRepairSlice with a deadline
+// `within` from each attempt's start, claim and closing lifecycle refusals run again
+// (budgetLeader) — until it moves the range's durable cursor or completes it, and returns the
+// cursor and state it left. writes counts the bucket writes the test's trigger saw. It gives up, as
+// the livelock, after hostAttempts attempts that wrote buckets and released them uncommitted, or
+// after maxRepairSliceTries attempts in all.
+//
+// Every attempt, the ones budgetLeader runs again included, is judged against the cursor IT
+// started from: one that moved the cursor must have counted no failure (fault names what a counted
+// failure means for the test); one that moved nothing must be a host miss (repairSliceMissed), its
+// counted D-0267 fault included. A counted fault of a miss is undone — the queue is put back as it
+// was before the slice, the durable cursor kept — so it cannot back the range off for the next
+// slice. A slice that moved nothing runs again on a fresh session. Anything else is fatal at once.
+func progressingRepairSlice(t *testing.T, st *Store, ctx context.Context, leader *budgetLeader, rid string,
+	i int, within time.Duration, writes func() int64, fault string) (time.Time, string) {
+	t.Helper()
+	readRange := func() (cursor time.Time, state string, attempts int) {
+		t.Helper()
 		if err := st.pool.QueryRow(ctx,
 			`SELECT COALESCE(cursor_at, range_start), state, attempts FROM service_repair_ranges WHERE id=$1`,
 			rid).Scan(&cursor, &state, &attempts); err != nil {
 			t.Fatalf("read range: %v", err)
 		}
+		return cursor, state, attempts
+	}
+	before, _, _ := readRange()
+	var misses []string
+	evidence := 0
+	for try := 1; evidence < hostAttempts && try <= maxRepairSliceTries; try++ {
+		snap, err := snapshotRepairQueue(ctx, st)
+		if err != nil {
+			t.Fatalf("snapshot the repair queue: %v", err)
+		}
+		from := before // the cursor the next attempt starts from: a retried one resumes at the durable cursor
+		lastWrites, lastWrote := writes(), false
+		_, err = leader.repairSlice(ctx, within, claimOrLifecycleRefusals, func(_ bool, err error) {
+			now := writes()
+			lastWrote, lastWrites = now > lastWrites, now
+			cursor, state, attempts := readRange()
+			moved := state == "complete" || cursor.After(from)
+			if attempts != 0 && (moved || !repairSliceMissed(err)) {
+				t.Fatalf("slice %d counted a failure (attempts=%d, cursor %s from %s, answer %v): %s",
+					i, attempts, cursor, from, err, fault)
+			}
+			from = cursor
+		})
+		cursor, state, attempts := readRange()
 		if attempts != 0 {
-			t.Fatalf("slice %d counted a failure (attempts=%d): running out of slice is a stop, not an error", i, attempts)
+			// The last attempt was a miss that counted its D-0267 fault (checked above).
+			if err := rearmRepairQueue(ctx, st, snap); err != nil {
+				t.Fatalf("re-arm the repair queue: %v", err)
+			}
 		}
-		if state != "complete" && !cursor.After(prev) {
-			t.Fatalf("slice %d made no progress: cursor still %s of [%s, %s)", i, cursor, from, to)
+		if state == "complete" || cursor.After(before) {
+			if err != nil {
+				t.Logf("slice %d: %v", i, err)
+			}
+			if state == "running" {
+				// The slice moved the cursor and its closing release was refused (a loaded host's
+				// write ran out of the slice: `release repair range: … i/o timeout`). By design the
+				// range then stays running until its lease lapses (releaseRepairRange, repairLease
+				// 60 s) and the next claim resumes it at the durable cursor; the next slice's
+				// attempts, about 50 s in all, would each find nothing to claim and end the test as
+				// the livelock (iter-0232, 1 in 153 under load). Moving the expiry into the past
+				// stands in for the clock, as TestACrashedLeadersClaimIsReclaimedAfterItsLease does;
+				// the progress is already judged, and the next slice is judged from this cursor.
+				if _, xerr := st.pool.Exec(ctx,
+					`UPDATE service_repair_ranges SET lease_expires_at = now() - interval '1 second'
+					  WHERE id=$1 AND state='running'`, rid); xerr != nil {
+					t.Fatalf("lapse the lease of the unreleased range: %v", xerr)
+				}
+			}
+			return cursor, state
 		}
-		prev = cursor
+		if !repairSliceMissed(err) {
+			t.Fatalf("slice %d made no progress (cursor still %s) and answered %v", i, cursor, err)
+		}
+		// Only one kind of miss is evidence of the livelock: an attempt that WROTE buckets, moved no
+		// cursor and answered nothing. A first batch of one bucket refused in flight is failed, not
+		// released (D-0267), so correct code never answers nothing after a write it did not commit;
+		// a large opening batch refused in flight is released and does. A miss that wrote nothing (the
+		// claim spent the slice) or failed the range says nothing about the opening batch, and does
+		// not count towards the hostAttempts that end the test.
+		if err == nil && lastWrote {
+			evidence++
+		}
+		misses = append(misses, fmt.Sprintf("attempt %d: %v (attempts=%d)", try, err, attempts))
+		t.Logf("slice %d, attempt %d: the host fitted no bucket into the slice, run again: %v", i, try, err)
+		if attempts == 0 {
+			if err := rearmRepairQueue(ctx, st, snap); err != nil {
+				t.Fatalf("re-arm the repair queue: %v", err)
+			}
+		}
+		if err := leader.elect(ctx); err != nil {
+			t.Fatalf("re-elect: %v", err)
+		}
 	}
-	if state != "complete" {
-		t.Fatalf("range not complete after 12 production slices (cursor %s of [%s, %s))", prev, from, to)
-	}
-	if fact, ok := readFact(t, st, ctx, f.serviceID, base.Add(time.Minute)); !ok || fact.good != domain.CanonicalBucket.Microseconds() {
-		t.Errorf("first held minute after repair: %+v exists=%v, want GOOD", fact, ok)
-	}
+	t.Fatalf("slice %d made no progress in %d attempts, %d of them writing buckets it then released uncommitted (cursor still %s) — the livelock:\n%s",
+		i, len(misses), evidence, before, strings.Join(misses, "\n"))
+	return time.Time{}, ""
 }
 
 // lateRepairRange plants a sealed UNKNOWN stretch and one late GOOD 90 minutes back with no later
@@ -588,26 +756,23 @@ func lateRepairRange(t *testing.T) (*Store, context.Context, string, time.Time) 
 	return st, ctx, rid, base
 }
 
-// bucketWriteTrigger runs `body` (PL/pgSQL) before every bucket UPDATE, and is dropped with a
-// fresh context so a failing test cannot leave it behind on the shared database.
-func bucketWriteTrigger(t *testing.T, st *Store, ctx context.Context, body string) {
+// bucketWriteTrigger runs `body` (PL/pgSQL) before every bucket UPDATE of the service serviceID — of
+// that service only, so no other writer of the bucket table is slowed or refused — under a trigger of
+// this test's own (plantTrigger), dropped after the test.
+func bucketWriteTrigger(t *testing.T, st *Store, ctx context.Context, serviceID, body string) {
 	t.Helper()
-	if _, err := st.pool.Exec(ctx, `
-		CREATE FUNCTION iter0198_bucket_write() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN `+body+`; RETURN NEW; END $$;
-		CREATE TRIGGER iter0198_bucket_write BEFORE UPDATE ON service_reliability_buckets
-		   FOR EACH ROW EXECUTE FUNCTION iter0198_bucket_write()`); err != nil {
-		t.Fatalf("bucket-write trigger: %v", err)
+	plantTrigger(t, st, ctx, "test_bucket_write", "BEFORE UPDATE", "service_reliability_buckets",
+		"NEW.service_id = "+sqlLiteral(serviceID)+"::uuid", body)
+}
+
+// rangeServiceID is the service of the repair range rid.
+func rangeServiceID(t *testing.T, st *Store, ctx context.Context, rid string) string {
+	t.Helper()
+	var id string
+	if err := st.pool.QueryRow(ctx, `SELECT service_id FROM service_repair_ranges WHERE id = $1`, rid).Scan(&id); err != nil {
+		t.Fatalf("read the range's service: %v", err)
 	}
-	t.Cleanup(func() {
-		clean, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := st.pool.Exec(clean, `
-			DROP TRIGGER IF EXISTS iter0198_bucket_write ON service_reliability_buckets;
-			DROP FUNCTION IF EXISTS iter0198_bucket_write()`); err != nil {
-			t.Errorf("drop bucket-write trigger: %v", err)
-		}
-	})
+	return id
 }
 
 func repairRangeState(t *testing.T, st *Store, ctx context.Context, rid string) (cursor time.Time, attempts int) {
@@ -620,36 +785,81 @@ func repairRangeState(t *testing.T, st *Store, ctx context.Context, rid string) 
 	return cursor, attempts
 }
 
+// A slice that moved the cursor and whose closing release then failed leaves the range running
+// until its lease lapses (releaseRepairRange): by design, and the next claim resumes it. The
+// slice loop of TestLongRepairProgressesUnderProductionSlices and
+// TestRepairTailTimeoutOnOneBucketIsNotAFault (progressingRepairSlice) must give the next slice
+// the range instead of judging a lease it cannot outwait as the livelock. Under load the -count=200
+// gate met it as `release repair range: … write tcp …: i/o timeout`, an error no budget rule runs
+// again (iter-0232); here a trigger refuses every release after committed progress while slice 0
+// runs. A loaded host can end slice 0 without a release after progress (a later statement of the
+// slice refused for its budget, say): that attempt proves nothing either way and is run again on a
+// fresh store (untilTheHostKeepsUp).
+func TestASliceWhoseReleaseFailedLeavesTheNextSliceTheRange(t *testing.T) {
+	untilTheHostKeepsUp(t, func(int) string {
+		st, ctx, rid, _ := lateRepairRange(t)
+		seq, writes := slowReachCounter(t, st, ctx)
+		// 90 buckets at 5 ms each do not fit one 250 ms slice, so slice 0 ends with a release.
+		bucketWriteTrigger(t, st, ctx, rangeServiceID(t, st, ctx, rid), fmt.Sprintf(`PERFORM nextval(%s); PERFORM pg_sleep(0.005)`, sqlLiteral(seq)))
+		var start time.Time
+		if err := st.pool.QueryRow(ctx,
+			`SELECT COALESCE(cursor_at, range_start) FROM service_repair_ranges WHERE id=$1`, rid).Scan(&start); err != nil {
+			t.Fatalf("read the starting cursor: %v", err)
+		}
+		// Only a release of this range after committed progress: a missed attempt moves no cursor.
+		dropRefusal := plantTrigger(t, st, ctx, "test_refuse_release", "BEFORE UPDATE", "service_repair_ranges",
+			"OLD.id = "+sqlLiteral(rid)+"::uuid", fmt.Sprintf(`
+				IF OLD.state = 'running' AND NEW.state = 'pending' AND OLD.cursor_at > '%s'::timestamptz THEN
+					RAISE EXCEPTION 'iter0232: a release after progress is refused';
+				END IF`, start.UTC().Format(time.RFC3339Nano)))
+		defer dropRefusal()
+
+		ctx = sliceLoopContext(t)
+		leader := electBudgetLeader(t, st, ctx)
+		c0, _ := progressingRepairSlice(t, st, ctx, leader, rid, 0, 250*time.Millisecond, writes, "a refused release counted as a fault")
+		var state string
+		if err := st.pool.QueryRow(ctx, `SELECT state FROM service_repair_ranges WHERE id=$1`, rid).Scan(&state); err != nil {
+			t.Fatalf("read the range: %v", err)
+		}
+		if state != "running" {
+			return fmt.Sprintf("slice 0 left the range %q: it ended without a release after progress", state)
+		}
+		dropRefusal()
+		c1, s1 := progressingRepairSlice(t, st, ctx, leader, rid, 1, 250*time.Millisecond, writes, "a refused release counted as a fault")
+		if s1 != "complete" && !c1.After(c0) {
+			t.Fatalf("slice 1 left the cursor at %s, not past slice 0's %s", c1, c0)
+		}
+		return ""
+	})
+}
+
 // A healthy bucket that fits a FRESH slice is not a fault because it did not fit the slice's TAIL.
-// At 75 ms per bucket write the first bucket commits, the batch stays at one, and the next bucket
-// meets what is left of the slice. That is the slice running out (iter-0198 re-review #2,
-// Important): counting it would back the range off 5 s, 10 s, 20 s … after every slice that made
-// progress. Scenario from the reviewer's reproducer.
+// The first bucket commits, the batch stays at one, and a later bucket meets what is left of the
+// slice. That is the slice running out (iter-0198 re-review #2, Important): counting it would back
+// the range off 5 s, 10 s, 20 s … after every slice that made progress. Scenario from the
+// reviewer's reproducer.
+//
+// The reproducer's numbers were 75 ms per bucket in a 250 ms slice. What the scenario needs is
+// their proportions, not their size: a bucket that fits a fresh slice's 210 ms of batches with room
+// for the claim, more than the 30 % of what is left that would double the batch (adaptRepairBatch:
+// the batch must stay at one, or the refusal is released for its size and not for the progress
+// this test is about), and a tail that no bucket fits. 350 ms in a 1 s slice keeps them — 350 >
+// 0.3 × 960, 3 × 350 > 960 — and leaves the claim and the statements around each bucket 600 ms
+// instead of 135 ms: on a loaded host the claim alone took 300 ms, and with 75 ms no fresh slice
+// fitted its first bucket in twenty attempts (iter-0232 item 28).
 func TestRepairTailTimeoutOnOneBucketIsNotAFault(t *testing.T) {
-	st, ctx, rid, base := lateRepairRange(t)
-	bucketWriteTrigger(t, st, ctx, `PERFORM pg_sleep(0.075)`)
+	const slice, bucket = time.Second, 350 * time.Millisecond
+	st, ctx, rid, _ := lateRepairRange(t)
+	seq, writes := slowReachCounter(t, st, ctx)
+	bucketWriteTrigger(t, st, ctx, rangeServiceID(t, st, ctx, rid), fmt.Sprintf(`PERFORM nextval(%s); PERFORM pg_sleep(%g)`, sqlLiteral(seq), bucket.Seconds()))
 	// A refused claim or closing lifecycle write (lifecycleWriteBound, not this test's subject) is
 	// run again from the durable cursor (budgetLeader); "no failure counted" is checked after every
-	// attempt.
+	// attempt that moved the cursor. A slice in which the host did not fit even its first bucket is
+	// not the tail this test is about, and is run again (progressingRepairSlice).
+	ctx = sliceLoopContext(t)
 	leader := electBudgetLeader(t, st, ctx)
-
-	prev := base
 	for i := 0; i < 3; i++ {
-		if _, err := leader.repairSlice(ctx, 250*time.Millisecond, claimOrLifecycleRefusals, func(bool, error) {
-			if _, attempts := repairRangeState(t, st, ctx, rid); attempts != 0 {
-				t.Fatalf("slice %d: running out at the slice's tail counted as a fault (attempts=%d)", i, attempts)
-			}
-		}); err != nil {
-			t.Logf("slice %d: %v", i, err)
-		}
-		cursor, attempts := repairRangeState(t, st, ctx, rid)
-		if !cursor.After(prev) {
-			t.Fatalf("test setup: slice %d committed nothing — one 75 ms bucket must fit a fresh slice", i)
-		}
-		if attempts != 0 {
-			t.Fatalf("slice %d: running out at the slice's tail counted as a fault (attempts=%d)", i, attempts)
-		}
-		prev = cursor
+		progressingRepairSlice(t, st, ctx, leader, rid, i, slice, writes, "running out at the slice's tail counted as a fault")
 	}
 }
 
@@ -663,55 +873,38 @@ func TestRepairTailTimeoutOnOneBucketIsNotAFault(t *testing.T) {
 // batch: the test proves slice 0 reached it — i.e. that its release came from a 57014 being
 // remapped — instead of trusting that it did. On a database slow enough that slice 0 runs out
 // BETWEEN statements (errSliceBudget, which releases on its own), the remap would go unexercised and
-// the old version of this guard passed with the remap disabled (iter-0198 re-review #3); that case
-// now fails as a setup error, never as a green result.
+// the old version of this guard passed with the remap disabled (iter-0198 re-review #3); such a
+// slice is never a green result. It is run again from the same queue until one reaches the slow
+// statement (sliceThatReaches, iter-0232 item 28: under load most slices 0 ran out first, and the
+// test failed as a setup error on every run).
 func TestRepairTimeoutIsAReleaseAfterProgressAndAFaultOnAFreshBucket(t *testing.T) {
 	st, ctx, rid, base := lateRepairRange(t)
-	if _, err := st.pool.Exec(ctx, `CREATE SEQUENCE iter0198_slow_reached`); err != nil {
-		t.Fatalf("reach counter: %v", err)
-	}
-	t.Cleanup(func() {
-		clean, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := st.pool.Exec(clean, `DROP SEQUENCE IF EXISTS iter0198_slow_reached`); err != nil {
-			t.Errorf("drop reach counter: %v", err)
-		}
-	})
-	reached := func() int64 {
-		t.Helper()
-		var n int64
-		if err := st.pool.QueryRow(ctx,
-			`SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM iter0198_slow_reached`).Scan(&n); err != nil {
-			t.Fatalf("read reach counter: %v", err)
-		}
-		return n
-	}
+	seq, reached := slowReachCounter(t, st, ctx)
 	// Registered after the sequence, so cleanup drops the trigger before the sequence it calls.
-	bucketWriteTrigger(t, st, ctx, fmt.Sprintf(
-		`IF NEW.bucket_start >= '%s'::timestamptz THEN PERFORM nextval('iter0198_slow_reached'); PERFORM pg_sleep(1); END IF`,
-		base.Add(time.Minute).Format(time.RFC3339)))
+	bucketWriteTrigger(t, st, ctx, rangeServiceID(t, st, ctx, rid), fmt.Sprintf(
+		`IF NEW.bucket_start >= '%s'::timestamptz THEN PERFORM nextval(%s); PERFORM pg_sleep(1); END IF`,
+		base.Add(time.Minute).Format(time.RFC3339), sqlLiteral(seq)))
 	// A refused CLAIM (lifecycleWriteBound) is run again on a fresh session (budgetLeader). Slice 0's
-	// closing release is not: a retry would open a fresh slice on the slow bucket and count the fault
-	// that slice 1 exists to show, so a refused release there stays this test's failure. Slice 1's
-	// closing fail write is run again from the same cursor, which meets the same slow bucket again.
+	// closing release is not run again by budgetLeader: that would open a fresh slice on the slow
+	// bucket and count the fault that slice 1 exists to show. A refused RELEASE proves the slice
+	// chose release, so sliceThatReaches runs the whole slice 0 again from the range's start
+	// instead (isReleaseRefusal). Slice 1's closing fail write is run again from the same cursor,
+	// which meets the same slow bucket again.
+	ctx = sliceLoopContext(t)
 	leader := electBudgetLeader(t, st, ctx)
 
+	// A slice that never reaches the slow statement (it ran out between statements) leaves the
+	// remap unexercised: it is run again from the same queue (sliceThatReaches), never read as a
+	// result — on a loaded host that is most slices 0 (iter-0232 item 28).
 	first := base.Add(time.Minute)
-	if _, err := leader.repairSlice(ctx, 250*time.Millisecond, claimRefusals, nil); err != nil {
+	if err := sliceThatReaches(t, st, ctx, leader, rid, 0, claimRefusals, reached, isReleaseRefusal); err != nil {
 		t.Errorf("slice 0: a timeout after progress must release, got %v", err)
-	}
-	if n := reached(); n < 1 {
-		t.Fatalf("test setup: slice 0 never reached the slow statement (it ran out between statements), so the 57014 remap was not exercised")
 	}
 	if cursor, attempts := repairRangeState(t, st, ctx, rid); !cursor.Equal(first) || attempts != 0 {
 		t.Fatalf("slice 0: cursor=%s attempts=%d, want %s and 0", cursor, attempts, first)
 	}
 
-	before := reached()
-	_, err := leader.repairSlice(ctx, 250*time.Millisecond, claimOrLifecycleRefusals, nil)
-	if reached() <= before {
-		t.Fatalf("test setup: slice 1 never reached the slow statement")
-	}
+	err := sliceThatReaches(t, st, ctx, leader, rid, 1, claimOrLifecycleRefusals, reached, nil)
 	if !isStatementTimeout(err) {
 		t.Errorf("slice 1: a bucket that does not fit a fresh slice must fail with 57014, got %v", err)
 	}
@@ -727,24 +920,31 @@ func TestRepairTimeoutIsAReleaseAfterProgressAndAFaultOnAFreshBucket(t *testing.
 // (The former TestRepairLockTimeoutKeepsTheFailurePath stated the opposite.)
 func TestRepairLockTimeoutIsAReleaseAfterProgressAndAFaultOnAFreshBucket(t *testing.T) {
 	st, ctx, rid, base := lateRepairRange(t)
-	bucketWriteTrigger(t, st, ctx, fmt.Sprintf(
-		`IF NEW.bucket_start >= '%s'::timestamptz THEN RAISE EXCEPTION 'iter0198 forced lock timeout' USING ERRCODE = '55P03'; END IF`,
-		base.Add(time.Minute).Format(time.RFC3339)))
+	// The refusing statement bumps a SEQUENCE first (nextval is not rolled back with the batch), so
+	// the test knows a slice reached it — a slice that ran out between statements before it releases
+	// at the same cursor with no error and proves nothing about the 55P03 (iter-0232 item 28).
+	seq, reached := slowReachCounter(t, st, ctx)
+	bucketWriteTrigger(t, st, ctx, rangeServiceID(t, st, ctx, rid), fmt.Sprintf(
+		`IF NEW.bucket_start >= '%s'::timestamptz THEN PERFORM nextval(%s); RAISE EXCEPTION 'iter0198 forced lock timeout' USING ERRCODE = '55P03'; END IF`,
+		base.Add(time.Minute).Format(time.RFC3339), sqlLiteral(seq)))
 	// A refused claim (lifecycleWriteBound) is run again on a fresh session (budgetLeader). Slice 0's
-	// closing release is not: a retry would open a fresh slice on the refusing bucket and count the
-	// fault that slice 1 exists to show. Slice 1's closing fail write is run again from the same
-	// cursor, which meets the same refusing bucket again.
+	// closing release is not run again by budgetLeader: that would open a fresh slice on the refusing
+	// bucket and count the fault that slice 1 exists to show. A refused RELEASE proves the slice
+	// chose release, so sliceThatReaches runs the whole slice 0 again from the range's start
+	// instead (isReleaseRefusal). Slice 1's closing fail write is run again from the same cursor,
+	// which meets the same refusing bucket again.
+	ctx = sliceLoopContext(t)
 	leader := electBudgetLeader(t, st, ctx)
 
 	first := base.Add(time.Minute)
-	if _, err := leader.repairSlice(ctx, 250*time.Millisecond, claimRefusals, nil); err != nil {
+	if err := sliceThatReaches(t, st, ctx, leader, rid, 0, claimRefusals, reached, isReleaseRefusal); err != nil {
 		t.Errorf("slice 0: a lock timeout after progress must release, got %v", err)
 	}
 	if cursor, attempts := repairRangeState(t, st, ctx, rid); !cursor.Equal(first) || attempts != 0 {
 		t.Fatalf("slice 0: cursor=%s attempts=%d, want %s and 0 — a lock timeout after progress is the slice ending", cursor, attempts, first)
 	}
 
-	_, err := leader.repairSlice(ctx, 250*time.Millisecond, claimOrLifecycleRefusals, nil)
+	err := sliceThatReaches(t, st, ctx, leader, rid, 1, claimOrLifecycleRefusals, reached, nil)
 	if pgErrCode(err) != "55P03" {
 		t.Errorf("slice 1: a fresh bucket refused by its lock bound must fail with the 55P03, got %v", err)
 	}

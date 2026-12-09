@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -143,14 +144,42 @@ func (s *Store) ListSubscribersByPage(ctx context.Context, pageID string) ([]dom
 }
 
 // DeleteSubscriber removes a subscriber of the given page (the page id guards
-// against cross-page deletion by id).
-func (s *Store) DeleteSubscriber(ctx context.Context, pageID, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM subscribers WHERE id = $1 AND status_page_id = $2`, id, pageID)
+// against cross-page deletion by id). Its `subscriber.remove` audit row is written in its
+// transaction, naming the actor and the page — never the address (iter-0232 round 7, step 13).
+func (s *Store) DeleteSubscriber(ctx context.Context, pageID, id string, actor AuditActor) error {
+	if err := actor.valid(); err != nil {
+		return err
+	}
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		// The page's tenant, then the actor (lock_order.go): the audit row asks for the organization.
+		if err := keyShareComponentTenantTx(ctx, tx, pageID, "", "", ""); err != nil {
+			return err
+		}
+		if err := keyShareActorTx(ctx, tx, actor); err != nil {
+			return err
+		}
+		var orgID, slug string
+		err := tx.QueryRow(ctx, `SELECT org_id, slug FROM status_pages WHERE id = $1`, pageID).Scan(&orgID, &slug)
+		if noRows(err) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `DELETE FROM subscribers WHERE id = $1 AND status_page_id = $2`, id, pageID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return insertAuditTx(ctx, tx, orgID, actor, "subscriber.remove", SubscriberRemoveAuditTarget(slug))
+	})
+	if errors.Is(err, ErrNotFound) {
+		return ErrNotFound
+	}
 	if err != nil {
 		return fmt.Errorf("store: delete subscriber: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
 	}
 	return nil
 }

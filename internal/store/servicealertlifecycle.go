@@ -49,10 +49,14 @@ type episodeCloseFilter struct {
 //
 // It must be called BEFORE the removal it accompanies: the episode rows are read through
 // `service_id`, and once the service row is gone the database has (correctly) nulled that column.
+//
+// actor is the principal whose act this close is — a deletion, a policy edit — and nil for a machine
+// (a file provider's apply). It is handed to the incident's resolve, which then writes the
+// incident.status row naming it (FR-026 §2): the resolve is a consequence of that principal's act.
 func closeServiceEpisodesTx(
 	ctx context.Context, tx pgx.Tx, asOf time.Time,
 	serviceID, projectID, serviceSlug string,
-	filter episodeCloseFilter, reason domain.ServiceAlertCloseReason,
+	filter episodeCloseFilter, reason domain.ServiceAlertCloseReason, actor *AuditActor,
 ) (int, error) {
 	// One statement closes and hands back what the payloads need. Doing it as UPDATE ... RETURNING
 	// rather than SELECT-then-UPDATE is what makes two concurrent lifecycle writers unable to both
@@ -161,9 +165,12 @@ func closeServiceEpisodesTx(
 	// this phase kept discovering it did not have.
 	//
 	// BURN closes never touch it. A budget alert is not the outage record, and `burn_disabled` or
-	// `rule_removed` say nothing about whether the service is down.
-	if healthEnded {
-		if _, err := resolveServiceIncidentTx(ctx, tx, nil, serviceID, lifecycleResolutionBody(reason)); err != nil {
+	// `rule_removed` say nothing about whether the service is down. A close filtered to the burn
+	// signal ends no health episode, so `healthEnded` is false for it anyway; the filter is stated
+	// as well so that the incident-door guard (internal/api, guard 2) can read from a burn-only call
+	// that its resolve cannot run — the call's constant filter closes this branch.
+	if healthEnded && filter.signal != domain.ServiceSignalBurn {
+		if _, err := resolveServiceIncidentTx(ctx, tx, nil, actor, serviceID, lifecycleResolutionBody(reason)); err != nil {
 			return 0, err
 		}
 	}

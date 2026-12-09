@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 
 import { api } from "@/api/client";
+import { refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
 import { useSession } from "@/stores/session";
@@ -55,9 +56,16 @@ async function load() {
       params: { path: { projectID: req.project } },
     });
     if (!isCurrent(req)) return;
+    // iter-0232 round 3 (rule 3): a refusal with or without a body, or a 2xx without one, is no list —
+    // never "No services yet."; a JSON null list is an empty list.
+    if (unread(res)) {
+      rows.value = [];
+      error.value = "Could not load services.";
+      return;
+    }
     rows.value = res.data ?? [];
     // Recorded under the project the read was SENT for, and only from an answer that has a list.
-    if (res.data) ws.noteServiceCount(req.project, rows.value.length);
+    ws.noteServiceCount(req.project, rows.value.length);
   } catch {
     if (gen === generation) error.value = "Could not load services.";
   } finally {
@@ -96,7 +104,7 @@ async function create() {
       body: { slug: newSlug.value.trim(), name: newName.value.trim() || undefined },
     });
     if (!isCurrent(req)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       createError.value = (res.error as { error?: string })?.error || "Could not create the service.";
       return;
     }
@@ -227,7 +235,7 @@ watch(() => [ws.orgId, ws.projectId], tenantChanged);
                 </td>
               </tr>
 
-              <tr v-if="!rows.length && !loading">
+              <tr v-if="!rows.length && !loading && !error">
                 <td colspan="4" class="px-4 py-10 text-center text-[13px] text-ink-3">
                   No services yet.
                   <button v-if="canWrite" type="button" class="text-accent hover:underline" @click="openCreate">Declare the first one.</button>

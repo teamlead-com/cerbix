@@ -3,6 +3,7 @@ package domain
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -623,10 +624,9 @@ type GateOverrideApplied struct {
 // back on a ledger read so the by-id response is the decision as it was. Every field follows
 // the D7 presence table: a nil pointer is ABSENT on the wire, never null.
 type GateDecisionEvidence struct {
-	EvaluatedWindows   []GateEvaluatedWindow `json:"evaluated_windows,omitempty"`
-	UnoverriddenAction *GateAction           `json:"unoverridden_action,omitempty"`
-	UnknownBehavior    *GateUnknownBehavior  `json:"unknown_behavior,omitempty"`
-	MaxSealLagSeconds  *int                  `json:"max_seal_lag_seconds,omitempty"`
+	UnoverriddenAction *GateAction          `json:"unoverridden_action,omitempty"`
+	UnknownBehavior    *GateUnknownBehavior `json:"unknown_behavior,omitempty"`
+	MaxSealLagSeconds  *int                 `json:"max_seal_lag_seconds,omitempty"`
 
 	TargetID           *string    `json:"target_id,omitempty"`
 	Objective          *float64   `json:"objective,omitempty"`
@@ -642,6 +642,21 @@ type GateDecisionEvidence struct {
 	CoverageState      *GateCoverageState     `json:"coverage_state,omitempty"`
 	Override           *GateOverrideApplied   `json:"override,omitempty"`
 	FactsFreshUntil    *time.Time             `json:"facts_fresh_until,omitempty"`
+}
+
+// GateEvaluatedWindows is a decision's target inventory, `evaluated_windows`: one entry per target of
+// an all-windows decision, in canonical order. It is always an array on the wire — `[]` for a
+// one-window or NOT_CONFIGURED decision, which evaluates no inventory, and for an all-windows decision
+// of a service with no target — never absent and never null (iter-0232 round 6): openapi.yaml marks
+// it required.
+type GateEvaluatedWindows []GateEvaluatedWindow
+
+// MarshalJSON answers a nil inventory as [].
+func (w GateEvaluatedWindows) MarshalJSON() ([]byte, error) {
+	if w == nil {
+		return []byte("[]"), nil
+	}
+	return json.Marshal([]GateEvaluatedWindow(w))
 }
 
 // GateEvaluatedWindow preserves one target inventory member and its window-scoped reasons.
@@ -686,6 +701,9 @@ type GateDecision struct {
 	// Override (in the evidence) is the same override with its attribution.
 	OverrideID    *string    `json:"override_id,omitempty"`
 	SealedThrough *time.Time `json:"sealed_through,omitempty"`
+	// EvaluatedWindows is the ledger's evaluated_windows column, so it is no part of the evidence:
+	// always present, [] when no window was evaluated (GateEvaluatedWindows).
+	EvaluatedWindows GateEvaluatedWindows `json:"evaluated_windows"`
 
 	GateDecisionEvidence
 }

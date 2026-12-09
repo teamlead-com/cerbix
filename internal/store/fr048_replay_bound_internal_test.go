@@ -45,7 +45,7 @@ func holdReplayBlocker(t *testing.T, st *Store, ctx context.Context, rowID strin
 	}
 	var err error
 	if rowID == "" {
-		_, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, outboxReplayLockKey)
+		_, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, st.lockKeys.outboxReplay)
 	} else {
 		_, err = tx.Exec(ctx, `SELECT 1 FROM outbox_events WHERE id = $1 FOR UPDATE`, rowID)
 	}
@@ -66,7 +66,7 @@ func othersOnReplayKey(t *testing.T, st *Store, except int) []int {
 		 WHERE locktype = 'advisory' AND objsubid = 1
 		   AND classid::bigint = ($1::bigint >> 32) AND objid::bigint = ($1::bigint & 4294967295)
 		   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-		   AND pid <> $2 AND pid <> pg_backend_pid()`, outboxReplayLockKey, except)
+		   AND pid <> $2 AND pid <> pg_backend_pid()`, st.lockKeys.outboxReplay, except)
 	if err != nil {
 		t.Fatalf("read pg_locks: %v", err)
 	}
@@ -149,11 +149,11 @@ type replayCall struct {
 
 var replayCalls = []replayCall{
 	{"ReplayDeadOutbox", func(ctx context.Context, st *Store, f replayFixture) error {
-		_, err := st.ReplayDeadOutbox(ctx, f.h)
+		_, err := st.ReplayDeadOutbox(ctx, f.h, fixtureActor)
 		return err
 	}},
 	{"ReplayAllDeadOutbox", func(ctx context.Context, st *Store, f replayFixture) error {
-		_, err := st.ReplayAllDeadOutbox(ctx)
+		_, err := st.ReplayAllDeadOutbox(ctx, fixtureActor)
 		return err
 	}},
 }
@@ -281,7 +281,7 @@ func TestACancelledReplayLeavesNoTransactionAndNoLock(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() { done <- call.run(cctx, st, f) }()
-			if blocked, err := waitBlockedOrDone(t, st, done); !blocked {
+			if blocked, err := waitBlockedOrDone(t, st, b.pid, done); !blocked {
 				t.Fatalf("%s did not wait for the replay lock: %v", call.name, err)
 			}
 			cancel()

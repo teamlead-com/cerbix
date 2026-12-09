@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"github.com/teamlead-com/cerbix/internal/dispatch"
@@ -99,7 +100,7 @@ func (c *regionCapabilities) resolveLedger(ctx context.Context, s *Scheduler) {
 	// AMQP: something must be CONSUMING the v4 queue.
 	if s.credentialLiveRegions != nil {
 		if ready, err := s.credentialLiveRegions.LiveLedgerJobRegions(ctx); err != nil {
-			s.logger.Warn("ledger_carrier_capability_lookup_failed", "error", err.Error())
+			s.stepFailed(ctx, slog.LevelWarn, "ledger_carrier_capability_lookup_failed", "error", err.Error())
 		} else {
 			for region := range ready {
 				if c.servedHere(region) {
@@ -111,7 +112,7 @@ func (c *regionCapabilities) resolveLedger(ctx context.Context, s *Scheduler) {
 	// Pull: an AGENT must have declared it, which is a different question with a different source.
 	// Announced on the heartbeat as `capabilities->>'ledger'`.
 	if ready, err := s.store.LiveLedgerReadyAgentRegions(ctx, agentLivenessWindow); err != nil {
-		s.logger.Warn("ledger_agent_capability_lookup_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelWarn, "ledger_agent_capability_lookup_failed", "error", err.Error())
 	} else {
 		for region := range ready {
 			if c.servedByAgents(region) {
@@ -135,12 +136,12 @@ func (c *regionCapabilities) resolveCredential(ctx context.Context, s *Scheduler
 	// Capability 1 is the floor for the generation-2 carrier; the floor rises with the emitted
 	// generation, never independently of it.
 	if ready, err := s.store.LiveCredentialReadyAgentRegions(ctx, agentLivenessWindow, dispatch.EnvelopeV1); err != nil {
-		s.logger.Warn("credential_agent_capability_lookup_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelWarn, "credential_agent_capability_lookup_failed", "error", err.Error())
 	} else {
 		c.credentialPull = ready
 	}
 	if ready, err := s.store.LiveCredentialReadyAgentRegions(ctx, agentLivenessWindow, dispatch.EnvelopeV2); err != nil {
-		s.logger.Warn("credential_agent_capability_lookup_failed", "error", err.Error())
+		s.stepFailed(ctx, slog.LevelWarn, "credential_agent_capability_lookup_failed", "error", err.Error())
 	} else {
 		for region := range ready {
 			if c.servedByAgents(region) {
@@ -150,12 +151,12 @@ func (c *regionCapabilities) resolveCredential(ctx context.Context, s *Scheduler
 	}
 	if s.credentialLiveRegions != nil {
 		if ready, err := s.credentialLiveRegions.LiveCredentialJobRegions(ctx); err != nil {
-			s.logger.Warn("credential_worker_capability_lookup_failed", "error", err.Error())
+			s.stepFailed(ctx, slog.LevelWarn, "credential_worker_capability_lookup_failed", "error", err.Error())
 		} else {
 			c.credentialAMQP = ready
 		}
 		if ready, err := s.credentialLiveRegions.LiveCredentialV3JobRegions(ctx); err != nil {
-			s.logger.Warn("credential_worker_capability_lookup_failed", "error", err.Error())
+			s.stepFailed(ctx, slog.LevelWarn, "credential_worker_capability_lookup_failed", "error", err.Error())
 		} else {
 			for region := range ready {
 				if c.servedHere(region) {

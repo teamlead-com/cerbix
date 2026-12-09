@@ -17,6 +17,7 @@ import (
 	"github.com/teamlead-com/cerbix/internal/config"
 	"github.com/teamlead-com/cerbix/internal/fileprovider"
 	"github.com/teamlead-com/cerbix/internal/store"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 type applyCall struct {
@@ -92,6 +93,7 @@ type fakeSession struct {
 	attemptsByPath int
 	noChange       bool   // when true, every apply reports NoChange (steady-state no-op)
 	applyErrProj   string // when non-empty, ApplyFileManagedBundle fails for this project
+	applyErr       error  // with applyErrProj: the error it fails with (nil: ErrBundleTenantNotFound)
 
 	fenced     []fencedCall // every fenced call in order, refused ones included
 	refuse     func(fencedCall) bool
@@ -151,6 +153,9 @@ func (s *fakeSession) ApplyFileManagedBundle(_ context.Context, _ string, dp *fi
 	}
 	s.calls = append(s.calls, applyCall{dp.Organization, dp.Project, len(dp.Monitors), path, allowAbsence})
 	if s.applyErrProj != "" && dp.Project == s.applyErrProj {
+		if s.applyErr != nil {
+			return store.ApplyResult{}, s.applyErr
+		}
 		return store.ApplyResult{}, store.ErrBundleTenantNotFound
 	}
 	return store.ApplyResult{Organization: dp.Organization, Project: dp.Project, NoChange: s.noChange}, nil
@@ -481,19 +486,36 @@ func TestReconcileDegradedOnUnreadableDir(t *testing.T) {
 	}
 }
 
+// iter-0232 item 30: no key a test draws (testdb.LockKey) lies in the file providers' range, so a
+// test cannot take the lock of a provider running against the same database, nor a provider a
+// test's. The range is fileProviderLeaderNamespace | 56 hashed bits — its top byte is 0x46 for
+// every name — and the tests' namespace has top byte 0x54.
+func TestTheTestLockKeysAreOutsideTheProviderRange(t *testing.T) {
+	if fileProviderLeaderNamespace>>56 == testdb.LockKeyNamespace>>56 {
+		t.Fatalf("the file providers' namespace and the tests' share their top byte %#x", fileProviderLeaderNamespace>>56)
+	}
+	for _, name := range []string{"platform", "acme", "failover-probe", "two-live-replica-probe", ""} {
+		if k := leaderKeyFor(name); k>>56 != fileProviderLeaderNamespace>>56 || testdb.IsLockKey(k) {
+			t.Fatalf("provider key %#x of %q is outside its namespace or inside the tests'", k, name)
+		}
+	}
+	for i := 0; i < 1000; i++ {
+		if k := testdb.LockKey(); k>>56 == fileProviderLeaderNamespace>>56 || (k+0xFFFF)>>56 == fileProviderLeaderNamespace>>56 {
+			t.Fatalf("test key %#x lies in the file providers' range", k)
+		}
+	}
+}
+
 // TestLeaderKeyDerivation covers §12: each provider elects on its own advisory key, distinct
-// per name, in the file-provider namespace and away from the scheduler (…0001) and migrate
-// (…0002) keys.
+// per name, in the file-provider namespace and away from the scheduler and migrate keys.
 func TestLeaderKeyDerivation(t *testing.T) {
 	a := leaderKeyFor("platform")
 	b := leaderKeyFor("acme")
 	if a == b {
 		t.Fatal("distinct provider names must derive distinct leader keys")
 	}
-	const schedulerKey = 0x6365726269780001
-	const migrateKey = 0x6365726269780002
 	for _, k := range []int64{a, b} {
-		if k == schedulerKey || k == migrateKey {
+		if k == store.SchedulerLeaderLockKey || k == store.MigrateLockKey {
 			t.Fatalf("provider leader key %#x collides with a reserved key", k)
 		}
 		if k>>56 != 0x46 {
@@ -838,6 +860,40 @@ func TestLastSuccessOnlyOnCleanScan(t *testing.T) {
 	}
 	if fm.lastSuccess != 0 {
 		t.Fatalf("a scan with rejections must NOT advance last_success, got %d", fm.lastSuccess)
+	}
+}
+
+// iter-0232 round 4 (review P2-6): a slug_taken refusal — a project's own monitor holds the bundle's
+// slug — is named in last_error and counted, and holds last_success back like any other refusal of the
+// scan (spec §16); the scan's other bundles still apply. Once the conflict is gone, a clean scan advances
+// it again. Round 3 made it an exception and advanced last_success past it.
+func TestASlugTakenRefusalHoldsLastSuccessBack(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "a.yaml", bundle("acme", "payments"))
+	write(t, dir, "b.yaml", bundle("acme", "billing"))
+	fa := &fakeApplier{}
+	fa.sess().applyErrProj = "payments"
+	fa.sess().applyErr = &fileprovider.BundleError{Reason: fileprovider.ReasonSlugTaken, UID: "api", Slug: "api",
+		Msg: `the slug "api" is held by another monitor of the project`}
+	fm := &fakeMetrics{}
+	p := testProvider(dir, fa).WithMetrics(fm)
+	rep := p.reconcile(context.Background(), fa.sess())
+	if rep.Rejected != 1 || rep.Applied != 1 {
+		t.Fatalf("report %+v; want billing applied and payments refused", rep)
+	}
+	if want := `slug_taken [api]: the slug "api" is held by another monitor of the project`; rep.LastError != want {
+		t.Fatalf("last error %q; want %q", rep.LastError, want)
+	}
+	if fm.lastSuccess != 0 {
+		t.Fatalf("a scan with a slug_taken refusal advanced last_success: %d", fm.lastSuccess)
+	}
+	// The conflict resolved: the next scan is clean and advances last_success.
+	fa.sess().applyErrProj, fa.sess().applyErr = "", nil
+	if rep := p.reconcile(context.Background(), fa.sess()); rep.Rejected != 0 {
+		t.Fatalf("the scan after the conflict was resolved: %+v; want no rejection", rep)
+	}
+	if fm.lastSuccess == 0 {
+		t.Fatal("a clean scan after the conflict was resolved did not advance last_success")
 	}
 }
 

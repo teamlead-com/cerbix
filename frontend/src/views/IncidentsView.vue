@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { api } from "@/api/client";
+import { refusalText, refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
 import IncidentSubjectChip from "@/components/IncidentSubjectChip.vue";
@@ -42,8 +43,7 @@ const postmortem = ref<Postmortem | null>(null);
 // then does not say there is none (iter-0229). A postmortem that does not exist answers 404.
 const pmUnread = ref(false);
 const affected = ref<Monitor | null>(null);
-/** A read the server refused: an error answer — also one whose body was empty — not a 2xx. */
-const refusedRead = (r: { error?: unknown; response?: { ok?: boolean } }) => r.error !== undefined || r.response?.ok === false;
+/** A read: `refused()` (lib/apiResult) tells an error answer — also one whose body was empty — from a 2xx. */
 type ReadAnswer<T> = { data?: T; error?: unknown; response?: { ok?: boolean; status?: number } };
 /** A read whose request was rejected (fetch threw), as a failed answer with no status: it is never a 404. */
 const REJECTED_READ: ReadAnswer<never> = { data: undefined, error: {}, response: { ok: false, status: 0 } };
@@ -70,12 +70,13 @@ async function loadSubjectNames(list: Incident[], scope: ProjectScope) {
       : Promise.resolve(null),
   ]);
   if (!isCurrent(scope)) return;
+  // Best-effort names (the chips still state the kind): a refused read names nothing (rule 3: judged).
   const s: Record<string, string> = {};
   // The list endpoint returns each service WRAPPED with its rollup counts, so the identity is nested.
-  for (const v of svcs?.data ?? []) if (v.service?.id) s[v.service.id] = v.service.slug || v.service.name || "";
+  if (svcs && !unread(svcs)) for (const v of svcs.data ?? []) if (v.service?.id) s[v.service.id] = v.service.slug || v.service.name || "";
   serviceSlugs.value = s;
   const m: Record<string, string> = {};
-  for (const v of mons?.data ?? []) if (v.id) m[v.id] = v.name || "";
+  if (mons && !unread(mons)) for (const v of mons.data ?? []) if (v.id) m[v.id] = v.name || "";
   monitorNames.value = m;
 }
 const detailLoading = ref(false);
@@ -178,8 +179,9 @@ async function load() {
       params: { path: { projectID: scope.pid } },
     });
     if (!isCurrent(scope)) return;
-    // A refused read is not an empty list (iter-0229): the page's load error says so.
-    if (refusedRead(res)) {
+    // A refused read is not an empty list (iter-0229): the page's load error says so. Nor is a 2xx
+    // without a body (iter-0232 round 4, item 14), which was drawn as "No incidents".
+    if (unread(res)) {
       error.value = "Could not load incidents.";
       return;
     }
@@ -228,9 +230,10 @@ async function select(id: string) {
     ]);
     const [u, pm] = [settledRead(reads[0]), settledRead(reads[1])];
     if (!mine()) return;
-    if (refusedRead(u)) failures.push("Could not load the timeline.");
+    if (unread(u)) failures.push("Could not load the timeline.");
     else updates.value = u.data ?? [];
-    if (refusedRead(pm)) {
+    // A 2xx without a body is no postmortem read (rule 3); only a 404 says there is none.
+    if (unread(pm)) {
       if (pm.response?.status !== 404) {
         pmUnread.value = true;
         failures.push("Could not load the postmortem.");
@@ -238,7 +241,7 @@ async function select(id: string) {
     } else postmortem.value = pm.data ?? null;
     if (monitorID) {
       const m = settledRead(reads[2]);
-      if (m === null || refusedRead(m)) failures.push("Could not load the affected monitor.");
+      if (m === null || unread(m)) failures.push("Could not load the affected monitor.");
       else affected.value = m.data ?? null;
     }
     detailError.value = failures.join(" ");
@@ -281,15 +284,16 @@ async function setStatus(status: string, body = "") {
       body: { status: status as IncidentUpdate["status"], body },
     });
     if (!isCurrent(scope)) return;
-    if (res.error) {
-      statusError.value = (res.error as { error?: string })?.error || "Could not change the status.";
+    // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too, never a changed status.
+    if (refused(res)) {
+      statusError.value = refusalText(res, "Could not change the status.");
       return;
     }
     changed = true;
     const list = await api.GET("/api/v1/projects/{projectID}/incidents", { params: { path: { projectID: scope.pid } } });
     if (!isCurrent(scope)) return;
     // A refused re-read keeps the list shown and says so, as a rejected one does (iter-0229).
-    if (refusedRead(list)) {
+    if (unread(list)) {
       statusError.value = "The status was changed, but the incidents could not be reloaded.";
       return;
     }

@@ -83,7 +83,7 @@ func TestFR047I8AnswersUnchanged(t *testing.T) {
 			AuthToken: "twilio-" + "token-fr047", From: "+4930" + "1234567"},
 		VoiceLanguage: "en-US"}
 	ts.Normalize()
-	if err := e.st.SaveTelephonySettings(e.ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := e.st.SaveTelephonySettings(e.ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureAuditActor); err != nil {
 		t.Fatalf("save telephony settings: %v", err)
 	}
 

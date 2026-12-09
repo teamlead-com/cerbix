@@ -40,10 +40,10 @@
 | --- | --- | --- | --- | --- |
 | H-1 | P0 | A bearer JWT minted by the realm for ANY client authenticates as the human whose `sub` it carries | `internal/auth/auth.go:242`, `internal/auth/middleware.go` (pre-iter-0209 `principalFromJWT`, now `internal/auth/machine.go`), `internal/store/users.go:35-67` (at `b21b45c`) | D-0034 |
 | H-2 | P0 | The WebSocket prober writes an unvalidated target into a raw socket and accepts any TLS certificate; the RabbitMQ management URL is built by concatenation from `config.path` | pre-iter-0210 `wsTarget` and the concatenated handshake in `internal/prober/websocket.go`, `rabbitMgmtURL` in `internal/prober/rabbitmq.go`; the userinfo check at `internal/domain/monitor.go:391`; the parsers are now in `internal/domain/targets.go` | — |
-| H-3 | P1 | Reads gated by `InOrg` alone ignore a token's action allow-list and return `unlisted_token` to every reader | `internal/api/handlers_statuspage.go:58-69` (at `f848602`), `internal/api/handlers_feed.go:19-25`, `internal/authz/authz.go:273-283`, `internal/api/handlers.go:55-90` | D-0139 preamble |
-| H-4 | P1 | No request-forgery defence beyond `SameSite=Lax`; a state-changing `GET /auth/logout` | `internal/auth/auth.go:374-384`, `internal/api/handlers.go:643-668` (at `f848602`), `internal/auth/handlers.go:31-41` | — |
-| H-5 | P1 | A password reset does not revoke the account's sessions | `internal/store/users_reset.go`, `internal/auth/handlers_reset.go:76-126` | D-0139 item 3 |
-| H-6 | P1 | Unbounded bodies and passwords reach Argon2id; `reset/confirm` hashes before any limiter or token check | `internal/auth/local.go:72-74`, `internal/auth/handlers_reset.go:78-110`, `internal/auth/ratelimit.go` | — |
+| H-3 | P1 | Reads gated by `InOrg` alone ignore a token's action allow-list and return `unlisted_token` to every reader | `internal/api/handlers_statuspage.go:58-69` (at `f848602`), `internal/api/handlers_feed.go:19-25`, `internal/authz/authz.go:273-283`, `internal/api/handlers.go:62-100` | D-0139 preamble |
+| H-4 | P1 | No request-forgery defence beyond `SameSite=Lax`; a state-changing `GET /auth/logout` | `internal/auth/auth.go:380-390`, `internal/api/handlers.go:643-668` (at `f848602`), `internal/auth/handlers.go:32-42` | — |
+| H-5 | P1 | A password reset does not revoke the account's sessions | `internal/store/users_reset.go`, `internal/auth/handlers_reset.go:89-138` | D-0139 item 3 |
+| H-6 | P1 | Unbounded bodies and passwords reach Argon2id; `reset/confirm` hashes before any limiter or token check | `internal/auth/local.go:72-74`, `internal/auth/handlers_reset.go:91-123`, `internal/auth/ratelimit.go` | — |
 | H-13 | P1 | A credential header follows a redirect to another host: always for the shared prober client (synthetic `{{secret:…}}` headers), and on any two-hop chain for the canary prober, whose guard compares with the previous hop while `net/http` restores headers from the first | `internal/prober/prober.go:63-68`, `internal/prober/synthetic.go:68-72`, `internal/prober/canary.go:196-208` (at `24d0823`) | D-0218 (D3c1: three points, listed in H-13) |
 | H-9a | P1 | The unlisted page's `?token=` leaks through `Referer` to any external link (no `Referrer-Policy`) | `internal/web/web.go:28-53`, `frontend/src/views/PublicStatusView.vue` | — |
 | H-7 | P2 | A TOTP code is accepted again inside its ±1-step window | `internal/totp/totp.go:68-84`, `internal/store/users_totp.go` | — |
@@ -52,7 +52,7 @@
 | H-10 | P2 | `branding.support_url` accepts any string and is rendered as `<a :href>` | `internal/domain/settings.go:35-56`, `frontend/src/views/LoginView.vue` | — |
 | H-11 | P2 | `/metrics` and the raw `readyz` error text are unauthenticated on the application port | pre-iter-0212 `readyz` and the single mux in `httpsrv.New` (now `internal/httpsrv/server.go:146`) | — |
 | H-12 | P2 | `/readyz` ignores `brokerUp` although the registry tracks it | `internal/metrics/metrics.go:949-954` (at `c089ceea`) | — |
-| H-14 | P2 | Subscribers of a page later made `internal` keep receiving incident mail | `internal/store/subscribers.go:96-103` (no visibility predicate) | — |
+| H-14 | P2 | Subscribers of a page later made `internal` keep receiving incident mail | `internal/store/subscribers.go:97-104` (no visibility predicate) | — |
 
 Severity: P0 — an authentication or tenant boundary is crossed, or arbitrary bytes reach the private
 network; P1 — a realistic attacker gains a capability they do not hold; P2 — defence in depth.
@@ -110,7 +110,7 @@ and it shipped no migration for the column it relied on.
      grant. `principalFromJWT` then checks `kind = 'machine'` again and answers 401 otherwise — a
      concurrent sign-in may have flipped the row. **The `kind` it checks must be read no earlier
      than the memberships.** `loadPrincipal` makes two autocommit reads, `GetUser` then
-     `ListMembershipsForUser` (`internal/auth/auth.go:342-349`); a `kind` taken from the first could
+     `ListMembershipsForUser` (`internal/auth/auth.go:348-355`); a `kind` taken from the first could
      be `machine` while the second already returns the memberships granted to the human a moment
      later. Because machine → human is irreversible, `kind = 'machine'` read *after* the memberships
      proves they were a machine's. So: re-read the user after `loadPrincipal`, or load both in one
@@ -119,7 +119,7 @@ and it shipped no migration for the column it relied on.
      `FOR UPDATE` (the old `kind` must be known: `INSERT … ON CONFLICT … RETURNING` yields only the
      new one), then sets `kind = 'human'`, permanently. If the row was `machine`, in the same
      transaction **all its memberships are deleted and `is_global_admin` is set to false** — the
-     bootstrap-admin rule (`internal/auth/handlers.go:204-212`) then re-grants it only on a verified
+     bootstrap-admin rule (`internal/auth/handlers.go:225-234`) then re-grants it only on a verified
      bootstrap email — with a security log line and an audit row. A person must never inherit what
      was granted to something badged as a machine.
      **When that `FOR UPDATE` read finds no row it locks nothing**, and a bearer request may insert
@@ -281,7 +281,7 @@ stands. Two boundaries created since then are not honoured by `InOrg`: action-sc
    otherwise its links 404.
 5. **Adjacent reads — one contract per route.** Revision 2 said "the two-step with their read
    actions", which would have answered 403 to every project-only member on the two calls the SPA makes
-   at start (`frontend/src/stores/workspace.ts:51` and `:182`): `RoleProjectAdmin` holds no
+   at start (`frontend/src/stores/workspace.ts:54` and `:202`): `RoleProjectAdmin` holds no
    `ActionOrgRead`, and `Can(action, org, "")` skips project-scoped memberships
    (`internal/authz/authz.go:229-241`).
    - `getProject`: `!VisibleProject` → 404; `!Can(ActionProjectRead, org, project)` → 403.
@@ -341,7 +341,7 @@ token. A route-enumeration test asserts the first clause.
    - The wrapper skips the forgery check only for `/api/*` requests with `hasBearerAuth(r)`. So a
      cookie beside a non-bearer `Authorization` is still checked, and `POST /auth/logout` — mounted
      on the application mux outside `RequireAuth`, reading the cookie itself
-     (`internal/auth/handlers.go:230`) — is never skipped whatever it carries.
+     (`internal/auth/handlers.go:261`) — is never skipped whatever it carries.
    The wrapper therefore sits in front of the whole application mux, `/auth/*` included, with the
    bypass patterns above.
 2. `decodeJSON` requires `Content-Type: application/json` **when it decodes a body** → 415. Body-less
@@ -389,7 +389,7 @@ need to die.
 exists — `internal/api/handlers_users.go` has only `SetGlobalAdmin` and `DeleteUser`. Removed.)
 
 **Scope, verified.** A row never holds both a local password and an OIDC identity: the only
-`CreateLocalUser` call is the bootstrap administrator (`internal/auth/local.go:175`);
+`CreateLocalUser` call is the bootstrap administrator (`internal/auth/local.go:192`);
 `UpsertUserByOIDCIdentity` keys on `(issuer, sub)` and never matches by email, so a person with the
 bootstrap address who signs in through SSO gets a second, separate row; and the two password writers
 both require an existing hash (the reset token is issued only for `password_hash IS NOT NULL`,
@@ -616,7 +616,7 @@ for 1, 2 and 4 (each carries a migration); `make spa-snapshot` after any fronten
 
 - `secrets.dispatch_envelope` absent from `docker/config.prod.yaml` — **not a defect**: that file is
   `role=all`, whose dispatcher is in-process; no credential crosses a broker.
-- The last-org-admin check (`internal/api/handlers.go:397-406`) reads then writes without a lock —
+- The last-org-admin check (`internal/api/handlers.go:416-425`) reads then writes without a lock —
   **confirmed, left parked (P3)**: needs two org admins demoting each other in the same instant, and
   a global admin restores the role.
 

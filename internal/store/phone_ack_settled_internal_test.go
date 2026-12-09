@@ -197,10 +197,10 @@ func TestPhoneAckGateAgainstADeleteOfItsProject(t *testing.T) {
 			in := w.stepSMS(t, inc.ID, w.uuid(t))
 			// DeleteProject locks the project's row before it deletes it (deleteProjectLockSQL).
 			stmts := []string{`DELETE FROM projects WHERE`, deleteProjectLockSQL}
-			del := func() error { return w.st.deleteProjectOnce(w.ctx, w.org, w.project) }
+			del := func() error { return w.st.deleteProjectOnce(w.ctx, w.org, w.project, fixtureActor) }
 			if what == "organization" {
-				stmts = []string{`DELETE FROM organizations WHERE`}
-				del = func() error { return w.st.deleteOrganizationOnce(w.ctx, w.org) }
+				stmts = []string{`DELETE FROM organizations WHERE`, deleteOrganizationLockSQL, deleteOrganizationProjectsLockSQL}
+				del = func() error { return w.st.deleteOrganizationOnce(w.ctx, w.org, fixtureActor) }
 			}
 			deleted := make(chan error, 1)
 			phoneReserveStep = func(eventID, step string) {
@@ -224,16 +224,16 @@ func TestPhoneAckGateAgainstADeleteOfItsProject(t *testing.T) {
 	}
 }
 
-// waitLockWaitOf waits until a backend whose statement starts with prefix waits for a lock.
-// waitLockWaitOf waits until a backend whose statement starts with one of prefixes waits for a lock.
+// waitLockWaitOf waits until a backend of st's own pool whose statement starts with one of prefixes
+// waits for a lock that another backend of st's own pool holds (lockWaitersInStore): the lock is the
+// code under test's, held inside its transaction by a step hook, so the test has no connection of its
+// own to bind the probe to — the store's application name binds it instead.
 func waitLockWaitOf(t *testing.T, st *Store, ctx context.Context, prefixes ...string) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(lockWaitWithin)
 	for {
-		var n int
-		if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
-			 WHERE wait_event_type = 'Lock' AND EXISTS (SELECT 1 FROM unnest($1::text[]) p WHERE starts_with(query, p))`,
-			prefixes).Scan(&n); err != nil {
+		n, err := lockWaitersInStore(ctx, st, `EXISTS (SELECT 1 FROM unnest($2::text[]) p WHERE starts_with(a.query, p))`, prefixes)
+		if err != nil {
 			t.Error(err)
 			return
 		}

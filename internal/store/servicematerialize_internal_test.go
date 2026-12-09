@@ -317,7 +317,7 @@ func TestServiceWithoutSLIProducesNoFacts(t *testing.T) {
 	f := seedDeclaration(t, st, ctx)
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: nil,
-	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: time.Now().UTC().Add(-time.Hour)}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: time.Now().UTC().Add(-time.Hour)}, fixtureActor); err != nil {
 		t.Fatalf("declaration: %v", err)
 	}
 	base := time.Now().UTC().Add(-30 * time.Minute).Truncate(time.Minute)

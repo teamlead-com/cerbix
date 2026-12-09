@@ -16,7 +16,7 @@ func TestComponentConversionCASOnBothTokens(t *testing.T) {
 	f := seedProjection(t, st, ctx)
 	c, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "Payments API", MonitorID: f.monitorID,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("component: %v", err)
 	}
@@ -42,7 +42,7 @@ func TestComponentConversionCASOnBothTokens(t *testing.T) {
 		t.Fatalf("stale revision = %v, want ErrComponentConversionStale", err)
 	}
 	// (b) a NEIGHBOUR's edit invalidates the consent too: the preview showed a page summary.
-	if _, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "neighbour"}); err != nil {
+	if _, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "neighbour"}, fixtureActor); err != nil {
 		t.Fatalf("neighbour: %v", err)
 	}
 	if _, err := st.ConfirmComponentConversion(ctx, f.orgID, c.ID, target,
@@ -85,7 +85,7 @@ func TestComponentConversionIsReversible(t *testing.T) {
 	f := seedProjection(t, st, ctx)
 	c, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "Third-party CDN", ManualStatus: domain.CompDegraded,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("component: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestComponentConversionIsReversible(t *testing.T) {
 	// service-backed component does not show it, so it submits an empty value.
 	edited, err := st.UpdateComponent(ctx, f.orgID, domain.Component{
 		ID: conv.ID, StatusPageID: conv.StatusPageID, Name: "Third-party CDN (EU)",
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("update: %v", err)
 	}
@@ -142,7 +142,7 @@ func TestComponentConversionNoOpIsIdempotent(t *testing.T) {
 	f := seedProjection(t, st, ctx)
 	c, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "Checkout", ServiceID: f.serviceID,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("component: %v", err)
 	}
@@ -176,12 +176,18 @@ func TestComponentConversionNoOpIsIdempotent(t *testing.T) {
 func TestComponentConversionRefusesForeignTarget(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
 	f := seedProjection(t, st, ctx)
-	c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "x"})
+	c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "x"}, fixtureActor)
 	if err != nil {
 		t.Fatalf("component: %v", err)
 	}
-	org2, _ := st.CreateOrganization(ctx, "other", "Other")
-	proj2, _ := st.CreateProject(ctx, org2.ID, "p2", "P2")
+	org2, err := st.CreateOrganization(ctx, "other", "Other")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj2, err := st.CreateProject(ctx, org2.ID, "p2", "P2")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	alien, err := st.CreateService(ctx, domain.Service{ProjectID: proj2.ID, Slug: "alien", Name: "alien"})
 	if err != nil {
 		t.Fatalf("alien service: %v", err)
@@ -325,7 +331,7 @@ func TestSuccessorLinkClearedOnServiceDelete(t *testing.T) {
 	if _, err := st.SetMonitorSuccessor(ctx, f.projectID, comp.ID, f.serviceID, convActor); err != nil {
 		t.Fatalf("set successor: %v", err)
 	}
-	if err := st.DeleteService(ctx, f.projectID, f.serviceID); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, f.serviceID, fixtureActor); err != nil {
 		t.Fatalf("delete service: %v", err)
 	}
 	m, err := st.GetMonitor(ctx, comp.ID)

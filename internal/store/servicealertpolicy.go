@@ -160,9 +160,16 @@ func (p ServiceAlertPolicyPatch) Merged(base domain.ServiceAlertPolicy) domain.S
 //
 // It returns the canonical policy that was stored, so a caller can echo exactly what the database
 // holds rather than what it was sent.
+//
+// The actor is the principal editing it (FR-026 §2): the `service.alerting` row names it, and so does
+// the incident.status row of the service's open auto-incident when the edit resolves it. A
+// zero-valued actor is refused before anything runs.
 func (s *Store) UpdateServiceAlertPolicy(
-	ctx context.Context, projectID, serviceID string, patch ServiceAlertPolicyPatch, actor AlertActor,
+	ctx context.Context, projectID, serviceID string, patch ServiceAlertPolicyPatch, actor AuditActor,
 ) (domain.ServiceAlertPolicy, error) {
+	if err := actor.valid(); err != nil {
+		return domain.ServiceAlertPolicy{}, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return domain.ServiceAlertPolicy{}, fmt.Errorf("store: begin alert policy write: %w", err)
@@ -246,7 +253,7 @@ func (s *Store) UpdateServiceAlertPolicy(
 		// still armed and the live one is still firing, and after the commit nothing will evaluate
 		// either. A close per episode, each from its own recipient snapshot.
 		if _, err := closeServiceEpisodesTx(ctx, tx, asOf, serviceID, projectID, slug,
-			episodeCloseFilter{}, domain.CloseOwnershipDisabled); err != nil {
+			episodeCloseFilter{}, domain.CloseOwnershipDisabled, &actor); err != nil {
 			return domain.ServiceAlertPolicy{}, err
 		}
 	case pagingStatesChanged(before, next):
@@ -266,7 +273,7 @@ func (s *Store) UpdateServiceAlertPolicy(
 		}
 		if err == nil && !next.Pages(domain.ServiceAlertState(announced)) {
 			if _, err := closeServiceEpisodesTx(ctx, tx, asOf, serviceID, projectID, slug,
-				episodeCloseFilter{signal: domain.ServiceSignalHealth}, domain.ClosePolicyChanged); err != nil {
+				episodeCloseFilter{signal: domain.ServiceSignalHealth}, domain.ClosePolicyChanged, &actor); err != nil {
 				return domain.ServiceAlertPolicy{}, err
 			}
 		}
@@ -289,7 +296,7 @@ func (s *Store) UpdateServiceAlertPolicy(
 	}
 
 	// ── The audit, in the SAME transaction, naming only what moved ───────────────────────────
-	if err := insertAlertAudit(ctx, tx, projectID, actor, "service.alerting",
+	if err := insertAlertAudit(ctx, tx, projectID, AlertActor{ActorUserID: actor.ActorUserID, ViaToken: actor.ViaToken}, "service.alerting",
 		"service="+serviceID+" "+diff); err != nil {
 		return domain.ServiceAlertPolicy{}, err
 	}
@@ -415,13 +422,15 @@ func (s *Store) SetServiceBurnAlerting(
 	}
 
 	// ── The closes, from the BEFORE state ────────────────────────────────────────────────────
+	// Both are burn-only, and a burn close resolves no incident (closeServiceEpisodesTx), so they hand
+	// no actor: there is no incident write to attribute.
 	switch {
 	case beforeEnabled && !enabled:
 		// Disabling ends every announcement this target has open. `keepRuleKeys` stays nil: the
 		// filter is off, which is what "all of them" means.
 		if _, err := closeServiceEpisodesTx(ctx, tx, asOf, serviceID, projectID, slug,
 			episodeCloseFilter{signal: domain.ServiceSignalBurn, targetID: targetID},
-			domain.CloseBurnDisabled); err != nil {
+			domain.CloseBurnDisabled, nil); err != nil {
 			return err
 		}
 	case enabled:
@@ -431,7 +440,7 @@ func (s *Store) SetServiceBurnAlerting(
 		// episode orphaned by some earlier path it is the only thing that would ever close it.
 		if _, err := closeServiceEpisodesTx(ctx, tx, asOf, serviceID, projectID, slug,
 			episodeCloseFilter{signal: domain.ServiceSignalBurn, targetID: targetID, keepRuleKeys: keys},
-			domain.CloseRuleRemoved); err != nil {
+			domain.CloseRuleRemoved, nil); err != nil {
 			return err
 		}
 	}
@@ -708,6 +717,9 @@ func (s *Store) SetServiceEscalationPolicy(
 		stored = &policyID
 	}
 	if _, err := tx.Exec(ctx,
+		// lock-order: one service row, which this transaction holds FOR UPDATE, and the policy it sets, which
+		// assertOwnerInProjectTx holds FOR KEY SHARE — after the service (lock_order.go, "Rows of escalation
+		// policies and on-call rotations").
 		`UPDATE services SET escalation_policy_id = $2, updated_at = now() WHERE id = $1`,
 		serviceID, stored); err != nil {
 		return "", fmt.Errorf("store: write escalation policy: %w", err)

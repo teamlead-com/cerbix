@@ -17,16 +17,17 @@ import (
 // number's lock (finding 1), the monitor lock keyed by the canonical uuid (finding 2), and the
 // multi-row writes locking their rows in id order (finding 3). DB-gated.
 
-// waitLockWaiters blocks until n transactions wait on the two-key advisory lock (class, key) — that
-// lock only, so another waiter in the database cannot end the wait early.
-func (w phoneDeliveryWorld) waitLockWaiters(t *testing.T, class, key string, n int) {
+// waitLockWaiters blocks until n transactions wait behind blocker (the test's holder) on the two-key
+// advisory lock (class, key) — that lock only, so another waiter in the database cannot end the wait
+// early.
+func (w phoneDeliveryWorld) waitLockWaiters(t *testing.T, blocker pgx.Tx, class, key string, n int) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	blockerPID := backendPID(t, w.ctx, blocker)
+	deadline := time.Now().Add(lockWaitWithin)
 	for {
-		var got int
-		if err := w.st.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_locks
-			 WHERE locktype = 'advisory' AND NOT granted AND objsubid = 2
-			   AND classid = hashtext($1)::oid AND objid = hashtext($2)::oid`, class, key).Scan(&got); err != nil {
+		got, err := lockWaitersBehind(w.ctx, w.st, blockerPID, `l.locktype = 'advisory' AND l.objsubid = 2
+			   AND l.classid = hashtext($2)::oid AND l.objid = hashtext($3)::oid`, class, key)
+		if err != nil {
 			t.Fatal(err)
 		}
 		if got >= n {
@@ -43,15 +44,11 @@ func (w phoneDeliveryWorld) waitLockWaiters(t *testing.T, class, key string, n i
 // holds).
 func (w phoneDeliveryWorld) waitRowWaiters(t *testing.T, blocker pgx.Tx) {
 	t.Helper()
-	var xid string
-	if err := blocker.QueryRow(w.ctx, `SELECT xid(pg_current_xact_id())::text`).Scan(&xid); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(10 * time.Second)
+	blockerPID := backendPID(t, w.ctx, blocker)
+	deadline := time.Now().Add(lockWaitWithin)
 	for {
-		var got int
-		if err := w.st.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_locks
-			 WHERE locktype = 'transactionid' AND NOT granted AND transactionid::text = $1`, xid).Scan(&got); err != nil {
+		got, err := lockWaitersBehind(w.ctx, w.st, blockerPID, `l.locktype = 'transactionid'`)
+		if err != nil {
 			t.Fatal(err)
 		}
 		if got > 0 {
@@ -110,7 +107,7 @@ func TestPhoneStormBoundsReadUnderTheNumberLock(t *testing.T) {
 		defer close(done)
 		res, resErr = w.st.ReservePhoneDelivery(w.ctx, queued)
 	}()
-	w.waitLockWaiters(t, "phone_delivery_number", hashes[0], 1)
+	w.waitLockWaiters(t, blocker, "phone_delivery_number", hashes[0], 1)
 	// The bound drops to zero slots' worth: one row already holds the only slot.
 	w.setStorm(t, domain.TelephonyStorm{PerIncidentPerHour: 100, PerNumberPerHour: 1})
 	if _, err := blocker.Exec(w.ctx, `INSERT INTO phone_deliveries (project_id, channel_id, number_hash, kind, alert_kind, reason)
@@ -152,7 +149,7 @@ func TestPhoneMonitorLockIsCanonical(t *testing.T) {
 		defer close(done)
 		_, resErr = w.st.ReservePhoneDelivery(w.ctx, in)
 	}()
-	w.waitAdvisoryWaiters(t, m, 1)
+	w.waitAdvisoryWaiters(t, blocker, m, 1)
 	if err := blocker.Rollback(w.ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +256,7 @@ func TestPhoneDeliveryMultiRowWritesLockInIDOrder(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			inc, incErr = w.st.CreateIncidentBySystem(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: m,
+			inc, incErr = w.st.OpenAutoIncidentForTest(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: m,
 				Title: "down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "system")
 		}()
 		w.waitRowWaiters(t, blocker)
@@ -354,20 +351,16 @@ func TestPhoneStaleSweepAgainstCascadingDelete(t *testing.T) {
 // doneOrWaitingOn blocks until done is closed or a transaction waits on a row tx holds.
 func (w phoneDeliveryWorld) doneOrWaitingOn(t *testing.T, done <-chan struct{}, tx pgx.Tx) {
 	t.Helper()
-	var xid string
-	if err := tx.QueryRow(w.ctx, `SELECT xid(pg_current_xact_id())::text`).Scan(&xid); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(10 * time.Second)
+	txPID := backendPID(t, w.ctx, tx)
+	deadline := time.Now().Add(lockWaitWithin)
 	for {
 		select {
 		case <-done:
 			return
 		default:
 		}
-		var got int
-		if err := w.st.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_locks
-			 WHERE locktype = 'transactionid' AND NOT granted AND transactionid::text = $1`, xid).Scan(&got); err != nil {
+		got, err := lockWaitersBehind(w.ctx, w.st, txPID, `l.locktype = 'transactionid'`)
+		if err != nil {
 			t.Fatal(err)
 		}
 		if got > 0 {

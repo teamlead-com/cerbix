@@ -224,10 +224,10 @@ func TestEveryIncidentWriterGetsARef(t *testing.T) {
 	if err != nil {
 		t.Fatalf("principal door: %v", err)
 	}
-	auto, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+	auto, err := st.OpenAutoIncidentOfTransition(ctx, domain.Incident{
 		ProjectID: f.projectID, MonitorID: f.monitorID, Title: "checkout-http is down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
-	}, "monitor reported down", "system")
+	}, "monitor reported down", "system", owedTransition(t, st, ctx, st.pool, f.monitorID, domain.StatusDown))
 	if err != nil {
 		t.Fatalf("system door: %v", err)
 	}

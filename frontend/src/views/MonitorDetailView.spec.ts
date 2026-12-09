@@ -83,6 +83,10 @@ function mountWith(
         ],
       };
     }
+    // iter-0232 round 3, item 8: a 2xx without a body is a refused read; the primary reads answer as
+    // the server does when there is nothing to list.
+    if (path === "/api/v1/monitors/{monitorID}/heartbeats") return { data: [] };
+    if (path === "/api/v1/monitors/{monitorID}/sla") return { data: { windows: [] } };
     return { data: undefined };
   });
   return mount(MonitorDetailView, {

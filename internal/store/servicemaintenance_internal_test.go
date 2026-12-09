@@ -45,7 +45,7 @@ func TestWindowOverUnsealedTimeNeedsNoPreview(t *testing.T) {
 
 	if _, err := st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http, StartsAt: from, EndsAt: from.Add(time.Hour), Reason: "planned",
-	}, "", 30*24*time.Hour); err != nil {
+	}, "", 30*24*time.Hour, fixtureActor); err != nil {
 		t.Fatalf("a future window was refused: %v", err)
 	}
 }
@@ -60,7 +60,7 @@ func TestWindowOverSealedTimeRequiresAPreview(t *testing.T) {
 	_, err := st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: base, EndsAt: base.Add(5 * time.Minute), Reason: "last night",
-	}, "", 30*24*time.Hour)
+	}, "", 30*24*time.Hour, fixtureActor)
 	if !errors.Is(err, ErrRetroactiveNeedsPreview) {
 		t.Fatalf("got %v, want ErrRetroactiveNeedsPreview", err)
 	}
@@ -91,7 +91,7 @@ func TestConfirmedRetroactiveWindowInvalidatesImmediately(t *testing.T) {
 	if _, err := st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: base, EndsAt: base.Add(5 * time.Minute), Reason: "last night",
-	}, p.ID, rawRetention); err != nil {
+	}, p.ID, rawRetention, fixtureActor); err != nil {
 		t.Fatalf("confirm: %v", err)
 	}
 
@@ -135,10 +135,10 @@ func TestPreviewTokenIsSpentOnce(t *testing.T) {
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: base, EndsAt: base.Add(5 * time.Minute), Reason: "once",
 	}
-	if _, err := st.CreateMaintenanceWindowChecked(ctx, w, p.ID, rawRetention); err != nil {
+	if _, err := st.CreateMaintenanceWindowChecked(ctx, w, p.ID, rawRetention, fixtureActor); err != nil {
 		t.Fatalf("first confirm: %v", err)
 	}
-	_, err = st.CreateMaintenanceWindowChecked(ctx, w, p.ID, rawRetention)
+	_, err = st.CreateMaintenanceWindowChecked(ctx, w, p.ID, rawRetention, fixtureActor)
 	if !errors.Is(err, ErrPreviewStale) {
 		t.Fatalf("replaying a spent token returned %v, want ErrPreviewStale", err)
 	}
@@ -157,13 +157,13 @@ func TestPreviewGoesStaleWhenADeclarationMoves(t *testing.T) {
 	}
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: []string{f.http},
-	}, 1, DeclarationOptions{CreatedBy: "someone else"}); err != nil {
+	}, 1, DeclarationOptions{CreatedBy: "someone else"}, fixtureActor); err != nil {
 		t.Fatalf("concurrent declaration: %v", err)
 	}
 	_, err = st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: base, EndsAt: base.Add(5 * time.Minute), Reason: "stale",
-	}, p.ID, rawRetention)
+	}, p.ID, rawRetention, fixtureActor)
 	if !errors.Is(err, ErrPreviewStale) {
 		t.Fatalf("got %v, want ErrPreviewStale", err)
 	}
@@ -191,14 +191,14 @@ func TestPreviewGoesStaleWhenAServiceJoinsTheAffectedSet(t *testing.T) {
 	}
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, other.ID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: base.Add(-time.Hour)}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: base.Add(-time.Hour)}, fixtureActor); err != nil {
 		t.Fatalf("second declaration: %v", err)
 	}
 
 	_, err = st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: base, EndsAt: base.Add(5 * time.Minute), Reason: "set moved",
-	}, p.ID, rawRetention)
+	}, p.ID, rawRetention, fixtureActor)
 	if !errors.Is(err, ErrPreviewStale) {
 		t.Fatalf("got %v, want ErrPreviewStale — a service joined the set and would be mutated unpreviewed", err)
 	}
@@ -252,7 +252,7 @@ func TestArchiveIsAlwaysPermittedAndLeavesSealedFactsAlone(t *testing.T) {
 	}
 	beforeThrough := sealedThrough(t, st, ctx, f.serviceID)
 
-	if err := st.ArchiveMaintenanceWindow(ctx, f.projectID, w.ID); err != nil {
+	if err := st.ArchiveMaintenanceWindow(ctx, f.projectID, w.ID, fixtureActor); err != nil {
 		t.Fatalf("archive: %v", err)
 	}
 	var archived *time.Time
@@ -292,7 +292,7 @@ func TestAnnulRequiresAPreviewAndRepairsTheRange(t *testing.T) {
 		t.Fatalf("seed window: %v", err)
 	}
 
-	if err := st.AnnulMaintenanceWindow(ctx, f.projectID, w.ID, "", rawRetention); !errors.Is(err, ErrRetroactiveNeedsPreview) {
+	if err := st.AnnulMaintenanceWindow(ctx, f.projectID, w.ID, "", rawRetention, fixtureActor); !errors.Is(err, ErrRetroactiveNeedsPreview) {
 		t.Fatalf("annul without a preview returned %v, want ErrRetroactiveNeedsPreview", err)
 	}
 
@@ -304,7 +304,7 @@ func TestAnnulRequiresAPreviewAndRepairsTheRange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("preview: %v", err)
 	}
-	if err := st.AnnulMaintenanceWindow(ctx, f.projectID, w.ID, p.ID, rawRetention); err != nil {
+	if err := st.AnnulMaintenanceWindow(ctx, f.projectID, w.ID, p.ID, rawRetention, fixtureActor); err != nil {
 		t.Fatalf("annul: %v", err)
 	}
 	var windows int
@@ -333,7 +333,8 @@ func TestAnnulRequiresAPreviewAndRepairsTheRange(t *testing.T) {
 // stale fact exactly where it was. The watermark then advanced over them again. Asserting on
 // the queue instead of the result is how a repair path that repairs nothing passes review.
 func TestConfirmedAnnulActuallyRewritesTheSealedFacts(t *testing.T) {
-	st, ctx := declStore(t)
+	st, _ := declStore(t)
+	ctx := sliceLoopContext(t) // the slices and the reads after them: their wall time is the host's
 	f, base := sealedService(t, st, ctx)
 	rawRetention := 30 * 24 * time.Hour
 
@@ -371,7 +372,7 @@ func TestConfirmedAnnulActuallyRewritesTheSealedFacts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("preview: %v", err)
 	}
-	if err := st.AnnulMaintenanceWindow(ctx, f.projectID, w.ID, p.ID, rawRetention); err != nil {
+	if err := st.AnnulMaintenanceWindow(ctx, f.projectID, w.ID, p.ID, rawRetention, fixtureActor); err != nil {
 		t.Fatalf("annul: %v", err)
 	}
 	drainRepair(t, st, ctx)
@@ -407,8 +408,10 @@ func TestConfirmedAnnulActuallyRewritesTheSealedFacts(t *testing.T) {
 // on a deadline error; budgetLeader now runs any such refusal again on a fresh session with the
 // queue re-armed, so a refused claim, a server-side refusal and a closed leader connection are
 // covered as well. A non-budget error is still fatal.
-func drainRepair(t *testing.T, st *Store, ctx context.Context) {
+// Its slices run on a context that only stops a hang (sliceLoopContext), as leaderSliceFor's do.
+func drainRepair(t *testing.T, st *Store, _ context.Context) {
 	t.Helper()
+	ctx := sliceLoopContext(t)
 	leader := electBudgetLeader(t, st, ctx)
 	defer func() {
 		if leader.ls != nil {
@@ -451,7 +454,7 @@ func TestAPreviewTokenOnlyAuthorizesTheMutationItWasIssuedFor(t *testing.T) {
 	_, err = st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: base, EndsAt: base.Add(9 * time.Minute), Reason: "widened",
-	}, id, rawRetention)
+	}, id, rawRetention, fixtureActor)
 	if !errors.Is(err, ErrPreviewStale) {
 		t.Errorf("a token for a 2-minute window authorized a 9-minute one: %v", err)
 	}
@@ -467,7 +470,7 @@ func TestAPreviewTokenOnlyAuthorizesTheMutationItWasIssuedFor(t *testing.T) {
 	}
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, both.ID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: []string{f.http, f.redis},
-	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: base.Add(-time.Hour)}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: base.Add(-time.Hour)}, fixtureActor); err != nil {
 		t.Fatalf("declare both: %v", err)
 	}
 	if _, err := st.MaterializeServiceRange(ctx, f.projectID, both.ID, base, base.Add(3*time.Minute)); err != nil {
@@ -481,7 +484,7 @@ func TestAPreviewTokenOnlyAuthorizesTheMutationItWasIssuedFor(t *testing.T) {
 	_, err2 = st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.redis,
 		StartsAt: base, EndsAt: base.Add(2 * time.Minute), Reason: "wrong monitor",
-	}, pb.ID, rawRetention)
+	}, pb.ID, rawRetention, fixtureActor)
 	if !errors.Is(err2, ErrPreviewStale) {
 		t.Errorf("a token for one monitor authorized a window on another with the same affected set: %v", err2)
 	}
@@ -498,7 +501,7 @@ func TestAPreviewTokenOnlyAuthorizesTheMutationItWasIssuedFor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("preview: %v", err)
 	}
-	if err := st.AnnulMaintenanceWindow(ctx, f.projectID, w.ID, id, rawRetention); !errors.Is(err, ErrPreviewStale) {
+	if err := st.AnnulMaintenanceWindow(ctx, f.projectID, w.ID, id, rawRetention, fixtureActor); !errors.Is(err, ErrPreviewStale) {
 		t.Errorf("a create-kind token authorized an annul: %v", err)
 	}
 
@@ -510,7 +513,7 @@ func TestAPreviewTokenOnlyAuthorizesTheMutationItWasIssuedFor(t *testing.T) {
 	if _, err := st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: base, EndsAt: base.Add(2 * time.Minute), Reason: "exact",
-	}, id, rawRetention); err != nil {
+	}, id, rawRetention, fixtureActor); err != nil {
 		t.Errorf("the mutation the token was issued for was refused: %v", err)
 	}
 }
@@ -534,7 +537,7 @@ func TestDeletingAnAffectedServiceInvalidatesThePreview(t *testing.T) {
 	}
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, second.ID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: base}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: base}, fixtureActor); err != nil {
 		t.Fatalf("declare second: %v", err)
 	}
 	if _, err := st.MaterializeServiceRange(ctx, f.projectID, second.ID, base, base.Add(3*time.Minute)); err != nil {
@@ -550,7 +553,7 @@ func TestDeletingAnAffectedServiceInvalidatesThePreview(t *testing.T) {
 		t.Fatalf("the preview saw %d affected services, want 2", len(p.Services))
 	}
 
-	if err := st.DeleteService(ctx, f.projectID, second.ID); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, second.ID, fixtureActor); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 
@@ -568,7 +571,7 @@ func TestDeletingAnAffectedServiceInvalidatesThePreview(t *testing.T) {
 	_, err = st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: base, EndsAt: base.Add(2 * time.Minute), Reason: "after the delete",
-	}, p.ID, rawRetention)
+	}, p.ID, rawRetention, fixtureActor)
 	if !errors.Is(err, ErrPreviewStale) && !errors.Is(err, ErrRetroactiveNeedsPreview) {
 		t.Errorf("a preview survived the deletion of a service it covered: %v", err)
 	}
@@ -578,7 +581,8 @@ func TestDeletingAnAffectedServiceInvalidatesThePreview(t *testing.T) {
 // current good/bad and called that a preview: the operator was asked to authorize a change to
 // sealed numbers and shown the numbers they already had.
 func TestPreviewProjectsBothSidesOfTheMutation(t *testing.T) {
-	st, ctx := declStore(t)
+	st, _ := declStore(t)
+	ctx := sliceLoopContext(t) // the slices and the reads after them: their wall time is the host's
 	f, base := sealedService(t, st, ctx)
 	rawRetention := 30 * 24 * time.Hour
 
@@ -612,7 +616,7 @@ func TestPreviewProjectsBothSidesOfTheMutation(t *testing.T) {
 	if _, err := st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: base, EndsAt: base.Add(3 * time.Minute), Reason: "projected",
-	}, p.ID, rawRetention); err != nil {
+	}, p.ID, rawRetention, fixtureActor); err != nil {
 		t.Fatalf("confirm: %v", err)
 	}
 	drainRepair(t, st, ctx)
@@ -660,10 +664,10 @@ func TestAnAnnulTokenIsBoundToTheWindowItNames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("preview: %v", err)
 	}
-	if err := st.AnnulMaintenanceWindow(ctx, f.projectID, second.ID, p.ID, rawRetention); !errors.Is(err, ErrPreviewStale) {
+	if err := st.AnnulMaintenanceWindow(ctx, f.projectID, second.ID, p.ID, rawRetention, fixtureActor); !errors.Is(err, ErrPreviewStale) {
 		t.Fatalf("a token issued for one window authorized annulling another: %v", err)
 	}
-	if err := st.AnnulMaintenanceWindow(ctx, f.projectID, first.ID, p.ID, rawRetention); err != nil {
+	if err := st.AnnulMaintenanceWindow(ctx, f.projectID, first.ID, p.ID, rawRetention, fixtureActor); err != nil {
 		t.Fatalf("the window the token named was refused: %v", err)
 	}
 }
@@ -684,7 +688,7 @@ func TestARetroactiveMutationIsAuditedWithItsActorAndToken(t *testing.T) {
 	if _, err := st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: base, EndsAt: base.Add(2 * time.Minute), Reason: "audited",
-	}, p.ID, rawRetention); err != nil {
+	}, p.ID, rawRetention, fixtureActor); err != nil {
 		t.Fatalf("confirm: %v", err)
 	}
 
@@ -704,7 +708,8 @@ func TestARetroactiveMutationIsAuditedWithItsActorAndToken(t *testing.T) {
 // A restatement that moves HEALTH without moving availability is still a restatement. Auditing
 // only good/bad reported that nothing had happened.
 func TestARecomputeThatMovesOnlyHealthIsStillAudited(t *testing.T) {
-	st, ctx := declStore(t)
+	st, _ := declStore(t)
+	ctx := sliceLoopContext(t) // the slices and the reads after them: their wall time is the host's
 	f, base := sealedService(t, st, ctx)
 
 	// Rewrite the sealed bucket so only the HEALTH axis differs from what a recompute will

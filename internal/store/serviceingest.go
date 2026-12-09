@@ -80,7 +80,22 @@ func (s *Store) noteHeartbeatsForServices(ctx context.Context, tx pgx.Tx, beats 
 		}
 		return keys[i].bucket.Before(keys[j].bucket)
 	})
+	// The services, FOR KEY SHARE in ONE pass in id order, before the first mark (lock_order.go, "Rows
+	// of services"): the lock each mark's foreign key takes. A batch may span projects, so the pass is
+	// over every project at once. A service deleted since the unlocked read above is not locked and is
+	// left out — its marks would meet the foreign key (23503; iter-0232 round 7).
+	locks := serviceLocks{}
 	for _, k := range keys {
+		locks.add(serviceKeyShare, k.serviceID)
+	}
+	locked, err := lockServiceRowsTx(ctx, tx, "", locks)
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if !locked[k.serviceID] {
+			continue
+		}
 		if err := s.markBucket(ctx, tx, k.projectID, k.serviceID, k.monitorID, k.bucket, k.ts); err != nil {
 			return err
 		}
@@ -113,9 +128,24 @@ func (s *Store) noteHeartbeatForServices(ctx context.Context, tx pgx.Tx, monitor
 			monitorID, len(affected), bucketStart, s.serviceLimits().ServicesPerMonitor)
 	}
 
+	// The services, FOR KEY SHARE in ONE pass in id order, before the first mark (lock_order.go,
+	// "Rows of services"). A service deleted since the unlocked read above is not locked and is left
+	// out: its mark would meet the foreign key (23503, answered 500; iter-0232 round 7).
+	locks := serviceLocks{}
+	for _, a := range affected {
+		locks.add(serviceKeyShare, a.serviceID)
+	}
+	locked, err := lockServiceRowsTx(ctx, tx, affected[0].projectID, locks)
+	if err != nil {
+		return err
+	}
+
 	// Ascending (service_id, bucket_start) — §15.4. A historical batch touches many of these
 	// keys at once, and two overlapping batches taking them in opposite orders deadlock.
 	for _, a := range affected {
+		if !locked[a.serviceID] {
+			continue
+		}
 		if err := s.markBucket(ctx, tx, a.projectID, a.serviceID, monitorID, bucketStart, ts); err != nil {
 			return err
 		}
@@ -260,6 +290,8 @@ func servicesDeclaringMonitorAt(ctx context.Context, tx pgx.Tx, monitorID string
 // ingest row is the mutual-exclusion point; the fact is the authority.
 func (s *Store) markBucket(ctx context.Context, tx pgx.Tx, projectID, serviceID, monitorID string, bucketStart, ts time.Time) error {
 	if _, err := tx.Exec(ctx,
+		// lock-order: one service row, held FOR KEY SHARE by the ingest's pass of "Rows of services" before the
+		// first mark.
 		`INSERT INTO service_bucket_ingest (service_id, project_id, bucket_start, ingest_generation)
 		 VALUES ($1,$2,$3,1)
 		 ON CONFLICT (service_id, bucket_start)
@@ -289,6 +321,8 @@ func (s *Store) markBucket(ctx context.Context, tx pgx.Tx, projectID, serviceID,
 	// redelivery idempotent, so a genuinely late row cannot multiply the evidence it leaves.
 	var arrivals int64
 	if err := tx.QueryRow(ctx,
+		// lock-order: one service row, held FOR KEY SHARE by the ingest's pass of "Rows of services" before the
+		// first mark.
 		`INSERT INTO service_late_arrivals
 		     (service_id, project_id, bucket_start, monitor_id, arrivals, first_received_at, last_received_at, examples)
 		 VALUES ($1,$2,$3,$4,1, now(), now(), jsonb_build_array($5::text))

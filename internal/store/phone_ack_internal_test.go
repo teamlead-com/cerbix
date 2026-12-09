@@ -386,14 +386,14 @@ func TestRecoveryClosesTheCodeOfARowSentBeforeTheIncident(t *testing.T) {
 	otherRow := w.seed(t, ackSeed{monitorID: other, monitorSeq: 1})
 	own := w.seed(t, ackSeed{incidentID: inc.ID, monitorID: m, monitorSeq: 7})
 
-	if _, err := w.st.AddIncidentUpdateBySystem(w.ctx, domain.IncidentUpdate{IncidentID: inc.ID,
+	if _, err := w.st.AddIncidentUpdateForTest(w.ctx, domain.IncidentUpdate{IncidentID: inc.ID,
 		Status: domain.IncidentIdentified, Body: "still down", Author: "system"}); err != nil {
 		t.Fatal(err)
 	}
 	w.wantOpen(t, "after an update that does not resolve", before, true)
 	w.wantOpen(t, "the incident's own row after an update that does not resolve", own, true)
 
-	if _, err := w.st.AddIncidentUpdateBySystem(w.ctx, domain.IncidentUpdate{IncidentID: inc.ID,
+	if _, err := w.st.AddIncidentUpdateForTest(w.ctx, domain.IncidentUpdate{IncidentID: inc.ID,
 		Status: domain.IncidentResolved, Body: "monitor recovered", Author: "system"}); err != nil {
 		t.Fatal(err)
 	}
@@ -431,7 +431,7 @@ func TestResolveServiceIncidentTxClosesItsCodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(w.ctx) //nolint:errcheck
-	did, err := resolveServiceIncidentTx(w.ctx, tx, nil, svc, "the service recovered")
+	did, err := resolveServiceIncidentTx(w.ctx, tx, nil, nil, svc, "the service recovered")
 	if err != nil || !did {
 		t.Fatalf("resolve: %v %v", did, err)
 	}
@@ -611,6 +611,11 @@ func TestClosingAckCodesDoesNotDeadlockWithAttachment(t *testing.T) {
 	})
 
 	t.Run("50 rounds: acknowledge vs attachment vs re-arm", func(t *testing.T) {
+		// This subtest proves that no round deadlocks, not how fast fifty rounds run: on the store's 30 s
+		// test context a loaded host ran out of time in round 39 (`store: commit acknowledge: timeout`,
+		// iter-0232). The loop gets a context of its own that only stops a hang (sliceLoopContext).
+		w := w
+		w.ctx = sliceLoopContext(t)
 		for round := 0; round < 50; round++ {
 			m := w.monitor(t, fmt.Sprintf("dl-%02d", round))
 			w.setSeq(t, m, 5)
@@ -706,20 +711,16 @@ func (w ackWorld) inTx(fn func(tx pgx.Tx) error) error {
 // acknowledgement that ends first fails the test with its answer.
 func (w ackWorld) waitAckWaitsOn(t *testing.T, writer pgx.Tx, done chan error) {
 	t.Helper()
-	var xid string
-	if err := writer.QueryRow(w.ctx, `SELECT xid(pg_current_xact_id())::text`).Scan(&xid); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(10 * time.Second)
+	writerPID := backendPID(t, w.ctx, writer)
+	deadline := time.Now().Add(lockWaitWithin)
 	for {
 		select {
 		case err := <-done:
 			t.Fatalf("the acknowledgement ended without waiting for the writer: %v", err)
 		default:
 		}
-		var got int
-		if err := w.st.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_locks
-			 WHERE locktype = 'transactionid' AND NOT granted AND transactionid::text = $1`, xid).Scan(&got); err != nil {
+		got, err := lockWaitersBehind(w.ctx, w.st, writerPID, `l.locktype = 'transactionid'`)
+		if err != nil {
 			t.Fatal(err)
 		}
 		if got > 0 {

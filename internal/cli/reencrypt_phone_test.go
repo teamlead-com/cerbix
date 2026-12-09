@@ -93,20 +93,20 @@ func TestReencryptCommandSurvivesAPhoneCollision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mon, err := st.CreateMonitorByPrincipal(ctx, domain.Monitor{
+	mon, err := st.CreateMonitorWithLinksByPrincipal(ctx, domain.Monitor{
 		RecoveryThreshold: 1, ProjectID: proj.ID, Name: "db", Type: domain.MonitorTCP, Target: "db:5432",
 		IntervalSeconds: 60, TimeoutSeconds: 5, Enabled: true, Config: map[string]string{"password": "dbpass"},
-	}, store.AuditActor{ViaToken: true, Label: "apitoken:test"})
+	}, store.MonitorLinks{}, store.AuditActor{ViaToken: true, Label: "apitoken:test"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// The process on B accepts the number for one person, the process still on A for another.
 	st.WithCipher(cB)
-	if _, _, err := st.SetUserPhone(ctx, onNew.ID, number); err != nil {
+	if _, _, err := st.SetUserPhone(ctx, onNew.ID, number, fixtureAuditActor); err != nil {
 		t.Fatal(err)
 	}
 	st.WithCipher(cA)
-	if _, _, err := st.SetUserPhone(ctx, onOld.ID, number); err != nil {
+	if _, _, err := st.SetUserPhone(ctx, onOld.ID, number, fixtureAuditActor); err != nil {
 		t.Fatal(err)
 	}
 

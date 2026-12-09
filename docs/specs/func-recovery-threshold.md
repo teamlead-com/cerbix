@@ -120,7 +120,7 @@ a recovery is soak time with a person already looking. The form warns when
 The start of an outage is already dated with its verdict: `Reconciler.Reconcile`
 (`internal/ingest/reconciler.go`) opens the auto-incident only on the transition, and `started_at`
 takes the database clock at that moment. The end mirrors it: `Reconciler.resolveAutoIncident` calls
-`AddIncidentUpdateBySystem` (`internal/store/incidents.go`), which stamps `resolved_at` with the
+`ResolveAutoIncidentOfTransition` (`internal/store/incidents.go`), which stamps `resolved_at` with the
 `statement_timestamp()` of its own transaction. Dating the end with the first success while the
 start stays at the verdict would shorten every incident from both ends — a three-minute outage with
 thresholds 3/3 at 60 s would be recorded as one minute — and could resolve an incident *before* the
@@ -142,7 +142,7 @@ the row with a `SELECT … FOR UPDATE` of their own before they reach `recordChe
 latter two act only on push monitors, whose threshold is 1 under D8, and `RecordDeadmanResult`
 records failures only, so neither ever stamps `recovery_started_at`);
 `Store.RecordCheckStatus`, the exported wrapper, does not, and gains the same locking statement.
-`AddIncidentUpdateBySystem` dates `resolved_at` this way for the same reason.
+`ResolveAutoIncidentOfTransition` dates `resolved_at` this way for the same reason.
 
 What that guarantees, and what it does not:
 

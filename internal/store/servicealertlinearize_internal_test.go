@@ -20,12 +20,12 @@ import (
 // evaluator to an onset and then the writer, and assert exactly one close.
 
 // startWriterHoldingTheService opens a transaction holding the service row exactly as both config
-// writers do, and hands back a function that performs `change` and commits. Between the two the
-// evaluator can be started: it will reach its own lock statement and wait there, which is the
-// interleaving being tested.
+// writers do, and hands back a function that performs `change` and commits, and the writer's
+// backend (the blocker waitForLockWait is bound to). Between the two the evaluator can be started:
+// it will reach its own lock statement and wait there, which is the interleaving being tested.
 func startWriterHoldingTheService(
 	t *testing.T, st *Store, ctx context.Context, serviceID string,
-) func(change string, args ...any) {
+) (func(change string, args ...any), int) {
 	t.Helper()
 	tx, err := st.pool.Begin(ctx)
 	if err != nil {
@@ -34,6 +34,7 @@ func startWriterHoldingTheService(
 	// The writer outlives this helper (the returned func commits it), so its safety-net rollback is a
 	// Cleanup, not a defer: a stop while it is open must not keep its connection from the pool.
 	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	writerPID := backendPID(t, ctx, tx)
 	if _, err := tx.Exec(ctx,
 		`SELECT 1 FROM services WHERE id = $1 FOR UPDATE`, serviceID); err != nil {
 		t.Fatalf("writer lock: %v", err)
@@ -46,23 +47,21 @@ func startWriterHoldingTheService(
 		if err := tx.Commit(ctx); err != nil {
 			t.Fatalf("writer commit: %v", err)
 		}
-	}
+	}, writerPID
 }
 
-// waitForLockWait blocks until some backend of this database is waiting on a lock, which is how the
-// test knows the evaluator has taken its snapshot and reached the linearization statement.
-func waitForLockWait(t *testing.T, st *Store, ctx context.Context) {
+// waitForLockWait blocks until a backend of this database is waiting on a lock behind blockerPID —
+// the test's own holder — which is how the test knows the evaluator has taken its snapshot and
+// reached the linearization statement.
+func waitForLockWait(t *testing.T, st *Store, ctx context.Context, blockerPID int) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(lockWaitWithin)
 	for {
-		var waiting bool
-		if err := st.pool.QueryRow(ctx, `
-			SELECT EXISTS(SELECT 1 FROM pg_stat_activity
-			               WHERE datname = current_database() AND wait_event_type = 'Lock')`).
-			Scan(&waiting); err != nil {
+		n, err := lockWaitersBehind(ctx, st, blockerPID, "true")
+		if err != nil {
 			t.Fatalf("probe waiters: %v", err)
 		}
-		if waiting {
+		if n > 0 {
 			return
 		}
 		if time.Now().After(deadline) {
@@ -81,13 +80,13 @@ func TestBurnEvaluationCannotPublishUnderADisabledTarget(t *testing.T) {
 	plantBurn(t, st, ctx, f, 5, minute/60) // would fire
 	assertEmpty(t, st, ctx, "service_burn_alert_state")
 
-	commit := startWriterHoldingTheService(t, st, ctx, f.serviceID)
+	commit, writer := startWriterHoldingTheService(t, st, ctx, f.serviceID)
 	done := make(chan error, 1)
 	go func() {
 		_, err := st.evaluateServiceBurnAlertsOn(ctx, st.pool, burnCadence)
 		done <- err
 	}()
-	waitForLockWait(t, st, ctx)
+	waitForLockWait(t, st, ctx, writer)
 
 	// The operator disables burn alerting while the evaluation holds the old configuration.
 	commit(`UPDATE sla_targets SET burn_alert_enabled = false WHERE service_id = $1`, f.serviceID)
@@ -114,13 +113,13 @@ func TestBurnEvaluationCannotPublishAReplacedRule(t *testing.T) {
 	f := burnAlertService(t, st, ctx, oneBurnRule)
 	plantBurn(t, st, ctx, f, 5, minute/60)
 
-	commit := startWriterHoldingTheService(t, st, ctx, f.serviceID)
+	commit, writer := startWriterHoldingTheService(t, st, ctx, f.serviceID)
 	done := make(chan error, 1)
 	go func() {
 		_, err := st.evaluateServiceBurnAlertsOn(ctx, st.pool, burnCadence)
 		done <- err
 	}()
-	waitForLockWait(t, st, ctx)
+	waitForLockWait(t, st, ctx, writer)
 
 	commit(`UPDATE sla_targets
 	           SET burn_rules = '[{"long_window_seconds":300,"short_window_seconds":120,
@@ -158,13 +157,13 @@ func TestLiveEvaluationCannotPublishUnderANarrowedPolicy(t *testing.T) {
 		t.Fatalf("the fixture announced too early: %+v", events)
 	}
 
-	commit := startWriterHoldingTheService(t, st, ctx, f.serviceID)
+	commit, writer := startWriterHoldingTheService(t, st, ctx, f.serviceID)
 	done := make(chan error, 1)
 	go func() {
 		_, err := st.evaluateServiceAlertsOn(ctx, st.pool, evalCadence)
 		done <- err
 	}()
-	waitForLockWait(t, st, ctx)
+	waitForLockWait(t, st, ctx, writer)
 
 	commit(`UPDATE services SET page_on = '{}', page_on_unknown = false WHERE id = $1`, f.serviceID)
 
@@ -206,7 +205,7 @@ func TestAWaitingWriterStampsTheCloseAfterItsWait(t *testing.T) {
 	go func() {
 		done <- st.SetServiceBurnAlerting(ctx, f.projectID, f.serviceID, "30d", false, nil, AlertActor{})
 	}()
-	waitForLockWait(t, st, ctx)
+	waitForLockWait(t, st, ctx, backendPID(t, ctx, blocker))
 
 	// The instant the wait ends. Anything the writer stamps must be at or after this.
 	var released time.Time
@@ -253,20 +252,20 @@ func TestConcurrentPartialPatchesBothSurvive(t *testing.T) {
 					PageOn:     []domain.ServiceAlertState{domain.ServiceAlertDown},
 					// A distinctive starting value, so "unchanged" is falsifiable.
 					ConfirmEvaluations: 2,
-				}), AlertActor{}); err != nil {
+				}), fixtureActor); err != nil {
 				t.Fatalf("seed: %v", err)
 			}
 
 			disown := func() error {
 				no := false
 				_, err := st.UpdateServiceAlertPolicy(ctx, f.projectID, f.serviceID,
-					ServiceAlertPolicyPatch{OwnsPaging: &no}, AlertActor{})
+					ServiceAlertPolicyPatch{OwnsPaging: &no}, fixtureActor)
 				return err
 			}
 			confirm := func() error {
 				four := 4
 				_, err := st.UpdateServiceAlertPolicy(ctx, f.projectID, f.serviceID,
-					ServiceAlertPolicyPatch{ConfirmEvaluations: &four}, AlertActor{})
+					ServiceAlertPolicyPatch{ConfirmEvaluations: &four}, fixtureActor)
 				return err
 			}
 
@@ -288,7 +287,7 @@ func TestConcurrentPartialPatchesBothSurvive(t *testing.T) {
 			}
 			firstDone, secondDone := make(chan error, 1), make(chan error, 1)
 			go func() { firstDone <- first() }()
-			waitForLockWait(t, st, ctx)
+			waitForLockWait(t, st, ctx, backendPID(t, ctx, blocker))
 			go func() { secondDone <- second() }()
 			// Both are queued behind the blocker; releasing it lets them run one after the other.
 			if err := blocker.Rollback(ctx); err != nil {

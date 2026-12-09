@@ -204,7 +204,7 @@ func (ls *LeaderSession) longLived() bool { return ls.holder != 0 }
 // on a pinned connection whose pass then runs on that same connection. ok=false → the lock is held
 // elsewhere. The caller MUST call Release().
 func (s *Store) TryBecomeLeaderSession(ctx context.Context, key int64) (*LeaderSession, bool, error) {
-	conn, err := s.pool.Acquire(ctx)
+	conn, err := acquireUnder(ctx, s.pool)
 	if err != nil {
 		return nil, false, fmt.Errorf("store: acquire leader conn: %w", err)
 	}
@@ -219,6 +219,13 @@ func (s *Store) TryBecomeLeaderSession(ctx context.Context, key int64) (*LeaderS
 	}
 	return &LeaderSession{store: s, conn: conn, key: key}, true, nil
 }
+
+// SchedulerLeaderLockKey is the advisory-lock key of scheduler leadership: slot 1 of the cerbix
+// namespace 0x6365726269780000 ("cerbix"), beside MigrateLockKey (slot 2), GateMaintenanceLockKey
+// (3), AuditRetentionMaintenanceLockKey (4) and the outbox replay's key (5). The scheduler elects on
+// it; it lives here so that every test naming it — in this package, the scheduler's and the file
+// providers' — names the constant, not a copy of its value (iter-0232 item 30).
+const SchedulerLeaderLockKey int64 = 0x6365726269780001
 
 // TryBecomeLongLivedLeader is the constructor of a LONG-LIVED session (D1, D2). On the lock
 // connection, in this order: pg_try_advisory_lock; the session bounds of D5 in one statement; the
@@ -526,7 +533,7 @@ func (ls *LeaderSession) takeWork(ctx context.Context) (*pgxpool.Conn, error) {
 	}
 	if c == nil {
 		var err error
-		if c, err = ls.store.pool.Acquire(ctx); err != nil {
+		if c, err = acquireUnder(ctx, ls.store.pool); err != nil {
 			return nil, fmt.Errorf("store: acquire work connection: %w", err)
 		}
 	}
@@ -630,7 +637,9 @@ func (ls *LeaderSession) openFenced(ctx context.Context, f fenceSpec) (*fencedTx
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	tx, err := c.BeginTx(openCtx, f.opts)
+	// Each of the opening's answers passes through cutByOwnDeadline with its own context (iter-0232
+	// round 2, defect 23): a write its deadline cut at the socket is that deadline.
+	tx, err := beginTxUnder(openCtx, c, f.opts)
 	if err != nil {
 		ls.closeWork(c)
 		return nil, time.Time{}, fmt.Errorf("store: begin fenced transaction: %w", err)
@@ -639,7 +648,7 @@ func (ls *LeaderSession) openFenced(ctx context.Context, f fenceSpec) (*fencedTx
 		f.statement.Milliseconds(), f.lock.Milliseconds(), f.idle.Milliseconds())
 	if _, err := tx.Exec(openCtx, ls.store.openingSQL("bounds", bounds)); err != nil {
 		ls.closeWork(c)
-		return nil, time.Time{}, fmt.Errorf("store: fenced transaction bounds: %w", err)
+		return nil, time.Time{}, fmt.Errorf("store: fenced transaction bounds: %w", cutByOwnDeadline(openCtx, err))
 	}
 	if h := ls.store.sh().leaderHooks.Load(); h != nil && h.beforeFence != nil {
 		h.beforeFence(int(ls.store.sh().fenceCount.Add(1)))
@@ -659,7 +668,7 @@ func (ls *LeaderSession) openFenced(ctx context.Context, f fenceSpec) (*fencedTx
 			return nil, time.Time{}, fmt.Errorf("%w: the fence statement found the epoch moved: %w", ErrLeadershipLost, describeFenceAnswer(err))
 		}
 		ls.closeWork(c)
-		return nil, time.Time{}, fmt.Errorf("store: fence statement: %w", err)
+		return nil, time.Time{}, fmt.Errorf("store: fence statement: %w", cutByOwnDeadline(fenceCtx, err))
 	}
 	if h := ls.store.sh().leaderHooks.Load(); h != nil && h.fenceClock != nil {
 		h.fenceClock(clock)
@@ -703,7 +712,7 @@ func (fencedDB) BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error) {
 func beginEnvelope(ctx context.Context, db dbConn, deadline time.Time, reserve time.Duration, beginCtx context.Context) (*deadlineTx, error) {
 	w, fenced := db.(fencedDB)
 	if !fenced {
-		rawTx, err := db.Begin(beginCtx)
+		rawTx, err := beginUnder(beginCtx, db)
 		if err != nil {
 			return nil, err
 		}
@@ -784,7 +793,8 @@ func fileOpening(ctx context.Context, statement, lock time.Duration) fenceSpec {
 // IsSliceBudgetRefusal reports whether a slice's error is a refusal for its budget (D4): the
 // envelope's errSliceBudget, SQLSTATE 57014, SQLSTATE 55P03 (inside a slice the lock bound is the
 // remaining budget), or a client deadline of the slice — a work connection not acquired in time
-// included. It is false for a lost leadership and for an error that carries errRepairRangeFailed or
+// included, and a write the deadline cut at the socket, which the envelope and the fenced opening
+// answer as that deadline only once it has passed (cutByOwnDeadline, iter-0232 round 2, defect 23). It is false for a lost leadership and for an error that carries errRepairRangeFailed or
 // errRepairBatchFailed: a range the store failed, or a batch that failed for another reason, is an
 // error. It sees the error only: the caller tests its own context first.
 func IsSliceBudgetRefusal(err error) bool {

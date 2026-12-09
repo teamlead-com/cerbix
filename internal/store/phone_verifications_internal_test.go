@@ -82,7 +82,7 @@ func TestPhoneCodeHourlyLimitSharedByOwnNumberChannelsAndRefusals(t *testing.T) 
 	w.verifiedPhone(t, owner, phoneA)
 	dave := w.member(t, "dave@example.com", domain.RoleViewer)
 	for i := 1; i < domain.PhoneCodesPerRequesterPerHour; i++ {
-		if _, _, err := w.st.SetUserPhone(w.ctx, dave, phoneA); !errors.Is(err, domain.ErrPhoneNumberInUse) {
+		if _, _, err := w.st.SetUserPhone(w.ctx, dave, phoneA, fixtureActor); !errors.Is(err, domain.ErrPhoneNumberInUse) {
 			t.Fatalf("claim %d: %v, want ErrPhoneNumberInUse", i, err)
 		}
 	}
@@ -122,37 +122,38 @@ func TestUserPhoneExhaustedCodeDoesNotHoldTheNumber(t *testing.T) {
 	owner := phoneUser(t, st, ctx, "owner@example.com")
 	mustSetPhone(t, st, ctx, squatter, phoneA)
 	for i := 1; i < domain.PhoneCodeMaxAttempts; i++ {
-		if _, err := st.VerifyUserPhone(ctx, squatter, "111111"); !errors.Is(err, domain.ErrPhoneCodeIncorrect) {
+		if _, err := st.VerifyUserPhone(ctx, squatter, "111111", fixtureActor); !errors.Is(err, domain.ErrPhoneCodeIncorrect) {
 			t.Fatalf("attempt %d: %v", i, err)
 		}
 	}
 	// Four attempts in, the code still runs: the number is held.
-	if _, _, err := st.SetUserPhone(ctx, owner, phoneA); !errors.Is(err, domain.ErrPhoneNumberInUse) {
+	if _, _, err := st.SetUserPhone(ctx, owner, phoneA, fixtureActor); !errors.Is(err, domain.ErrPhoneNumberInUse) {
 		t.Fatalf("claim against a code with an attempt left: %v, want ErrPhoneNumberInUse", err)
 	}
-	if _, err := st.VerifyUserPhone(ctx, squatter, "111111"); !errors.Is(err, domain.ErrPhoneCodeIncorrect) {
+	if _, err := st.VerifyUserPhone(ctx, squatter, "111111", fixtureActor); !errors.Is(err, domain.ErrPhoneCodeIncorrect) {
 		t.Fatalf("fifth attempt: %v", err)
 	}
-	phone, code, err := st.SetUserPhone(ctx, owner, phoneA)
+	phone, code, err := st.SetUserPhone(ctx, owner, phoneA, fixtureActor)
 	if err != nil || code != "222222" || phone.Verified {
 		t.Fatalf("claim against a code spent by five attempts: %+v %q %v; want the number and a code", phone, code, err)
 	}
-	if got, _ := st.GetUserPhone(ctx, squatter); got != nil {
+	if got, err := st.GetUserPhone(ctx, squatter); err != nil {
+		t.Fatalf("GetUserPhone: %v", err)
+	} else if got != nil {
 		t.Fatalf("the squatter still holds a number: %+v", got)
 	}
 }
 
 const numberLockClass = "phone_verification_number"
 
-// advisoryLockWaiters counts the backends waiting for the advisory lock pg_advisory_xact_lock(
-// hashtext(class), hashtext(key)) names.
-func advisoryLockWaiters(t *testing.T, w phoneChannelWorld, class, key string) int {
+// advisoryLockWaiters counts the backends waiting behind holderPID (the test's own holder, directly
+// or behind another waiter) for the advisory lock pg_advisory_xact_lock(hashtext(class),
+// hashtext(key)) names.
+func advisoryLockWaiters(t *testing.T, w phoneChannelWorld, holderPID int, class, key string) int {
 	t.Helper()
-	var n int
-	if err := w.st.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-		 WHERE NOT l.granted AND l.locktype = 'advisory' AND a.datname = current_database()
-		   AND l.pid <> pg_backend_pid() AND l.objsubid = 2
-		   AND l.classid = hashtext($1)::oid AND l.objid = hashtext($2)::oid`, class, key).Scan(&n); err != nil {
+	n, err := lockWaitersBehind(w.ctx, w.st, holderPID, `l.locktype = 'advisory' AND l.objsubid = 2
+		   AND l.classid = hashtext($2)::oid AND l.objid = hashtext($3)::oid`, class, key)
+	if err != nil {
 		t.Fatalf("read pg_locks: %v", err)
 	}
 	return n
@@ -163,11 +164,11 @@ func advisoryLockWaiters(t *testing.T, w phoneChannelWorld, class, key string) i
 // The wait must be on THIS lock: class and key name it (the pair hashtext() gives pg_advisory_xact_lock,
 // which pg_locks shows as classid and objid), so another package's waiter in the same database cannot
 // satisfy it.
-func waitsOnAdvisoryLock(t *testing.T, w phoneChannelWorld, label, class, key string, release func(), op func() error) error {
+func waitsOnAdvisoryLock(t *testing.T, w phoneChannelWorld, label string, holderPID int, class, key string, release func(), op func() error) error {
 	t.Helper()
 	done := make(chan error, 1)
 	go func() { done <- op() }()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(lockWaitWithin)
 	for {
 		select {
 		case err := <-done:
@@ -175,7 +176,7 @@ func waitsOnAdvisoryLock(t *testing.T, w phoneChannelWorld, label, class, key st
 			t.Fatalf("%s: returned (%v) without waiting for the number's lock under the other key", label, err)
 		default:
 		}
-		if n := advisoryLockWaiters(t, w, class, key); n > 0 {
+		if n := advisoryLockWaiters(t, w, holderPID, class, key); n > 0 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -203,7 +204,7 @@ func TestPhoneVerificationNumberLockCoversEveryKey(t *testing.T) {
 	cOld, _ := secret.New(keyOld)
 	rotated, _ := secret.New(keyNew, keyOld)
 
-	holdOldHash := func(t *testing.T, number string) (func(), string) {
+	holdOldHash := func(t *testing.T, number string) (func(), string, int) {
 		t.Helper()
 		hOld, err := cOld.KeyedHash(phoneNumberHashLabel, []byte(number))
 		if err != nil {
@@ -218,15 +219,15 @@ func TestPhoneVerificationNumberLockCoversEveryKey(t *testing.T) {
 		if _, err := tx.Exec(w.ctx, `SELECT pg_advisory_xact_lock(hashtext('phone_verification_number'), hashtext($1))`, hOld); err != nil {
 			t.Fatal(err)
 		}
-		return release, hOld
+		return release, hOld, backendPID(t, w.ctx, tx)
 	}
 
 	w.st.WithCipher(rotated)
 	t.Run("a claim of a number", func(t *testing.T) {
 		u := w.member(t, "claimant@example.com", domain.RoleViewer)
-		release, hOld := holdOldHash(t, "+447700900121")
-		if err := waitsOnAdvisoryLock(t, w, "SetUserPhone", numberLockClass, hOld, release, func() error {
-			_, _, err := w.st.SetUserPhone(w.ctx, u, "+447700900121")
+		release, hOld, holder := holdOldHash(t, "+447700900121")
+		if err := waitsOnAdvisoryLock(t, w, "SetUserPhone", holder, numberLockClass, hOld, release, func() error {
+			_, _, err := w.st.SetUserPhone(w.ctx, u, "+447700900121", fixtureActor)
 			return err
 		}); err != nil {
 			t.Fatal(err)
@@ -235,8 +236,8 @@ func TestPhoneVerificationNumberLockCoversEveryKey(t *testing.T) {
 	t.Run("a resend to a person's stored number (M-6)", func(t *testing.T) {
 		u := w.member(t, "resender@example.com", domain.RoleViewer)
 		mustSetPhone(t, w.st, w.ctx, u, "+447700900122") // stored under the new primary's hash
-		release, hOld := holdOldHash(t, "+447700900122")
-		if err := waitsOnAdvisoryLock(t, w, "SendUserPhoneCode", numberLockClass, hOld, release, func() error {
+		release, hOld, holder := holdOldHash(t, "+447700900122")
+		if err := waitsOnAdvisoryLock(t, w, "SendUserPhoneCode", holder, numberLockClass, hOld, release, func() error {
 			_, _, err := w.st.SendUserPhoneCode(w.ctx, u)
 			return err
 		}); err != nil {
@@ -245,8 +246,8 @@ func TestPhoneVerificationNumberLockCoversEveryKey(t *testing.T) {
 	})
 	t.Run("a channel's code", func(t *testing.T) {
 		ch := w.numberChannel(t, domain.ChannelSMS, "+447700900123")
-		release, hOld := holdOldHash(t, "+447700900123")
-		if err := waitsOnAdvisoryLock(t, w, "SendChannelVerificationCode", numberLockClass, hOld, release, func() error {
+		release, hOld, holder := holdOldHash(t, "+447700900123")
+		if err := waitsOnAdvisoryLock(t, w, "SendChannelVerificationCode", holder, numberLockClass, hOld, release, func() error {
 			_, _, err := w.st.SendChannelVerificationCode(w.ctx, ch.ID, w.admin)
 			return err
 		}); err != nil {
@@ -274,7 +275,7 @@ func TestPhoneRequesterLockSerializesSendsAcrossSubjects(t *testing.T) {
 	chA := w.numberChannel(t, domain.ChannelSMS, "+447700900133").ID
 	chB := w.numberChannel(t, domain.ChannelSMS, "+447700900134").ID
 	ops := []func() error{
-		func() error { _, _, err := w.st.SetUserPhone(w.ctx, u, "+447700900135"); return err },
+		func() error { _, _, err := w.st.SetUserPhone(w.ctx, u, "+447700900135", fixtureActor); return err },
 		func() error { _, _, err := w.st.SendChannelVerificationCode(w.ctx, chA, u); return err },
 		func() error { _, _, err := w.st.SendChannelVerificationCode(w.ctx, chB, u); return err },
 	}
@@ -291,6 +292,7 @@ func TestPhoneRequesterLockSerializesSendsAcrossSubjects(t *testing.T) {
 		}
 	}
 	t.Cleanup(release)
+	holdPID := backendPID(t, w.ctx, hold)
 	if _, err := hold.Exec(w.ctx, `SELECT pg_advisory_xact_lock(hashtext('phone_verification_requester'), hashtext($1))`, u); err != nil {
 		t.Fatal(err)
 	}
@@ -298,15 +300,15 @@ func TestPhoneRequesterLockSerializesSendsAcrossSubjects(t *testing.T) {
 	for _, op := range ops {
 		go func() { results <- op() }()
 	}
-	deadline := time.Now().Add(15 * time.Second)
-	for advisoryLockWaiters(t, w, "phone_verification_requester", u) < len(ops) {
+	deadline := time.Now().Add(lockWaitWithin)
+	for advisoryLockWaiters(t, w, holdPID, "phone_verification_requester", u) < len(ops) {
 		if len(results) > 0 {
 			release()
 			t.Fatalf("a send by the requester finished without waiting for the requester's lock")
 		}
 		if time.Now().After(deadline) {
 			release()
-			t.Fatalf("only %d of %d sends wait on the requester's lock", advisoryLockWaiters(t, w, "phone_verification_requester", u), len(ops))
+			t.Fatalf("only %d of %d sends wait on the requester's lock", advisoryLockWaiters(t, w, holdPID, "phone_verification_requester", u), len(ops))
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -388,7 +390,7 @@ func TestReencryptChannelMovesOnlyItsOwnCodes(t *testing.T) {
 	if hashOf(domain.PhoneSubjectChannel, gone.ID) != hashB {
 		t.Fatal("the deleted channel's code row was left under the old hash")
 	}
-	if phone, err := w.st.VerifyUserPhone(w.ctx, alice, "111111"); err != nil || !phone.Verified {
+	if phone, err := w.st.VerifyUserPhone(w.ctx, alice, "111111", fixtureActor); err != nil || !phone.Verified {
 		t.Fatalf("alice's right code after the channel's rehash: %+v %v", phone, err)
 	}
 }

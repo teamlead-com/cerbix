@@ -285,6 +285,9 @@ func (h *Handler) postProjectTelephonyTestSMS(w http.ResponseWriter, r *http.Req
 	}
 	eff, err := h.store.ProjectTelephonyEffective(r.Context(), proj.ID)
 	if err != nil {
+		if targetGone(w, err) { // deleted after the access check (iter-0232 round 7)
+			return
+		}
 		h.serverError(w, "project_telephony", err)
 		return
 	}

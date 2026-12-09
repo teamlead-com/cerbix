@@ -262,7 +262,7 @@ func (a *Authenticator) buildRuntime(ctx context.Context, e EffectiveOIDC) (*oid
 func (a *Authenticator) SyncOIDC(ctx context.Context) error {
 	e, err := a.resolveEffective(ctx)
 	if err != nil {
-		return err
+		return errors.Join(ErrOIDCSettingsUnreadable, err)
 	}
 	rt, err := a.buildRuntime(ctx, e)
 	if err != nil {
@@ -400,3 +400,7 @@ func (a *Authenticator) clearSessionCookie(w http.ResponseWriter) {
 		SameSite: http.SameSiteLaxMode,
 	})
 }
+
+// ErrOIDCSettingsUnreadable wraps the failure of SyncOIDC to read the settings in force — the server's,
+// not the identity provider's — so a caller can report it without its text (iter-0232 item 19).
+var ErrOIDCSettingsUnreadable = errors.New("the OIDC settings in force could not be read")

@@ -213,11 +213,10 @@ func fenceStore(t *testing.T) (*Store, context.Context, string) {
 	return st, ctx, dsn
 }
 
-// fenceKey is a leadership key no product holder and no other test uses: a key per call.
-var fenceKeySeq atomic.Int64
-
+// fenceKey is a leadership key no product holder and no other test uses: a key per call, in the
+// tests' own namespace (testdb.LockKey), so key+i for small i is one too.
 func fenceKey() int64 {
-	return 0x46523034390000 + time.Now().UnixNano()%0xffffffff*16 + fenceKeySeq.Add(1)%16
+	return testdb.LockKey()
 }
 
 // longLivedLeaderForTest is TryBecomeLongLivedLeader with the release registered in t.Cleanup when
@@ -241,6 +240,31 @@ func mustLead(t *testing.T, st *Store, ctx context.Context, key int64, holder Le
 		t.Fatalf("lead key %d: ok=%v err=%v", key, ok, err)
 	}
 	return ls
+}
+
+// leadWithinItsBound is mustLead for a test whose subject is not the election, under a key of its
+// own. The election's steps are bounded by the product (the session bounds, the keepalives and the
+// epoch write, each under leaderSessionBound), and a loaded host refuses them for that bound like
+// any other budgeted step (iter-0232 round 6, open finding 17: `lead key …: ok=false err=store:
+// leader epoch: timeout: context deadline exceeded`). Such a refusal is the host's: the election
+// runs again under a new key — the refused one's lock is freed only when its closed connection's
+// backend sees the close — on ctx, which must only stop a hang. Any other error, and a lock another
+// session holds, fails the test.
+func leadWithinItsBound(t *testing.T, st *Store, ctx context.Context, holder LeaderHolder) *heldSession {
+	t.Helper()
+	for n := 1; ; n++ {
+		key := fenceKey()
+		ls, ok, err := longLivedLeaderForTest(t, st, ctx, key, holder)
+		switch {
+		case err == nil && ok:
+			return ls
+		case err == nil:
+			t.Fatalf("lead key %d: another session holds a key no other test uses", key)
+		case !isBudgetRefusal(err) || ctx.Err() != nil:
+			t.Fatalf("lead key %d: ok=%v err=%v", key, ok, err)
+		}
+		t.Logf("election %d was refused for its bound on this host, again under a new key: %v", n, err)
+	}
 }
 
 // lockHolderPID is the backend that holds the advisory lock of key, 0 when nobody does. It reads

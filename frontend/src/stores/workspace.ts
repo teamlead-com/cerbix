@@ -1,6 +1,7 @@
 import { defineStore } from "pinia";
 
 import { api } from "@/api/client";
+import { refusalText, refused, sayOf, unread, UserFacingError } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 
 type Organization = components["schemas"]["Organization"];
@@ -39,21 +40,38 @@ function snapshotOf(state: ContextSnapshot): ContextSnapshot {
   };
 }
 
-function responseFailure(res: { error?: { error?: string }; response?: Response }) {
-  const failure = res.error;
-  if (failure || (res.response && !res.response.ok)) {
-    return failure?.error || "Could not load projects.";
-  }
+// iter-0232 round 3 (rule 3): a refusal with or without a body, and a 2xx without one, are no list.
+function responseFailure(res: { data?: unknown; error?: unknown; response?: Response }) {
+  if (unread(res)) return refusalText(res, "Could not load projects.");
   return "";
 }
 
+// iter-0232 round 4, item 13: a rejected request is said in the store's own sentence, never the
+// browser's words ("Failed to fetch"), which `init()` used to keep as the workspace's error.
 async function readProjects(orgId: string): Promise<Project[]> {
-  const res = await api.GET("/api/v1/organizations/{orgID}/projects", {
-    params: { path: { orgID: orgId } },
-  });
+  let res;
+  try {
+    res = await api.GET("/api/v1/organizations/{orgID}/projects", {
+      params: { path: { orgID: orgId } },
+    });
+  } catch {
+    throw new UserFacingError(PROJECTS_READ_ERROR);
+  }
   const failure = responseFailure(res as { error?: { error?: string }; response?: Response });
-  if (failure) throw new Error(failure);
+  if (failure) throw new UserFacingError(failure);
   return res.data ?? [];
+}
+
+/** The fallback of `workspaceFailure`: the store throws its own sentence, so this is a safety net. */
+export const WORKSPACE_READ_FAILED = "Could not load the workspace.";
+
+/**
+ * iter-0232 round 4, item 13: the sentence for a failed `init()` — the store's own (its organizations
+ * or projects could not be read, or the server's refusal), never the browser's words. Every page that
+ * awaits `init()` says its failure with this, in the place it already shows its errors.
+ */
+export function workspaceFailure(error: unknown): string {
+  return sayOf(error, WORKSPACE_READ_FAILED);
 }
 
 function chooseProject(projects: Project[], rememberedId: string, currentId = "") {
@@ -101,6 +119,8 @@ function transitionSignal(store: object, generation: number) {
 const LAST_ORG = "cerbix.org";
 const LAST_PROJECT = "cerbix.project";
 const SELECTED_ORG_PROJECT_ERROR = "Could not load projects for the selected organization.";
+const ORGS_READ_ERROR = "Could not load organizations.";
+const PROJECTS_READ_ERROR = "Could not load projects.";
 const WORKSPACE_TRANSITION_ERROR = "The workspace is changing organizations. Try again after it finishes.";
 const INITIAL_WORKSPACE_READ_PENDING = "__workspace_initial_read__";
 const FORCED_REFRESH_PENDING = "__workspace_refresh__";
@@ -152,12 +172,12 @@ export const useWorkspace = defineStore("workspace", {
         const signal = transitionSignal(this, this.transition.generation);
         const succeeded = signal ? await signal.promise : false;
         if (!succeeded && !this.loaded && this.transitionError) {
-          throw new Error(this.transitionError);
+          throw new UserFacingError(this.transitionError);
         }
         return;
       }
       if (this.loaded && !force) return;
-      if (!force && this.transitionError) throw new Error(this.transitionError);
+      if (!force && this.transitionError) throw new UserFacingError(this.transitionError);
 
       const generation = this.transition.generation + 1;
       const snapshot = snapshotOf(this);
@@ -184,11 +204,8 @@ export const useWorkspace = defineStore("workspace", {
           settleTransitionSignal(this, generation, false);
           return;
         }
-        const failure = (res as { error?: { error?: string }; response?: Response }).error;
-        if (failure || (res.response && !res.response.ok)) {
-          const message = failure?.error || "Could not load organizations.";
-          throw new Error(message);
-        }
+        // iter-0232 round 3 (rule 3): a 2xx without a body is no list of organizations either.
+        if (unread(res)) throw new UserFacingError(refusalText(res, ORGS_READ_ERROR));
 
         orgs = res.data ?? [];
         const remembered = localStorage.getItem(LAST_ORG);
@@ -249,11 +266,9 @@ export const useWorkspace = defineStore("workspace", {
           return;
         }
         const hasCommittedContext = !!snapshot.orgId;
-        const message = targetOrgId
-          ? SELECTED_ORG_PROJECT_ERROR
-          : error instanceof Error
-            ? error.message
-            : "Could not load organizations.";
+        // iter-0232 round 4, item 13: the store's own sentence — a rejected request's error carries the
+        // browser's words, which every page that shows the workspace's error used to repeat.
+        const message = targetOrgId ? SELECTED_ORG_PROJECT_ERROR : sayOf(error, ORGS_READ_ERROR);
         if (targetOrgId && !hasCommittedContext) {
           this.$patch({
             orgs,
@@ -283,7 +298,9 @@ export const useWorkspace = defineStore("workspace", {
           });
         }
         settleTransitionSignal(this, generation, false);
-        throw error;
+        // The caller hears a sentence written for the person — the server's refusal as it was, or the
+        // one the workspace now shows — never a rejected request's own error.
+        throw error instanceof UserFacingError ? error : new UserFacingError(message);
       } finally {
         if (this.transition.generation === generation) this.loading = false;
       }
@@ -334,7 +351,8 @@ export const useWorkspace = defineStore("workspace", {
         const res = await api.GET("/api/v1/projects/{projectID}/services", {
           params: { path: { projectID: id } },
         });
-        if (res.data) this.serviceCounts[id] = res.data.length;
+        // A refused probe leaves the badge undecided (rule 3: judged, never a count of zero).
+        if (!unread(res)) this.serviceCounts[id] = (res.data ?? []).length;
       } catch {
         // A failed probe just leaves the badge undecided; it is not worth an error surface.
       }
@@ -416,8 +434,15 @@ export const useWorkspace = defineStore("workspace", {
       const orgAtStart = this.orgId;
       const projectAtStart = this.projectId;
       const generationAtStart = this.transition.generation;
-      const res = await api.POST("/api/v1/organizations", { body: { slug, name } });
-      if (res.error || !res.data) {
+      // iter-0232 round 3, item 8: a rejected request is a failure said in words, never a rejection
+      // the caller did not expect.
+      let res;
+      try {
+        res = await api.POST("/api/v1/organizations", { body: { slug, name } });
+      } catch {
+        return "Could not create the organization.";
+      }
+      if (refused(res) || !res.data) {
         return (res.error as { error?: string })?.error || "Could not create the organization.";
       }
       // A forced re-read (`init(true)`) answered meanwhile may already list it.
@@ -445,14 +470,21 @@ export const useWorkspace = defineStore("workspace", {
       const orgAtStart = this.orgId;
       const projectAtStart = this.projectId;
       const generationAtStart = this.transition.generation;
-      const res = await api.POST("/api/v1/organizations/{orgID}/projects", {
-        params: { path: { orgID: orgAtStart } },
-        body: { slug, name },
-      });
+      let res;
+      try {
+        res = await api.POST("/api/v1/organizations/{orgID}/projects", {
+          params: { path: { orgID: orgAtStart } },
+          body: { slug, name },
+        });
+      } catch {
+        return this.orgId !== orgAtStart || this.transition.generation !== generationAtStart || this.transitionPending
+          ? WORKSPACE_TRANSITION_ERROR
+          : "Could not create the project.";
+      }
       if (this.orgId !== orgAtStart || this.transition.generation !== generationAtStart || this.transitionPending) {
         return WORKSPACE_TRANSITION_ERROR;
       }
-      if (res.error || !res.data) {
+      if (refused(res) || !res.data) {
         return (res.error as { error?: string })?.error || "Could not create the project.";
       }
       const project = res.data;
@@ -476,11 +508,17 @@ export const useWorkspace = defineStore("workspace", {
     async deleteProject(id: string): Promise<string> {
       if (this.transitionPending) return WORKSPACE_TRANSITION_ERROR;
       const orgAtStart = this.orgId;
-      const res = await api.DELETE("/api/v1/projects/{projectID}", {
-        params: { path: { projectID: id } },
-      });
-      if (res.error) {
-        const code = (res.error as { error?: string })?.error;
+      let res;
+      try {
+        res = await api.DELETE("/api/v1/projects/{projectID}", {
+          params: { path: { projectID: id } },
+        });
+      } catch {
+        return "Could not delete the project.";
+      }
+      // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too, never a deleted project.
+      if (refused(res)) {
+        const code = (res.error as { error?: string } | undefined)?.error;
         if (code === "managed_by_file") {
           return "This project is managed by a file provider — remove its config files to delete it.";
         }
@@ -530,11 +568,17 @@ export const useWorkspace = defineStore("workspace", {
     // refused for orgs that own file-provider-managed projects.
     async deleteOrg(id: string): Promise<string> {
       if (this.transitionPending) return WORKSPACE_TRANSITION_ERROR;
-      const res = await api.DELETE("/api/v1/organizations/{orgID}", {
-        params: { path: { orgID: id } },
-      });
-      if (res.error) {
-        const code = (res.error as { error?: string })?.error;
+      let res;
+      try {
+        res = await api.DELETE("/api/v1/organizations/{orgID}", {
+          params: { path: { orgID: id } },
+        });
+      } catch {
+        return "Could not delete the organization.";
+      }
+      // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too, never a deleted organization.
+      if (refused(res)) {
+        const code = (res.error as { error?: string } | undefined)?.error;
         if (code === "managed_by_file") {
           return "This organization has file-provider-managed projects — remove their config files to delete it.";
         }

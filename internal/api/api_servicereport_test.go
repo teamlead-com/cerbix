@@ -67,15 +67,15 @@ func TestServiceReportingAuthzAndTenancy(t *testing.T) {
 		}
 	}
 	for _, path := range []string{
-		"/api/v1/projects/p1/services/nonexistent/reliability",
-		"/api/v1/projects/p1/services/nonexistent/health",
-		"/api/v1/projects/p1/services/nonexistent/reliability/series?from=2026-08-01T00:00:00Z&to=2026-08-02T00:00:00Z&step=hour",
+		"/api/v1/projects/p1/services/not-a-uuid/reliability",
+		"/api/v1/projects/p1/services/not-a-uuid/health",
+		"/api/v1/projects/p1/services/not-a-uuid/reliability/series?from=2026-08-01T00:00:00Z&to=2026-08-02T00:00:00Z&step=hour",
 	} {
 		if rec := do(h, p1Editor, http.MethodGet, path, ""); rec.Code != http.StatusBadRequest {
 			t.Errorf("GET %s = %d, want 400 (malformed uuid is the transport's problem)", path, rec.Code)
 		}
 	}
-	if rec := do(h, p1Editor, http.MethodPut, "/api/v1/projects/p1/services/nonexistent/sla-target",
+	if rec := do(h, p1Editor, http.MethodPut, "/api/v1/projects/p1/services/not-a-uuid/sla-target",
 		`{"window":"30d","objective":99.9}`); rec.Code != http.StatusBadRequest {
 		t.Errorf("malformed-uuid PUT sla-target = %d, want 400", rec.Code)
 	}

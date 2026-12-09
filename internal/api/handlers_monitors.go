@@ -2,12 +2,14 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
 
 	"github.com/teamlead-com/cerbix/internal/alerttext"
 	"github.com/teamlead-com/cerbix/internal/authz"
+	"github.com/teamlead-com/cerbix/internal/dispatch"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
 )
@@ -244,6 +246,12 @@ func (h *Handler) testMonitor(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	// The test writes no monitor, but every text of its spec reaches the check executor or the
+	// database (a pull region's queued test, a secret named by a reference): a NUL character is the
+	// shared 400 before anything else is checked or run, as a create holds it (iter-0232 round 6).
+	if !monitorTextsStorable(w, []string{body.Type, body.Target, body.Method, body.Region}, [][]string{body.Conditions}, body.Config) {
+		return
+	}
 	interval := body.IntervalSeconds
 	if interval <= 0 {
 		interval = 60 // irrelevant to a one-off probe, but domain validation wants it positive
@@ -318,10 +326,7 @@ func (h *Handler) testMonitor(w http.ResponseWriter, r *http.Request) {
 	}
 	hb, err := h.tester.RunTest(r.Context(), m)
 	if err != nil {
-		// No worker in the target region (or the RPC failed): the probe result is
-		// unknown, not "down" — surface it distinctly so the operator can bring up a
-		// worker rather than mistaking it for a target outage.
-		writeError(w, http.StatusBadGateway, err.Error())
+		h.writeTestConnectionError(w, r, m, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -329,37 +334,110 @@ func (h *Handler) testMonitor(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// monitorCreateBody is what POST …/monitors takes — and each monitor of a multi-region set (POST
+// …/monitor-sets, iter-0232 round 5), which is checked exactly as a single create.
+type monitorCreateBody struct {
+	Name               string            `json:"name"`
+	Description        string            `json:"description"` // FR-030, optional, ≤ 200 code points
+	Type               string            `json:"type"`
+	Target             string            `json:"target"`
+	Method             string            `json:"method"`
+	IntervalSeconds    int               `json:"interval_seconds"`
+	TimeoutSeconds     int               `json:"timeout_seconds"`
+	Retries            *int              `json:"retries"` // nil = instance default; 0 is a real value
+	FailureThreshold   int               `json:"failure_threshold"`
+	RecoveryThreshold  *int              `json:"recovery_threshold"`       // nil = 1; 0 is refused by Validate, not defaulted (FR-043)
+	ConfirmInterval    *int              `json:"confirm_interval_seconds"` // nil = default 10; 0 = off
+	RenotifySeconds    *int              `json:"renotify_seconds"`         // nil = instance default; 0 = never re-notify
+	GraceSeconds       int               `json:"grace_seconds"`
+	Conditions         []string          `json:"conditions"`
+	Tags               []string          `json:"tags"`
+	Region             string            `json:"region"`
+	Config             map[string]string `json:"config"`
+	Enabled            *bool             `json:"enabled"`
+	AutoIncident       *bool             `json:"auto_incident"`
+	EscalationPolicyID string            `json:"escalation_policy_id"`
+	DependsOn          []string          `json:"depends_on"`
+	// Optional (iter-0232 round 4, item 7): the channels the new monitor is linked to, written
+	// with the monitor in its one transaction.
+	NotificationChannelIDs []string `json:"notification_channel_ids"`
+}
+
 func (h *Handler) createMonitor(w http.ResponseWriter, r *http.Request) {
 	proj, ok := h.projectAccess(w, r, r.PathValue("projectID"), authz.ActionProjectWrite)
 	if !ok {
 		return
 	}
-	var body struct {
-		Name               string            `json:"name"`
-		Description        string            `json:"description"` // FR-030, optional, ≤ 200 code points
-		Type               string            `json:"type"`
-		Target             string            `json:"target"`
-		Method             string            `json:"method"`
-		IntervalSeconds    int               `json:"interval_seconds"`
-		TimeoutSeconds     int               `json:"timeout_seconds"`
-		Retries            *int              `json:"retries"` // nil = instance default; 0 is a real value
-		FailureThreshold   int               `json:"failure_threshold"`
-		RecoveryThreshold  *int              `json:"recovery_threshold"`       // nil = 1; 0 is refused by Validate, not defaulted (FR-043)
-		ConfirmInterval    *int              `json:"confirm_interval_seconds"` // nil = default 10; 0 = off
-		RenotifySeconds    *int              `json:"renotify_seconds"`         // nil = instance default; 0 = never re-notify
-		GraceSeconds       int               `json:"grace_seconds"`
-		Conditions         []string          `json:"conditions"`
-		Tags               []string          `json:"tags"`
-		Region             string            `json:"region"`
-		Config             map[string]string `json:"config"`
-		Enabled            *bool             `json:"enabled"`
-		AutoIncident       *bool             `json:"auto_incident"`
-		EscalationPolicyID string            `json:"escalation_policy_id"`
-		DependsOn          []string          `json:"depends_on"`
-	}
+	var body monitorCreateBody
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	if !h.monitorCreateIDs(w, &body) || !monitorCreateTexts(w, &body) {
+		return
+	}
+	m, links, ok := h.monitorFromCreateBody(w, r, proj, &body, true)
+	if !ok {
+		return
+	}
+	p, _ := h.principal(r) // projectAccess above already required one
+	// The monitor, its dependency edges, its channel links and its audit record are ONE transaction
+	// in the store (iter-0232 round 4, item 7): a parent or a channel that is not the project's — one
+	// deleted meanwhile included — is refused there, under its row lock, and nothing is created or
+	// audited. There is no second write after the create, and no rollback by DELETE.
+	created, err := h.store.CreateMonitorWithLinksByPrincipal(r.Context(), m, links, auditActor(p))
+	if err != nil {
+		h.writeMonitorCreateError(w, err)
+		return
+	}
+	h.logEvent(r, "monitor_created", "monitor_id", created.ID, "name", created.Name, "type", string(created.Type), "project_id", created.ProjectID)
+	writeJSON(w, http.StatusCreated, created.Redacted())
+}
+
+// monitorCreateIDs holds the body's ids to the one rule before anything else is checked or created
+// (iter-0232 round 3): a malformed one is the rule's 400. A channel id is required wherever it is
+// listed: an empty one is malformed too.
+func (h *Handler) monitorCreateIDs(w http.ResponseWriter, body *monitorCreateBody) bool {
+	return h.optionalIDs(w, &body.EscalationPolicyID) && h.idList(w, body.DependsOn) && h.idList(w, body.NotificationChannelIDs) &&
+		h.compositeChildIDs(w, body.Type, body.Config)
+}
+
+// monitorTextsStorable holds every text of a monitor's body — the type's own and those its type
+// ignores (`method` but on http, `region` on a composite, which Normalize drops) — to the one rule for
+// text: a NUL character or bytes that are not UTF-8 are 400 unstorableTextSentence, before any other
+// check but the id rule, whatever the type (iter-0232 round 5). Before, an ignored text was dropped
+// unrefused, and a NUL in `type` or a region was answered by validation's own sentence.
+func monitorTextsStorable(w http.ResponseWriter, scalars []string, lists [][]string, config map[string]string) bool {
+	bad := false
+	for _, v := range scalars {
+		bad = bad || unstorableText(v)
+	}
+	for _, l := range lists {
+		for _, v := range l {
+			bad = bad || unstorableText(v)
+		}
+	}
+	for k, v := range config {
+		bad = bad || unstorableText(k) || unstorableText(v)
+	}
+	if bad {
+		writeError(w, http.StatusBadRequest, unstorableTextSentence)
+		return false
+	}
+	return true
+}
+
+// monitorCreateTexts is monitorTextsStorable for a create body.
+func monitorCreateTexts(w http.ResponseWriter, body *monitorCreateBody) bool {
+	return monitorTextsStorable(w, []string{body.Name, body.Description, body.Type, body.Target, body.Method, body.Region},
+		[][]string{body.Conditions, body.Tags}, body.Config)
+}
+
+// monitorFromCreateBody builds the monitor a create body asks for — the instance defaults, the
+// typed settings, the push token — and makes every check of a create before the store: validation,
+// a composite's children (unless checkChildren is false: a set's composite, whose children the
+// server creates), the escalation policy. It answers the refusal itself and reports whether it did
+// not.
+func (h *Handler) monitorFromCreateBody(w http.ResponseWriter, r *http.Request, proj domain.Project, body *monitorCreateBody, checkChildren bool) (domain.Monitor, store.MonitorLinks, bool) {
 	// Apply instance-wide monitor defaults for any omitted field.
 	def := domain.MonitorDefaults{IntervalSeconds: 60, TimeoutSeconds: 10, FailureThreshold: 1, AutoIncident: true}
 	if h.settings != nil {
@@ -429,17 +507,17 @@ func (h *Handler) createMonitor(w http.ResponseWriter, r *http.Request) {
 	}
 	m.Normalize()
 	if !textWithin(w, domain.TextFieldName, m.Name, alerttext.NameMax) { // FR-044, stored as sent
-		return
+		return domain.Monitor{}, store.MonitorLinks{}, false
 	}
 	if domain.CredentialedType(m.Type) {
 		if !h.secretsEnabled && m.Config["password_ref"] != "" {
 			writeError(w, http.StatusNotFound, "feature_disabled")
-			return
+			return domain.Monitor{}, store.MonitorLinks{}, false
 		}
 		prepared, err := domain.PrepareCredentialSettings(m.Type, m.Config, domain.SurfaceAPI)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
-			return
+			return domain.Monitor{}, store.MonitorLinks{}, false
 		}
 		m.Config = prepared
 	} else if domain.HasTypedSettings(m.Type) {
@@ -448,7 +526,7 @@ func (h *Handler) createMonitor(w http.ResponseWriter, r *http.Request) {
 		prepared, err := domain.PrepareTypedSettings(m.Type, m.Config, domain.SurfaceAPI)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
-			return
+			return domain.Monitor{}, store.MonitorLinks{}, false
 		}
 		m.Config = prepared
 	}
@@ -458,58 +536,72 @@ func (h *Handler) createMonitor(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := m.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
-		return
+		return domain.Monitor{}, store.MonitorLinks{}, false
 	}
-	if !h.compositeChildrenOK(w, r, m, proj.ID) {
-		return
+	if checkChildren && !h.compositeChildrenOK(w, r, m, proj.ID) {
+		return domain.Monitor{}, store.MonitorLinks{}, false
 	}
 	if !h.escalationPolicyInProject(w, r, m.EscalationPolicyID, proj.ID) {
-		return
+		return domain.Monitor{}, store.MonitorLinks{}, false
 	}
-	p, _ := h.principal(r) // projectAccess above already required one
-	created, err := h.store.CreateMonitorByPrincipal(r.Context(), m, auditActor(p))
-	if err != nil {
-		if errors.Is(err, store.ErrSecretsFeatureDisabled) {
-			writeError(w, http.StatusNotFound, "feature_disabled")
-			return
-		}
-		var missing store.SecretRefNotFoundError
-		if errors.As(err, &missing) {
-			writeError(w, http.StatusBadRequest, missing.Error())
-			return
-		}
-		h.serverError(w, "create_monitor", err)
-		return
-	}
-	if len(body.DependsOn) > 0 {
-		if !h.applyDependencies(w, r, &created, proj.ID, body.DependsOn) {
-			// Keep the create atomic from the client's view: roll the monitor back. Audited as the
-			// same principal's delete — the trail shows a create and a delete, which is what happened.
-			_ = h.store.DeleteMonitorByPrincipal(r.Context(), created.ID, auditActor(p))
-			return
-		}
-	}
-	h.logEvent(r, "monitor_created", "monitor_id", created.ID, "name", created.Name, "type", string(created.Type), "project_id", created.ProjectID)
-	writeJSON(w, http.StatusCreated, created.Redacted())
+	return m, store.MonitorLinks{DependsOn: body.DependsOn, NotificationChannelIDs: body.NotificationChannelIDs}, true
 }
 
-// applyDependencies replaces a monitor's parent set, translating the store's
-// typed graph errors into 400s. On success it refreshes m.DependsOn.
-func (h *Handler) applyDependencies(w http.ResponseWriter, r *http.Request, m *domain.Monitor, projectID string, parents []string) bool {
-	err := h.store.ReplaceMonitorDependencies(r.Context(), m.ID, projectID, parents)
+// writeMonitorCreateError answers what the store's create door returned: its typed refusals with
+// their 400s (404 for a tenant deleted meanwhile, and for the secret inventory turned off), anything
+// else as a server error.
+func (h *Handler) writeMonitorCreateError(w http.ResponseWriter, err error) {
+	// The project, or its organization, was deleted after the access check: the check's own answer.
+	if errors.Is(err, store.ErrMonitorTenantGone) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	if writeDependencyRefusal(w, err) {
+		return
+	}
+	if errors.Is(err, store.ErrRoutingReferenceNotInProject) {
+		writeError(w, http.StatusBadRequest, "routing reference is not in this project")
+		return
+	}
+	if errors.Is(err, store.ErrSecretsFeatureDisabled) {
+		writeError(w, http.StatusNotFound, "feature_disabled")
+		return
+	}
+	var missing store.SecretRefNotFoundError
+	if errors.As(err, &missing) {
+		writeError(w, http.StatusBadRequest, secretRefNotFoundSentence(missing))
+		return
+	}
+	if writeEscalationPolicyGone(w, err) {
+		return
+	}
+	h.serverError(w, "create_monitor", err)
+}
+
+// writeEscalationPolicyGone answers a monitor write whose escalation policy was deleted after
+// escalationPolicyInProject found it (iter-0232 round 6, item 10) with that check's own refusal, and
+// reports whether it answered.
+func writeEscalationPolicyGone(w http.ResponseWriter, err error) bool {
+	var gone store.EscalationPolicyNotInProjectError
+	if !errors.As(err, &gone) {
+		return false
+	}
+	writeError(w, http.StatusBadRequest, "escalation policy "+gone.PolicyID+" is not in this project")
+	return true
+}
+
+// writeDependencyRefusal answers the store's typed graph refusals with their 400 and reports whether
+// it answered.
+func writeDependencyRefusal(w http.ResponseWriter, err error) bool {
 	switch {
 	case errors.Is(err, store.ErrDependencyCycle):
 		writeError(w, http.StatusBadRequest, "dependencies would create a cycle")
-		return false
+		return true
 	case errors.Is(err, store.ErrDependencyForeign):
 		writeError(w, http.StatusBadRequest, "dependencies must be other monitors of the same project")
-		return false
-	case err != nil:
-		h.serverError(w, "replace_dependencies", err)
-		return false
+		return true
 	}
-	m.DependsOn = dedupeIDs(parents)
-	return true
+	return false
 }
 
 // dedupeIDs mirrors the store's normalization for the response body.
@@ -629,7 +721,28 @@ func (h *Handler) updateMonitor(w http.ResponseWriter, r *http.Request) {
 		EscalationPolicyID *string            `json:"escalation_policy_id"`
 		DependsOn          *[]string          `json:"depends_on"`
 	}
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || !h.optionalIDs(w, body.EscalationPolicyID) ||
+		(body.DependsOn != nil && !h.idList(w, *body.DependsOn)) || (body.Config != nil && !h.compositeChildIDs(w, string(mon.Type), *body.Config)) {
+		return
+	}
+	// Every text sent, whatever the type does with it (iter-0232 round 5).
+	var scalars []string
+	for _, v := range []*string{body.Name, body.Description, body.Target, body.Method, body.Region} {
+		if v != nil {
+			scalars = append(scalars, *v)
+		}
+	}
+	var lists [][]string
+	for _, l := range []*[]string{body.Conditions, body.Tags} {
+		if l != nil {
+			lists = append(lists, *l)
+		}
+	}
+	var config map[string]string
+	if body.Config != nil {
+		config = *body.Config
+	}
+	if !monitorTextsStorable(w, scalars, lists, config) {
 		return
 	}
 	if body.Config != nil {
@@ -740,17 +853,16 @@ func (h *Handler) updateMonitor(w http.ResponseWriter, r *http.Request) {
 	if !h.escalationPolicyInProject(w, r, mon.EscalationPolicyID, mon.ProjectID) {
 		return
 	}
-	// Validate + replace the dependency edges before touching the row, so a
-	// cycle/foreign parent rejects the whole update with the fields unchanged.
-	if body.DependsOn != nil {
-		if !h.applyDependencies(w, r, &mon, mon.ProjectID, *body.DependsOn) {
-			return
-		}
-	}
 	p, _ := h.principal(r) // monitorAccess above already required one
 	// A PATCH without `config` leaves the stored config and its references exactly as they are
-	// (sec-hardening-3 T-1d, S20): the settings were not this request's business.
-	updated, err := h.store.UpdateMonitorByPrincipal(r.Context(), mon, auditActor(p), body.Config != nil)
+	// (sec-hardening-3 T-1d, S20): the settings were not this request's business. The dependency
+	// edges are written in the update's own transaction, after the file-ownership check under the
+	// monitor's row lock: a cycle, a foreign parent, a file-managed monitor or any other refusal
+	// rejects the whole update with the fields and the edges unchanged (iter-0232 round 3, P1-3).
+	updated, err := h.store.UpdateMonitorByPrincipal(r.Context(), mon, auditActor(p), body.Config != nil, body.DependsOn)
+	if writeDependencyRefusal(w, err) {
+		return
+	}
 	if err != nil {
 		if errors.Is(err, store.ErrSecretsFeatureDisabled) {
 			writeError(w, http.StatusNotFound, "feature_disabled")
@@ -758,14 +870,25 @@ func (h *Handler) updateMonitor(w http.ResponseWriter, r *http.Request) {
 		}
 		var missing store.SecretRefNotFoundError
 		if errors.As(err, &missing) {
-			writeError(w, http.StatusBadRequest, missing.Error())
+			writeError(w, http.StatusBadRequest, secretRefNotFoundSentence(missing))
 			return
 		}
 		if h.rejectIfManaged(w, r, mon.ID, err) {
 			return
 		}
+		if writeEscalationPolicyGone(w, err) {
+			return
+		}
+		// Deleted after monitorAccess found it (iter-0232 round 6, item 10): that check's own answer.
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
 		h.serverError(w, "update_monitor", err)
 		return
+	}
+	if body.DependsOn != nil {
+		updated.DependsOn = dedupeIDs(*body.DependsOn) // the request's order, as a create answers
 	}
 	h.logEvent(r, "monitor_updated", "monitor_id", updated.ID, "name", updated.Name, "enabled", updated.Enabled, "project_id", updated.ProjectID)
 	writeJSON(w, http.StatusOK, updated.Redacted())
@@ -773,20 +896,47 @@ func (h *Handler) updateMonitor(w http.ResponseWriter, r *http.Request) {
 
 // rejectIfManaged maps store.ErrManagedByFile to 409 with tenant-safe provenance (spec §8):
 // a file-managed monitor's declarative fields are read-only through normal CRUD. Returns
-// true when it handled the error.
+// true when it handled the error. Every route that refuses a file-managed monitor answers
+// through it (iter-0232 round 2, defect 9).
+//
+// store.ErrServiceManagedByFile — the monitor is the UI's, but a service a file provider owns
+// declares it, so deleting it would rewrite the provider's declaration — is 409 `managed_by_file`
+// with the SERVICE's provenance, marked `"via": "service"` (iter-0232 round 3, item 4): the
+// monitor has no provenance of its own, and the file to edit is the service's. The monitor's own
+// provenance carries no `via`. A bare ErrServiceManagedByFile without the service's provenance
+// (no route produces one today) is the code alone.
 func (h *Handler) rejectIfManaged(w http.ResponseWriter, r *http.Request, monitorID string, err error) bool {
+	if errors.Is(err, store.ErrServiceManagedByFile) && !errors.Is(err, store.ErrManagedByFile) {
+		var declared *store.ServiceDeclaresMonitorError
+		if !errors.As(err, &declared) {
+			writeError(w, http.StatusConflict, "managed_by_file")
+			return true
+		}
+		management := fileProvenance(declared.Service)
+		management["via"] = "service"
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "managed_by_file", "management": management})
+		return true
+	}
 	if !errors.Is(err, store.ErrManagedByFile) {
 		return false
 	}
 	body := map[string]any{"error": "managed_by_file"}
 	if fm, ok, perr := h.store.MonitorProvenance(r.Context(), monitorID); perr == nil && ok {
-		body["management"] = map[string]any{
-			"source": "file", "provider": fm.Provider, "uid": fm.UID,
-			"path": fm.SourcePath, "read_only": true,
-		}
+		body["management"] = fileProvenance(fm)
 	}
 	writeJSON(w, http.StatusConflict, body)
 	return true
+}
+
+// fileProvenance is a 409 managed_by_file's `management` block for a file provider's provenance. It
+// names the bundle path only when there is one, as managementDTO's `path,omitempty` does on a
+// monitor's read: never `"path": ""` (iter-0232 round 4, item 21).
+func fileProvenance(fm store.FileManagement) map[string]any {
+	out := map[string]any{"source": "file", "provider": fm.Provider, "uid": fm.UID, "read_only": true}
+	if fm.SourcePath != "" {
+		out["path"] = fm.SourcePath
+	}
+	return out
 }
 
 func (h *Handler) deleteMonitor(w http.ResponseWriter, r *http.Request) {
@@ -796,7 +946,7 @@ func (h *Handler) deleteMonitor(w http.ResponseWriter, r *http.Request) {
 	}
 	p, _ := h.principal(r) // monitorAccess above already required one
 	if err := h.store.DeleteMonitorByPrincipal(r.Context(), mon.ID, auditActor(p)); err != nil {
-		if h.rejectIfManaged(w, r, mon.ID, err) {
+		if h.rejectIfManaged(w, r, mon.ID, err) || targetGone(w, err) { // gone: deleted after monitorAccess (iter-0232 round 7)
 			return
 		}
 		h.serverError(w, "delete_monitor", err)
@@ -822,7 +972,7 @@ func (h *Handler) listHeartbeats(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "list_heartbeats", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, hbs)
+	writeJSON(w, http.StatusOK, emptyIfNil(hbs))
 }
 
 // effectiveMonitorDefaults returns the resolved instance defaults (DB → config
@@ -834,4 +984,45 @@ func (h *Handler) effectiveMonitorDefaults(w http.ResponseWriter, r *http.Reques
 		def = h.settings.MonitorDefaults()
 	}
 	writeJSON(w, http.StatusOK, def)
+}
+
+// secretRefNotFoundSentence is the refusal of a secret reference the project's inventory lacks: the
+// store's sentence without its "store: " (iter-0232 item 19). Name and setting are the request's.
+func secretRefNotFoundSentence(e store.SecretRefNotFoundError) string {
+	return fmt.Sprintf("secret reference %q for setting %q was not found in the project", e.Name, e.Setting)
+}
+
+// writeTestConnectionError answers a "Test connection" that did not produce a result: 502, the result
+// is unknown — not "down" — so the operator brings up a worker rather than mistaking it for a target
+// outage. The body is a sentence of its own for each known cause (iter-0232 item 19, D-0297):
+//   - no worker or agent of the region answered (dispatch.ErrTestUnanswered, with the region and, for
+//     AMQP, the broker's reply code);
+//   - the credential could not be materialized (dispatch.ErrTestCredentialRejected, with its fixed
+//     reason);
+//   - the executor refused the job (domain.ProbeError, `probe_error: <reason>` of a closed set).
+//
+// Anything else — a broker's error, an agent queue's, a database's — is the server's: logged with its
+// text, answered with a sentence that names only the region. A value of the request PostgreSQL refused
+// is still the request's 400 (serverError's net).
+func (h *Handler) writeTestConnectionError(w http.ResponseWriter, r *http.Request, m domain.Monitor, err error) {
+	region := m.Region
+	if region == "" {
+		region = domain.DefaultRegion
+	}
+	var probeErr domain.ProbeError
+	switch {
+	case errors.Is(err, dispatch.ErrTestUnanswered), errors.Is(err, dispatch.ErrTestCredentialRejected):
+		writeError(w, http.StatusBadGateway, refusalText(err, dispatch.ErrTestUnanswered, dispatch.ErrTestCredentialRejected))
+	case errors.As(err, &probeErr):
+		writeError(w, http.StatusBadGateway, probeErr.Error())
+	default:
+		if _, _, ok := requestValueRefused(err); ok {
+			h.serverError(w, "test_monitor", err)
+			return
+		}
+		p, _ := h.principal(r)
+		h.logger.Warn("test_connection_failed", "user_id", p.UserID, "region", region, "error", err.Error())
+		writeError(w, http.StatusBadGateway,
+			fmt.Sprintf("the test could not be dispatched to region %q; the result is unknown", region))
+	}
 }

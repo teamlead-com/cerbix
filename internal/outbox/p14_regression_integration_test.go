@@ -211,7 +211,7 @@ func newP14RigWired(t *testing.T, wiring p14Wiring) *p14Rig {
 	monitor := func(m domain.Monitor) domain.Monitor {
 		m.ProjectID, m.Type, m.IntervalSeconds, m.TimeoutSeconds = proj.ID, domain.MonitorTCP, 60, 5
 		m.FailureThreshold, m.RecoveryThreshold, m.Enabled, m.AutoIncident = 2, 1, true, true
-		created, err := st.CreateMonitorByPrincipal(ctx, m, actor)
+		created, err := st.CreateMonitorWithLinksByPrincipal(ctx, m, store.MonitorLinks{}, actor)
 		if err != nil {
 			t.Fatalf("create monitor %s: %v", m.Name, err)
 		}
@@ -261,7 +261,7 @@ func (r *p14Rig) check(m domain.Monitor, up bool) store.ResultOutcome {
 		r.t.Fatalf("result for %s not applied: %+v", m.Name, o)
 	}
 	if o.Prev != o.Cur {
-		r.rc.Reconcile(r.ctx, hb, o.Prev, o.Cur, o.Suppressed, o.Recovery)
+		r.rc.ReconcileOutcome(r.ctx, hb, o)
 	}
 	return o
 }

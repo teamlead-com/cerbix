@@ -38,7 +38,7 @@ func newTenantB(t *testing.T, d *boundsDB) tenantB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := d.st.CreateMembership(d.ctx, domain.Membership{UserID: u.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin})
+	m, err := d.st.CreateMembership(d.ctx, domain.Membership{UserID: u.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin}, fixtureAuditActor)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -23,6 +23,13 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	// A text PostgreSQL's text cannot hold is refused before anything else is decided about it — a
+	// NUL character went to the database, and bytes that are not UTF-8 were answered as a query too
+	// short to search (iter-0232 round 5).
+	if unstorableText(q) {
+		writeError(w, http.StatusBadRequest, unstorableTextSentence)
+		return
+	}
 	if len([]rune(q)) < 2 {
 		writeJSON(w, http.StatusOK, map[string]any{"query": q, "hits": []domain.SearchHit{}})
 		return

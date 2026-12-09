@@ -12,6 +12,7 @@ import ServiceAlerting from "@/components/ServiceAlerting.vue";
 import ServiceDependencies from "@/components/ServiceDependencies.vue";
 import ServiceGate from "@/components/ServiceGate.vue";
 import ServiceChanges from "@/components/ServiceChanges.vue";
+import { refusalText, refused, unread } from "@/lib/apiResult";
 import type { StripMark } from "@/lib/changes";
 import { humanDuration, lagExact, sealedLabel } from "@/lib/services";
 
@@ -30,6 +31,8 @@ const monitors = ref<Monitor[]>([]);
 // The service's OPEN incident, if it has one (FR-022; mock panel 3). A LINK, never an embedded
 // timeline: the incident detail owns that, and two renderings of one timeline drift.
 const openIncident = ref<{ id?: string; title?: string } | null>(null);
+// iter-0232 round 3, item 21: the open-incident read was refused — said, never taken for "none".
+const openIncidentUnread = ref(false);
 
 const serviceId = computed(() => String(route.params.id || ""));
 const managed = computed(() => detail.value?.service.managed_by ?? "");
@@ -89,14 +92,29 @@ async function load() {
         params: { path: { projectID, serviceID } },
         signal: controller.signal,
       }),
-      api.GET("/api/v1/projects/{projectID}/monitors", {
-        params: { path: { projectID } },
-        signal: controller.signal,
-      }),
+      // A rejected monitors read is that read's failure, not the service's; an abort stays an abort.
+      api
+        .GET("/api/v1/projects/{projectID}/monitors", {
+          params: { path: { projectID } },
+          signal: controller.signal,
+        })
+        .catch((e: unknown) => {
+          if (isAbort(e)) throw e;
+          return null;
+        }),
     ]);
     if (stale(mine)) return;
-    if (svc.error || !svc.data) {
-      error.value = "This service does not exist, or you cannot see it.";
+    if (refused(svc) || !svc.data) {
+      // iter-0232 item 12: "cannot see it" answers a 404 (also the server's answer for another
+      // tenant's service) or a 403; any other refusal could not read the service.
+      const status = svc.response?.status;
+      error.value = status === 404 || status === 403 ? "This service does not exist, or you cannot see it." : "Could not load the service.";
+      return;
+    }
+    if (mons === null || unread(mons)) {
+      // iter-0232 round 2 (defect 2): a refused monitors read is not an empty project — every member
+      // would read "no longer exists".
+      error.value = "Could not load the project's monitors.";
       return;
     }
     detail.value = svc.data;
@@ -110,16 +128,29 @@ async function load() {
   }
 }
 
-// Best-effort, and it fails CLOSED into showing nothing: a link that cannot be resolved is worse
+// Best-effort, and it fails CLOSED into showing no link: a link that cannot be resolved is worse
 // than no link, and the service page's own job — what this service IS and how it is doing — must
 // not depend on the incident query. Under the same generation as the load that started it.
+// iter-0232 round 3, item 21: a refused read — any refusal, a 2xx without a body, a rejected request —
+// is said in a line of its own; it was taken for "no open incident".
 async function loadOpenIncident(mine: number, projectID: string, serviceID: string, signal: AbortSignal) {
   openIncident.value = null;
-  const res = await api.GET("/api/v1/projects/{projectID}/incidents", {
-    params: { path: { projectID } },
-    signal,
-  });
+  openIncidentUnread.value = false;
+  let res;
+  try {
+    res = await api.GET("/api/v1/projects/{projectID}/incidents", {
+      params: { path: { projectID } },
+      signal,
+    });
+  } catch (e) {
+    if (!stale(mine) && !isAbort(e)) openIncidentUnread.value = true;
+    return;
+  }
   if (stale(mine)) return;
+  if (unread(res)) {
+    openIncidentUnread.value = true;
+    return;
+  }
   const open = (res.data ?? []).find((i) => i.service_id === serviceID && i.status !== "resolved");
   openIncident.value = open ? { id: open.id, title: open.title } : null;
 }
@@ -167,6 +198,7 @@ function tenantChanged() {
   detail.value = null;
   monitors.value = [];
   openIncident.value = null;
+  openIncidentUnread.value = false;
   changeMarks.value = [];
   deleting.value = false;
   deleteError.value = "";
@@ -184,8 +216,9 @@ async function remove() {
     });
     if (!isCurrentTenant(scope)) return;
     deleting.value = false;
-    if (res.error) {
-      deleteError.value = (res.error as { error?: string })?.error || "Could not delete the service.";
+    // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too, not a deleted service.
+    if (refused(res)) {
+      deleteError.value = refusalText(res, "Could not delete the service.");
       return;
     }
     await router.push({ name: "services" });
@@ -257,6 +290,9 @@ watch(
           >
             open incident → <span class="font-medium">{{ openIncident.title }}</span>
           </RouterLink>
+          <p v-else-if="openIncidentUnread" class="mt-[7px] text-[12.5px] text-down" data-testid="service-open-incident-unread">
+            Could not load this service's open incidents.
+          </p>
           <p v-if="detail.service.description" class="mt-[6px] text-[13px] text-ink-2">{{ detail.service.description }}</p>
         </div>
 

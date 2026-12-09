@@ -133,21 +133,33 @@ func (s pushStore) RecordPushResult(context.Context, string, bool, string, time.
 	return s.out, s.err
 }
 
-// A push whose write fails answers 503 {"error":"could not record the result"} — a store error, and
-// a deadlock that took all three runs of RecordPushResult — and still logs record_push_result_failed.
-// A push for a monitor deleted since the token lookup, and one dropped by the store's state re-check
-// (disabled or retyped meanwhile), answer 200 as before.
+// A push whose write fails answers 503 {"error":"could not record the result"}, with no Retry-After:
+// a store error, logged ERROR record_push_result_failed; a deadlock that took all three runs of
+// RecordPushResult, and a foreign key that met its row deleted meanwhile, logged as the general
+// rule's one WARN line — api_deadlock, api_reference_gone with the constraint — with none of the
+// database's text and no ERROR (iter-0232 round 8). A push for a monitor deleted since the token
+// lookup, and one dropped by the store's state re-check (disabled or retyped meanwhile), answer 200
+// as before.
 func TestPushHeartbeatWriteFailureIs503(t *testing.T) {
+	const secret = "push-secret-text-7a3f"
+	conflict := func(pg *pgconn.PgError) error {
+		pg.Message, pg.Detail = "refused "+secret, "Key (id)=("+secret+")"
+		return fmt.Errorf("store: push result lock: %w", pg)
+	}
 	for _, tc := range []struct {
 		name     string
 		st       pushStore
 		wantCode int
 		wantLog  string
 	}{
-		{"store error", pushStore{err: errors.New("store: begin push result: connection refused")}, http.StatusServiceUnavailable, "record_push_result_failed"},
-		{"deadlock after every run", pushStore{err: fmt.Errorf("store: push result lock: %w", &pgconn.PgError{Code: "40P01"})}, http.StatusServiceUnavailable, "record_push_result_failed"},
-		{"deleted monitor", pushStore{err: store.ErrNotFound}, http.StatusOK, "push_result_for_deleted_monitor"},
-		{"dropped by the re-check", pushStore{}, http.StatusOK, "push_result_dropped"},
+		{"store error", pushStore{err: errors.New("store: begin push result: connection refused")}, http.StatusServiceUnavailable,
+			"level=ERROR msg=record_push_result_failed monitor_id=monp error="},
+		{"deadlock after every run", pushStore{err: conflict(&pgconn.PgError{Code: "40P01"})}, http.StatusServiceUnavailable,
+			"level=WARN msg=api_deadlock op=record_push_result\n"},
+		{"reference gone", pushStore{err: conflict(&pgconn.PgError{Code: "23503", ConstraintName: "heartbeats_monitor_id_fkey"})},
+			http.StatusServiceUnavailable, "level=WARN msg=api_reference_gone op=record_push_result constraint=heartbeats_monitor_id_fkey\n"},
+		{"deleted monitor", pushStore{err: store.ErrNotFound}, http.StatusOK, "msg=push_result_for_deleted_monitor"},
+		{"dropped by the re-check", pushStore{}, http.StatusOK, "msg=push_result_dropped"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
@@ -159,14 +171,19 @@ func TestPushHeartbeatWriteFailureIs503(t *testing.T) {
 			if rec.Code != tc.wantCode {
 				t.Fatalf("push = %d %s, want %d", rec.Code, strings.TrimSpace(rec.Body.String()), tc.wantCode)
 			}
-			if tc.wantCode == http.StatusServiceUnavailable && (body["error"] != "could not record the result" || len(body) != 1) {
-				t.Fatalf("push body = %s, want {\"error\":\"could not record the result\"}", strings.TrimSpace(rec.Body.String()))
+			if tc.wantCode == http.StatusServiceUnavailable && (body["error"] != "could not record the result" || len(body) != 1 ||
+				rec.Header().Get("Retry-After") != "") {
+				t.Fatalf("push = %s Retry-After %q, want {\"error\":\"could not record the result\"} and no Retry-After",
+					strings.TrimSpace(rec.Body.String()), rec.Header().Get("Retry-After"))
 			}
 			if tc.wantCode == http.StatusOK && (body["ok"] != true || body["monitor_id"] != "monp" || body["up"] != true) {
 				t.Fatalf("push body = %s, want today's {\"ok\":true,\"monitor_id\":\"monp\",\"up\":true}", strings.TrimSpace(rec.Body.String()))
 			}
-			if !strings.Contains(logs.String(), "msg="+tc.wantLog) {
-				t.Fatalf("log lacks %s:\n%s", tc.wantLog, logs.String())
+			if strings.Count(logs.String(), tc.wantLog) != 1 {
+				t.Fatalf("the log does not hold %q once:\n%s", tc.wantLog, logs.String())
+			}
+			if strings.HasPrefix(tc.wantLog, "level=WARN") && (strings.Contains(logs.String(), secret) || strings.Contains(logs.String(), "level=ERROR")) {
+				t.Fatalf("a conflict logged the database's text or an ERROR:\n%s", logs.String())
 			}
 		})
 	}

@@ -15,8 +15,14 @@ import (
 // enqueued once when it drops back under.
 func TestEvaluateBurnAlerts(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "h", Type: domain.MonitorHTTP, Target: "https://x",
@@ -87,8 +93,14 @@ func TestEvaluateBurnAlerts(t *testing.T) {
 // (no repeats while still missing), and emits one recovery when a worker returns.
 func TestEvaluateRegionWorkerAlerts(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	if _, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "h", Type: domain.MonitorHTTP, Target: "https://x",
@@ -149,9 +161,18 @@ func TestEvaluateRegionWorkerAlerts(t *testing.T) {
 // disabled project is skipped entirely.
 func TestEnqueueDueSLAReports(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	on, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	off, _ := st.CreateProject(ctx, org.ID, "web", "Web")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	on, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	off, err := st.CreateProject(ctx, org.ID, "web", "Web")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	// Disabled projects are never due.
 	if n, err := st.EnqueueDueSLAReports(ctx); err != nil || n != 0 {
@@ -173,7 +194,9 @@ func TestEnqueueDueSLAReports(t *testing.T) {
 		t.Fatalf("second run within period: n=%d err=%v (want 0)", n, err)
 	}
 	// The disabled project produced nothing.
-	if got, _ := st.ProjectSLAReportEnabled(ctx, off.ID); got {
+	if got, err := st.ProjectSLAReportEnabled(ctx, off.ID); err != nil {
+		t.Fatalf("ProjectSLAReportEnabled: %v", err)
+	} else if got {
 		t.Fatal("off project should report disabled")
 	}
 }
@@ -197,8 +220,14 @@ func assertFiring(t *testing.T, st *Store, ctx context.Context, monitorID string
 // resets it.
 func TestBurnRulesMultiWindow(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "mw", Type: domain.MonitorHTTP, Target: "https://x",
@@ -271,11 +300,14 @@ func TestBurnRulesMultiWindow(t *testing.T) {
 	}
 
 	// Enabling with nil rules on a fresh target seeds the SRE defaults.
-	mon2, _ := st.CreateMonitor(ctx, domain.Monitor{
+	mon2, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "mw2", Type: domain.MonitorHTTP, Target: "https://y",
 		IntervalSeconds: 60, TimeoutSeconds: 5, Enabled: true,
 	})
+	if err != nil {
+		t.Fatalf("create monitor mon2: %v", err)
+	}
 	tgt2, err := st.UpsertMonitorSLATarget(ctx, mon2.ID, "30d", 99.9, true, nil)
 	if err != nil {
 		t.Fatalf("default upsert: %v", err)
@@ -291,8 +323,14 @@ func TestBurnRulesMultiWindow(t *testing.T) {
 // resolved it is no longer returned so a later "firing" opens a fresh one.
 func TestFindOpenIncidentByExternalKey(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	if _, err := st.FindOpenIncidentByExternalKey(ctx, proj.ID, "fp-1", ""); err != ErrNotFound {
 		t.Fatalf("no incident yet → ErrNotFound, got %v", err)
@@ -306,7 +344,7 @@ func TestFindOpenIncidentByExternalKey(t *testing.T) {
 		t.Fatalf("find open: %v %+v", err, got)
 	}
 	// Resolving it removes it from the open lookup.
-	if _, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+	if _, err := st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 		IncidentID: inc.ID, Status: domain.IncidentResolved, Body: "done", Author: "alertmanager",
 	}); err != nil {
 		t.Fatalf("resolve: %v", err)
@@ -346,7 +384,10 @@ func TestOIDCSettingsRoundTrip(t *testing.T) {
 	if err := st.UpsertOIDCSettings(ctx, in); err != nil {
 		t.Fatalf("re-upsert: %v", err)
 	}
-	got, _ = st.GetOIDCSettings(ctx)
+	got, err = st.GetOIDCSettings(ctx)
+	if err != nil {
+		t.Fatalf("GetOIDCSettings: %v", err)
+	}
 	if got.Enabled || got.ClientSecret != "rotated" {
 		t.Fatalf("in-place replace failed: %+v", got)
 	}

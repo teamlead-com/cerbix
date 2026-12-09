@@ -46,7 +46,7 @@ func phoneUser(t *testing.T, st *Store, ctx context.Context, email string) strin
 
 func mustSetPhone(t *testing.T, st *Store, ctx context.Context, userID, number string) string {
 	t.Helper()
-	_, code, err := st.SetUserPhone(ctx, userID, number)
+	_, code, err := st.SetUserPhone(ctx, userID, number, fixtureActor)
 	if err != nil {
 		t.Fatalf("set phone: %v", err)
 	}
@@ -69,7 +69,7 @@ func TestUserPhoneSetStoresUnverifiedCiphertextAndIssuesCode(t *testing.T) {
 	scriptPhoneCodes(t, "482193")
 	uid := phoneUser(t, st, ctx, "a@example.com")
 
-	phone, code, err := st.SetUserPhone(ctx, uid, "+90 532 111 68 69")
+	phone, code, err := st.SetUserPhone(ctx, uid, "+90 532 111 68 69", fixtureActor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,22 +126,24 @@ func TestUserPhoneVerifyIncorrectThenCorrect(t *testing.T) {
 	uid := phoneUser(t, st, ctx, "a@example.com")
 	mustSetPhone(t, st, ctx, uid, phoneA)
 
-	if _, err := st.VerifyUserPhone(ctx, uid, "111111"); !errors.Is(err, domain.ErrPhoneCodeIncorrect) {
+	if _, err := st.VerifyUserPhone(ctx, uid, "111111", fixtureActor); !errors.Is(err, domain.ErrPhoneCodeIncorrect) {
 		t.Fatalf("wrong code: err = %v, want ErrPhoneCodeIncorrect", err)
 	}
 	var attempts int
 	if err := st.pool.QueryRow(ctx, `SELECT attempts FROM phone_verifications WHERE subject_id = $1`, uid).Scan(&attempts); err != nil || attempts != 1 {
 		t.Fatalf("attempts = %d, %v; want the wrong attempt counted and committed", attempts, err)
 	}
-	phone, err := st.VerifyUserPhone(ctx, uid, "482193")
+	phone, err := st.VerifyUserPhone(ctx, uid, "482193", fixtureActor)
 	if err != nil || !phone.Verified || phone.NumberMasked != "+90•••••6869" {
 		t.Fatalf("right code: %+v, %v", phone, err)
 	}
-	if got, _ := st.GetUserPhone(ctx, uid); got == nil || !got.Verified {
+	if got, err := st.GetUserPhone(ctx, uid); err != nil {
+		t.Fatalf("GetUserPhone: %v", err)
+	} else if got == nil || !got.Verified {
 		t.Fatalf("after verify: %+v", got)
 	}
 	// A used code is spent.
-	if _, err := st.VerifyUserPhone(ctx, uid, "482193"); !errors.Is(err, domain.ErrPhoneCodeExpired) {
+	if _, err := st.VerifyUserPhone(ctx, uid, "482193", fixtureActor); !errors.Is(err, domain.ErrPhoneCodeExpired) {
 		t.Fatalf("reused code: err = %v, want ErrPhoneCodeExpired", err)
 	}
 }
@@ -156,10 +158,12 @@ func TestUserPhoneCodeExpires(t *testing.T) {
 		  WHERE subject_id = $1`, uid); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.VerifyUserPhone(ctx, uid, "482193"); !errors.Is(err, domain.ErrPhoneCodeExpired) {
+	if _, err := st.VerifyUserPhone(ctx, uid, "482193", fixtureActor); !errors.Is(err, domain.ErrPhoneCodeExpired) {
 		t.Fatalf("expired code: err = %v, want ErrPhoneCodeExpired", err)
 	}
-	if got, _ := st.GetUserPhone(ctx, uid); got == nil || got.Verified {
+	if got, err := st.GetUserPhone(ctx, uid); err != nil {
+		t.Fatalf("GetUserPhone: %v", err)
+	} else if got == nil || got.Verified {
 		t.Fatalf("an expired code verified the number: %+v", got)
 	}
 }
@@ -170,14 +174,16 @@ func TestUserPhoneCodeExhaustedAfterFiveAttempts(t *testing.T) {
 	uid := phoneUser(t, st, ctx, "a@example.com")
 	mustSetPhone(t, st, ctx, uid, phoneA)
 	for i := 1; i <= domain.PhoneCodeMaxAttempts; i++ {
-		if _, err := st.VerifyUserPhone(ctx, uid, "111111"); !errors.Is(err, domain.ErrPhoneCodeIncorrect) {
+		if _, err := st.VerifyUserPhone(ctx, uid, "111111", fixtureActor); !errors.Is(err, domain.ErrPhoneCodeIncorrect) {
 			t.Fatalf("attempt %d: err = %v, want ErrPhoneCodeIncorrect", i, err)
 		}
 	}
-	if _, err := st.VerifyUserPhone(ctx, uid, "482193"); !errors.Is(err, domain.ErrPhoneCodeAttemptsExhausted) {
+	if _, err := st.VerifyUserPhone(ctx, uid, "482193", fixtureActor); !errors.Is(err, domain.ErrPhoneCodeAttemptsExhausted) {
 		t.Fatalf("right code after five wrong ones: err = %v, want ErrPhoneCodeAttemptsExhausted", err)
 	}
-	if got, _ := st.GetUserPhone(ctx, uid); got == nil || got.Verified {
+	if got, err := st.GetUserPhone(ctx, uid); err != nil {
+		t.Fatalf("GetUserPhone: %v", err)
+	} else if got == nil || got.Verified {
 		t.Fatalf("an exhausted code verified the number: %+v", got)
 	}
 }
@@ -197,10 +203,10 @@ func TestUserPhoneNewSendSupersedesTheActiveCode(t *testing.T) {
 	if n := verificationRows(t, st, ctx, domain.PhoneSubjectUser, uid); n != 2 {
 		t.Fatalf("rows = %d, want the superseded row kept for the send limits", n)
 	}
-	if _, err := st.VerifyUserPhone(ctx, uid, "111111"); !errors.Is(err, domain.ErrPhoneCodeIncorrect) {
+	if _, err := st.VerifyUserPhone(ctx, uid, "111111", fixtureActor); !errors.Is(err, domain.ErrPhoneCodeIncorrect) {
 		t.Fatalf("superseded code: err = %v, want ErrPhoneCodeIncorrect", err)
 	}
-	if phone, err := st.VerifyUserPhone(ctx, uid, "222222"); err != nil || !phone.Verified {
+	if phone, err := st.VerifyUserPhone(ctx, uid, "222222", fixtureActor); err != nil || !phone.Verified {
 		t.Fatalf("new code: %+v, %v", phone, err)
 	}
 }
@@ -211,10 +217,12 @@ func TestUserPhoneSendLimitPerSubject(t *testing.T) {
 	for i := 0; i < domain.PhoneCodesPerRequesterPerHour; i++ {
 		mustSetPhone(t, st, ctx, uid, phoneA)
 	}
-	if _, _, err := st.SetUserPhone(ctx, uid, phoneB); !errors.Is(err, domain.ErrPhoneSendLimited) {
+	if _, _, err := st.SetUserPhone(ctx, uid, phoneB, fixtureActor); !errors.Is(err, domain.ErrPhoneSendLimited) {
 		t.Fatalf("fourth send in the hour: err = %v, want ErrPhoneSendLimited", err)
 	}
-	if got, _ := st.GetUserPhone(ctx, uid); got == nil || got.NumberMasked != "+90•••••6869" {
+	if got, err := st.GetUserPhone(ctx, uid); err != nil {
+		t.Fatalf("GetUserPhone: %v", err)
+	} else if got == nil || got.NumberMasked != "+90•••••6869" {
 		t.Fatalf("the refused write changed the stored number: %+v", got)
 	}
 	if n := verificationRows(t, st, ctx, domain.PhoneSubjectUser, uid); n != 3 {
@@ -225,7 +233,7 @@ func TestUserPhoneSendLimitPerSubject(t *testing.T) {
 		`UPDATE phone_verifications SET created_at = created_at - interval '61 minutes' WHERE subject_id = $1`, uid); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.SetUserPhone(ctx, uid, phoneB); err != nil {
+	if _, _, err := st.SetUserPhone(ctx, uid, phoneB, fixtureActor); err != nil {
 		t.Fatalf("send after the hour: %v", err)
 	}
 }
@@ -241,7 +249,7 @@ func TestUserPhoneSendLimitHoldsUnderConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _, err := st.SetUserPhone(ctx, uid, phoneA)
+			_, _, err := st.SetUserPhone(ctx, uid, phoneA, fixtureActor)
 			errs <- err
 		}()
 	}
@@ -281,10 +289,12 @@ func TestUserPhoneSendLimitPerNumber(t *testing.T) {
 	}
 	seed(3, "25 hours") // outside the rolling day
 	seed(domain.PhoneCodesPerNumberPerDay, "23 hours")
-	if _, _, err := st.SetUserPhone(ctx, uid, phoneA); !errors.Is(err, domain.ErrPhoneSendLimited) {
+	if _, _, err := st.SetUserPhone(ctx, uid, phoneA, fixtureActor); !errors.Is(err, domain.ErrPhoneSendLimited) {
 		t.Fatalf("eleventh code to one number in a day: err = %v, want ErrPhoneSendLimited", err)
 	}
-	if got, _ := st.GetUserPhone(ctx, uid); got != nil {
+	if got, err := st.GetUserPhone(ctx, uid); err != nil {
+		t.Fatalf("GetUserPhone: %v", err)
+	} else if got != nil {
 		t.Fatalf("the refused write stored the number: %+v", got)
 	}
 	if _, err := st.pool.Exec(ctx,
@@ -292,7 +302,7 @@ func TestUserPhoneSendLimitPerNumber(t *testing.T) {
 		  WHERE created_at > now() - interval '24 hours' LIMIT 1)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.SetUserPhone(ctx, uid, phoneA); err != nil {
+	if _, _, err := st.SetUserPhone(ctx, uid, phoneA, fixtureActor); err != nil {
 		t.Fatalf("tenth code in the day: %v", err)
 	}
 }
@@ -314,7 +324,7 @@ func TestUserPhoneSendLimitPerNumberCountsThePreviousKey(t *testing.T) {
 	rotated, _ := secret.New(keyB, keyA)
 	st.WithCipher(rotated)
 	uid := phoneUser(t, st, ctx, "a@example.com")
-	if _, _, err := st.SetUserPhone(ctx, uid, phoneA); !errors.Is(err, domain.ErrPhoneSendLimited) {
+	if _, _, err := st.SetUserPhone(ctx, uid, phoneA, fixtureActor); !errors.Is(err, domain.ErrPhoneSendLimited) {
 		t.Fatalf("err = %v, want the rows under the previous key counted", err)
 	}
 }
@@ -324,10 +334,12 @@ func TestUserPhoneNumberInUseAcrossUsers(t *testing.T) {
 	a := phoneUser(t, st, ctx, "a@example.com")
 	b := phoneUser(t, st, ctx, "b@example.com")
 	mustSetPhone(t, st, ctx, a, phoneA)
-	if _, _, err := st.SetUserPhone(ctx, b, "+90 (532) 111-68-69"); !errors.Is(err, domain.ErrPhoneNumberInUse) {
+	if _, _, err := st.SetUserPhone(ctx, b, "+90 (532) 111-68-69", fixtureActor); !errors.Is(err, domain.ErrPhoneNumberInUse) {
 		t.Fatalf("second user, same number: err = %v, want ErrPhoneNumberInUse", err)
 	}
-	if got, _ := st.GetUserPhone(ctx, b); got != nil {
+	if got, err := st.GetUserPhone(ctx, b); err != nil {
+		t.Fatalf("GetUserPhone: %v", err)
+	} else if got != nil {
 		t.Fatalf("the refused user got a phone: %+v", got)
 	}
 	if n := issuedCodes(t, st, ctx, domain.PhoneSubjectUser, b); n != 0 {
@@ -350,17 +362,17 @@ func TestUserPhoneNumberInUseUnderThePreviousKey(t *testing.T) {
 	a := phoneUser(t, st, ctx, "a@example.com")
 	b := phoneUser(t, st, ctx, "b@example.com")
 	mustSetPhone(t, st, ctx, a, phoneA)
-	if _, err := st.VerifyUserPhone(ctx, a, "482193"); err != nil {
+	if _, err := st.VerifyUserPhone(ctx, a, "482193", fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 
 	rotated, _ := secret.New(keyB, keyA)
 	st.WithCipher(rotated)
-	if _, _, err := st.SetUserPhone(ctx, b, phoneA); !errors.Is(err, domain.ErrPhoneNumberInUse) {
+	if _, _, err := st.SetUserPhone(ctx, b, phoneA, fixtureActor); !errors.Is(err, domain.ErrPhoneNumberInUse) {
 		t.Fatalf("err = %v, want ErrPhoneNumberInUse against the row under the previous key", err)
 	}
 	// The owner's own re-PUT of the verified number is still recognised as the same number.
-	phone, code, err := st.SetUserPhone(ctx, a, phoneA)
+	phone, code, err := st.SetUserPhone(ctx, a, phoneA, fixtureActor)
 	if err != nil || code != "" || !phone.Verified {
 		t.Fatalf("owner re-PUT under the new key: %+v code=%q %v; want the no-op", phone, code, err)
 	}
@@ -371,10 +383,10 @@ func TestUserPhoneSameVerifiedNumberIsNoOp(t *testing.T) {
 	scriptPhoneCodes(t, "482193")
 	uid := phoneUser(t, st, ctx, "a@example.com")
 	mustSetPhone(t, st, ctx, uid, phoneA)
-	if _, err := st.VerifyUserPhone(ctx, uid, "482193"); err != nil {
+	if _, err := st.VerifyUserPhone(ctx, uid, "482193", fixtureActor); err != nil {
 		t.Fatal(err)
 	}
-	phone, code, err := st.SetUserPhone(ctx, uid, "+90 532 111 68 69")
+	phone, code, err := st.SetUserPhone(ctx, uid, "+90 532 111 68 69", fixtureActor)
 	if err != nil || code != "" || !phone.Verified {
 		t.Fatalf("same verified number: %+v code=%q %v; want verified and no code", phone, code, err)
 	}
@@ -388,14 +400,14 @@ func TestUserPhoneReplaceClearsVerificationAndKeepsLanguage(t *testing.T) {
 	scriptPhoneCodes(t, "482193")
 	uid := phoneUser(t, st, ctx, "a@example.com")
 	mustSetPhone(t, st, ctx, uid, phoneA)
-	if _, err := st.VerifyUserPhone(ctx, uid, "482193"); err != nil {
+	if _, err := st.VerifyUserPhone(ctx, uid, "482193", fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	lang := "tr-TR"
 	if _, err := st.SetUserPhoneLanguage(ctx, uid, &lang); err != nil {
 		t.Fatal(err)
 	}
-	phone, code, err := st.SetUserPhone(ctx, uid, phoneB)
+	phone, code, err := st.SetUserPhone(ctx, uid, phoneB, fixtureActor)
 	if err != nil || code == "" {
 		t.Fatalf("replace: code=%q %v", code, err)
 	}
@@ -410,19 +422,19 @@ func TestUserPhoneRefusedForMachineUserAndWithoutKey(t *testing.T) {
 	if _, err := st.pool.Exec(ctx, `UPDATE users SET kind = 'machine' WHERE id = $1`, uid); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.SetUserPhone(ctx, uid, phoneA); !errors.Is(err, domain.ErrPhoneNotHuman) {
+	if _, _, err := st.SetUserPhone(ctx, uid, phoneA, fixtureActor); !errors.Is(err, domain.ErrPhoneNotHuman) {
 		t.Fatalf("machine user: err = %v, want ErrPhoneNotHuman", err)
 	}
-	if _, _, err := st.SetUserPhone(ctx, "00000000-0000-0000-0000-000000000000", phoneA); !errors.Is(err, ErrNotFound) {
+	if _, _, err := st.SetUserPhone(ctx, "00000000-0000-0000-0000-000000000000", phoneA, fixtureActor); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown user: err = %v, want ErrNotFound", err)
 	}
 
 	human := phoneUser(t, st, ctx, "h@example.com")
 	st.WithCipher(nil)
-	if _, _, err := st.SetUserPhone(ctx, human, phoneA); !errors.Is(err, domain.ErrPhoneKeyMissing) {
+	if _, _, err := st.SetUserPhone(ctx, human, phoneA, fixtureActor); !errors.Is(err, domain.ErrPhoneKeyMissing) {
 		t.Fatalf("no key: err = %v, want ErrPhoneKeyMissing", err)
 	}
-	if _, _, err := st.SetUserPhone(ctx, human, "12345"); err == nil {
+	if _, _, err := st.SetUserPhone(ctx, human, "12345", fixtureActor); err == nil {
 		t.Fatal("an invalid number was accepted")
 	}
 	var rows int
@@ -434,7 +446,7 @@ func TestUserPhoneRefusedForMachineUserAndWithoutKey(t *testing.T) {
 func TestUserPhoneInvalidNumberRefused(t *testing.T) {
 	st, ctx, _ := telephonyStore(t)
 	uid := phoneUser(t, st, ctx, "a@example.com")
-	_, _, err := st.SetUserPhone(ctx, uid, "0532 111 68 69")
+	_, _, err := st.SetUserPhone(ctx, uid, "0532 111 68 69", fixtureActor)
 	if !errors.Is(err, domain.ErrInvalidPhone) {
 		t.Fatalf("err = %v, want ErrInvalidPhone", err)
 	}
@@ -448,13 +460,13 @@ func TestUserPhoneDeleteEndsTheCode(t *testing.T) {
 	scriptPhoneCodes(t, "482193")
 	uid := phoneUser(t, st, ctx, "a@example.com")
 	mustSetPhone(t, st, ctx, uid, phoneA)
-	if err := st.DeleteUserPhone(ctx, uid); err != nil {
+	if err := st.DeleteUserPhone(ctx, uid, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := st.GetUserPhone(ctx, uid); err != nil || got != nil {
 		t.Fatalf("after delete: %+v, %v", got, err)
 	}
-	if _, err := st.VerifyUserPhone(ctx, uid, "482193"); !errors.Is(err, ErrNotFound) {
+	if _, err := st.VerifyUserPhone(ctx, uid, "482193", fixtureActor); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("verify after delete: err = %v, want ErrNotFound", err)
 	}
 	var active int
@@ -462,7 +474,7 @@ func TestUserPhoneDeleteEndsTheCode(t *testing.T) {
 		`SELECT count(*) FROM phone_verifications WHERE subject_id = $1 AND expires_at > now()`, uid).Scan(&active); err != nil || active != 0 {
 		t.Fatalf("active codes after delete = %d, %v", active, err)
 	}
-	if err := st.DeleteUserPhone(ctx, uid); !errors.Is(err, ErrNotFound) {
+	if err := st.DeleteUserPhone(ctx, uid, fixtureActor); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("second delete: err = %v, want ErrNotFound", err)
 	}
 	// A deleted number is free for another user.
@@ -499,7 +511,7 @@ func TestVerifiedUserPhoneNumber(t *testing.T) {
 	if _, err := st.VerifiedUserPhoneNumber(ctx, uid); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unverified: err = %v, want ErrNotFound", err)
 	}
-	if _, err := st.VerifyUserPhone(ctx, uid, "482193"); err != nil {
+	if _, err := st.VerifyUserPhone(ctx, uid, "482193", fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := st.VerifiedUserPhoneNumber(ctx, uid); err != nil || got != phoneA {
@@ -517,7 +529,7 @@ func TestReencryptCoversUserPhones(t *testing.T) {
 	a := phoneUser(t, st, ctx, "a@example.com")
 	b := phoneUser(t, st, ctx, "b@example.com")
 	mustSetPhone(t, st, ctx, a, phoneA)
-	if _, err := st.VerifyUserPhone(ctx, a, "482193"); err != nil {
+	if _, err := st.VerifyUserPhone(ctx, a, "482193", fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	mustSetPhone(t, st, ctx, b, phoneB) // unverified, with an active code
@@ -530,7 +542,7 @@ func TestReencryptCoversUserPhones(t *testing.T) {
 
 	// A code issued before the rotation still verifies the (unchanged) number while the old key is
 	// configured: its verification row now carries the recomputed number hash.
-	if phone, err := st.VerifyUserPhone(ctx, b, "777777"); err != nil || !phone.Verified {
+	if phone, err := st.VerifyUserPhone(ctx, b, "777777", fixtureActor); err != nil || !phone.Verified {
 		t.Fatalf("code across the rotation: %+v, %v", phone, err)
 	}
 
@@ -552,7 +564,9 @@ func TestReencryptCoversUserPhones(t *testing.T) {
 			t.Fatalf("verification rows of %s still hashed under the old key: %d, %v", uid, stale, err)
 		}
 	}
-	if got, _ := st.GetUserPhone(ctx, a); got == nil || !got.Verified {
+	if got, err := st.GetUserPhone(ctx, a); err != nil {
+		t.Fatalf("GetUserPhone: %v", err)
+	} else if got == nil || !got.Verified {
 		t.Fatalf("reencrypt lost the verification: %+v", got)
 	}
 	st.WithCipher(cA)
@@ -571,25 +585,28 @@ func isDeadlock(err error) bool {
 // user_phones then the code row while a verify locked the code row then user_phones, and a resend
 // racing a correct code could deadlock (40P01, answered as a 500).
 func TestUserPhoneSetAndVerifyDoNotDeadlock(t *testing.T) {
-	st, ctx, _ := telephonyStore(t)
+	st, setupCtx, _ := telephonyStore(t)
 	prev := newPhoneCode
 	t.Cleanup(func() { newPhoneCode = prev })
 	newPhoneCode = func() (string, error) { return "123456", nil }
-	uid := phoneUser(t, st, ctx, "racer@example.com")
+	uid := phoneUser(t, st, setupCtx, "racer@example.com")
 	for i := 0; i < 80; i++ {
+		// A budget of the round's own (phoneRaceRoundBudget): the setup's 30 s ran out part way
+		// through the 80 rounds on a loaded machine.
+		ctx, cancel := context.WithTimeout(context.Background(), phoneRaceRoundBudget)
 		// Only the newest code stays inside the send-limit windows.
 		if _, err := st.pool.Exec(ctx, `UPDATE phone_verifications SET created_at = created_at - interval '2 days'`); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := st.SetUserPhone(ctx, uid, phoneB); err != nil {
+		if _, _, err := st.SetUserPhone(ctx, uid, phoneB, fixtureActor); err != nil {
 			t.Fatalf("round %d: set: %v", i, err)
 		}
 		var wg sync.WaitGroup
 		errs := make(chan error, 3)
 		wg.Add(3)
-		go func() { defer wg.Done(); _, err := st.VerifyUserPhone(ctx, uid, "123456"); errs <- err }()
-		go func() { defer wg.Done(); _, _, err := st.SetUserPhone(ctx, uid, phoneB); errs <- err }()
-		go func() { defer wg.Done(); errs <- st.DeleteUserPhone(ctx, uid) }()
+		go func() { defer wg.Done(); _, err := st.VerifyUserPhone(ctx, uid, "123456", fixtureActor); errs <- err }()
+		go func() { defer wg.Done(); _, _, err := st.SetUserPhone(ctx, uid, phoneB, fixtureActor); errs <- err }()
+		go func() { defer wg.Done(); errs <- st.DeleteUserPhone(ctx, uid, fixtureActor) }()
 		wg.Wait()
 		close(errs)
 		for err := range errs {
@@ -601,5 +618,6 @@ func TestUserPhoneSetAndVerifyDoNotDeadlock(t *testing.T) {
 				t.Fatalf("round %d: %v", i, err)
 			}
 		}
+		cancel()
 	}
 }

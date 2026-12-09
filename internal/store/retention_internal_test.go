@@ -32,13 +32,22 @@ func TestEnsurePartitionsRoutesInserts(t *testing.T) {
 	if st.timescale {
 		t.Skip("hypertable mode: declarative partitions are not managed (see TestHypertableRetention)")
 	}
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	mon, _ := st.CreateMonitor(ctx, domain.Monitor{
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "api", Type: domain.MonitorHTTP, Target: "https://x",
 		IntervalSeconds: 60, TimeoutSeconds: 5,
 	})
+	if err != nil {
+		t.Fatalf("create monitor mon: %v", err)
+	}
 
 	if err := st.EnsureHeartbeatPartitions(ctx, 2); err != nil {
 		t.Fatalf("ensure partitions: %v", err)
@@ -66,13 +75,22 @@ func TestPurgeDropsOldKeepsRecent(t *testing.T) {
 	if st.timescale {
 		t.Skip("hypertable mode: retention runs via drop_chunks (see TestHypertableRetention)")
 	}
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	mon, _ := st.CreateMonitor(ctx, domain.Monitor{
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "api", Type: domain.MonitorHTTP, Target: "https://x",
 		IntervalSeconds: 60, TimeoutSeconds: 5,
 	})
+	if err != nil {
+		t.Fatalf("create monitor mon: %v", err)
+	}
 
 	today := time.Now().UTC().Truncate(24 * time.Hour)
 	old := today.AddDate(0, 0, -40)
@@ -122,13 +140,22 @@ func TestHypertableRetention(t *testing.T) {
 	if !st.timescale {
 		t.Skip("requires the timescaledb extension (declarative mode is covered above)")
 	}
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	mon, _ := st.CreateMonitor(ctx, domain.Monitor{
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "api", Type: domain.MonitorHTTP, Target: "https://x",
 		IntervalSeconds: 60, TimeoutSeconds: 5,
 	})
+	if err != nil {
+		t.Fatalf("create monitor mon: %v", err)
+	}
 
 	if err := st.EnsureHeartbeatPartitions(ctx, 2); err != nil {
 		t.Fatalf("ensure must be a no-op on a hypertable: %v", err)
@@ -177,13 +204,22 @@ func TestHypertableCompressionRoundTrip(t *testing.T) {
 	if !st.timescale {
 		t.Skip("requires the timescaledb extension")
 	}
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	mon, _ := st.CreateMonitor(ctx, domain.Monitor{
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "api", Type: domain.MonitorHTTP, Target: "https://x",
 		IntervalSeconds: 60, TimeoutSeconds: 5,
 	})
+	if err != nil {
+		t.Fatalf("create monitor mon: %v", err)
+	}
 
 	day := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -10)
 	for i := 0; i < 3; i++ {

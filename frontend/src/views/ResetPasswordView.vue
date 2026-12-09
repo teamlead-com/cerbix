@@ -3,6 +3,7 @@ import { computed, ref } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import BrandMark from "@/components/BrandMark.vue";
 import { useTheme } from "@/composables/useTheme";
+import { refusalSentence } from "@/lib/passwordReset";
 
 const { toggle } = useTheme();
 const route = useRoute();
@@ -35,8 +36,14 @@ async function submit() {
       router.push({ name: "login", query: { reset: "1" } });
       return;
     }
-    const data = await res.json().catch(() => ({}));
-    error.value = data?.error || "This reset link is invalid or has expired.";
+    // iter-0232 round 2 (defect 4): "invalid or has expired" only when the server said exactly that of
+    // the link (internal/auth/handlers_reset.go: 400 "invalid or expired reset link"); any other refusal
+    // in its own words.
+    error.value = await refusalSentence(res, "Could not set the new password. Try again.", {
+      status: 400,
+      error: "invalid or expired reset link",
+      sentence: "This reset link is invalid or has expired.",
+    });
   } catch {
     error.value = "Could not reach the server. Try again.";
   } finally {

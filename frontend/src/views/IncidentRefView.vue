@@ -10,11 +10,12 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { isNavigationFailure, useRoute, useRouter } from "vue-router";
 import { api } from "@/api/client";
+import { refused } from "@/lib/apiResult";
 import AppShell from "@/components/AppShell.vue";
 import { failureOf, transportFailure } from "@/lib/gate";
 import { normalizeIncidentRef } from "@/lib/phone";
 import { useUi } from "@/stores/ui";
-import { useWorkspace } from "@/stores/workspace";
+import { useWorkspace, workspaceFailure } from "@/stores/workspace";
 
 type State = "resolving" | "notFound" | "forbidden" | "failed";
 
@@ -68,7 +69,7 @@ async function resolve() {
     return;
   }
   if (!live()) return;
-  if (res.error || !res.data) {
+  if (refused(res) || !res.data) {
     const f = failureOf(res);
     if (f.status === 404) state.value = "notFound";
     else if (f.status === 403) state.value = "forbidden";
@@ -77,11 +78,14 @@ async function resolve() {
   }
   const target = res.data;
 
-  // The workspace must be read before it is compared: a fresh tab arrives here with none loaded.
+  // The workspace must be read before it is compared: a fresh tab arrives here with none loaded. A
+  // failed read is kept as the store's sentence (iter-0232 round 4, item 13): selectOrg below says
+  // whether the incident's organization can be opened, and when it cannot, this is said with it.
+  let workspaceError = "";
   try {
     await ws.init();
-  } catch {
-    /* selectOrg below says whether the incident's organization can be opened */
+  } catch (e) {
+    workspaceError = workspaceFailure(e);
   }
   if (!live()) return;
 
@@ -101,8 +105,8 @@ async function resolve() {
     if (!ws.orgs.some((o) => o.id === target.org_id)) {
       try {
         await ws.init(true);
-      } catch {
-        /* selectOrg below decides */
+      } catch (e) {
+        workspaceError = workspaceFailure(e);
       }
       if (!live()) return;
     }
@@ -110,7 +114,7 @@ async function resolve() {
       const selected = await ws.selectOrg(target.org_id);
       if (!live()) return;
       if (!selected) {
-        fail(ws.transitionError || "Could not switch to the incident's organization.");
+        fail(ws.transitionError || workspaceError || "Could not switch to the incident's organization.");
         return;
       }
     }
@@ -128,7 +132,7 @@ async function resolve() {
       selected = ws.selectProject(target.project_id);
     }
     if (!selected) {
-      fail(ws.transitionError || "Could not switch to the incident's project.");
+      fail(ws.transitionError || workspaceError || "Could not switch to the incident's project.");
       return;
     }
   }

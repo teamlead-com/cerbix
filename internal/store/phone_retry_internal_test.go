@@ -490,7 +490,7 @@ func TestPhoneRetryClosedWhenIncidentSettled(t *testing.T) {
 	mon2 := w.autoMonitor(t, "recovered")
 	inc2 := w.openAuto(t, mon2)
 	parent2, _ := w.scheduledCall(t, mon2)
-	if _, err := w.st.AddIncidentUpdateBySystem(w.ctx, domain.IncidentUpdate{IncidentID: inc2.ID,
+	if _, err := w.st.AddIncidentUpdateForTest(w.ctx, domain.IncidentUpdate{IncidentID: inc2.ID,
 		Status: domain.IncidentResolved, Body: "monitor recovered", Author: "system"}); err != nil {
 		t.Fatal(err)
 	}
@@ -544,7 +544,7 @@ func TestPhoneRetryClosedByRouteAndStorm(t *testing.T) {
 		domain.PhoneReasonVoiceUnsupportedByProvider)
 	closedAs("no verified number",
 		func() {
-			if err := w.st.DeleteUserPhone(w.ctx, w.ada); err != nil {
+			if err := w.st.DeleteUserPhone(w.ctx, w.ada, fixtureActor); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -553,7 +553,7 @@ func TestPhoneRetryClosedByRouteAndStorm(t *testing.T) {
 	closedAs("the recipient left the project",
 		func() { w.exec(t, `DELETE FROM memberships WHERE user_id = $1`, w.ada) },
 		func() {
-			if _, err := w.st.CreateProjectMembership(w.ctx, w.project, w.ada, domain.RoleEditor); err != nil {
+			if _, err := w.st.CreateProjectMembership(w.ctx, w.project, w.ada, domain.RoleEditor, fixtureActor); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -615,6 +615,12 @@ func TestPhoneRetryWithoutIncident(t *testing.T) {
 // round ends in 40P01; at most one child is ever written.
 func TestPhoneRetryClaimTakesLocksInFileOrder(t *testing.T) {
 	w := newRtWorld(t)
+	// This test proves that no round deadlocks, not how fast 25 rounds run: on the store's 30 s test
+	// context, which bounds the whole test, a loaded host ran out of time in some round (`open auto
+	// incident: store: enqueue outbox: timeout`, iter-0232 round 5, open defect 10) — the rounds take
+	// about 1 s alone and 18 s under ten busy loops. The loop gets a context of its own that only stops
+	// a hang (sliceLoopContext).
+	w.ctx = sliceLoopContext(t)
 	actor := AuditActor{ActorUserID: w.ada, Label: "ada@example.com"}
 	const rounds = 25
 	for round := 0; round < rounds; round++ {
@@ -663,7 +669,7 @@ func TestPhoneRetryClaimTakesLocksInFileOrder(t *testing.T) {
 		case resolveIncident:
 			// The resolve path: the incident FOR NO KEY UPDATE, then its rows' codes in id order.
 			run(func() error {
-				_, err := w.st.AddIncidentUpdateBySystem(w.ctx, domain.IncidentUpdate{IncidentID: inc.ID,
+				_, err := w.st.AddIncidentUpdateForTest(w.ctx, domain.IncidentUpdate{IncidentID: inc.ID,
 					Status: domain.IncidentResolved, Body: "monitor recovered", Author: "system"})
 				return err
 			})
@@ -742,14 +748,15 @@ func TestPhoneRetryClaimAgainstADeleteOfItsReferences(t *testing.T) {
 	}
 }
 
-// waitStatementBlocked waits until a backend running stmt waits for a lock.
+// waitStatementBlocked waits until a backend of the world's own store running stmt waits for a lock
+// another backend of the store holds (lockWaitersInStore): the claim under test, stopped by its step
+// hook inside its transaction.
 func (w rtWorld) waitStatementBlocked(t *testing.T, stmt string) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(lockWaitWithin)
 	for {
-		var n int
-		if err := w.st.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_stat_activity
-			 WHERE wait_event_type = 'Lock' AND query = $1`, stmt).Scan(&n); err != nil {
+		n, err := lockWaitersInStore(w.ctx, w.st, `a.query = $2`, stmt)
+		if err != nil {
 			t.Error(err)
 			return
 		}
@@ -787,10 +794,7 @@ func TestPhoneRetryClaimWaitsForAnAcknowledgementInFlight(t *testing.T) {
 		inc.ID, w.ada); err != nil {
 		t.Fatal(err)
 	}
-	var xid string
-	if err := ack.QueryRow(w.ctx, `SELECT xid(pg_current_xact_id())::text`).Scan(&xid); err != nil {
-		t.Fatal(err)
-	}
+	ackPID := backendPID(t, w.ctx, ack)
 
 	type result struct {
 		c   domain.PhoneRetryClaim
@@ -803,16 +807,15 @@ func TestPhoneRetryClaimWaitsForAnAcknowledgementInFlight(t *testing.T) {
 	}()
 
 	// The claim must wait for the acknowledgement's transaction, not decide without it.
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(lockWaitWithin)
 	for waiting := false; !waiting; {
 		select {
 		case r := <-done:
 			t.Fatalf("the claim did not wait for the acknowledgement in flight: %+v (err %v)", r.c, r.err)
 		default:
 		}
-		var n int
-		if err := w.st.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_locks
-			 WHERE locktype = 'transactionid' AND NOT granted AND transactionid::text = $1`, xid).Scan(&n); err != nil {
+		n, err := lockWaitersBehind(w.ctx, w.st, ackPID, `l.locktype = 'transactionid'`)
+		if err != nil {
 			t.Fatal(err)
 		}
 		waiting = n > 0

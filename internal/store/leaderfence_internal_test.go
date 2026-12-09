@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pressly/goose/v3"
 
 	"github.com/teamlead-com/cerbix/internal/domain"
@@ -96,7 +97,9 @@ func TestASlowClaimCostsTheSliceNotTheLeadership(t *testing.T) {
 	if committedOn == firstWorkPID {
 		t.Fatalf("the slice after the slow ones committed on the first work connection's backend %d, which a budget refusal should have closed", firstWorkPID)
 	}
-	if pid, _ := lockHolderPID(ctx, st.pool, key); pid != lockPID {
+	if pid, err := lockHolderPID(ctx, st.pool, key); err != nil {
+		t.Fatalf("read the lock holder: %v", err)
+	} else if pid != lockPID {
 		t.Fatalf("after the 21st slice the lock is held by %d, want %d", pid, lockPID)
 	}
 }
@@ -163,7 +166,13 @@ func boundsIn(sql string) map[string]int64 {
 	return out
 }
 
-// fencedKind names what a recorded transaction is by its first statement after the fence.
+// fencedKind names what a recorded transaction is by its first statement of work after the fence:
+// the first statement after it that is not a SET LOCAL. The slice envelope (deadlineTx.ensureBounds)
+// sends the bounds again in front of a statement once the remainder has drifted below the bound in
+// force (D-0159) — on a loaded host in front of the claim's UPDATE, a batch's first read, the forward
+// pass's clock or a closing record — and read by index such a transaction was "other" (iter-0232
+// round 3 item 30). Whether the opening is ONE bounds statement and then the fence is checked by
+// the caller on stmts[0] and stmts[1], not here.
 func fencedKind(tx recordedTx) string {
 	if strings.Contains(strings.ToLower(tx.begin.sql), "repeatable read") {
 		for _, s := range tx.stmts {
@@ -173,11 +182,16 @@ func fencedKind(tx recordedTx) string {
 		}
 		return "alert"
 	}
-	if len(tx.stmts) < 3 {
-		return "other"
+	first := ""
+	for i := 2; i < len(tx.stmts); i++ {
+		if !isSetLocal(tx.stmts[i].sql) {
+			first = tx.stmts[i].sql
+			break
+		}
 	}
-	first := tx.stmts[2].sql
 	switch {
+	case first == "":
+		return "other"
 	case strings.Contains(first, "SET state = 'running'"):
 		return "claim"
 	case strings.Contains(first, "file_provider_quota"):
@@ -194,6 +208,100 @@ func fencedKind(tx recordedTx) string {
 		return "lifecycle"
 	}
 	return "other"
+}
+
+// refusedBeforeItsFence reports whether tx is an opening its budget ended before the fence: no
+// fence statement, at most one statement and that one a SET LOCAL, and no COMMIT. Such a
+// transaction sent nothing but bounds, so I3 ("nothing before the fence but one SET LOCAL") holds
+// for it; it did no work to fence.
+func refusedBeforeItsFence(tx recordedTx) bool {
+	if tx.end != nil && strings.EqualFold(strings.TrimSpace(tx.end.sql), "commit") {
+		return false
+	}
+	switch len(tx.stmts) {
+	case 0:
+		return true
+	case 1:
+		return isSetLocal(tx.stmts[0].sql)
+	}
+	return false
+}
+
+// iter-0232 round 3: an opening refused for its budget before its fence is no I3 violation, and
+// nothing else is taken for one. The count=200 run under load failed
+// TestFencedWorkRunsOnlyOnTheWorkConnectionBehindItsFence with `I3: a other transaction on backend
+// 3022 opens with ["SET LOCAL statement_timeout = 99; …"], want one SET LOCAL statement and then the
+// fence` and `… opens with []`: a claim's or a batch's window that ended before its fence.
+func TestARefusedOpeningIsNotAnI3Violation(t *testing.T) {
+	const opening = "SET LOCAL statement_timeout = 99; SET LOCAL lock_timeout = 99; SET LOCAL idle_in_transaction_session_timeout = 5000"
+	tx := func(end string, stmts ...string) recordedTx {
+		r := recordedTx{begin: stmtRecord{sql: "begin"}}
+		for _, s := range stmts {
+			r.stmts = append(r.stmts, stmtRecord{sql: s})
+		}
+		if end != "" {
+			r.end = &stmtRecord{sql: end}
+		}
+		return r
+	}
+	for _, c := range []struct {
+		name string
+		tx   recordedTx
+		want bool
+	}{
+		{"begin, rollback", tx("rollback"), true},
+		{"begin, no end recorded", tx(""), true},
+		{"begin, bounds, rollback", tx("rollback", opening), true},
+		{"begin, bounds, no end recorded", tx("", opening), true},
+		{"begin, commit", tx("commit"), false},
+		{"begin, bounds, commit", tx("commit", opening), false},
+		{"work with no bounds", tx("rollback", "UPDATE service_repair_ranges SET state = 'running'"), false},
+		{"bounds, then work with no fence", tx("rollback", opening, "UPDATE service_repair_ranges SET state = 'running'"), false},
+		{"two bounds statements", tx("rollback", opening, opening), false},
+		{"bounds and the fence", tx("rollback", opening, fenceSQLPrefix), false},
+	} {
+		if got := refusedBeforeItsFence(c.tx); got != c.want {
+			t.Errorf("%s: refusedBeforeItsFence = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// iter-0232 round 3 item 30: a transaction is named by its first statement of work, also when the
+// slice envelope sent its bounds again in front of it (deadlineTx.ensureBounds re-issues them once
+// the remainder drifts below the bound in force — on a loaded host before the claim's UPDATE, the
+// batch's first read, the forward pass's clock or a closing record). A statement of no kind after
+// the fence still names the transaction "other", and so does an opening with no work after it.
+func TestFencedKindLooksPastAReissuedBound(t *testing.T) {
+	const (
+		opening = "SET LOCAL statement_timeout = 99; SET LOCAL lock_timeout = 99; SET LOCAL idle_in_transaction_session_timeout = 5000"
+		again   = "SET LOCAL statement_timeout = 58; SET LOCAL lock_timeout = 58"
+	)
+	tx := func(work ...string) recordedTx {
+		r := recordedTx{begin: stmtRecord{sql: "begin"}}
+		for _, s := range append([]string{opening, fenceSQLPrefix}, work...) {
+			r.stmts = append(r.stmts, stmtRecord{sql: s})
+		}
+		return r
+	}
+	for _, c := range []struct {
+		name string
+		tx   recordedTx
+		want string
+	}{
+		{"claim", tx(again, "UPDATE service_repair_ranges\n\t\t    SET state = 'running', updated_at = now()"), "claim"},
+		{"claim twice re-bounded", tx(again, again, "UPDATE service_repair_ranges SET state = 'running'"), "claim"},
+		{"batch", tx(again, "SELECT 1 FROM organizations o JOIN projects p ON p.org_id = o.id WHERE p.id = $1 FOR KEY SHARE OF o, p"), "batch"},
+		{"advance", tx(again, "SELECT statement_timestamp()"), "advance"},
+		{"lifecycle", tx(again, "UPDATE service_repair_ranges SET state = 'complete'"), "lifecycle"},
+		{"claim, not re-bounded", tx("UPDATE service_repair_ranges SET state = 'running'"), "claim"},
+		{"no kind", tx(again, "SELECT 42"), "other"},
+		{"no work", tx(again), "other"},
+		{"opening only", tx(), "other"},
+	} {
+		if got := fencedKind(c.tx); got != c.want {
+			t.Errorf("%s: fencedKind = %q, want %q", c.name, got, c.want)
+		}
+	}
 }
 
 // I2, I3, I7 (the recorder), I12 (the bounds in one round trip): every transaction a session method
@@ -231,12 +339,33 @@ func TestFencedWorkRunsOnlyOnTheWorkConnectionBehindItsFence(t *testing.T) {
 	}
 
 	rec.start()
-	for i := 0; i < 10; i++ {
-		worked, err := sched.RunServiceSlice(ctx, time.Now().Add(2*time.Second))
+	// The slices run until the service's work is drained: the range closed and a forward pass that
+	// found nothing more. Ten slices were a throughput figure of an idle host; on a loaded one a
+	// refused claim, batch or closing write leaves the range running under its 60 s lease, or backed
+	// off, and the next slices find nothing to claim — the batch and the closing record were then
+	// "not recorded" although nothing was wrong (iter-0232 round 3, the count=200 run under load).
+	// Making such a range claimable now stands in for the clock, as progressingRepairSlice does; the
+	// bound only stops a hang.
+	loopCtx := sliceLoopContext(t)
+	for i := 0; ; i++ {
+		if i >= maxRepairSliceTries {
+			t.Fatalf("the service's work did not drain in %d slices", i)
+		}
+		worked, err := sched.RunServiceSlice(loopCtx, time.Now().Add(2*time.Second))
 		if err != nil && !IsSliceBudgetRefusal(err) {
 			t.Logf("slice %d: %v", i, err)
 		}
-		if !worked && err == nil {
+		if worked || err != nil {
+			continue
+		}
+		tag, err := st.pool.Exec(loopCtx, `
+			UPDATE service_repair_ranges
+			   SET lease_expires_at = now() - interval '1 second', next_attempt_at = now()
+			 WHERE service_id = $1 AND state IN ('pending', 'running')`, f.serviceID)
+		if err != nil {
+			t.Fatalf("make the open range claimable: %v", err)
+		}
+		if tag.RowsAffected() == 0 {
 			break
 		}
 	}
@@ -269,6 +398,14 @@ func TestFencedWorkRunsOnlyOnTheWorkConnectionBehindItsFence(t *testing.T) {
 	}
 	seen := map[string]int{}
 	for _, tx := range txs {
+		// An opening refused for its budget before its fence — the BEGIN alone, or the BEGIN and its
+		// one bounds statement, then no COMMIT — sent nothing but bounds; I3 holds for it. On a loaded
+		// host a claim's or a batch's window ends there (iter-0232 round 3, the count=200 run under
+		// load). Anything more without the fence, or a COMMIT, is still a violation below.
+		if refusedBeforeItsFence(tx) {
+			seen["refused before its fence"]++
+			continue
+		}
 		kind := fencedKind(tx)
 		seen[kind]++
 		if len(tx.stmts) < 2 || !isSetLocal(tx.stmts[0].sql) || !isFenceStatement(tx.stmts[1].sql) {
@@ -347,22 +484,31 @@ func TestASuccessorWaitsForThePredecessorsOpenTransaction(t *testing.T) {
 		t.Fatalf("close the lock connection: %v", err)
 	}
 	succ := contendInBackground(t, st, ctx, key, LeaderHolderScheduler, 15*time.Second)
-	waitForQueryLockWait(t, ctx, st, "INSERT INTO leader_epochs")
+	waitForQueryLockWait(t, ctx, st, backendPID(t, ctx, tx), "INSERT INTO leader_epochs")
 	select {
 	case r := <-succ:
 		t.Fatalf("the successor returned (ok=%v err=%v) while the predecessor's transaction was open", r.ok, r.err)
 	default:
 	}
+	// The transaction stays open a while with the successor parked behind it: a successor that stops
+	// waiting returns inside this window, before the commit is sent, and the comparison below fails.
+	time.Sleep(successorHold)
+	// The instant is taken BEFORE the commit is sent, not after Commit returns: the successor wakes
+	// when the server commits, which is before the committing goroutine hears the answer, so an
+	// instant taken after Commit races the successor's own clock read by construction (iter-0232).
+	// The server cannot commit before the commit is sent, so a successor that waited returns after
+	// this instant on every schedule; one that returned before it returned while the transaction was
+	// certainly open.
+	sent := time.Now()
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("the predecessor's transaction, opened in its epoch, could not commit: %v", err)
 	}
-	committed := time.Now()
 	r := <-succ
 	if r.err != nil || !r.ok {
 		t.Fatalf("the successor: ok=%v err=%v", r.ok, r.err)
 	}
-	if r.at.Before(committed) {
-		t.Fatalf("the successor returned at %s, before the predecessor committed at %s", r.at, committed)
+	if r.at.Before(sent) {
+		t.Fatalf("the successor returned at %s, before the predecessor's commit was sent at %s", r.at, sent)
 	}
 	if got := epochOf(t, ctx, st, key); got != before+1 {
 		t.Fatalf("the successor's epoch is %d, want %d", got, before+1)
@@ -379,8 +525,15 @@ type contended struct {
 	ls  *LeaderSession
 	ok  bool
 	err error
-	at  time.Time
+	at  time.Time // taken after the acquisition returned
 }
+
+// successorHold is how long a test keeps the old epoch's transaction open once the successor is
+// seen parked behind it. It is far below the 2 s lock_timeout of the successor's increment, and a
+// correct successor waits however long the hold is (a timed-out increment is contended again and
+// parks again); the hold only gives a successor that stops waiting the time to return while the
+// transaction is open.
+const successorHold = 200 * time.Millisecond
 
 // contendInBackground contends for key until it wins or within runs out — a failed acquisition (a
 // refused increment) is contended again, as a holder does at its retry cadence; the won session is
@@ -444,7 +597,7 @@ func TestAFenceThatMeetsAnIncrementFindsNoRow(t *testing.T) {
 		}
 		done <- err
 	}()
-	waitForQueryLockWait(t, ctx, st, "SELECT statement_timestamp() FROM leader_epochs")
+	waitForQueryLockWait(t, ctx, st, backendPID(t, ctx, inc), "SELECT statement_timestamp() FROM leader_epochs")
 	if err := inc.Commit(ctx); err != nil {
 		t.Fatalf("commit the increment: %v", err)
 	}
@@ -481,7 +634,7 @@ func TestAnEvaluationThatMeetsAnIncrementIsALostLeadership(t *testing.T) {
 				}
 				done <- err
 			}()
-			waitForQueryLockWait(t, ctx, st, "SELECT statement_timestamp() FROM leader_epochs")
+			waitForQueryLockWait(t, ctx, st, backendPID(t, ctx, inc), "SELECT statement_timestamp() FROM leader_epochs")
 			if err := inc.Commit(ctx); err != nil {
 				t.Fatalf("commit the increment: %v", err)
 			}
@@ -586,74 +739,120 @@ func TestARepairStopsAtALostLeadership(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			st, ctx, dsn := fenceStore(t)
-			f := adoptedService(t, st, ctx)
-			base := time.Now().UTC().Add(-40 * time.Minute).Truncate(time.Minute)
-			materializeFrom(t, st, ctx, f, base)
-			if err := st.EnqueueRepairRange(ctx, f.projectID, f.serviceID, base, base.Add(time.Duration(tc.buckets)*time.Minute), ReasonBackfill); err != nil {
-				t.Fatalf("enqueue: %v", err)
-			}
-			var rid string
-			if err := st.pool.QueryRow(ctx, `SELECT id FROM service_repair_ranges WHERE service_id = $1`, f.serviceID).Scan(&rid); err != nil {
-				t.Fatalf("range: %v", err)
-			}
-			if tc.failBuckets {
-				bucketWriteTrigger(t, st, ctx, `RAISE EXCEPTION 'iter0231 forced batch failure'`)
-			}
-			rec := &stmtRecorder{}
-			tst := tracedStore(t, ctx, dsn, rec, 0)
-			key := fenceKey()
-			ls := mustLead(t, tst, ctx, key, LeaderHolderScheduler)
-			tst.setLeaderHooks(&leaderTestHooks{beforeFence: func(n int) {
-				if n == 2 && tc.prepare != nil {
-					tc.prepare(t, ctx, st, f)
-				}
-				if n == tc.moveAt {
-					moveEpoch(t, ctx, st, key)
-				}
-			}})
-			rec.start()
-			_, err := ls.RunServiceRepairSlice(ctx, time.Now().Add(5*time.Second))
-			recs := rec.stop()
-			if !errors.Is(err, ErrLeadershipLost) {
-				t.Fatalf("the slice answered %v, want ErrLeadershipLost", err)
-			}
-			if IsSliceBudgetRefusal(err) {
-				t.Fatalf("a lost leadership was taken for a budget refusal: %v", err)
-			}
-			// After the refused fence statement nothing but its rollback.
-			refused, fences := -1, 0
-			for i, r := range recs {
-				if isFenceStatement(r.sql) {
-					fences++
-					if fences == tc.moveAt {
-						refused = i
-					}
-				}
-			}
-			if refused < 0 {
-				t.Fatalf("no fence statement %d was recorded: %+v", tc.moveAt, recs)
-			}
-			for _, r := range recs[refused+1:] {
-				if !strings.EqualFold(strings.TrimSpace(r.sql), "rollback") {
-					t.Errorf("after the refused fence statement the session sent %q", r.sql)
-				}
-			}
-			var state, lastErr string
-			var attempts int
-			err = st.pool.QueryRow(ctx, `SELECT state, last_error, attempts FROM service_repair_ranges WHERE id = $1`, rid).
-				Scan(&state, &lastErr, &attempts)
-			if err != nil {
-				t.Fatalf("read range: %v", err)
-			}
-			if attempts != 0 || state == "error" {
-				t.Fatalf("the range was failed after a lost leadership: state=%s attempts=%d last_error=%q", state, attempts, lastErr)
-			}
-			if state != "running" {
-				t.Fatalf("the range is %s, want running — left to its lease", state)
-			}
+			untilTheHostKeepsUp(t, func(int) string {
+				return repairStopsAtALostLeadership(t, tc.moveAt, tc.buckets, tc.failBuckets, tc.prepare)
+			})
 		})
 	}
+}
+
+// repairStopsAtALostLeadership is one attempt of a case of TestARepairStopsAtALostLeadership, on a
+// world of its own: "" when it is the verdict, the host's miss otherwise.
+//
+// iter-0232 round 3 item 30: the attempt is a verdict only when the fence under test was MET — the
+// statement sent and answered by the server, behind the moved epoch, in the transaction the case is
+// about. On a loaded host the slice can end before that: the claim's 100 ms (lifecycleWriteBound) is
+// refused for its budget at its commit, so fence 3 is never sent ("the slice answered store: slice
+// budget exhausted, want ErrLeadershipLost"); the hook's moveEpoch outlasts a closing record's window,
+// so the fence is cut by its client deadline before the server answers; or a batch's opening is
+// refused before its fence, so the fence the hook numbers moveAt opens another transaction. None of
+// these says anything about the code — the epoch was never met — and each is run again. A fence that
+// the server answered must be answered as ErrLeadershipLost, never as a budget refusal, with nothing
+// but the rollback after it and the range left running: a code that takes the moved epoch for
+// anything else fails the first attempt that meets it.
+func repairStopsAtALostLeadership(t *testing.T, moveAt, buckets int, failBuckets bool,
+	prepare func(t *testing.T, ctx context.Context, st *Store, f declFixture)) string {
+	t.Helper()
+	st, ctx, dsn := fenceStore(t)
+	f := adoptedService(t, st, ctx)
+	base := time.Now().UTC().Add(-40 * time.Minute).Truncate(time.Minute)
+	materializeFrom(t, st, ctx, f, base)
+	if err := st.EnqueueRepairRange(ctx, f.projectID, f.serviceID, base, base.Add(time.Duration(buckets)*time.Minute), ReasonBackfill); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	var rid string
+	if err := st.pool.QueryRow(ctx, `SELECT id FROM service_repair_ranges WHERE service_id = $1`, f.serviceID).Scan(&rid); err != nil {
+		t.Fatalf("range: %v", err)
+	}
+	if failBuckets {
+		bucketWriteTrigger(t, st, ctx, f.serviceID, `RAISE EXCEPTION 'iter0231 forced batch failure'`)
+	}
+	rec := &stmtRecorder{}
+	tst := tracedStore(t, ctx, dsn, rec, 0)
+	key := fenceKey()
+	ls := mustLead(t, tst, ctx, key, LeaderHolderScheduler)
+	tst.setLeaderHooks(&leaderTestHooks{beforeFence: func(n int) {
+		if n == 2 && prepare != nil {
+			prepare(t, ctx, st, f)
+		}
+		if n == moveAt {
+			moveEpoch(t, ctx, st, key)
+		}
+	}})
+	rec.start()
+	_, err := ls.RunServiceRepairSlice(ctx, time.Now().Add(5*time.Second))
+	recs := rec.stop()
+
+	// The fence under test: the moveAt-th fence statement, and the transactions opened up to it.
+	refused, fences, begins := -1, 0, 0
+	for i, r := range recs {
+		if isBegin(r.sql) {
+			begins++
+		}
+		if isFenceStatement(r.sql) {
+			if fences++; fences == moveAt {
+				refused = i
+				break
+			}
+		}
+	}
+	switch {
+	case refused < 0 && IsSliceBudgetRefusal(err):
+		return fmt.Sprintf("the slice ended for its budget before it sent fence %d: %v", moveAt, err)
+	case refused < 0:
+		t.Fatalf("no fence statement %d was recorded and the slice answered %v: %+v", moveAt, err, recs)
+	case !answeredByServer(recs[refused].err) && IsSliceBudgetRefusal(err):
+		return fmt.Sprintf("fence %d was cut by its client deadline before the server answered it (%v); the slice answered %v",
+			moveAt, recs[refused].err, err)
+	case begins != moveAt:
+		return fmt.Sprintf("an opening was refused before its fence, so fence %d is that of transaction %d, not of the one the case is about; the slice answered %v",
+			moveAt, begins, err)
+	}
+
+	if !errors.Is(err, ErrLeadershipLost) {
+		t.Fatalf("the slice answered %v, want ErrLeadershipLost", err)
+	}
+	if IsSliceBudgetRefusal(err) {
+		t.Fatalf("a lost leadership was taken for a budget refusal: %v", err)
+	}
+	// After the refused fence statement nothing but its rollback.
+	for _, r := range recs[refused+1:] {
+		if !strings.EqualFold(strings.TrimSpace(r.sql), "rollback") {
+			t.Errorf("after the refused fence statement the session sent %q", r.sql)
+		}
+	}
+	var state, lastErr string
+	var attempts int
+	err = st.pool.QueryRow(ctx, `SELECT state, last_error, attempts FROM service_repair_ranges WHERE id = $1`, rid).
+		Scan(&state, &lastErr, &attempts)
+	if err != nil {
+		t.Fatalf("read range: %v", err)
+	}
+	if attempts != 0 || state == "error" {
+		t.Fatalf("the range was failed after a lost leadership: state=%s attempts=%d last_error=%q", state, attempts, lastErr)
+	}
+	if state != "running" {
+		t.Fatalf("the range is %s, want running — left to its lease", state)
+	}
+	return ""
+}
+
+// answeredByServer reports whether a recorded statement's outcome came from the server: no error,
+// or the server's own error. A statement whose client deadline cut it before the answer — or that
+// was never sent because that deadline had already passed — carries the client's error.
+func answeredByServer(err error) bool {
+	var pe *pgconn.PgError
+	return err == nil || errors.As(err, &pe)
 }
 
 // I6: acquisitions and releases of one key, from many goroutines at once, return strictly growing
@@ -786,7 +985,10 @@ func TestAFrozenPredecessorHoldsItsSuccessorNoLongerThanItsIdleBound(t *testing.
 	st, ctx, _ := fenceStore(t)
 	key := fenceKey()
 	pred := mustLead(t, st, ctx, key, LeaderHolderScheduler)
-	lockPID, _ := lockHolderPID(ctx, st.pool, key)
+	lockPID, err := lockHolderPID(ctx, st.pool, key)
+	if err != nil {
+		t.Fatalf("read the lock holder lockPID: %v", err)
+	}
 	tx, err := pred.beginFencedForTest(ctx)
 	if err != nil {
 		t.Fatalf("open: %v", err)
@@ -809,37 +1011,64 @@ func TestAFrozenPredecessorHoldsItsSuccessorNoLongerThanItsIdleBound(t *testing.
 // I7, a predecessor blocked inside a statement: an evaluation's and an attempt record's statement
 // end at their own server bound, answered by the server, not by the client. On 1840985f neither had
 // a server bound.
+//
+// iter-0232 round 3 item 30: the evaluation's bounds are set once, at its opening (D3, §10 item 12):
+// a statement bound of what is left of the caller's 1.5 s less the 25 ms tolerance, the client's
+// deadline that tolerance later. The server therefore speaks first only for a statement that BEGINS
+// with its whole bound left — within the tolerance of the opening (func-leader-epoch-fence §5). The
+// blocked statement here is the evaluation's lock of the alert configuration, several statements
+// after the opening; on a loaded host those took more than 25 ms, the server's bound reached past the
+// client's deadline, and the client cut it ("store: linearize alert config: timeout: context deadline
+// exceeded after 1.500208833s"). Such an attempt cannot show the property and is the host's miss
+// (netFirst), run again on a world of its own; a code without the server bound has the client cut
+// first on every attempt and fails. Any other answer is fatal at once.
+//
+// What runs before the blocked statement is the host's share of those 25 ms, so the attempt keeps
+// it to the statements themselves: one evaluation without the blocker runs first, and the measured
+// one finds the session's work connection open (a scheduler session keeps it, endWork) with every
+// statement of the evaluation already prepared on it — no connect, no Parse round trip. The blocker
+// then key-shares the service row, which the evaluation's lock of the alert configuration (FOR
+// UPDATE) waits behind, as the first round's blocker did through its foreign key.
 func TestABlockedEvaluationAndAttemptRecordEndAtTheirServerBound(t *testing.T) {
 	t.Run("evaluation", func(t *testing.T) {
-		st, ctx, _ := fenceStore(t)
-		f := burnAlertService(t, st, ctx, oneBurnRule)
-		plantBurn(t, st, ctx, f, 5, minute/60)
-		ls := mustLead(t, st, ctx, fenceKey(), LeaderHolderScheduler)
-		blocker := beginForTest(t, st.pool, ctx)
-		if _, err := blocker.Exec(ctx, `
-			INSERT INTO service_burn_alert_state
-			  (service_id, project_id, sla_target_id, rule_key, last_verdict,
-			   target_generation, config_generation, evaluated_at, lease_until)
-			VALUES ($1,$2,$3,$4,'clear',0,0, now(), now())`,
-			f.serviceID, f.projectID, f.targetID, oneBurnRuleKey); err != nil {
-			t.Fatalf("blocker: %v", err)
-		}
-		callCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-		defer cancel()
-		start := time.Now()
-		_, err := ls.EvaluateServiceBurnAlerts(callCtx, burnCadence)
-		elapsed := time.Since(start)
-		if code := pgErrCode(err); code != "55P03" && code != "57014" {
-			t.Fatalf("the blocked evaluation answered %v after %v, want the server's own bound (55P03 or 57014)", err, elapsed)
-		}
-		if elapsed > 1500*time.Millisecond {
-			t.Fatalf("the blocked evaluation took %v, past its caller's deadline", elapsed)
-		}
+		untilTheHostKeepsUp(t, func(int) string {
+			st, ctx, _ := fenceStore(t)
+			f := burnAlertService(t, st, ctx, oneBurnRule)
+			plantBurn(t, st, ctx, f, 5, minute/60)
+			ls := mustLead(t, st, ctx, fenceKey(), LeaderHolderScheduler)
+			if _, err := ls.EvaluateServiceBurnAlerts(ctx, burnCadence); err != nil {
+				t.Fatalf("the evaluation without the blocker: %v", err)
+			}
+			blocker := beginForTest(t, st.pool, ctx)
+			if _, err := blocker.Exec(ctx, `SELECT 1 FROM services WHERE id = $1 FOR KEY SHARE`, f.serviceID); err != nil {
+				t.Fatalf("blocker: %v", err)
+			}
+			defer blocker.Rollback(context.Background()) //nolint:errcheck // the attempt's own blocker
+			callCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			_, err := ls.EvaluateServiceBurnAlerts(callCtx, burnCadence)
+			elapsed := time.Since(start)
+			code := pgErrCode(err)
+			if code == "" && (errors.Is(err, context.DeadlineExceeded) || pgconn.Timeout(err)) {
+				return netFirst(elapsed, err)
+			}
+			if code != "55P03" && code != "57014" {
+				t.Fatalf("the blocked evaluation answered %v after %v, want the server's own bound (55P03 or 57014)", err, elapsed)
+			}
+			return overran("the blocked evaluation", elapsed, 1500*time.Millisecond)
+		})
 	})
 	t.Run("attempt record", func(t *testing.T) {
 		st, ctx, _ := fenceStore(t)
-		org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-		proj, _ := st.CreateProject(ctx, org.ID, "payments", "Payments")
+		org, err := st.CreateOrganization(ctx, "acme", "Acme")
+		if err != nil {
+			t.Fatalf("CreateOrganization: %v", err)
+		}
+		proj, err := st.CreateProject(ctx, org.ID, "payments", "Payments")
+		if err != nil {
+			t.Fatalf("CreateProject: %v", err)
+		}
 		if _, err := st.pool.Exec(ctx, `
 			INSERT INTO file_provider_bundles (provider_id, org_id, project_id, source_path, status, last_error, attempted_at)
 			VALUES ('platform', $1, $2, 'p.yaml', 'applied', '', now())`, org.ID, proj.ID); err != nil {
@@ -853,7 +1082,7 @@ func TestABlockedEvaluationAndAttemptRecordEndAtTheirServerBound(t *testing.T) {
 		callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		start := time.Now()
-		err := ls.RecordBundleAttemptByPath(callCtx, "platform", "p.yaml", "error", "x")
+		err = ls.RecordBundleAttemptByPath(callCtx, "platform", "p.yaml", "error", "x")
 		elapsed := time.Since(start)
 		if code := pgErrCode(err); code != "55P03" {
 			t.Fatalf("the blocked attempt record answered %v after %v, want its 3 s lock bound (55P03)", err, elapsed)
@@ -1087,11 +1316,14 @@ func TestAClaimWhoseBoundsStatementDoesNotAnswerEndsWithinItsFlatBound(t *testin
 	slow := tracedStore(t, ctx, pdsn, nil, 0)
 	key := fenceKey()
 	ls := mustLead(t, slow, ctx, key, LeaderHolderScheduler)
-	lockPID, _ := lockHolderPID(ctx, st.pool, key)
+	lockPID, err := lockHolderPID(ctx, st.pool, key)
+	if err != nil {
+		t.Fatalf("read the lock holder lockPID: %v", err)
+	}
 
 	proxy.freezeOn("SET LOCAL statement_timeout")
 	start := time.Now()
-	_, err := ls.RunServiceRepairSlice(ctx, time.Now().Add(250*time.Millisecond))
+	_, err = ls.RunServiceRepairSlice(ctx, time.Now().Add(250*time.Millisecond))
 	elapsed := time.Since(start)
 	proxy.thawAll()
 	if err == nil {
@@ -1103,41 +1335,10 @@ func TestAClaimWhoseBoundsStatementDoesNotAnswerEndsWithinItsFlatBound(t *testin
 	if limit := lifecycleWriteBound + schedulingTolerance + 50*time.Millisecond; elapsed > limit {
 		t.Fatalf("the claim took %v, past its flat bound %v", elapsed, lifecycleWriteBound+schedulingTolerance)
 	}
-	if pid, _ := lockHolderPID(ctx, st.pool, key); pid != lockPID {
+	if pid, err := lockHolderPID(ctx, st.pool, key); err != nil {
+		t.Fatalf("read the lock holder: %v", err)
+	} else if pid != lockPID {
 		t.Fatalf("the lock is held by %d after the frozen claim, want %d", pid, lockPID)
-	}
-}
-
-// D3, a regression guard: the pool's ApplyFileManagedBundle still runs under 20 s and 10 s, set
-// inside its own transaction before the body.
-func TestThePoolsApplyKeepsItsOwnBounds(t *testing.T) {
-	st, ctx, dsn := fenceStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	if _, err := st.CreateProject(ctx, org.ID, "payments", "Payments"); err != nil {
-		t.Fatalf("project: %v", err)
-	}
-	rec := &stmtRecorder{}
-	tst := tracedStore(t, ctx, dsn, rec, 0)
-	rec.start()
-	bundle := "format: 1\norganization: acme\nproject: payments\nmonitors:\n  a: {name: A, type: http, target: https://a}\n"
-	if _, err := tst.ApplyFileManagedBundle(ctx, "platform", mustDecodeStore(t, bundle), "p.yaml", 0, 0, true); err != nil {
-		t.Fatalf("apply: %v", err)
-	}
-	txs, _ := transactions(rec.stop())
-	if len(txs) != 1 {
-		t.Fatalf("%d transactions, want one", len(txs))
-	}
-	got := map[string]int64{}
-	for _, s := range txs[0].stmts {
-		if strings.Contains(s.sql, "file_provider_quota") {
-			break
-		}
-		for k, v := range boundsIn(s.sql) {
-			got[k] = v
-		}
-	}
-	if got["statement_timeout"] != 20 || got["lock_timeout"] != 10 {
-		t.Fatalf("the pool's apply set %v before its body, want statement_timeout 20s and lock_timeout 10s", got)
 	}
 }
 

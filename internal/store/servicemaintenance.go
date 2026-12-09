@@ -44,6 +44,11 @@ var (
 	// ErrUnrecomputableRange is returned when the sealed part of a range can no longer be
 	// recomputed because the raw heartbeats behind it are gone.
 	ErrUnrecomputableRange = errors.New("store: range is no longer recomputable from raw data")
+	// ErrPreviewTimedOut is returned when a preview's time budget ran out before it could answer:
+	// the project's membership lock not taken in time, a read before the first service, or the
+	// token's own persistence refused for time — so no token, not even an approximate one, was
+	// minted. The budget's own error stays in the chain (iter-0232 round 2, defect 22).
+	ErrPreviewTimedOut = errors.New("store: the preview ran out of its time budget")
 )
 
 // isStatementBudgetError reports whether an error is the server refusing to spend more time:
@@ -163,7 +168,26 @@ func (s *Store) PreviewMutation(
 // monitor and the same range are different mutations — with both in place, annulling one may
 // change nothing while annulling the other changes the number — so a token issued for one
 // must not confirm the other.
+//
+// A refusal for the preview's own time budget — errSliceBudget, a statement or lock bound of the
+// server (57014, 55P03), or the client net behind them, which may cut a write at the socket — is
+// answered as ErrPreviewTimedOut with that error in its chain: it comes from before the first
+// service (the membership lock, the raw floor, the affected set, the generation) or from the token's
+// persistence, since a budget spent inside a service's projection degrades that service to
+// `wall_budget` instead. The caller's own cancellation is not a timeout and is answered as it is.
 func (s *Store) PreviewMutationOf(
+	ctx context.Context, projectID, monitorID, targetID string, mutation MaintenanceMutation,
+	from, to time.Time, rawRetention time.Duration, createdBy string,
+) (MaintenancePreview, error) {
+	p, err := s.previewMutationOf(ctx, projectID, monitorID, targetID, mutation, from, to, rawRetention, createdBy)
+	if err != nil && ctx.Err() == nil &&
+		(errors.Is(err, errSliceBudget) || isStatementBudgetError(err) || errors.Is(err, context.DeadlineExceeded)) {
+		return MaintenancePreview{}, fmt.Errorf("%w: %w", ErrPreviewTimedOut, err)
+	}
+	return p, err
+}
+
+func (s *Store) previewMutationOf(
 	ctx context.Context, projectID, monitorID, targetID string, mutation MaintenanceMutation,
 	from, to time.Time, rawRetention time.Duration, createdBy string,
 ) (MaintenancePreview, error) {
@@ -181,7 +205,7 @@ func (s *Store) PreviewMutationOf(
 	ctx, cancel := context.WithDeadline(ctx, deadline.Add(schedulingTolerance))
 	defer cancel()
 
-	rawTx, err := s.pool.Begin(ctx)
+	rawTx, err := beginUnder(ctx, s.pool)
 	if err != nil {
 		return MaintenancePreview{}, fmt.Errorf("store: begin preview: %w", err)
 	}
@@ -251,7 +275,7 @@ func (s *Store) PreviewMutationOf(
 		// promised `approximate` token instead of a rolled-back 500. The adapter re-derives
 		// the bounds inside the savepoint and the parent invalidates its own view when the
 		// child finishes — SET LOCAL issued inside a savepoint SURVIVES its RELEASE.
-		sp, serr := tx.Begin(ctx)
+		sp, serr := beginUnder(ctx, tx)
 		if serr != nil {
 			return MaintenancePreview{}, fmt.Errorf("store: begin projection savepoint: %w", serr)
 		}
@@ -453,9 +477,15 @@ func rangeIntersectsSealed(ctx context.Context, tx pgx.Tx, services []PreviewSer
 // previewID may be empty for a window that touches no sealed time. When the range does
 // intersect sealed facts the mutation is a retroactive repair by definition — whether it is
 // a create or an annul — and it requires a confirmed preview.
+//
+// The actor is the principal creating it: a retroactive create's `service.maintenance_mutated` row
+// names it (FR-026 §2). A zero-valued actor is refused before anything runs.
 func (s *Store) CreateMaintenanceWindowChecked(
-	ctx context.Context, w domain.MaintenanceWindow, previewID string, rawRetention time.Duration,
+	ctx context.Context, w domain.MaintenanceWindow, previewID string, rawRetention time.Duration, actor AuditActor,
 ) (domain.MaintenanceWindow, error) {
+	if err := actor.valid(); err != nil {
+		return domain.MaintenanceWindow{}, err
+	}
 	if err := w.Validate(); err != nil {
 		return domain.MaintenanceWindow{}, err
 	}
@@ -470,8 +500,20 @@ func (s *Store) CreateMaintenanceWindowChecked(
 	}
 	// Then the tenant: a confirmed preview's row is locked, and the audit row and the window's insert
 	// then ask for the organization and the project (lock_order.go).
-	if err := keyShareTenantTx(ctx, tx, w.ProjectID); err != nil {
+	// iter-0232 round 7, step 9: the project and the window's monitor are held while the window is
+	// written. Its handler read both with reads of their own; a project deleted since is ErrNotFound,
+	// a monitor deleted since (or never the project's) ErrMaintenanceMonitorNotInProject — the
+	// window's monitor has no foreign key (migration 00070), so without the lock the window was
+	// written over a monitor that no longer existed.
+	if err := keyShareTenantFoundTx(ctx, tx, w.ProjectID); err != nil {
 		return domain.MaintenanceWindow{}, err
+	}
+	if w.MonitorID != "" {
+		if err := keyShareMonitorInProjectTx(ctx, tx, w.ProjectID, w.MonitorID); errors.Is(err, ErrNotFound) {
+			return domain.MaintenanceWindow{}, ErrMaintenanceMonitorNotInProject
+		} else if err != nil {
+			return domain.MaintenanceWindow{}, err
+		}
 	}
 	services, err := servicesAffectedByWindow(ctx, tx, w.ProjectID, w.MonitorID, w.StartsAt, w.EndsAt)
 	if err != nil {
@@ -490,7 +532,7 @@ func (s *Store) CreateMaintenanceWindowChecked(
 		if ferr != nil {
 			return domain.MaintenanceWindow{}, ferr
 		}
-		actor, cerr := s.confirmPreviewTx(ctx, tx, w.ProjectID, previewID, services, binding, w.StartsAt, rawFloor)
+		createdBy, cerr := s.confirmPreviewTx(ctx, tx, w.ProjectID, previewID, services, binding, w.StartsAt, rawFloor)
 		if cerr != nil {
 			return domain.MaintenanceWindow{}, cerr
 		}
@@ -498,8 +540,8 @@ func (s *Store) CreateMaintenanceWindowChecked(
 		// A reader looking for "who authorized rewriting these numbers, and under which
 		// token" cannot answer it from per-bucket rows: those say what changed, not who
 		// decided it should.
-		if err := recordMutationAuditTx(ctx, tx, w.ProjectID, MutationCreate, w.MonitorID, "",
-			previewID, actor, w.StartsAt, w.EndsAt, services); err != nil {
+		if err := recordMutationAuditTx(ctx, tx, w.ProjectID, actor, MutationCreate, w.MonitorID, "",
+			previewID, createdBy, w.StartsAt, w.EndsAt, services); err != nil {
 			return domain.MaintenanceWindow{}, err
 		}
 	}
@@ -528,7 +570,12 @@ func (s *Store) CreateMaintenanceWindowChecked(
 //
 // It never needs raw data, so an old window can always be cleaned up — which is precisely
 // the operation the alternative design made impossible forever.
-func (s *Store) ArchiveMaintenanceWindow(ctx context.Context, projectID, id string) error {
+//
+// The actor is the principal archiving it: the `maintenance.window_archived` row names it (FR-026 §2).
+func (s *Store) ArchiveMaintenanceWindow(ctx context.Context, projectID, id string, actor AuditActor) error {
+	if err := actor.valid(); err != nil {
+		return err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: begin archive window: %w", err)
@@ -579,12 +626,8 @@ func (s *Store) ArchiveMaintenanceWindow(ctx context.Context, projectID, id stri
 	// Audited with the act, in the same transaction: archiving changes what the schedule
 	// PROMISES (a cancelled window must not announce downtime), and that is an operator
 	// decision the org's audit trail has to carry.
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO audit_logs (org_id, actor_user_id, via_token, action, target)
-		 SELECT p.org_id, NULL, false, 'maintenance.window_archived', $2
-		   FROM projects p WHERE p.id = $1`,
-		projectID, "window="+id); err != nil {
-		return fmt.Errorf("store: audit window archive: %w", err)
+	if err := insertProjectAudit(ctx, tx, projectID, actor, "maintenance.window_archived", "window="+id); err != nil {
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("store: commit archive window: %w", err)
@@ -598,7 +641,12 @@ func (s *Store) ArchiveMaintenanceWindow(ctx context.Context, projectID, id stri
 // This is the privileged act that says the exclusion was a mistake, so it carries the
 // preview, the audit and the raw fence — and it is the ONLY thing that takes a span out of
 // the evaluator's input.
-func (s *Store) AnnulMaintenanceWindow(ctx context.Context, projectID, id, previewID string, rawRetention time.Duration) error {
+//
+// The actor is the principal annulling it: the `service.maintenance_mutated` row names it (FR-026 §2).
+func (s *Store) AnnulMaintenanceWindow(ctx context.Context, projectID, id, previewID string, rawRetention time.Duration, actor AuditActor) error {
+	if err := actor.valid(); err != nil {
+		return err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: begin annul: %w", err)
@@ -642,12 +690,12 @@ func (s *Store) AnnulMaintenanceWindow(ctx context.Context, projectID, id, previ
 		if ferr != nil {
 			return ferr
 		}
-		actor, cerr := s.confirmPreviewTx(ctx, tx, projectID, previewID, services, binding, from, rawFloor)
+		createdBy, cerr := s.confirmPreviewTx(ctx, tx, projectID, previewID, services, binding, from, rawFloor)
 		if cerr != nil {
 			return cerr
 		}
-		if err := recordMutationAuditTx(ctx, tx, projectID, MutationAnnul, monitorID, id,
-			previewID, actor, from, to, services); err != nil {
+		if err := recordMutationAuditTx(ctx, tx, projectID, actor, MutationAnnul, monitorID, id,
+			previewID, createdBy, from, to, services); err != nil {
 			return err
 		}
 	}
@@ -838,22 +886,16 @@ func invalidateForMaintenance(ctx context.Context, tx pgx.Tx, projectID, windowI
 //
 // The per-bucket recompute rows say WHAT changed. This says who decided it should, and on the
 // strength of which token — the two questions an audit of a history rewrite has to answer, and
-// neither can be reconstructed from the other.
+// neither can be reconstructed from the other. The row's actor is the principal confirming the
+// mutation; `by=` in its target is whoever issued the preview it confirms.
 func recordMutationAuditTx(
-	ctx context.Context, tx pgx.Tx, projectID string, mutation MaintenanceMutation,
+	ctx context.Context, tx pgx.Tx, projectID string, actor AuditActor, mutation MaintenanceMutation,
 	monitorID, windowID, previewID, createdBy string, from, to time.Time, services []PreviewService,
 ) error {
 	target := fmt.Sprintf("mutation=%s monitor=%s window=%s preview=%s by=%s range=[%s,%s) services=%d",
 		mutation, orDash(monitorID), orDash(windowID), previewID, orDash(createdBy),
 		from.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339), len(services))
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO audit_logs (org_id, actor_user_id, via_token, action, target)
-		 SELECT p.org_id, NULL, false, 'service.maintenance_mutated', $2
-		   FROM projects p WHERE p.id = $1`,
-		projectID, target); err != nil {
-		return fmt.Errorf("store: audit maintenance mutation: %w", err)
-	}
-	return nil
+	return insertProjectAudit(ctx, tx, projectID, actor, "service.maintenance_mutated", target)
 }
 
 func orDash(s string) string {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/teamlead-com/cerbix/internal/domain"
+	"github.com/teamlead-com/cerbix/internal/store"
 	"github.com/teamlead-com/cerbix/internal/telephony"
 )
 
@@ -28,7 +29,9 @@ type Store interface {
 	UpsertMail(ctx context.Context, m domain.MailSettings) error
 	// SaveTelephonySettings writes the telephony group (FR-041a §4.1): blank secrets keep, the 409
 	// list is computed in its transaction, and it is refused without the at-rest key.
-	SaveTelephonySettings(ctx context.Context, ts domain.TelephonySettings, opts domain.TelephonySaveOptions) error
+	// The actor is the principal saving it: its audit row is written in the save's transaction
+	// (iter-0232 round 7, step 13).
+	SaveTelephonySettings(ctx context.Context, ts domain.TelephonySettings, opts domain.TelephonySaveOptions, actor store.AuditActor) error
 	EncryptionKeyConfigured() bool
 }
 
@@ -249,13 +252,13 @@ func (s *Service) SaveMail(ctx context.Context, m domain.MailSettings) error {
 // SaveTelephony normalizes and validates the telephony group — the template included — persists it,
 // and refreshes the snapshot. A store refusal (no key, headers conflict, the 409 list) is returned as
 // it came and leaves the snapshot unchanged.
-func (s *Service) SaveTelephony(ctx context.Context, ts domain.TelephonySettings, opts domain.TelephonySaveOptions) error {
+func (s *Service) SaveTelephony(ctx context.Context, ts domain.TelephonySettings, opts domain.TelephonySaveOptions, actor store.AuditActor) error {
 	ts.Configured = true
 	ts.Normalize()
 	if err := telephony.ValidateSettings(ts); err != nil {
 		return err
 	}
-	if err := s.store.SaveTelephonySettings(ctx, ts, opts); err != nil {
+	if err := s.store.SaveTelephonySettings(ctx, ts, opts, actor); err != nil {
 		return err
 	}
 	return s.Load(ctx)

@@ -14,6 +14,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 
 import { api } from "@/api/client";
+import { refused } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
 import {
@@ -37,7 +38,7 @@ import {
   type GateState,
 } from "@/lib/gateLedger";
 import { sealedLabel } from "@/lib/services";
-import { useWorkspace } from "@/stores/workspace";
+import { useWorkspace, workspaceFailure } from "@/stores/workspace";
 
 type Decision = components["schemas"]["GateDecision"];
 type EvaluatedWindow = NonNullable<Decision["evaluated_windows"]>[number];
@@ -72,7 +73,16 @@ async function load() {
   errorStatus.value = null;
   decision.value = null;
   try {
-    await ws.init();
+    // iter-0232 round 4, item 13: a failed workspace read is the store's sentence — the catch below
+    // spelled it as a transport failure, in the browser's words.
+    try {
+      await ws.init();
+    } catch (e) {
+      if (stale(mine)) return;
+      error.value = workspaceFailure(e);
+      errorStatus.value = 0;
+      return;
+    }
     if (stale(mine)) return;
     if (!ws.projectId || !decisionId.value) return;
     const res = await api.GET("/api/v1/projects/{projectID}/gate/decisions/{decisionID}", {
@@ -80,7 +90,7 @@ async function load() {
       signal: controller.signal,
     });
     if (stale(mine)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       const f = failureOf(res);
       error.value = describeFailure(f, {
         notFound: "This decision does not exist in this project, or you cannot see it.",

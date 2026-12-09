@@ -832,11 +832,11 @@ describe("ServiceGate — the latest decision is the ledger, never the gate (che
     expect(t(w, "gate-latest-error").text()).toBe(RANGE_TOO_WIDE_TEXT);
   });
 
-  it("a network failure renders the transport's words verbatim", async () => {
+  it("a network failure is said in our own words, never the browser's (iter-0232 round 4, item 8)", async () => {
     serve({ policy: ok(POLICY), list: () => Promise.reject(new Error("Failed to fetch")) });
     const w = mountGate();
     await settle();
-    expect(t(w, "gate-latest-error").text()).toBe("Could not reach the server: Failed to fetch");
+    expect(t(w, "gate-latest-error").text()).toBe("Could not reach the server.");
   });
 
   it("a record that failed to read after the row was found is its own error", async () => {
@@ -866,7 +866,7 @@ describe("ServiceGate — the latest decision is the ledger, never the gate (che
     serve({ policy: () => Promise.reject(new Error("ECONNRESET")) });
     await w.setProps({ serviceId: "s2" });
     await settle();
-    expect(t(w, "gate-unavailable").text()).toBe("Could not reach the server: ECONNRESET");
+    expect(t(w, "gate-unavailable").text()).toBe("Could not reach the server.");
   });
 });
 
@@ -1179,5 +1179,40 @@ describe("the override deadline names the zone it is typed in", () => {
     const hint = w.find('[data-testid="gate-override-until-zone"]');
     expect(hint.exists(), "the override zone hint is missing").toBe(true);
     expect(hint.text()).toMatch(/local time \(UTC[+-]\d{2}:\d{2}\)/);
+  });
+});
+
+// iter-0232 round 4, item 14: the card's one door judged every answer by refused() alone, so a read
+// answered 2xx WITHOUT a body was taken for an answer — the ledger as "no decision recorded yet", the
+// override as "no active override" (and the policy as a body-less "ok"). Reads now go through `read`,
+// which fails such an answer with the caller's own sentence; writes keep their door (a 204 is success,
+// as the delete tests above pin).
+describe("ServiceGate — a read answered 200 without a body is no answer", () => {
+  const noBody = (): Res => ({ data: undefined, response: new Response(null, { status: 200 }) });
+
+  // Already unavailable before (its own `!out.data` check, "The policy read returned nothing."); pinned.
+  it("the policy: unavailable, never the unconfigured empty state", async () => {
+    serve({ policy: noBody() });
+    const w = mountGate();
+    await settle();
+    expect(has(w, "gate-unavailable")).toBe(true);
+    expect(has(w, "gate-empty"), "not the unconfigured empty state").toBe(false);
+  });
+
+  it("the latest decision: the ledger's error, never \"no decision recorded yet\"", async () => {
+    serve({ policy: ok(POLICY), list: noBody(), override: notFound("none_active") });
+    const w = mountGate();
+    await settle();
+    expect(has(w, "gate-latest-error")).toBe(true);
+    expect(t(w, "gate-latest-error").text()).toBe("Could not read the decision ledger.");
+    expect(has(w, "gate-latest-empty")).toBe(false);
+  });
+
+  it("the active override: the override's read error, never \"no active override\"", async () => {
+    serve({ policy: ok(POLICY), list: empty(), override: noBody() });
+    const w = mountGate();
+    await settle();
+    expect(has(w, "gate-override-read-error")).toBe(true);
+    expect(t(w, "gate-override-read-error").text()).toBe("Could not read the active override.");
   });
 });

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { api } from "@/api/client";
+import { refused } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
 import { instantLabelShort } from "@/lib/wallclock";
@@ -22,9 +23,6 @@ const LOAD_FAILED = "Could not load the dead-letter queue.";
 const REPLAY_FAILED = "Could not replay the event.";
 const REPLAY_GONE = "The event is no longer in the dead-letter queue.";
 const REPLAY_ALL_FAILED = "Could not replay the dead events.";
-
-type Answer = { error?: unknown; data?: unknown; response?: { ok?: boolean; status?: number } };
-const refused = (res: Answer) => res.error !== undefined || res.response?.ok === false;
 
 // Only the newest read is applied — two quick replays each read the list again, and the older answer
 // must not replace the newer one.

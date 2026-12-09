@@ -174,10 +174,10 @@ func TestHumanUpsertFlipsMachineAndStripsGrants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("machine: %v", err)
 	}
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: m.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin}); err != nil {
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: m.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin}, fixtureActor); err != nil {
 		t.Fatalf("org grant: %v", err)
 	}
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: m.ID, OrgID: org.ID, ProjectID: proj.ID, Role: domain.RoleViewer}); err != nil {
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: m.ID, OrgID: org.ID, ProjectID: proj.ID, Role: domain.RoleViewer}, fixtureActor); err != nil {
 		t.Fatalf("project grant: %v", err)
 	}
 	if _, err := st.pool.Exec(ctx, `UPDATE users SET is_global_admin = true WHERE id = $1`, m.ID); err != nil {
@@ -214,12 +214,15 @@ func TestHumanUpsertFlipsMachineAndStripsGrants(t *testing.T) {
 
 func TestHumanUpsertKeepsHumanGrants(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
-	org, _ := st.CreateOrganization(ctx, "keep-org", "Keep")
+	org, err := st.CreateOrganization(ctx, "keep-org", "Keep")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
 	h, _, err := st.UpsertHumanUserByOIDCIdentity(ctx, kindIssuer, "keeper", "k@x.com", "K")
 	if err != nil {
 		t.Fatalf("first: %v", err)
 	}
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: h.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin}); err != nil {
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: h.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin}, fixtureActor); err != nil {
 		t.Fatalf("grant: %v", err)
 	}
 	again, flip, err := st.UpsertHumanUserByOIDCIdentity(ctx, kindIssuer, "keeper", "k2@x.com", "K")
@@ -272,7 +275,7 @@ func TestBearerAndCallbackRace(t *testing.T) {
 				if err != nil {
 					t.Fatalf("seed machine: %v", err)
 				}
-				if _, err := st.CreateMembership(ctx, domain.Membership{UserID: m.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin}); err != nil {
+				if _, err := st.CreateMembership(ctx, domain.Membership{UserID: m.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin}, fixtureActor); err != nil {
 					t.Fatalf("seed grant: %v", err)
 				}
 			}
@@ -361,8 +364,14 @@ func TestGetUserByEmailPrefersHuman(t *testing.T) {
 
 func TestMemberListsCarryKind(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
-	org, _ := st.CreateOrganization(ctx, "list-org", "List")
-	proj, _ := st.CreateProject(ctx, org.ID, "list-proj", "List")
+	org, err := st.CreateOrganization(ctx, "list-org", "List")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "list-proj", "List")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	m, err := st.UpsertMachineUserByOIDCIdentity(ctx, kindIssuer, "list-svc", "list-svc@clients", "svc")
 	if err != nil {
 		t.Fatalf("machine: %v", err)
@@ -377,7 +386,7 @@ func TestMemberListsCarryKind(t *testing.T) {
 		{UserID: m.ID, OrgID: org.ID, ProjectID: proj.ID, Role: domain.RoleViewer},
 		{UserID: h.ID, OrgID: org.ID, ProjectID: proj.ID, Role: domain.RoleViewer},
 	} {
-		if _, err := st.CreateMembership(ctx, mem); err != nil {
+		if _, err := st.CreateMembership(ctx, mem, fixtureActor); err != nil {
 			t.Fatalf("grant: %v", err)
 		}
 	}

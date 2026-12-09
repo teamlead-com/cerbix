@@ -66,6 +66,7 @@ let pending: Pending[] = [];
 let held = new Set<string>();
 const CHANNELS = "/api/v1/projects/{projectID}/notification-channels";
 const MONITORS = "/api/v1/projects/{projectID}/monitors";
+const SETS = "/api/v1/projects/{projectID}/monitor-sets";
 const MONITOR = "/api/v1/monitors/{monitorID}";
 const LINKS = "/api/v1/monitors/{monitorID}/notifications";
 const TEST = "/api/v1/projects/{projectID}/monitors/test";
@@ -190,8 +191,8 @@ describe("the monitor form across a workspace switch", () => {
     expect(w.text()).not.toContain("Saving…");
   });
 
-  it("creates every member of a multi-region set in the project it was started in, and does not navigate", async () => {
-    held.add(`POST ${MONITORS}`);
+  it("creates a multi-region set in the project it was started in, and does not navigate", async () => {
+    held.add(`POST ${SETS}`);
     const w = await mountView();
     await fillHttp(w);
     const toggle = w.findAll('button[role="switch"]').find((b) => b.attributes("aria-checked") === "false")!;
@@ -200,16 +201,15 @@ describe("the monitor form across a workspace switch", () => {
       await w.findAll("button").find((b) => b.text().trim() === region)!.trigger("click");
     }
     await w.find("form").trigger("submit");
-    take("POST", MONITORS, "pA").resolve(ok({ id: "m-geo1" }));
+    const set = take("POST", SETS, "pA"); // one request for the whole set (iter-0232 round 5)
 
     await switchTo("oB", "pB");
     await flushPromises();
-    take("POST", MONITORS, "pA").resolve(ok({ id: "m-geo2" })); // the second member: still pA
-    await flushPromises();
-    take("POST", MONITORS, "pA").resolve(ok({ id: "m-group" })); // the quorum composite: still pA
+    set.resolve(ok({ composite: { id: "m-group" }, members: [{ id: "m-geo1" }, { id: "m-geo2" }] }));
     await flushPromises();
 
-    expect(calls.filter((c) => c.method === "POST" && c.path === MONITORS).map((c) => c.key)).toEqual(["pA", "pA", "pA"]);
+    expect(calls.filter((c) => c.method === "POST" && c.path === SETS).map((c) => c.key)).toEqual(["pA"]);
+    expect(calls.filter((c) => c.method === "POST" && c.path === MONITORS)).toEqual([]);
     expect(push).not.toHaveBeenCalled();
   });
 
@@ -242,6 +242,8 @@ describe("the monitor form across a workspace switch", () => {
 
     const creates = calls.filter((c) => c.method === "POST" && c.path === MONITORS);
     expect(creates.map((c) => c.key)).toEqual(["pB"]);
+    // iter-0232 round 4, item 7: the channels ride in the create request itself.
+    expect(creates[0].body?.notification_channel_ids).toEqual([]);
     const linked = calls.filter((c) => c.method === "POST" && c.path === LINKS).map((c) => c.body?.channel_id);
     expect(linked).not.toContain("ch-pA");
   });

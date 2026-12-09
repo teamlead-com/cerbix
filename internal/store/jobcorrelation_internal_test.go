@@ -18,8 +18,14 @@ import (
 func TestAResultCannotPredateTheJobItAnswers(t *testing.T) {
 	st, ctx := outboxTestStore(t)
 	st.WithResultPolicy(30*time.Second, 24*time.Hour) // the tolerance under test, and a retention wide enough not to interfere
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "api", Type: domain.MonitorHTTP, Target: "https://x",

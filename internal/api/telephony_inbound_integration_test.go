@@ -22,6 +22,7 @@ import (
 	"github.com/teamlead-com/cerbix/internal/settings"
 	"github.com/teamlead-com/cerbix/internal/store"
 	"github.com/teamlead-com/cerbix/internal/telephony"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 type inDB struct {
@@ -44,7 +45,7 @@ func newInDB(t *testing.T) *inDB {
 	ts := inSettings()
 	ts.Storm = domain.TelephonyStorm{PerIncidentPerHour: 1000, PerNumberPerHour: 1000}
 	ts.Normalize()
-	if err := d.st.SaveTelephonySettings(d.ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := d.st.SaveTelephonySettings(d.ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureAuditActor); err != nil {
 		t.Fatalf("save telephony settings: %v", err)
 	}
 	d.key = d.routeKey()
@@ -93,11 +94,11 @@ func (d *inDB) nextNumber() string {
 
 func (d *inDB) verify(uid, number string) {
 	d.t.Helper()
-	_, code, err := d.st.SetUserPhone(d.ctx, uid, number)
+	_, code, err := d.st.SetUserPhone(d.ctx, uid, number, fixtureAuditActor)
 	if err != nil {
 		d.t.Fatalf("set phone: %v", err)
 	}
-	if _, err := d.st.VerifyUserPhone(d.ctx, uid, code); err != nil {
+	if _, err := d.st.VerifyUserPhone(d.ctx, uid, code, fixtureAuditActor); err != nil {
 		d.t.Fatalf("verify phone: %v", err)
 	}
 }
@@ -110,7 +111,7 @@ type inPerson struct {
 func (d *inDB) person(email, name string) inPerson {
 	d.t.Helper()
 	p := inPerson{id: d.user(email, name), number: d.nextNumber()}
-	if _, err := d.st.CreateProjectMembership(d.ctx, d.project, p.id, domain.RoleEditor); err != nil {
+	if _, err := d.st.CreateProjectMembership(d.ctx, d.project, p.id, domain.RoleEditor, fixtureAuditActor); err != nil {
 		d.t.Fatal(err)
 	}
 	d.verify(p.id, p.number)
@@ -137,7 +138,7 @@ func (d *inDB) monitor(name string, ladder bool) string {
 	if ladder {
 		m.EscalationPolicyID = d.policy()
 	}
-	out, err := d.st.CreateMonitorByPrincipal(d.ctx, m, d.actor)
+	out, err := d.st.CreateMonitorWithLinksByPrincipal(d.ctx, m, store.MonitorLinks{}, d.actor)
 	if err != nil {
 		d.t.Fatalf("monitor: %v", err)
 	}
@@ -175,7 +176,7 @@ func (d *inDB) service(slug string) string {
 // monitor's incident: the reply names the row's subject, and the door acts on the incident the row names.
 func (d *inDB) incident(monitorID, _ string) (id, ref string) {
 	d.t.Helper()
-	inc, err := d.st.CreateIncidentBySystem(d.ctx, domain.Incident{ProjectID: d.project, MonitorID: monitorID,
+	inc, err := testdb.OpenAutoIncident(d.ctx, d.conn, d.st, domain.Incident{ProjectID: d.project, MonitorID: monitorID,
 		Title: "down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "system")
 	if err != nil {
 		d.t.Fatalf("open incident: %v", err)
@@ -392,7 +393,7 @@ func TestSMSStrangerGetsNothing(t *testing.T) {
 	if got := d.send(duty, "ACK"); got != "" {
 		t.Errorf("the duty phone got %q", got)
 	}
-	if err := d.st.DeleteUserPhone(d.ctx, ada.id); err != nil {
+	if err := d.st.DeleteUserPhone(d.ctx, ada.id, fixtureAuditActor); err != nil {
 		t.Fatal(err)
 	}
 	if got := d.send(ada.number, "ACK "+adaCode); got != "" {
@@ -407,7 +408,7 @@ func TestSMSStrangerGetsNothing(t *testing.T) {
 		t.Errorf("metric = %q, want sms/stranger", d.m.last())
 	}
 	carol := d.user("carol@example.com", "Carol")
-	if _, err := d.st.CreateProjectMembership(d.ctx, d.project, carol, domain.RoleEditor); err != nil {
+	if _, err := d.st.CreateProjectMembership(d.ctx, d.project, carol, domain.RoleEditor, fixtureAuditActor); err != nil {
 		t.Fatal(err)
 	}
 	d.verify(carol, bob.number)

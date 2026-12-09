@@ -172,6 +172,10 @@ func TestNoStoreReadOfTheLedgerFeedsADispatchDecision(t *testing.T) {
 		"monitors.go":             true, // the ingest transaction, which fills a terminal behind its gate
 		"expectedrunretention.go": true, // phase D: retention and ledger_from
 		"expectedrunlist.go":      true, // phase D §13a: the versioned cursor and the paged read (G4)
+		// §10's configuration boundary again: migration 00128's copy of closeScheduleSegmentSQL, frozen at
+		// schema 128 (iter-0232 round 8). It inserts the never-issued windows of a revised composite's
+		// closed segment and reads nothing of the ledger.
+		"migration00128.go": true,
 	}
 	for name, src := range storePackageSources(t) {
 		if allowed[name] {

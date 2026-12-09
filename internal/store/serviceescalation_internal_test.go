@@ -355,7 +355,7 @@ func TestAServiceLadderIgnoresAHumansIncidentAndAPolicylessService(t *testing.T)
 		`UPDATE services SET escalation_policy_id = $2 WHERE id = $1`, f.serviceID, f.policyID); err != nil {
 		t.Fatalf("reattach policy: %v", err)
 	}
-	if err := st.DeleteService(ctx, f.projectID, f.serviceID); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, f.serviceID, fixtureActor); err != nil {
 		t.Fatalf("delete service: %v", err)
 	}
 	orphan, err := st.GetIncident(ctx, inc.ID)

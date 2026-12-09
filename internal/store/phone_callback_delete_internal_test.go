@@ -21,12 +21,12 @@ func TestPhoneCallbacksAgainstDeletesOfTheirProjects(t *testing.T) {
 		Twilio: domain.TelephonyTwilio{AccountSID: ppAccount("a"), AuthToken: "instance-token", From: "+15005550006"},
 		Storm:  domain.TelephonyStorm{PerIncidentPerHour: 10000, PerNumberPerHour: 10000}}
 	inst.Normalize()
-	if err := st.SaveTelephonySettings(ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := st.SaveTelephonySettings(ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	user := phoneUser(t, st, ctx, "pat@example.com")
 	code := mustSetPhone(t, st, ctx, user, ppNumber)
-	if _, err := st.VerifyUserPhone(ctx, user, code); err != nil {
+	if _, err := st.VerifyUserPhone(ctx, user, code, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	admin := phoneUser(t, st, ctx, "admin@example.com")
@@ -36,6 +36,11 @@ func TestPhoneCallbacksAgainstDeletesOfTheirProjects(t *testing.T) {
 	}
 	route := domain.TelephonyRoute{Key: key, Scope: domain.TelephonyRouteScopeInstance}
 
+	// This test proves that no round deadlocks, not how fast eight rounds run: on the store's 30 s test
+	// context, which bounds the whole test, the rounds took up to 25.5 s under ten busy loops, and a
+	// round 4 s slower each ran out of it (iter-0232 round 5, open defect 10's sweep). The loop gets a
+	// context of its own that only stops a hang (sliceLoopContext).
+	ctx = sliceLoopContext(t)
 	deadlocks := 0
 	for round := 0; round < 8; round++ {
 		byOrg := round >= 6 // the last rounds delete the organization instead
@@ -43,7 +48,7 @@ func TestPhoneCallbacksAgainstDeletesOfTheirProjects(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.CreateMembership(ctx, domain.Membership{UserID: admin, OrgID: org.ID, Role: domain.RoleOrgAdmin}); err != nil {
+		if _, err := st.CreateMembership(ctx, domain.Membership{UserID: admin, OrgID: org.ID, Role: domain.RoleOrgAdmin}, fixtureActor); err != nil {
 			t.Fatal(err)
 		}
 		actor := AuditActor{ActorUserID: admin, Label: "admin@example.com"}
@@ -54,7 +59,7 @@ func TestPhoneCallbacksAgainstDeletesOfTheirProjects(t *testing.T) {
 				t.Fatal(err)
 			}
 			projects = append(projects, proj.ID)
-			if _, err := st.CreateProjectMembership(ctx, proj.ID, user, domain.RoleEditor); err != nil {
+			if _, err := st.CreateProjectMembership(ctx, proj.ID, user, domain.RoleEditor, fixtureActor); err != nil {
 				t.Fatal(err)
 			}
 			ch, err := st.CreatePhoneChannel(ctx, domain.NotificationChannel{ProjectID: proj.ID, Type: domain.ChannelVoice,
@@ -108,7 +113,7 @@ func TestPhoneCallbacksAgainstDeletesOfTheirProjects(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				record(st.deleteOrganizationOnce(ctx, org.ID))
+				record(st.deleteOrganizationOnce(ctx, org.ID, fixtureActor))
 			}()
 		} else {
 			for _, p := range projects {
@@ -116,7 +121,7 @@ func TestPhoneCallbacksAgainstDeletesOfTheirProjects(t *testing.T) {
 				go func(p string) {
 					defer wg.Done()
 					<-start
-					record(st.deleteProjectOnce(ctx, org.ID, p))
+					record(st.deleteProjectOnce(ctx, org.ID, p, fixtureActor))
 				}(p)
 			}
 		}

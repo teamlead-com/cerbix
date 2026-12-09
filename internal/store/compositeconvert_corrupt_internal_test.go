@@ -41,7 +41,7 @@ func TestConvertCompositeWithAMalformedStoredChildIsAServerError(t *testing.T) {
 		t.Fatalf("the error carries the stored value: %v", err)
 	}
 	for _, refusal := range []error{ErrNotFound, ErrCompositeNotComposite, ErrCompositeChildMissing,
-		ErrCompositeSLIRequired, ErrCompositeSLINotAChild, ErrCompositeQuorumNotTranslatable,
+		ErrCompositeSLIRequired, ErrCompositeSLINotAChild, ErrCompositeQuorumNotTranslatable, ErrCompositeQuorumOutOfRange,
 		ErrServiceSlugTaken, ErrConflict, ErrManagedByFile, ErrServiceManagedByFile} {
 		if errors.Is(err, refusal) {
 			t.Fatalf("the error is the refusal %q (answered 4xx), want a server error: %v", refusal, err)

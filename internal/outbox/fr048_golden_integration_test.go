@@ -203,14 +203,14 @@ func TestIncidentDeliveriesMatchTheGoldenOfBeforeFR048(t *testing.T) {
 		if h.org {
 			w.ProjectID = ""
 		}
-		_, err := p.st.CreateWebhook(p.ctx, w)
+		_, err := p.st.CreateWebhook(p.ctx, w, fixtureAuditActor)
 		if err != nil {
 			t.Fatal(err)
 		}
 		secrets[h.name] = w.Secret
 	}
 	page, err := p.st.CreateStatusPage(p.ctx, domain.StatusPage{OrgID: proj.OrgID, ProjectID: p.project, Slug: "fr048",
-		Title: "Status", Visibility: domain.VisibilityPublic})
+		Title: "Status", Visibility: domain.VisibilityPublic}, fixtureAuditActor)
 	if err != nil {
 		t.Fatal(err)
 	}

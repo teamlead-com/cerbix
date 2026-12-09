@@ -143,7 +143,7 @@ func TestPhoneRetryLateJudgesTheIncidentBeforeTheBound(t *testing.T) {
 				}
 			}
 			settledAs("resolved", func(incidentID, _ string) {
-				if _, err := w.st.AddIncidentUpdateBySystem(w.ctx, domain.IncidentUpdate{IncidentID: incidentID,
+				if _, err := w.st.AddIncidentUpdateForTest(w.ctx, domain.IncidentUpdate{IncidentID: incidentID,
 					Status: domain.IncidentResolved, Body: "monitor recovered", Author: "system"}); err != nil {
 					t.Fatal(err)
 				}

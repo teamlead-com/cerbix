@@ -10,25 +10,33 @@ func TestPullTestLifecycle(t *testing.T) {
 		t.Fatalf("enqueue: id=%q err=%v", id, err)
 	}
 	// Result isn't ready yet.
-	if _, ok, _ := st.GetPullTestResult(ctx, id); ok {
+	if _, ok, err := st.GetPullTestResult(ctx, id); err != nil {
+		t.Fatalf("GetPullTestResult: %v", err)
+	} else if ok {
 		t.Fatal("result should not be ready before the agent posts it")
 	}
 	// Agent claims it (only once) and it's scoped to the region.
-	if _, _, _, ok, _ := st.ClaimPullTest(ctx, "other"); ok {
+	if _, _, _, ok, err := st.ClaimPullTest(ctx, "other"); err != nil {
+		t.Fatalf("ClaimPullTest: %v", err)
+	} else if ok {
 		t.Fatal("claim in wrong region returned a job")
 	}
 	gotID, payload, _, ok, err := st.ClaimPullTest(ctx, "geo2")
 	if err != nil || !ok || gotID != id || len(payload) == 0 {
 		t.Fatalf("claim: id=%q ok=%v err=%v", gotID, ok, err)
 	}
-	if _, _, _, ok, _ := st.ClaimPullTest(ctx, "geo2"); ok {
+	if _, _, _, ok, err := st.ClaimPullTest(ctx, "geo2"); err != nil {
+		t.Fatalf("ClaimPullTest: %v", err)
+	} else if ok {
 		t.Fatal("a claimed test must not be claimed again")
 	}
 	// A result posted for the wrong region is ignored (scoped write).
 	if err := st.SavePullTestResult(ctx, id, "other", []byte(`{"up":true}`)); err != nil {
 		t.Fatalf("save result wrong region: %v", err)
 	}
-	if _, ok, _ := st.GetPullTestResult(ctx, id); ok {
+	if _, ok, err := st.GetPullTestResult(ctx, id); err != nil {
+		t.Fatalf("GetPullTestResult: %v", err)
+	} else if ok {
 		t.Fatal("a cross-region result post must not populate the test")
 	}
 	// Agent posts the result for its own region; the API fetches it once (atomically removing it).
@@ -39,16 +47,23 @@ func TestPullTestLifecycle(t *testing.T) {
 	if err != nil || !ok || len(raw) == 0 {
 		t.Fatalf("get result: ok=%v err=%v raw=%s", ok, err, raw)
 	}
-	if _, ok, _ := st.GetPullTestResult(ctx, id); ok {
+	if _, ok, err := st.GetPullTestResult(ctx, id); err != nil {
+		t.Fatalf("GetPullTestResult: %v", err)
+	} else if ok {
 		t.Fatal("result should be consumed (removed) after the first fetch")
 	}
 
 	// Expired tests are purged and never claimed.
-	id2, _ := st.EnqueuePullTest(ctx, "geo2", []byte(`{}`), 20)
+	id2, err := st.EnqueuePullTest(ctx, "geo2", []byte(`{}`), 20)
+	if err != nil {
+		t.Fatalf("EnqueuePullTest: %v", err)
+	}
 	if _, err := st.pool.Exec(ctx, `UPDATE pull_tests SET expires_at = now() - interval '1 minute' WHERE id=$1`, id2); err != nil {
 		t.Fatalf("expire: %v", err)
 	}
-	if _, _, _, ok, _ := st.ClaimPullTest(ctx, "geo2"); ok {
+	if _, _, _, ok, err := st.ClaimPullTest(ctx, "geo2"); err != nil {
+		t.Fatalf("ClaimPullTest: %v", err)
+	} else if ok {
 		t.Fatal("expired test claimed")
 	}
 	if n, err := st.PurgeExpiredPullTests(ctx); err != nil || n != 1 {
@@ -128,7 +143,9 @@ func TestCapableTestClaimTakesBothGenerationsOldestFirst(t *testing.T) {
 	if len(seen) != 2 || seen[0] != 2 || seen[1] != 1 {
 		t.Fatalf("claimed generations = %v, want [2 1] (oldest first, across generations)", seen)
 	}
-	if _, _, _, ok, _ := st.ClaimPullTestV2(ctx, "secure"); ok {
+	if _, _, _, ok, err := st.ClaimPullTestV2(ctx, "secure"); err != nil {
+		t.Fatalf("ClaimPullTestV2: %v", err)
+	} else if ok {
 		t.Fatal("a third claim returned a row that does not exist")
 	}
 }

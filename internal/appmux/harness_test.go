@@ -6,10 +6,9 @@ package appmux
 // fake. The harness therefore drives the REAL composition — appmux.New over a real Authenticator,
 // a real api.Handler and a real store — exactly as the binary mounts it.
 //
-// Isolation: `go test ./...` runs packages in parallel and internal/store truncates the shared
-// test database, so this binary migrates and uses a database of its OWN, created by TestMain
-// (never pre-dropped), and drops it by exact name at the end — the pattern of
-// internal/cli/cli_adopt_test.go. Tests in this package do not run in parallel with each other.
+// Isolation: `go test ./...` runs packages in parallel, so this binary migrates and uses a database
+// of its OWN, made by TestMain through testdb.RunInOwnDatabase and dropped at the end. Tests in this
+// package do not run in parallel with each other.
 
 import (
 	"bytes"
@@ -17,18 +16,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 
 	"github.com/teamlead-com/cerbix/internal/api"
 	"github.com/teamlead-com/cerbix/internal/auth"
@@ -45,48 +40,21 @@ import (
 // probeDSN is the DSN of this binary's own database; "" when CERBIX_TEST_DATABASE_DSN is unset.
 var probeDSN string
 
+// TestMain runs the tests in a database of this binary's own, migrated (testdb.RunInOwnDatabase): it
+// drops the leftovers of killed runs first, points CERBIX_TEST_DATABASE_DSN at the new database for
+// the whole run and drops it at the end (iter-0232 round 4 item 27; before, the harness made and
+// dropped the database itself and swept nothing).
 func TestMain(m *testing.M) {
-	os.Exit(runWithProbeDatabase(m))
+	os.Exit(testdb.RunInOwnDatabase(runFunc(func() int {
+		probeDSN = os.Getenv(testdb.DSNEnv)
+		return m.Run()
+	}), "appmux", store.Migrate))
 }
 
-func runWithProbeDatabase(m *testing.M) int {
-	gate := os.Getenv("CERBIX_TEST_DATABASE_DSN")
-	if gate == "" {
-		return m.Run() // every PostgreSQL test skips
-	}
-	u, err := url.Parse(gate)
-	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
-		fmt.Fprintf(os.Stderr, "CERBIX_TEST_DATABASE_DSN is not a postgres:// URL: %v\n", err)
-		return 2
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	admin, err := pgx.Connect(ctx, gate)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "connect: %v\n", err)
-		return 2
-	}
-	defer admin.Close(context.Background()) //nolint:errcheck // test teardown
-	name := fmt.Sprintf("cerbix_test_appmux_%d_%d", os.Getpid(), time.Now().UnixNano())
-	if _, err := admin.Exec(ctx, `CREATE DATABASE `+name); err != nil {
-		fmt.Fprintf(os.Stderr, "create probe database %s (requires CREATEDB): %v\n", name, err)
-		return 2
-	}
-	defer func() {
-		dctx, dcancel := context.WithTimeout(context.Background(), time.Minute)
-		defer dcancel()
-		if _, err := admin.Exec(dctx, `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`); err != nil {
-			fmt.Fprintf(os.Stderr, "drop probe database %s: %v\n", name, err)
-		}
-	}()
-	u.Path = "/" + name
-	if err := store.Migrate(ctx, u.String()); err != nil {
-		fmt.Fprintf(os.Stderr, "migrate probe database: %v\n", err)
-		return 2
-	}
-	probeDSN = u.String()
-	return m.Run()
-}
+// runFunc is a test run as RunInOwnDatabase takes it.
+type runFunc func() int
+
+func (f runFunc) Run() int { return f() }
 
 // stack is one application port over a truncated probe database.
 type stack struct {

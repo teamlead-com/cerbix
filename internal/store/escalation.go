@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -111,15 +112,88 @@ func (s *Store) UpdateEscalationPolicy(ctx context.Context, p domain.EscalationP
 	return updated, nil
 }
 
+// routingDeletionAttempts bounds the restarts of a policy's or a rotation's deletion when a row that
+// came to name it meanwhile is held by another transaction (see DeleteEscalationPolicy).
+const routingDeletionAttempts = 5
+
+// retryRoutingDeletion runs one attempt of a policy's or a rotation's deletion, and again — after a
+// short backoff, at most routingDeletionAttempts runs in all — when the attempt rolled back on a NOWAIT
+// lock that was held (55P03). The last answer is returned as it is.
+func retryRoutingDeletion(ctx context.Context, once func() error) error {
+	for attempt := 1; ; attempt++ {
+		err := once()
+		if !isLockNotAvailable(err) || attempt == routingDeletionAttempts {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt) * 20 * time.Millisecond):
+		}
+	}
+}
+
 // DeleteEscalationPolicy removes a policy (monitors referencing it are detached by
 // the ON DELETE SET NULL fk). ErrNotFound if gone.
+//
+// The foreign keys' SET NULL writes every monitor and every service that names the policy, in the
+// order of the cascade's own scans. So the deletion takes, after its tenant (lock_order.go), those
+// monitors and then those services FOR NO KEY UPDATE — the mode the cascade's UPDATE takes — each in
+// one statement in id order (lock_order.go, "Rows of services"), and only then the policy, before
+// the DELETE (lock_order.go, "Rows of escalation policies and on-call rotations"; iter-0232 round 8,
+// step 3). The policy before the monitors and services closed a cycle with every writer that holds a
+// row naming the policy and then checks that row's key again — a push result, whose second write of
+// its monitor key-shares the policy; a file apply, whose second write of a service it holds
+// key-shares the service's owner (40P01).
+//
+// A row that came to name the policy after the passes and before the policy's lock — its writer
+// committed in between — is taken again under the policy's lock, NOWAIT: a writer that holds such a
+// row may be about to ask for the policy this deletion now holds. When one is held, the attempt rolls
+// back (55P03), which lets that writer finish, and the deletion runs again (retryRoutingDeletion).
 func (s *Store) DeleteEscalationPolicy(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM escalation_policies WHERE id = $1`, id)
+	if !pgUUIDText(id) {
+		return ErrNotFound
+	}
+	return retryRoutingDeletion(ctx, func() error { return s.deleteEscalationPolicyOnce(ctx, id) })
+}
+
+// deleteEscalationPolicyOnce is one attempt of DeleteEscalationPolicy, in one transaction.
+func (s *Store) deleteEscalationPolicyOnce(ctx context.Context, id string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("store: begin delete escalation policy: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	if err := keyShareTenantOfTx(ctx, tx, `SELECT project_id::text FROM escalation_policies WHERE id = $1`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM monitors WHERE escalation_policy_id = $1 ORDER BY id FOR NO KEY UPDATE`, id); err != nil {
+		return fmt.Errorf("store: lock the policy's monitors: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM services WHERE escalation_policy_id = $1 ORDER BY id FOR NO KEY UPDATE`, id); err != nil {
+		return fmt.Errorf("store: lock the policy's services: %w", err)
+	}
+	var one int
+	if err := tx.QueryRow(ctx, `SELECT 1 FROM escalation_policies WHERE id = $1 FOR UPDATE`, id).Scan(&one); noRows(err) {
+		return ErrNotFound
+	} else if err != nil {
+		return fmt.Errorf("store: lock escalation policy: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM monitors WHERE escalation_policy_id = $1 ORDER BY id FOR NO KEY UPDATE NOWAIT`, id); err != nil {
+		return fmt.Errorf("store: lock the policy's monitors: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM services WHERE escalation_policy_id = $1 ORDER BY id FOR NO KEY UPDATE NOWAIT`, id); err != nil {
+		return fmt.Errorf("store: lock the policy's services: %w", err)
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM escalation_policies WHERE id = $1`, id)
 	if err != nil {
 		return fmt.Errorf("store: delete escalation policy: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("store: commit delete escalation policy: %w", err)
 	}
 	return nil
 }
@@ -225,13 +299,52 @@ func (s *Store) UpdateOnCallSchedule(ctx context.Context, sc domain.OnCallSchedu
 }
 
 // DeleteOnCallSchedule removes a rotation. ErrNotFound if gone.
+//
+// The services' foreign key SET NULL writes every service that names the rotation, in the order of
+// the cascade's scan; the deletion takes them FOR NO KEY UPDATE in one statement in id order, after
+// its tenant, and only then the rotation, before the DELETE (lock_order.go, "Rows of escalation
+// policies and on-call rotations"; iter-0232 round 8, step 3) — as DeleteEscalationPolicy does, and
+// for its reason: a file apply's second write of a service it holds key-shares the service's
+// rotation. A service that came to name the rotation meanwhile is taken again under the rotation's
+// lock, NOWAIT, and a held one runs the deletion again (retryRoutingDeletion).
 func (s *Store) DeleteOnCallSchedule(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM oncall_schedules WHERE id = $1`, id)
+	if !pgUUIDText(id) {
+		return ErrNotFound
+	}
+	return retryRoutingDeletion(ctx, func() error { return s.deleteOnCallScheduleOnce(ctx, id) })
+}
+
+// deleteOnCallScheduleOnce is one attempt of DeleteOnCallSchedule, in one transaction.
+func (s *Store) deleteOnCallScheduleOnce(ctx context.Context, id string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("store: begin delete on-call schedule: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	if err := keyShareTenantOfTx(ctx, tx, `SELECT project_id::text FROM oncall_schedules WHERE id = $1`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM services WHERE oncall_schedule_id = $1 ORDER BY id FOR NO KEY UPDATE`, id); err != nil {
+		return fmt.Errorf("store: lock the rotation's services: %w", err)
+	}
+	var one int
+	if err := tx.QueryRow(ctx, `SELECT 1 FROM oncall_schedules WHERE id = $1 FOR UPDATE`, id).Scan(&one); noRows(err) {
+		return ErrNotFound
+	} else if err != nil {
+		return fmt.Errorf("store: lock on-call schedule: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM services WHERE oncall_schedule_id = $1 ORDER BY id FOR NO KEY UPDATE NOWAIT`, id); err != nil {
+		return fmt.Errorf("store: lock the rotation's services: %w", err)
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM oncall_schedules WHERE id = $1`, id)
 	if err != nil {
 		return fmt.Errorf("store: delete on-call schedule: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("store: commit delete on-call schedule: %w", err)
 	}
 	return nil
 }
@@ -279,6 +392,8 @@ func (s *Store) AddOnCallOverride(ctx context.Context, o domain.OnCallOverride) 
 	}
 
 	var projectID string
+	// lock-order: one row of each table, the schedule and then the channel — the order of the FOR … OF
+	// list. A deletion of either takes its own row before its cascade, which reaches only the overrides.
 	err = tx.QueryRow(ctx,
 		`SELECT sc.project_id::text
 		   FROM oncall_schedules sc
@@ -292,6 +407,7 @@ func (s *Store) AddOnCallOverride(ctx context.Context, o domain.OnCallOverride) 
 		return domain.OnCallOverride{}, fmt.Errorf("store: resolve override tenancy: %w", err)
 	}
 	row := tx.QueryRow(ctx,
+		// lock-order: one rotation row, which the statement above holds FOR KEY SHARE.
 		`INSERT INTO oncall_overrides (schedule_id, channel_id, project_id, starts_at, ends_at)
 		 VALUES ($1,$2,$3,$4,$5) RETURNING `+overrideColumns,
 		o.ScheduleID, o.ChannelID, projectID, o.StartsAt, o.EndsAt)
@@ -362,6 +478,170 @@ type EscalationPass struct {
 // Total is every step this pass enqueued, of either subject.
 func (p EscalationPass) Total() int { return p.MonitorSteps + p.ServiceSteps }
 
+// escalatingMonitorIncidentsSQL is the monitor candidates of an escalation pass (AdvanceEscalations);
+// $1 keeps it to the incidents the pass has locked, NULL reads them all unlocked.
+var escalatingMonitorIncidentsSQL = `SELECT i.id, i.monitor_id, i.started_at, i.escalation_step, i.last_escalated_at,
+	        m.name, m.escalation_policy_id, m.renotify_seconds, m.project_id::text,
+	        ` + escalationPauseAtSQL(monitorIncidentAtSQL) + `, ` + escalationPausedAtStepSQL + `, ` + monitorIncidentAtSQL + `
+	   FROM incidents i
+	   JOIN monitors m ON m.id = i.monitor_id
+	  WHERE i.source = 'auto' AND i.status <> 'resolved' AND i.acknowledged_at IS NULL
+	    AND m.escalation_policy_id IS NOT NULL
+	    -- FR-041b §5.3: no step and no repeat while the ladder is snoozed. Like the recovery run
+	    -- below, a CONDITION: the due times move by the pause, measured from the row itself, so
+	    -- nothing is accrued at the moment the snooze ends and nothing is dumped at it either.
+	    AND ` + escalationNotSnoozedAtSQL(monitorIncidentAtSQL) + `
+	    -- A disabled monitor is no longer probed, so it can never auto-recover to
+	    -- resolve the incident; without this it would page the on-call ladder
+	    -- forever. (Deletion is already handled: the JOIN drops the row.)
+	    AND m.enabled
+	    -- Only page while the monitor is actually DOWN. A re-enabled monitor sits in
+	    -- pending for a fresh interval+grace window (re-arm, D-0144); a lingering
+	    -- pre-disable auto-incident must NOT escalate during that window. The ladder
+	    -- resumes once the monitor is confirmed down again (dead-man or a real
+	    -- failure); a recovery (pending to up) resolves the stale incident instead.
+	    AND m.status = 'down'
+	    -- FR-043 D2, D9: no step and no repeat_last while a recovery run is in progress —
+	    -- waking the next line while the first line's fix is being confirmed is the page
+	    -- nobody wants. A CONDITION, not a re-dating: due times stay absolute offsets from the
+	    -- incident's base, so every step that fell due during a run that then breaks fires
+	    -- on the first pass after it. The service incident query below is not paused.
+	    AND m.consecutive_successes = 0
+	    -- Dependency suppression (D-0100): the ladder pauses while a
+	    -- (transitive) parent is down — the parent's own alerting owns the
+	    -- page. It resumes on the next tick after the parent recovers if this
+	    -- monitor is still down.
+	    AND NOT EXISTS (
+	        WITH RECURSIVE anc AS (
+	            SELECT d.depends_on_id, 1 AS depth
+	              FROM monitor_dependencies d
+	             WHERE d.monitor_id = m.id
+	            UNION
+	            SELECT d.depends_on_id, anc.depth + 1
+	              FROM monitor_dependencies d
+	              JOIN anc ON d.monitor_id = anc.depends_on_id
+	             WHERE anc.depth < 10
+	        )
+	        SELECT 1 FROM anc JOIN monitors p ON p.id = anc.depends_on_id
+	         WHERE p.status = 'down'
+	    )
+	    -- Under the pass's locks: only the incidents lockEscalatingIncidentsTx holds; NULL is the
+	    -- unlocked read of the candidates.
+	    AND ($1::uuid[] IS NULL OR i.id = ANY($1::uuid[]))`
+
+// escalatingServiceIncidentsSQL is FR-023: the SERVICE candidates, in their own query; $1 as for the
+// monitors.
+//
+// A second query rather than a generalized first one, for the reason FR-022 gave when it
+// added the second anchor: the way to keep "a monitor's ladder is byte-identical" (NFR-018)
+// is to add a path, not to widen the one that already works. NFR-018 is BEHAVIOURAL — the
+// monitor ladder suite is its proof (traceability row 14) — and FR-041b's snooze is the one
+// change both queries took (§5.3): the same predicate and the same pause. At the columns'
+// defaults the predicate is true for every row and the pause is zero, so a ladder nobody
+// snoozed fires the same steps at the same times (P14; the unchanged suite and the P14 golden
+// prove it).
+//
+// Every predicate here is the service analogue of a monitor predicate, and the last two are
+// where D3's FAIL-CLOSED rule lives:
+//
+//	s.escalation_policy_id IS NOT NULL   ← m.escalation_policy_id IS NOT NULL
+//	s.owns_paging                        ← m.enabled (a service that stopped owning paging
+//	                                       is not the thing that pages, so it escalates nothing)
+//	st.live_firing                       ← m.status = 'down' (the LEVEL, not an edge)
+//	st.lease_until > now()               ← no monitor analogue: a monitor's status is a fact
+//	                                       it maintains, while a service's verdict is one an
+//	                                       evaluator must keep refreshing.
+//
+// The JOIN itself is the fail-closed half: no state row means no candidate. A stale lease means
+// no candidate. A read error fails the whole pass, which fires nothing. Ambiguity never
+// advances a ladder — the asymmetry with delegation's fail-open is deliberate and stated in the
+// spec's D3: at delivery time ambiguity means a page EXISTS; here it would mean a page
+// MULTIPLIES on a state nobody can currently confirm.
+//
+// NOT here, deliberately: any pause driven by the SERVICE GRAPH. §14 says the impact graph
+// "annotates and links; never suppresses, merges or hides" (spec D5), so a graph sold as
+// advisory does not become a suppression mechanism because this feature found it convenient.
+//
+// The ladder comes from the incident's SNAPSHOT, not from the service's current policy. Joining
+// `escalation_policy_id` here is what made attaching a policy page an old incident retroactively,
+// against FR-023 §8: every step's delay is measured from `started_at`, so a two-hour-old incident
+// found them all elapsed on the very next pass. An incident that opened without a policy has no
+// snapshot and is simply not selected — attaching one starts the NEXT incident's ladder.
+var escalatingServiceIncidentsSQL = `SELECT i.id, i.service_id, i.started_at, i.escalation_step, i.last_escalated_at,
+	        s.name, COALESCE(esc.policy_id::text, ''), esc.policy_name, esc.repeat_last, esc.steps,
+	        esc.due_base, s.renotify_seconds, s.project_id::text,
+	        ` + escalationPauseAtSQL(serviceIncidentAtSQL) + `, ` + escalationPausedAtStepSQL + `, ` + serviceIncidentAtSQL + `
+	   FROM incidents i
+	   JOIN services s ON s.id = i.service_id
+	   JOIN service_alert_state st ON st.service_id = s.id
+	   JOIN incident_escalation_snapshots esc ON esc.incident_id = i.id
+	  WHERE i.source = 'auto' AND i.status <> 'resolved' AND i.acknowledged_at IS NULL
+	    AND i.service_id IS NOT NULL
+	    -- The service must STILL have a ladder attached. The snapshot freezes what the steps
+	    -- ARE; it does not make the ladder unstoppable. Detaching a policy is an operator saying
+	    -- "stop paging through this", and continuing after that would be worse than the
+	    -- retroactive paging above, because it overrides an action somebody took on purpose.
+	    AND s.escalation_policy_id IS NOT NULL
+	    AND s.owns_paging
+	    AND st.live_firing
+	    AND st.lease_until > now()
+	    -- FR-041b §5.3, as in the monitor query: skipped while snoozed, measured through the pause.
+	    AND ` + escalationNotSnoozedAtSQL(serviceIncidentAtSQL) + `
+	    -- Under the pass's locks: only the incidents lockEscalatingIncidentsTx holds; NULL is the
+	    -- unlocked read of the candidates.
+	    AND ($1::uuid[] IS NULL OR i.id = ANY($1::uuid[]))`
+
+// lockEscalatingIncidentsTx reads both kinds of an escalation pass's candidates unlocked, takes their
+// tenants FOR KEY SHARE, and locks them all FOR UPDATE in one statement in ascending id order,
+// returning the ids it locked. A candidate
+// resolved or acknowledged meanwhile is locked and then left out by the read under the locks.
+func lockEscalatingIncidentsTx(ctx context.Context, tx pgx.Tx) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT c.id::text, c.project_id FROM (`+escalatingMonitorIncidentsSQL+`) c
+		 UNION SELECT c.id::text, c.project_id FROM (`+escalatingServiceIncidentsSQL+`) c`, nil)
+	if err != nil {
+		return nil, fmt.Errorf("store: read escalating incidents: %w", err)
+	}
+	var ids, projectIDs []string
+	for rows.Next() {
+		var id, projectID string
+		if err := rows.Scan(&id, &projectID); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: read escalating incidents: %w", err)
+		}
+		ids, projectIDs = append(ids, id), append(projectIDs, projectID)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: read escalating incidents: %w", err)
+	}
+	locked := []string{}
+	if len(ids) == 0 {
+		return locked, nil
+	}
+	// Their tenants first, FOR KEY SHARE (lock_order.go, step 2): a deletion of a project or an
+	// organization holds its tenant's row before its cascade takes the project's incidents, newest
+	// first (incidents_project_idx); met at the tenant, neither holds an incident (follow-up 1).
+	if err := keyShareTenantsTx(ctx, tx, projectIDs); err != nil {
+		return nil, err
+	}
+	rows, err = tx.Query(ctx, `SELECT id::text FROM incidents WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE`, ids)
+	if err != nil {
+		return nil, fmt.Errorf("store: lock escalating incidents: %w", err)
+	}
+	if locked, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+		return nil, fmt.Errorf("store: lock escalating incidents: %w", err)
+	}
+	if locked == nil {
+		locked = []string{} // never NULL: NULL is the unlocked read
+	}
+	return locked, nil
+}
+
+// advanceEscalationsClockHook, when set by a test, runs once a pass has begun its transaction — its
+// clock, now(), is fixed — and before it reads its candidates: where another transaction's commit
+// lands between the two.
+var advanceEscalationsClockHook func()
+
 // AdvanceEscalations drives every open, unacknowledged auto-incident whose monitor has
 // an escalation policy: it fires each ladder step whose offset from the incident's BASE instant
 // (`dueBase`: the incident's start, except for a ladder carried across 00085 — D-0175)
@@ -378,58 +658,24 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
-	var now time.Time
-	if err := tx.QueryRow(ctx, `SELECT now()`).Scan(&now); err != nil {
-		return pass, fmt.Errorf("store: escalation now: %w", err)
+	// The pass's clock is now(), its transaction's start; every incident is judged at the later of it
+	// and the incident's base, in the candidate queries themselves (monitorIncidentAtSQL,
+	// serviceIncidentAtSQL).
+	if advanceEscalationsClockHook != nil {
+		advanceEscalationsClockHook()
 	}
 
-	rows, err := tx.Query(ctx,
-		`SELECT i.id, i.monitor_id, i.started_at, i.escalation_step, i.last_escalated_at,
-		        m.name, m.escalation_policy_id, m.renotify_seconds, m.project_id::text,
-		        `+escalationPauseNowSQL+`, `+escalationPausedAtStepSQL+`
-		   FROM incidents i
-		   JOIN monitors m ON m.id = i.monitor_id
-		  WHERE i.source = 'auto' AND i.status <> 'resolved' AND i.acknowledged_at IS NULL
-		    AND m.escalation_policy_id IS NOT NULL
-		    -- FR-041b §5.3: no step and no repeat while the ladder is snoozed. Like the recovery run
-		    -- below, a CONDITION: the due times move by the pause, measured from the row itself, so
-		    -- nothing is accrued at the moment the snooze ends and nothing is dumped at it either.
-		    AND `+escalationNotSnoozedSQL+`
-		    -- A disabled monitor is no longer probed, so it can never auto-recover to
-		    -- resolve the incident; without this it would page the on-call ladder
-		    -- forever. (Deletion is already handled: the JOIN drops the row.)
-		    AND m.enabled
-		    -- Only page while the monitor is actually DOWN. A re-enabled monitor sits in
-		    -- pending for a fresh interval+grace window (re-arm, D-0144); a lingering
-		    -- pre-disable auto-incident must NOT escalate during that window. The ladder
-		    -- resumes once the monitor is confirmed down again (dead-man or a real
-		    -- failure); a recovery (pending to up) resolves the stale incident instead.
-		    AND m.status = 'down'
-		    -- FR-043 D2, D9: no step and no repeat_last while a recovery run is in progress —
-		    -- waking the next line while the first line's fix is being confirmed is the page
-		    -- nobody wants. A CONDITION, not a re-dating: due times stay absolute offsets from the
-		    -- incident's base, so every step that fell due during a run that then breaks fires
-		    -- on the first pass after it. The service incident query below is not paused.
-		    AND m.consecutive_successes = 0
-		    -- Dependency suppression (D-0100): the ladder pauses while a
-		    -- (transitive) parent is down — the parent's own alerting owns the
-		    -- page. It resumes on the next tick after the parent recovers if this
-		    -- monitor is still down.
-		    AND NOT EXISTS (
-		        WITH RECURSIVE anc AS (
-		            SELECT d.depends_on_id, 1 AS depth
-		              FROM monitor_dependencies d
-		             WHERE d.monitor_id = m.id
-		            UNION
-		            SELECT d.depends_on_id, anc.depth + 1
-		              FROM monitor_dependencies d
-		              JOIN anc ON d.monitor_id = anc.depends_on_id
-		             WHERE anc.depth < 10
-		        )
-		        SELECT 1 FROM anc JOIN monitors p ON p.id = anc.depends_on_id
-		         WHERE p.status = 'down'
-		    )
-		  FOR UPDATE OF i`)
+	// The candidates of both queries, read unlocked, then locked in ONE pass in ascending id order —
+	// the order of every path that locks several incidents (lock_order.go, "Rows of incidents"); then
+	// read again under the locks, each query kept to the incidents the pass holds. The two queries
+	// with their own row locks took the monitors' incidents in one statement and the services' in a
+	// second, each in the plan's order: the pass held one while it waited for the other, and a
+	// correlation, which takes both in id order, closed a cycle with it (iter-0232 round 6, P2-2).
+	locked, err := lockEscalatingIncidentsTx(ctx, tx)
+	if err != nil {
+		return pass, err
+	}
+	rows, err := tx.Query(ctx, escalatingMonitorIncidentsSQL, locked)
 	if err != nil {
 		return pass, fmt.Errorf("store: select escalating incidents: %w", err)
 	}
@@ -447,7 +693,11 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 		step            int
 		lastEscalated   *time.Time
 		renotifySeconds int
-		// pauseNow is pause(now()) of FR-041b §5.3 — every settled snooze plus the elapsed part of
+		// at is the instant the pass judges this incident at, the later of its clock and dueBase
+		// (monitorIncidentAtSQL, serviceIncidentAtSQL): its steps, its repeat, its snooze's end and
+		// whoever is on call are all judged at it.
+		at time.Time
+		// pauseNow is pause(at) of FR-041b §5.3 — every settled snooze plus the elapsed part of
 		// the current one — and pausedAtStep is the pause as it stood when last_escalated_at was last
 		// written. Both are zero for an incident nobody ever snoozed, which is what keeps that ladder
 		// the ladder it was (P14, NFR-018).
@@ -462,7 +712,7 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 		var o openInc
 		var pauseUS, pausedAtStepUS int64
 		if err := rows.Scan(&o.id, &o.monitorID, &o.startedAt, &o.step, &o.lastEscalated, &o.name, &o.policyID, &o.renotifySeconds, &o.projectID,
-			&pauseUS, &pausedAtStepUS); err != nil {
+			&pauseUS, &pausedAtStepUS, &o.at); err != nil {
 			rows.Close()
 			return pass, fmt.Errorf("store: scan escalating incident: %w", err)
 		}
@@ -476,62 +726,7 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 		return pass, fmt.Errorf("store: iterate escalating incidents: %w", err)
 	}
 
-	// ── FR-023: the SERVICE candidates, in their own query ────────────────────────────────
-	// A second query rather than a generalized first one, for the reason FR-022 gave when it
-	// added the second anchor: the way to keep "a monitor's ladder is byte-identical" (NFR-018)
-	// is to add a path, not to widen the one that already works. NFR-018 is BEHAVIOURAL — the
-	// monitor ladder suite is its proof (traceability row 14) — and FR-041b's snooze is the one
-	// change both queries took (§5.3): the same predicate and the same pause. At the columns'
-	// defaults the predicate is true for every row and the pause is zero, so a ladder nobody
-	// snoozed fires the same steps at the same times (P14; the unchanged suite and the P14 golden
-	// prove it).
-	//
-	// Every predicate here is the service analogue of a monitor predicate, and the last two are
-	// where D3's FAIL-CLOSED rule lives:
-	//   * s.escalation_policy_id IS NOT NULL   ← m.escalation_policy_id IS NOT NULL
-	//   * s.owns_paging                        ← m.enabled (a service that stopped owning paging
-	//                                            is not the thing that pages, so it escalates nothing)
-	//   * st.live_firing                       ← m.status = 'down' (the LEVEL, not an edge)
-	//   * st.lease_until > now()               ← no monitor analogue: a monitor's status is a fact
-	//                                            it maintains, while a service's verdict is one an
-	//                                            evaluator must keep refreshing.
-	// The JOIN itself is the fail-closed half: no state row means no candidate. A stale lease means
-	// no candidate. A read error fails the whole pass, which fires nothing. Ambiguity never
-	// advances a ladder — the asymmetry with delegation's fail-open is deliberate and stated in the
-	// spec's D3: at delivery time ambiguity means a page EXISTS; here it would mean a page
-	// MULTIPLIES on a state nobody can currently confirm.
-	//
-	// NOT here, deliberately: any pause driven by the SERVICE GRAPH. §14 says the impact graph
-	// "annotates and links; never suppresses, merges or hides" (spec D5), so a graph sold as
-	// advisory does not become a suppression mechanism because this feature found it convenient.
-	srows, err := tx.Query(ctx,
-		// The ladder comes from the incident's SNAPSHOT, not from the service's current policy.
-		// Joining `escalation_policy_id` here is what made attaching a policy page an old incident
-		// retroactively, against FR-023 §8: every step's delay is measured from `started_at`, so a
-		// two-hour-old incident found them all elapsed on the very next pass. An incident that
-		// opened without a policy has no snapshot and is simply not selected — attaching one starts
-		// the NEXT incident's ladder.
-		`SELECT i.id, i.service_id, i.started_at, i.escalation_step, i.last_escalated_at,
-		        s.name, COALESCE(esc.policy_id::text, ''), esc.policy_name, esc.repeat_last, esc.steps,
-		        esc.due_base, s.renotify_seconds, s.project_id::text,
-		        `+escalationPauseNowSQL+`, `+escalationPausedAtStepSQL+`
-		   FROM incidents i
-		   JOIN services s ON s.id = i.service_id
-		   JOIN service_alert_state st ON st.service_id = s.id
-		   JOIN incident_escalation_snapshots esc ON esc.incident_id = i.id
-		  WHERE i.source = 'auto' AND i.status <> 'resolved' AND i.acknowledged_at IS NULL
-		    AND i.service_id IS NOT NULL
-		    -- The service must STILL have a ladder attached. The snapshot freezes what the steps
-		    -- ARE; it does not make the ladder unstoppable. Detaching a policy is an operator saying
-		    -- "stop paging through this", and continuing after that would be worse than the
-		    -- retroactive paging above, because it overrides an action somebody took on purpose.
-		    AND s.escalation_policy_id IS NOT NULL
-		    AND s.owns_paging
-		    AND st.live_firing
-		    AND st.lease_until > now()
-		    -- FR-041b §5.3, as in the monitor query: skipped while snoozed, measured through the pause.
-		    AND `+escalationNotSnoozedSQL+`
-		  FOR UPDATE OF i`)
+	srows, err := tx.Query(ctx, escalatingServiceIncidentsSQL, locked)
 	if err != nil {
 		return pass, fmt.Errorf("store: select escalating service incidents: %w", err)
 	}
@@ -542,7 +737,7 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 		var pauseUS, pausedAtStepUS int64
 		if err := srows.Scan(&o.id, &o.serviceID, &o.startedAt, &o.step, &o.lastEscalated,
 			&o.name, &o.policyID, &frozen.Name, &frozen.RepeatLast, &rawSteps, &o.dueBase,
-			&o.renotifySeconds, &o.projectID, &pauseUS, &pausedAtStepUS); err != nil {
+			&o.renotifySeconds, &o.projectID, &pauseUS, &pausedAtStepUS, &o.at); err != nil {
 			srows.Close()
 			return pass, fmt.Errorf("store: scan escalating service incident: %w", err)
 		}
@@ -622,7 +817,9 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 		}
 		return true, nil
 	}
-	resolveTargets := func(projectID string, step domain.EscalationStep) ([]string, error) {
+	// resolveTargets resolves a step's targets at the instant `at` the pass judges its incident at:
+	// whoever is on call then, overrides included.
+	resolveTargets := func(projectID string, step domain.EscalationStep, at time.Time) ([]string, error) {
 		seen := map[string]bool{}
 		var out []string
 		add := func(id string) {
@@ -649,7 +846,7 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 					}
 					return nil, err
 				}
-				channelID := sc.OnCall(now)
+				channelID := sc.OnCall(at)
 				ok, err := channelInProject(projectID, channelID)
 				if err != nil {
 					return nil, err
@@ -694,6 +891,10 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 				return pass, fmt.Errorf("store: load escalation policy: %w", err)
 			}
 		}
+		// incNow is the instant the candidate query judged the incident at (monitorIncidentAtSQL,
+		// serviceIncidentAtSQL): the steps and the repeat below, the snooze's end and the pause in that
+		// query, and whoever is on call (resolveTargets) are all judged at this one instant.
+		incNow := inc.at
 		step := inc.step
 		changed := false
 		lastEsc := inc.lastEscalated
@@ -709,10 +910,10 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 		// its spacing, shifted by the pause, instead of dumping every step that fell inside it.
 		for step < len(p.Steps) {
 			due := inc.dueBase.Add(time.Duration(p.Steps[step].AfterSeconds)*time.Second + inc.pauseNow)
-			if now.Before(due) {
+			if incNow.Before(due) {
 				break
 			}
-			targets, err := resolveTargets(inc.projectID, p.Steps[step])
+			targets, err := resolveTargets(inc.projectID, p.Steps[step], incNow)
 			if err != nil {
 				return pass, err
 			}
@@ -721,7 +922,7 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 			}
 			if len(targets) > 0 {
 				pass.count(inc.serviceID)
-				t := now
+				t := incNow
 				lastEsc = &t
 				moved, pausedAtStep = true, inc.pauseNow
 			}
@@ -734,10 +935,10 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 		// many repeats follow it (§5.3).
 		if step >= len(p.Steps) && p.RepeatLast && inc.renotifySeconds > 0 && len(p.Steps) > 0 {
 			ready := lastEsc == nil ||
-				!now.Before(lastEsc.Add(time.Duration(inc.renotifySeconds)*time.Second+(inc.pauseNow-pausedAtStep)))
+				!incNow.Before(lastEsc.Add(time.Duration(inc.renotifySeconds)*time.Second+(inc.pauseNow-pausedAtStep)))
 			if ready {
 				last := len(p.Steps) - 1
-				targets, err := resolveTargets(inc.projectID, p.Steps[last])
+				targets, err := resolveTargets(inc.projectID, p.Steps[last], incNow)
 				if err != nil {
 					return pass, err
 				}
@@ -746,7 +947,7 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 				}
 				if len(targets) > 0 {
 					pass.count(inc.serviceID)
-					t := now
+					t := incNow
 					lastEsc = &t
 					moved, pausedAtStep = true, inc.pauseNow
 					changed = true
@@ -772,21 +973,46 @@ func (s *Store) AdvanceEscalations(ctx context.Context) (pass EscalationPass, er
 	return pass, nil
 }
 
+// The instant a pass judges an incident at: the later of the pass's clock — now(), its transaction's
+// start, read before the candidates — and the incident's base (dueBase: started_at for a monitor, the
+// snapshot's due_base for a service). An incident whose opening committed after the pass began, or was
+// dated by a database clock that has since stepped back, has a base LATER than now(); it has begun all
+// the same — the pass sees it — so its elapsed time is never below zero: a step due at once fires in
+// this pass instead of one pass (escalationEvery) later, and a step due after it is not brought
+// forward (iter-0232 round 4, open defect 9). For every incident whose base is not later than the
+// pass's clock it IS the pass's clock.
+//
+// Everything the pass decides about the incident is judged at this one instant (iter-0232 round 5,
+// open defect 5): the steps and the repeat (in Go, from the column the queries select), the snooze's
+// end and the pause (escalationNotSnoozedAtSQL, escalationPauseAtSQL) and whoever is on call, overrides
+// included (resolveTargets). Judged at now() instead, an incident whose base is ahead of the pass's
+// clock had its step fired at one instant and its snooze and its on-call read at an earlier one.
+const (
+	monitorIncidentAtSQL = `GREATEST(now(), i.started_at)`
+	serviceIncidentAtSQL = `GREATEST(now(), esc.due_base)`
+)
+
 // FR-041b §5.3. The pause in force at an instant T is a pure function of the incident's row:
 //
 //	pause(T) = escalation_paused_total + (snoozed_at IS NULL ? 0 : min(T, snoozed_until) - snoozed_at)
 //
-// Both candidate queries read it at now() — the pass's own instant — and read
-// escalation_paused_at_step beside it, both as whole microseconds (R11). An expired snooze stays in
-// its two columns and keeps counting through pause, so nothing is accrued "on the first pass after
-// the snooze ends", which an incident unselectable at that moment would have missed.
-const (
-	escalationPauseNowSQL = `(EXTRACT(EPOCH FROM (i.escalation_paused_total + CASE
+// Both candidate queries read it at the instant they judge the incident at (monitorIncidentAtSQL,
+// serviceIncidentAtSQL) and read escalation_paused_at_step beside it, both as whole microseconds
+// (R11). An expired snooze stays in its two columns and keeps counting through pause, so nothing is
+// accrued "on the first pass after the snooze ends", which an incident unselectable at that moment
+// would have missed.
+func escalationPauseAtSQL(at string) string {
+	return `(EXTRACT(EPOCH FROM (i.escalation_paused_total + CASE
 		            WHEN i.escalation_snoozed_at IS NULL THEN interval '0'
-		            ELSE LEAST(now(), i.escalation_snoozed_until) - i.escalation_snoozed_at END)) * 1000000)::bigint`
-	escalationPausedAtStepSQL = `(EXTRACT(EPOCH FROM i.escalation_paused_at_step) * 1000000)::bigint`
-	escalationNotSnoozedSQL   = `(i.escalation_snoozed_until IS NULL OR i.escalation_snoozed_until <= now())`
-)
+		            ELSE LEAST(` + at + `, i.escalation_snoozed_until) - i.escalation_snoozed_at END)) * 1000000)::bigint`
+}
+
+// escalationNotSnoozedAtSQL is "no snooze in force at the instant at": none was ever set, or it has ended.
+func escalationNotSnoozedAtSQL(at string) string {
+	return `(i.escalation_snoozed_until IS NULL OR i.escalation_snoozed_until <= ` + at + `)`
+}
+
+const escalationPausedAtStepSQL = `(EXTRACT(EPOCH FROM i.escalation_paused_at_step) * 1000000)::bigint`
 
 func escalationPauseFromMicros(us int64) time.Duration { return time.Duration(us) * time.Microsecond }
 
@@ -801,6 +1027,38 @@ func (p *EscalationPass) count(serviceID string) {
 	p.MonitorSteps++
 }
 
+// ErrOnCallParticipantNotChannel is returned (as an *OnCallParticipantError) when an on-call schedule
+// names a participant that is not a channel id at all.
+var ErrOnCallParticipantNotChannel = errors.New("store: on-call schedule participant is not a channel id")
+
+// OnCallParticipantError names the participant, by its position (1-based), that is not a channel id.
+// The value is not repeated: it is the request's, and may be anything.
+type OnCallParticipantError struct{ Position int }
+
+func (e *OnCallParticipantError) Error() string {
+	return fmt.Sprintf("store: on-call schedule: participant %d is not a channel id", e.Position)
+}
+
+// Unwrap makes errors.Is(err, ErrOnCallParticipantNotChannel) hold.
+func (e *OnCallParticipantError) Unwrap() error { return ErrOnCallParticipantNotChannel }
+
+// ErrStoredOnCallNotChannel is returned (as a *StoredOnCallNotChannelError) when a STORED on-call
+// schedule names, as the one on call, a value that is not a channel id at all — a row written before
+// the write path refused such values (iter-0232 round 2, defect 10). It is the evaluation's error, not
+// the request's: ErrOnCallParticipantNotChannel is the write path's refusal of a request value.
+var ErrStoredOnCallNotChannel = errors.New("store: an on-call schedule names a value that is not a channel id")
+
+// StoredOnCallNotChannelError names the schedule whose on-call value is not a channel id. The value is
+// not repeated: it is stored text that may be anything, and this error reaches the logs.
+type StoredOnCallNotChannelError struct{ ScheduleID string }
+
+func (e *StoredOnCallNotChannelError) Error() string {
+	return fmt.Sprintf("store: on-call schedule %s names a value that is not a channel id", e.ScheduleID)
+}
+
+// Unwrap makes errors.Is(err, ErrStoredOnCallNotChannel) hold.
+func (e *StoredOnCallNotChannelError) Unwrap() error { return ErrStoredOnCallNotChannel }
+
 // assertParticipantsAreChannelsTx refuses a rotation naming anything that is not a notification
 // channel of this project.
 //
@@ -809,11 +1067,17 @@ func (p *EscalationPass) count(serviceID string) {
 // have opposite correct answers: §16.6 falls back for a deletion, while a typo must be fixed by a
 // person rather than papered over by falling back forever. The evaluator's own guard
 // (`domain.IsChannelID`) can only catch the crude case; this catches the real one, tenancy included.
+//
+// A participant that is not a channel id at all is refused first, whatever its position, as the typed
+// *OnCallParticipantError (ErrOnCallParticipantNotChannel), which the API answers 400 (item 18,
+// iter-0232): an untyped error here could not be told from a server failure.
 func assertParticipantsAreChannelsTx(ctx context.Context, q dbConn, projectID string, participants []string) error {
 	for i, p := range participants {
 		if !domain.IsChannelID(p) {
-			return fmt.Errorf("store: on-call schedule: participant %d (%q) is not a channel id", i+1, p)
+			return &OnCallParticipantError{Position: i + 1}
 		}
+	}
+	for i, p := range participants {
 		var ok bool
 		err := q.QueryRow(ctx,
 			`SELECT true FROM notification_channels WHERE id::text = $1 AND project_id = $2`,

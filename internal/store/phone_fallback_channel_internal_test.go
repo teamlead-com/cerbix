@@ -231,7 +231,7 @@ func TestDeleteFallbackChannelIsRefused(t *testing.T) {
 	if _, err := w.patch(a.ID, PhoneChannelPatch{FallbackChannelID: ptr(ops.ID)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.st.DeleteProject(w.ctx, w.org, w.project); err != nil {
+	if err := w.st.DeleteProject(w.ctx, w.org, w.project, fixtureActor); err != nil {
 		t.Fatalf("delete the project: %v", err)
 	}
 	var left int
@@ -309,7 +309,7 @@ func TestPhoneFallbackWritesDoNotDeadlockWithDeleteProject(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := w.st.CreateProjectMembership(w.ctx, proj.ID, alice, domain.RoleEditor); err != nil {
+		if _, err := w.st.CreateProjectMembership(w.ctx, proj.ID, alice, domain.RoleEditor, fixtureActor); err != nil {
 			t.Fatal(err)
 		}
 		pw := w
@@ -349,7 +349,7 @@ func TestPhoneFallbackWritesDoNotDeadlockWithDeleteProject(t *testing.T) {
 		var werr, derr error
 		wg.Add(2)
 		go func() { defer wg.Done(); <-start; werr = writer() }()
-		go func() { defer wg.Done(); <-start; derr = w.st.deleteProjectOnce(w.ctx, w.org, proj.ID) }()
+		go func() { defer wg.Done(); <-start; derr = w.st.deleteProjectOnce(w.ctx, w.org, proj.ID, fixtureActor) }()
 		close(start)
 		wg.Wait()
 		raceOutcome(t, i, label, werr, ErrNotFound, domain.ErrPhoneFallbackNotFound)
@@ -497,7 +497,7 @@ func TestTelephonySavesAnswerServicesWithoutRouteThroughTheBlock(t *testing.T) {
 		w.instance(t, twilioTS(true, tsAuthToken))
 		pw := phoneChannelWorld{st: w.st, ctx: w.ctx, c: w.c, org: w.org, project: w.project, actor: w.actor}
 		admin := phoneUser(t, w.st, w.ctx, "orgadmin@example.com")
-		if _, err := w.st.CreateMembership(w.ctx, domain.Membership{UserID: admin, OrgID: w.org, Role: domain.RoleOrgAdmin}); err != nil {
+		if _, err := w.st.CreateMembership(w.ctx, domain.Membership{UserID: admin, OrgID: w.org, Role: domain.RoleOrgAdmin}, fixtureActor); err != nil {
 			t.Fatal(err)
 		}
 		pw.admin, pw.actor = admin, AuditActor{ActorUserID: admin, Label: "orgadmin@example.com"}
@@ -608,7 +608,7 @@ func TestTelephonySavesAnswerServicesWithoutRouteThroughTheBlock(t *testing.T) {
 		pagingWith(t, f, f.w.other, "bill-voice", domain.ChannelVoice, "")
 		expect409(t, "block on", f.w.save(f.w.project, twilioBlockPT(true, tsAuthToken), none))
 		save := func(ts domain.TelephonySettings) error {
-			return f.w.st.SaveTelephonySettings(f.w.ctx, ts, none)
+			return f.w.st.SaveTelephonySettings(f.w.ctx, ts, none, fixtureActor)
 		}
 		// generic_http for the instance: Billing (on the instance's provider) loses its voice route;
 		// Payments calls through its own Twilio block and is not listed.
@@ -729,7 +729,7 @@ func TestPhoneChannelWritersDoNotDeadlockWithDeleteOrganization(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := w.st.CreateMembership(w.ctx, domain.Membership{UserID: alice, OrgID: org.ID, Role: domain.RoleOrgAdmin}); err != nil {
+			if _, err := w.st.CreateMembership(w.ctx, domain.Membership{UserID: alice, OrgID: org.ID, Role: domain.RoleOrgAdmin}, fixtureActor); err != nil {
 				t.Fatal(err)
 			}
 			pw := w
@@ -746,8 +746,8 @@ func TestPhoneChannelWritersDoNotDeadlockWithDeleteOrganization(t *testing.T) {
 			deleted := make(chan error, 1)
 			phoneChannelBeforeAudit = func(ctx context.Context, tx pgx.Tx) error {
 				phoneChannelBeforeAudit = nil
-				go func() { deleted <- w.st.deleteOrganizationOnce(w.ctx, org.ID) }()
-				waitForPhoneLockWait(t, w, label, "true")
+				go func() { deleted <- w.st.deleteOrganizationOnce(w.ctx, org.ID, fixtureActor) }()
+				waitForPhoneLockWait(t, w, label, backendPID(t, ctx, tx), "true")
 				return nil
 			}
 			werr := wr.run(pw, phone.ID, target.ID)

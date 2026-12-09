@@ -72,6 +72,7 @@ func (s *Store) OpenServiceIncidentTx(
 		return domain.Incident{}, false, fmt.Errorf("store: marshal impact basis: %w", err)
 	}
 	row := tx.QueryRow(ctx,
+		// lock-order: one service row of the evaluation's slice, held FOR UPDATE by lockAlertConfigRowsTx.
 		`INSERT INTO incidents (project_id, service_id, title, status, impact, source, impact_basis)
 		 VALUES ($1, $2, $3, 'investigating', $4, 'auto', $5::jsonb)
 		 ON CONFLICT (service_id) WHERE source = 'auto' AND status <> 'resolved' AND service_id IS NOT NULL
@@ -285,7 +286,7 @@ func (s *Store) IncidentMemberSnapshot(ctx context.Context, incidentID string) (
 func (s *Store) ResolveServiceIncidentTx(
 	ctx context.Context, tx pgx.Tx, serviceID, body string,
 ) (bool, error) {
-	return resolveServiceIncidentTx(ctx, tx, s.log(), serviceID, body)
+	return resolveServiceIncidentTx(ctx, tx, s.log(), nil, serviceID, body)
 }
 
 // resolveServiceIncidentTx is the same operation without a receiver, so the lifecycle closes — which
@@ -307,8 +308,13 @@ func (s *Store) ResolveServiceIncidentTx(
 //
 // log (nil for none) receives the one operator hint the close of the ACK codes may leave; the
 // lifecycle closes have no store at hand and pass nil.
+//
+// actor is the principal whose act resolves the incident — a lifecycle close a person caused
+// (closeServiceEpisodesTx) — and nil for the evaluator's recovery or a file provider's apply. A
+// principal's resolve writes the incident.status row naming it, in this transaction (FR-026 §2:
+// an unaudited principal write is a defect); a machine's writes none.
 func resolveServiceIncidentTx(
-	ctx context.Context, tx pgx.Tx, log *slog.Logger, serviceID, body string,
+	ctx context.Context, tx pgx.Tx, log *slog.Logger, actor *AuditActor, serviceID, body string,
 ) (bool, error) {
 	// Take the row FIRST and hold it, then read the clock. The row lock here is what makes the
 	// timestamp below post-wait: without it the UPDATE's own lock wait happens after
@@ -316,10 +322,13 @@ func resolveServiceIncidentTx(
 	// it excludes every other writer of the row, and lets through the foreign-key check of a phone
 	// delivery that holds a row the code closing below must lock (FR-041b §5.2).
 	var incidentID string
+	var from domain.IncidentStatus
+	// lock-order: one row, a service's open auto-incident, of which the unique index
+	// incidents_service_open_auto_idx allows one.
 	err := tx.QueryRow(ctx,
-		`SELECT id FROM incidents
+		`SELECT id, status FROM incidents
 		  WHERE service_id = $1 AND source = 'auto' AND status <> 'resolved'
-		  FOR NO KEY UPDATE`, serviceID).Scan(&incidentID)
+		  FOR NO KEY UPDATE`, serviceID).Scan(&incidentID, &from)
 	if noRows(err) {
 		return false, nil
 	}
@@ -350,6 +359,12 @@ func resolveServiceIncidentTx(
 		inc.ID, body, asOf))
 	if err != nil {
 		return false, fmt.Errorf("store: resolve service incident note: %w", err)
+	}
+	if actor != nil {
+		if err := insertIncidentAudit(ctx, tx, inc.ProjectID, *actor, IncidentAuditStatus,
+			IncidentStatusTarget(*actor, inc.ID, from, domain.IncidentResolved)); err != nil {
+			return false, err
+		}
 	}
 	// The service incident's close does not go through addIncidentUpdate, so it ends the incident's
 	// ACK codes itself (FR-041b §5.2) — in a SAVEPOINT. The evaluator runs this under REPEATABLE

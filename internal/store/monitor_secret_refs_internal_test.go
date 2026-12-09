@@ -111,7 +111,7 @@ monitors:
 	if err != nil {
 		t.Fatalf("decode good bundle: %v", err)
 	}
-	if _, err := st.ApplyFileManagedBundle(ctx, "secret-provider", desired, "db.yaml", time.Minute, 100, true); err != nil {
+	if _, err := st.ApplyFileManagedBundleForTest(ctx, "secret-provider", desired, "db.yaml", time.Minute, 100, true); err != nil {
 		t.Fatalf("apply good bundle: %v", err)
 	}
 	id, rev, _, _, _ := monRow(t, st, ctx, "db")
@@ -125,7 +125,7 @@ monitors:
 	if err != nil {
 		t.Fatalf("decode missing-ref bundle is structurally valid: %v", err)
 	}
-	_, err = st.ApplyFileManagedBundle(ctx, "secret-provider", desiredMissing, "db.yaml", time.Minute, 100, true)
+	_, err = st.ApplyFileManagedBundleForTest(ctx, "secret-provider", desiredMissing, "db.yaml", time.Minute, 100, true)
 	var be *fileprovider.BundleError
 	if !errors.As(err, &be) || be.Reason != fileprovider.ReasonSecretRefNotFound || be.Org != "mac-ref-org" || be.Project != "payments" {
 		t.Fatalf("want bindable secret_ref_not_found, got %v", err)
@@ -162,7 +162,7 @@ monitors:
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	_, err = st.ApplyFileManagedBundle(ctx, "secret-provider", desired, "db.yaml", time.Minute, 100, true)
+	_, err = st.ApplyFileManagedBundleForTest(ctx, "secret-provider", desired, "db.yaml", time.Minute, 100, true)
 	var bundleErr *fileprovider.BundleError
 	if !errors.As(err, &bundleErr) || bundleErr.Reason != fileprovider.ReasonFeatureDisabled || bundleErr.Org != "ref-off-org" || bundleErr.Project != "ref-off-project" {
 		t.Fatalf("apply error = %v, want bindable feature_disabled", err)

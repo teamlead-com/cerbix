@@ -331,7 +331,7 @@ describe("ChangeCompareView — the refusals", () => {
     expect(t(w, "compare-error").attributes("data-status")).toBe("client");
   });
 
-  it("401 and 403 are one line; 429 names the Retry-After seconds; a network failure keeps its own words", async () => {
+  it("401 and 403 are one line; 429 names the Retry-After seconds; a network failure is one fixed sentence", async () => {
     serve({ compare: refused(403, "") });
     const w = mountView();
     await settle();
@@ -347,7 +347,8 @@ describe("ChangeCompareView — the refusals", () => {
     serve({ compare: () => Promise.reject(new Error("Failed to fetch")) });
     const w3 = mountView();
     await settle();
-    expect(t(w3, "compare-error").text()).toContain("Could not reach the server: Failed to fetch");
+    expect(t(w3, "compare-error").text()).toContain("Could not reach the server.");
+    expect(t(w3, "compare-error").text(), "never the browser's words (iter-0232 round 4, item 8)").not.toContain("Failed to fetch");
     expect(t(w3, "compare-error").attributes("data-status")).toBe("0");
   });
 });

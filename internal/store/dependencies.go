@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
 
@@ -19,39 +21,51 @@ var (
 // trees are a handful of levels.
 const dependencyDepthCap = 10
 
-// ReplaceMonitorDependencies replaces a monitor's parent set atomically after
-// validating the edges: every parent must be a different monitor of the same
-// project, and none may (transitively) depend on the child — the graph stays a
-// DAG. An empty/nil parents clears the set.
-func (s *Store) ReplaceMonitorDependencies(ctx context.Context, monitorID, projectID string, parents []string) error {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("store: begin replace dependencies: %w", err)
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
-
-	// Serialize dependency mutations within a project with a transaction advisory lock.
-	// Without it, concurrent edits (A→B and B→A) each run their cycle check against a
-	// snapshot lacking the other's uncommitted edge, both pass, and both commit → a cycle.
-	// The lock (released on commit/rollback) forces the second edit's cycle check to see the
-	// first's committed edges. Namespaced so it can't collide with other advisory keys.
+// lockDependencyGraphTx serializes dependency mutations within a project with a transaction
+// advisory lock. Without it, concurrent edits (A→B and B→A) each run their cycle check against a
+// snapshot lacking the other's uncommitted edge, both pass, and both commit → a cycle. The lock
+// (released on commit/rollback) forces the second edit's cycle check to see the first's committed
+// edges. Namespaced so it can't collide with other advisory keys. It is taken before any row lock,
+// and after the service-membership advisory lock by a path that takes both (a monitor's deletion, a
+// file apply). A monitor's deletion takes it too: its cascade deletes edge rows (iter-0232 round 4).
+func lockDependencyGraphTx(ctx context.Context, tx pgx.Tx, projectID string) error {
 	if _, err := tx.Exec(ctx,
 		`SELECT pg_advisory_xact_lock(hashtext('monitor_dependencies'), hashtext($1))`, projectID); err != nil {
 		return fmt.Errorf("store: lock dependency graph: %w", err)
 	}
-	// Then the tenant: the monitor's dependency rows are deleted before the inserts key-share the
-	// monitor, and DeleteProject holds the monitor while its cascade deletes them (lock_order.go).
-	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
-		return err
-	}
+	return nil
+}
 
+// replaceMonitorDependenciesTx validates and writes a monitor's parent set inside the caller's
+// transaction, which holds lockDependencyGraphTx and the tenant (and, for an update, the monitor's
+// row).
+//
+// The parents are checked under their row locks: FOR KEY SHARE, in id order, BEFORE the old edge rows
+// are deleted (iter-0232 round 4, P1-1). A parent's deletion holds the parent FOR UPDATE and then
+// cascades into its edge rows; before, the count here was unlocked and the parent was key-shared only
+// by the INSERT's foreign key, after this transaction had deleted an edge row of that parent — so the
+// two waited for each other (40P01), or the INSERT met a parent deleted meanwhile (23503), both a 500.
+// Now a parent deleted before this check is missing from it, ErrDependencyForeign (the API's 400), and
+// one locked here cannot be deleted until this transaction ends. DeleteMonitorByPrincipal takes the
+// graph's advisory lock too, before every row lock, so the two are serialized as a whole. An edit's
+// pass (lock_order.go, "Rows of monitors") holds the parents already; this lock then takes nothing new
+// and only counts them.
+func replaceMonitorDependenciesTx(ctx context.Context, tx pgx.Tx, monitorID, projectID string, parents []string) error {
 	if len(parents) > 0 {
-		// Same-project membership (and implicitly: existence).
-		var n int
-		if err := tx.QueryRow(ctx,
-			`SELECT count(*) FROM monitors WHERE project_id = $1 AND id = ANY($2) AND id <> $3`,
-			projectID, parents, monitorID).Scan(&n); err != nil {
-			return fmt.Errorf("store: check dependency parents: %w", err)
+		// Same-project membership (and implicitly: existence), under the parents' row locks.
+		rows, err := tx.Query(ctx,
+			`SELECT id FROM monitors WHERE project_id = $1 AND id = ANY($2) AND id <> $3 ORDER BY id FOR KEY SHARE`,
+			projectID, parents, monitorID)
+		if err != nil {
+			return fmt.Errorf("store: lock dependency parents: %w", err)
+		}
+		n := 0
+		for rows.Next() {
+			n++
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("store: lock dependency parents: %w", err)
 		}
 		if n != len(dedupe(parents)) {
 			return ErrDependencyForeign
@@ -88,9 +102,6 @@ func (s *Store) ReplaceMonitorDependencies(ctx context.Context, monitorID, proje
 			monitorID, p); err != nil {
 			return fmt.Errorf("store: insert dependency: %w", err)
 		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("store: commit replace dependencies: %w", err)
 	}
 	return nil
 }

@@ -3,19 +3,45 @@
 # Proves the live file provider inside `cerbix serve --role all` reconciles the FULL lifecycle
 # WITHOUT restarting the process: create → scheduler executes the file-managed monitor →
 # semantic update (generation bump, same DB id) → last-known-good on invalid input →
-# orphan-disable (no hard delete) → restore (same DB id AND same push token). Uses an isolated
-# throwaway DB; never touches dev data. Requires a reachable Postgres (default the dev compose
-# on :5432) and `go`.
+# orphan-disable (no hard delete) → restore (same DB id AND same push token). Uses a throwaway
+# database of this run's own; never touches dev data. Requires Docker and `go`.
+#
+# Postgres: the container named in PG_CONTAINER (its user PG_USER, password PG_PASSWORD), where
+# the run creates and finally drops a database of its own; without PG_CONTAINER the run starts a
+# container of its own and removes it. Every name and port is this run's own (e2e/smoke-lib.sh), so
+# two runs at once — two worktrees — do not meet.
 set -euo pipefail
-PG_CONTAINER="${PG_CONTAINER:-cerbix-postgres-1}"
-DSN_DB="cerbix_mac_smoke"
+cd "$(dirname "$0")/.."
+# shellcheck source=e2e/smoke-lib.sh
+. e2e/smoke-lib.sh
+PG_USER="${PG_USER:-cerbix}"
+PG_PASSWORD="${PG_PASSWORD:-cerbix}"
+DSN_DB="cerbix_mac_smoke_$SMOKE_RUN"
 D="$(mktemp -d)"; mkdir -p "$D/mon.d"
+PID=""
+PG_OWN=0
+
+cleanup() {
+  local rc=$?
+  if [ -n "$PID" ]; then kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; fi
+  # Only what this run created: its own container, or — in a container it was handed — its own database.
+  if [ "$PG_OWN" = 0 ] && [ -n "${PG_CONTAINER:-}" ]; then
+    docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d postgres -c "DROP DATABASE IF EXISTS $DSN_DB WITH (FORCE)" >/dev/null 2>&1 || true
+  fi
+  smoke_cleanup_containers
+  if [ "$rc" = 0 ]; then rm -rf "$D"; else echo "smoke: the run's files and logs are in $D"; fi
+}
+trap cleanup EXIT
+
+smoke_postgres "$PG_USER" "$PG_PASSWORD"
 go build -buildvcs=false -o "$D/cerbix" ./cmd/cerbix
-docker exec "$PG_CONTAINER" psql -U cerbix -d postgres -c "DROP DATABASE IF EXISTS $DSN_DB WITH (FORCE)" >/dev/null
-docker exec "$PG_CONTAINER" psql -U cerbix -d postgres -c "CREATE DATABASE $DSN_DB" >/dev/null
-cat > "$D/config.yaml" <<YAML
-server: {listen: "127.0.0.1:18080"}
-database: {dsn: "postgres://cerbix:cerbix@localhost:5432/$DSN_DB?sslmode=disable"}
+docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d postgres -c "CREATE DATABASE $DSN_DB" >/dev/null
+
+# write_config <port>: the configuration of `cerbix serve` listening on <port>; prints its path.
+write_config() {
+  cat > "$D/config.yaml" <<YAML
+server: {listen: "127.0.0.1:$1"}
+database: {dsn: "postgres://$PG_USER:$PG_PASSWORD@127.0.0.1:$PG_PORT/$DSN_DB?sslmode=disable"}
 log: {level: info}
 providers:
   file:
@@ -26,10 +52,13 @@ providers:
       orphan_grace_period: 0s
       scope: {type: instance}
 YAML
-"$D/cerbix" migrate --config "$D/config.yaml" >/dev/null
-docker exec "$PG_CONTAINER" psql -U cerbix -d "$DSN_DB" -c \
+  echo "$D/config.yaml"
+}
+# migrate binds nothing; the listen address only has to be valid.
+"$D/cerbix" migrate --config "$(write_config "$(smoke_free_port)")" >/dev/null
+docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$DSN_DB" -c \
   "INSERT INTO organizations (slug,name) VALUES ('acme','Acme'); INSERT INTO projects (org_id,slug,name) SELECT id,'payments','Payments' FROM organizations WHERE slug='acme';" >/dev/null
-PSQL(){ docker exec "$PG_CONTAINER" psql -U cerbix -d "$DSN_DB" -tAc "$1" | tr -d '[:space:]'; }
+PSQL(){ docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$DSN_DB" -tAc "$1" | tr -d '[:space:]'; }
 # wait_for <expected> <sql> <label> [tries]
 wait_for(){ local want="$1" sql="$2" label="$3" tries="${4:-40}"; for _ in $(seq 1 "$tries"); do [ "$(PSQL "$sql")" = "$want" ] && return 0; sleep 0.5; done; echo "FAIL $label: got '$(PSQL "$sql")', want '$want'"; exit 1; }
 
@@ -38,9 +67,8 @@ wait_for(){ local want="$1" sql="$2" label="$3" tries="${4:-40}"; for _ in $(seq
 # args: <api-name> [target]. Short interval so scheduler-exec / config-propagation is observable.
 write_good(){ local apiname="$1"; local tgt="${2:-https://x}"; printf 'format: 1\norganization: acme\nproject: payments\nmonitors:\n  api: {name: %s, type: http, target: %s, interval: 10s, timeout: 5s}\n  ping: {name: Ping, type: push, interval: 60s}\n' "$apiname" "$tgt" > "$D/mon.d/p.yaml"; }
 
-"$D/cerbix" serve --config "$D/config.yaml" >"$D/serve.log" 2>&1 & PID=$!
-trap 'kill $PID 2>/dev/null || true' EXIT
-for i in $(seq 1 20); do curl -sf http://127.0.0.1:18080/readyz >/dev/null 2>&1 && break; sleep 0.5; done; sleep 2
+smoke_serve PID PORT "$D/serve.log" write_config "$D/cerbix"
+for _ in $(seq 1 20); do curl -sf "http://127.0.0.1:$PORT/readyz" >/dev/null 2>&1 && break; sleep 0.5; done; sleep 2
 
 # 1) CREATE — both monitors appear.
 write_good API

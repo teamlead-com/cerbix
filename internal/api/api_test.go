@@ -53,6 +53,10 @@ type fakePullTest struct {
 }
 
 type fakeStore struct {
+	// noAvailability makes the daily availability reads answer no days, as the store does for a new
+	// monitor or project: a nil slice (iter-0232 round 2).
+	noAvailability bool
+
 	// auditActors records "<action>|<label>" for every PRINCIPAL door the handlers called. A fake
 	// that silently dropped the actor would let a test assert an audited write that never carried
 	// its principal, which is the property FR-026 exists for.
@@ -352,7 +356,11 @@ func (f *fakeStore) GetOrganization(_ context.Context, id string) (domain.Organi
 	}
 	return o, nil
 }
-func (f *fakeStore) DeleteOrganization(_ context.Context, orgID string) error {
+func (f *fakeStore) DeleteOrganization(_ context.Context, orgID string, actor store.AuditActor) (err error) {
+	org := f.orgs[orgID]
+	defer func() {
+		f.auditOnSuccess(&err, "", actor, "org.delete", func() string { return store.OrgDeleteAuditTarget(org.Slug, org.Name, orgID) })
+	}()
 	if _, ok := f.orgs[orgID]; !ok {
 		return store.ErrNotFound
 	}
@@ -392,7 +400,8 @@ func (f *fakeStore) SetProjectDefaultIncidentImpact(_ context.Context, projectID
 	f.projects[projectID] = p
 	return p, nil
 }
-func (f *fakeStore) DeleteProject(_ context.Context, orgID, projectID string) error {
+func (f *fakeStore) DeleteProject(_ context.Context, orgID, projectID string, actor store.AuditActor) (err error) {
+	defer func() { f.auditOnSuccess(&err, orgID, actor, "project.delete", func() string { return projectID }) }()
 	p, ok := f.projects[projectID]
 	if !ok || p.OrgID != orgID {
 		return store.ErrNotFound
@@ -403,9 +412,12 @@ func (f *fakeStore) DeleteProject(_ context.Context, orgID, projectID string) er
 	delete(f.projects, projectID)
 	return nil
 }
-func (f *fakeStore) CreateMembership(_ context.Context, m domain.Membership) (domain.Membership, error) {
+func (f *fakeStore) CreateMembership(_ context.Context, m domain.Membership, actor store.AuditActor) (created domain.Membership, err error) {
+	defer func() {
+		f.auditOnSuccess(&err, m.OrgID, actor, "member.add", func() string { return store.MemberAuditTarget(created) })
+	}()
 	if _, ok := f.users[m.UserID]; !ok {
-		return domain.Membership{}, store.ErrNotFound
+		return domain.Membership{}, store.ErrMembershipRefused // the user's foreign key
 	}
 	m.ID = "m-new"
 	return m, nil
@@ -453,7 +465,10 @@ func (f *fakeStore) ListProjectInheritedMembers(_ context.Context, projectID str
 	}
 	return out, nil
 }
-func (f *fakeStore) CreateProjectMembership(_ context.Context, projectID, userID string, role domain.Role) (domain.Membership, error) {
+func (f *fakeStore) CreateProjectMembership(_ context.Context, projectID, userID string, role domain.Role, actor store.AuditActor) (created domain.Membership, err error) {
+	defer func() {
+		f.auditOnSuccess(&err, created.OrgID, actor, "member.add", func() string { return store.MemberAuditTarget(created) })
+	}()
 	p, ok := f.projects[projectID]
 	if !ok || f.projectVanishesOnCreate {
 		return domain.Membership{}, store.ErrNotFound
@@ -473,7 +488,10 @@ func (f *fakeStore) CreateProjectMembership(_ context.Context, projectID, userID
 	f.members[p.OrgID] = append(f.members[p.OrgID], m)
 	return m, nil
 }
-func (f *fakeStore) UpdateProjectMembershipRole(_ context.Context, projectID, id string, role domain.Role) (domain.Membership, error) {
+func (f *fakeStore) UpdateProjectMembershipRole(_ context.Context, projectID, id string, role domain.Role, actor store.AuditActor) (updated domain.Membership, err error) {
+	defer func() {
+		f.auditOnSuccess(&err, updated.OrgID, actor, "member.role_change", func() string { return store.MemberAuditTarget(updated) })
+	}()
 	if f.membershipVanishesOnWrite {
 		return domain.Membership{}, store.ErrNotFound
 	}
@@ -486,7 +504,10 @@ func (f *fakeStore) UpdateProjectMembershipRole(_ context.Context, projectID, id
 	}
 	return domain.Membership{}, store.ErrNotFound
 }
-func (f *fakeStore) DeleteProjectMembership(_ context.Context, projectID, id string) (domain.Membership, error) {
+func (f *fakeStore) DeleteProjectMembership(_ context.Context, projectID, id string, actor store.AuditActor) (gone domain.Membership, err error) {
+	defer func() {
+		f.auditOnSuccess(&err, gone.OrgID, actor, "member.remove", func() string { return store.MemberRemoveAuditTarget(gone) })
+	}()
 	if f.membershipVanishesOnWrite {
 		return domain.Membership{}, store.ErrNotFound
 	}
@@ -500,7 +521,10 @@ func (f *fakeStore) DeleteProjectMembership(_ context.Context, projectID, id str
 	}
 	return domain.Membership{}, store.ErrNotFound
 }
-func (f *fakeStore) UpdateMembershipRole(_ context.Context, id string, role domain.Role) (domain.Membership, error) {
+func (f *fakeStore) UpdateMembershipRole(_ context.Context, id string, role domain.Role, actor store.AuditActor) (updated domain.Membership, err error) {
+	defer func() {
+		f.auditOnSuccess(&err, updated.OrgID, actor, "member.role_change", func() string { return store.MemberAuditTarget(updated) })
+	}()
 	if f.membershipVanishesOnWrite {
 		return domain.Membership{}, store.ErrNotFound
 	}
@@ -514,19 +538,22 @@ func (f *fakeStore) UpdateMembershipRole(_ context.Context, id string, role doma
 	}
 	return domain.Membership{}, store.ErrNotFound
 }
-func (f *fakeStore) DeleteMembership(_ context.Context, id string) error {
+func (f *fakeStore) DeleteMembership(_ context.Context, id string, actor store.AuditActor) (gone domain.Membership, err error) {
+	defer func() {
+		f.auditOnSuccess(&err, gone.OrgID, actor, "member.remove", func() string { return store.MemberRemoveAuditTarget(gone) })
+	}()
 	if f.membershipVanishesOnWrite {
-		return store.ErrNotFound
+		return domain.Membership{}, store.ErrNotFound
 	}
 	for orgID, list := range f.members {
 		for i, m := range list {
 			if m.ID == id {
 				f.members[orgID] = append(list[:i], list[i+1:]...)
-				return nil
+				return m, nil
 			}
 		}
 	}
-	return store.ErrNotFound
+	return domain.Membership{}, store.ErrNotFound
 }
 func (f *fakeStore) CountOrgAdmins(_ context.Context, orgID string) (int, error) {
 	n := 0
@@ -574,7 +601,10 @@ func (f *fakeStore) ListAllUsers(_ context.Context, q string) ([]domain.AdminUse
 	sort.Slice(out, func(i, j int) bool { return out[i].Email < out[j].Email })
 	return out, nil
 }
-func (f *fakeStore) SetGlobalAdmin(_ context.Context, id string, admin bool) error {
+func (f *fakeStore) SetGlobalAdminByPrincipal(_ context.Context, id string, admin bool, actor store.AuditActor) (err error) {
+	defer func() {
+		f.auditOnSuccess(&err, "", actor, "user.global_admin", func() string { return store.UserGlobalAdminAuditTarget(f.users[id].Email, id, admin) })
+	}()
 	u, ok := f.users[id]
 	if !ok {
 		return store.ErrNotFound
@@ -583,7 +613,11 @@ func (f *fakeStore) SetGlobalAdmin(_ context.Context, id string, admin bool) err
 	f.users[id] = u
 	return nil
 }
-func (f *fakeStore) DeleteUser(_ context.Context, id string) error {
+func (f *fakeStore) DeleteUser(_ context.Context, id string, actor store.AuditActor) (err error) {
+	email := f.users[id].Email
+	defer func() {
+		f.auditOnSuccess(&err, "", actor, "user.delete", func() string { return store.UserDeleteAuditTarget(email, id) })
+	}()
 	if _, ok := f.users[id]; !ok {
 		return store.ErrNotFound
 	}
@@ -632,11 +666,100 @@ func (f *fakeStore) ListRegions(_ context.Context) ([]string, error) {
 // The three monitor doors of FR-026 §10 record their actor exactly as the incident doors do, so a
 // handler test can assert the write carried its principal — a fake that dropped it would pass while
 // the product wrote an anonymous row.
-func (f *fakeStore) CreateMonitorByPrincipal(_ context.Context, m domain.Monitor, actor store.AuditActor) (domain.Monitor, error) {
-	f.auditActors = append(f.auditActors, string(store.MonitorAuditCreate)+"|"+actor.Label)
+//
+// As the store, the create is all or nothing: a parent or a channel that is not the project's refuses
+// it before anything is kept or audited.
+func (f *fakeStore) CreateMonitorWithLinksByPrincipal(ctx context.Context, m domain.Monitor, links store.MonitorLinks, actor store.AuditActor) (domain.Monitor, error) {
 	m.ID = "mon-new"
+	for _, p := range links.DependsOn {
+		if parent, ok := f.monitors[p]; p != "" && (!ok || parent.ProjectID != m.ProjectID) {
+			return domain.Monitor{}, store.ErrDependencyForeign
+		}
+	}
+	var chans []string
+	for _, c := range links.NotificationChannelIDs {
+		ch, ok := f.channels[c]
+		if !ok || ch.ProjectID != m.ProjectID {
+			return domain.Monitor{}, store.ErrRoutingReferenceNotInProject
+		}
+		if !containsID(chans, c) {
+			chans = append(chans, c)
+		}
+	}
+	f.auditActors = append(f.auditActors, string(store.MonitorAuditCreate)+"|"+actor.Label)
+	m.DependsOn = dedupeNonEmpty(links.DependsOn)
 	f.monitors[m.ID] = m
+	if len(chans) > 0 {
+		f.monLinks[m.ID] = chans
+	}
 	return m, nil
+}
+
+// CreateMonitorSetByPrincipal is the set's door (iter-0232 round 5): each monitor as the single
+// create's fake keeps it, the composite's children the members' ids, and all or nothing — a refusal
+// restores what was there and names the monitor it was about.
+func (f *fakeStore) CreateMonitorSetByPrincipal(ctx context.Context, members []store.MonitorDraft, composite store.MonitorDraft, actor store.AuditActor) (domain.Monitor, []domain.Monitor, error) {
+	monitors, links, actors := map[string]domain.Monitor{}, map[string][]string{}, append([]string(nil), f.auditActors...)
+	for k, v := range f.monitors {
+		monitors[k] = v
+	}
+	for k, v := range f.monLinks {
+		links[k] = v
+	}
+	restore := func() { f.monitors, f.monLinks, f.auditActors = monitors, links, actors }
+	keep := func(m domain.Monitor, id string) domain.Monitor {
+		delete(f.monitors, m.ID)
+		m.ID = id
+		f.monitors[id] = m
+		if l, ok := f.monLinks["mon-new"]; ok {
+			delete(f.monLinks, "mon-new")
+			f.monLinks[id] = l
+		}
+		return m
+	}
+	created := make([]domain.Monitor, 0, len(members))
+	ids := make([]string, 0, len(members))
+	for i, d := range members {
+		m, err := f.CreateMonitorWithLinksByPrincipal(ctx, d.Monitor, d.Links, actor)
+		if err != nil {
+			restore()
+			return domain.Monitor{}, nil, store.MonitorSetMemberError{Member: i, Err: err}
+		}
+		m = keep(m, fmt.Sprintf("mon-set-%d", i))
+		created = append(created, m)
+		ids = append(ids, m.ID)
+	}
+	c := composite.Monitor
+	c.Config = map[string]string{}
+	for k, v := range composite.Monitor.Config {
+		c.Config[k] = v
+	}
+	c.Config["children"] = strings.Join(ids, ",")
+	cm, err := f.CreateMonitorWithLinksByPrincipal(ctx, c, composite.Links, actor)
+	if err != nil {
+		restore()
+		return domain.Monitor{}, nil, store.MonitorSetMemberError{Member: store.MonitorSetComposite, Err: err}
+	}
+	return keep(cm, "mon-set-composite"), created, nil
+}
+
+func dedupeNonEmpty(ids []string) []string {
+	var out []string
+	for _, id := range ids {
+		if id != "" && !containsID(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func containsID(ids []string, id string) bool {
+	for _, x := range ids {
+		if x == id {
+			return true
+		}
+	}
+	return false
 }
 
 // The writer-mode readers of FR-028: the fake keeps ONE map, so what distinguishes them here
@@ -677,13 +800,20 @@ func (f *fakeStore) GetMonitorByPushToken(_ context.Context, token string) (doma
 	}
 	return domain.Monitor{}, time.Time{}, store.ErrNotFound
 }
-func (f *fakeStore) UpdateMonitorByPrincipal(_ context.Context, m domain.Monitor, actor store.AuditActor, _ bool) (domain.Monitor, error) {
+func (f *fakeStore) UpdateMonitorByPrincipal(ctx context.Context, m domain.Monitor, actor store.AuditActor, _ bool, dependsOn *[]string) (domain.Monitor, error) {
 	f.auditActors = append(f.auditActors, string(store.MonitorAuditUpdate)+"|"+actor.Label)
 	if _, ok := f.monitors[m.ID]; !ok {
 		return domain.Monitor{}, store.ErrNotFound
 	}
 	if _, managed := f.managed[m.ID]; managed {
 		return domain.Monitor{}, store.ErrManagedByFile
+	}
+	// As the store: the dependencies after the ownership check, the refusal changing nothing.
+	if dependsOn != nil {
+		if err := f.replaceDependencies(ctx, m.ID, m.ProjectID, *dependsOn); err != nil {
+			return domain.Monitor{}, err
+		}
+		m.DependsOn = *dependsOn
 	}
 	f.monitors[m.ID] = m
 	return m, nil
@@ -728,7 +858,7 @@ func (f *fakeStore) MonitorProvenanceBatch(_ context.Context, ids []string) (map
 	}
 	return out, nil
 }
-func (f *fakeStore) ReplaceMonitorDependencies(_ context.Context, monitorID, projectID string, parents []string) error {
+func (f *fakeStore) replaceDependencies(_ context.Context, monitorID, projectID string, parents []string) error {
 	for _, p := range parents {
 		parent, ok := f.monitors[p]
 		if !ok || parent.ProjectID != projectID || p == monitorID {
@@ -795,9 +925,15 @@ func (f *fakeStore) ProjectSLI(_ context.Context, _ string, _ time.Time) (store.
 	return store.SLICounts{Total: 200, Up: 198, AvgLatencyMS: 15, DataFrom: f.sliDataFrom, LatencyFrom: f.sliLatencyFrom}, nil
 }
 func (f *fakeStore) MonitorDailyAvailability(_ context.Context, _ string, _ time.Time) ([]store.DailyAvailability, error) {
+	if f.noAvailability {
+		return nil, nil
+	}
 	return []store.DailyAvailability{{Up: 90, Total: 100, UptimePercent: 90}, {Up: 100, Total: 100, UptimePercent: 100}}, nil
 }
 func (f *fakeStore) ProjectDailyAvailability(_ context.Context, _ string, _ time.Time) ([]store.DailyAvailability, error) {
+	if f.noAvailability {
+		return nil, nil
+	}
 	return []store.DailyAvailability{{Up: 198, Total: 200, UptimePercent: 99}}, nil
 }
 func (f *fakeStore) UpsertMonitorSLATarget(_ context.Context, monitorID, window string, objective float64, burnAlert bool, rules []domain.BurnRule) (domain.SLATarget, error) {
@@ -884,7 +1020,12 @@ func (p *fakePhone) view() domain.UserPhone {
 
 // SetUserPhone models the store's contract: key, E.164, a person, one number per person, the
 // verified re-PUT no-op, replacing clears verification and keeps the language.
-func (f *fakeStore) SetUserPhone(_ context.Context, userID, number string, _ ...*domain.PhoneQuotaCharge) (domain.UserPhone, string, error) {
+func (f *fakeStore) SetUserPhone(_ context.Context, userID, number string, actor store.AuditActor, _ ...*domain.PhoneQuotaCharge) (phone domain.UserPhone, code string, err error) {
+	defer func() {
+		if code != "" { // the verified number again writes nothing
+			f.auditOnSuccess(&err, "", actor, "user.phone.set", func() string { return store.UserAuditTarget(userID) })
+		}
+	}()
 	if f.phoneSetErr != nil {
 		return domain.UserPhone{}, "", f.phoneSetErr
 	}
@@ -914,7 +1055,7 @@ func (f *fakeStore) SetUserPhone(_ context.Context, userID, number string, _ ...
 			return domain.UserPhone{}, "", domain.ErrPhoneNumberInUse
 		}
 	}
-	code := f.phoneCode
+	code = f.phoneCode
 	if code == "" {
 		code = "482193"
 	}
@@ -926,7 +1067,10 @@ func (f *fakeStore) SetUserPhone(_ context.Context, userID, number string, _ ...
 	return next.view(), code, nil
 }
 
-func (f *fakeStore) VerifyUserPhone(_ context.Context, userID, code string) (domain.UserPhone, error) {
+func (f *fakeStore) VerifyUserPhone(_ context.Context, userID, code string, actor store.AuditActor) (_ domain.UserPhone, err error) {
+	defer func() {
+		f.auditOnSuccess(&err, "", actor, "user.phone.verify", func() string { return store.UserAuditTarget(userID) })
+	}()
 	p := f.phones[userID]
 	if p == nil {
 		return domain.UserPhone{}, store.ErrNotFound
@@ -944,7 +1088,10 @@ func (f *fakeStore) VerifyUserPhone(_ context.Context, userID, code string) (dom
 	return p.view(), nil
 }
 
-func (f *fakeStore) DeleteUserPhone(_ context.Context, userID string) error {
+func (f *fakeStore) DeleteUserPhone(_ context.Context, userID string, actor store.AuditActor) (err error) {
+	defer func() {
+		f.auditOnSuccess(&err, "", actor, "user.phone.delete", func() string { return store.UserAuditTarget(userID) })
+	}()
 	if f.phones[userID] == nil {
 		return store.ErrNotFound
 	}
@@ -997,7 +1144,10 @@ func (f *fakeStore) VerifiedUserPhoneNumber(_ context.Context, userID string) (s
 // SaveTelephonySettings models the store's contract (§4.1): refused without a key, blank secrets
 // keep, headers_clear removes the map and conflicts with new headers, and the scripted 409 list is
 // answered unless the write is confirmed. Routability itself is the store's own test.
-func (f *fakeStore) SaveTelephonySettings(_ context.Context, ts domain.TelephonySettings, opts domain.TelephonySaveOptions) error {
+func (f *fakeStore) SaveTelephonySettings(_ context.Context, ts domain.TelephonySettings, opts domain.TelephonySaveOptions, actor store.AuditActor) (err error) {
+	defer func() {
+		f.auditOnSuccess(&err, "", actor, "settings.telephony.update", func() string { return store.TelephonySettingsAuditTarget })
+	}()
 	f.telephonySaves = append(f.telephonySaves, opts)
 	if f.telephonyNoKey {
 		return domain.ErrEncryptionKeyMissing
@@ -1052,7 +1202,7 @@ func (f *fakeStore) RegenerateTelephonyRoutes(ctx context.Context, actor store.A
 	}
 	f.telephonyRouteKey = "ZyXwVuTsRqPoNmLkJiHgFe"
 	// The real store audits in the same transaction (§5.1).
-	_ = f.RecordAudit(ctx, domain.AuditEntry{ActorUserID: actor.ActorUserID, ViaToken: actor.ViaToken,
+	_ = f.recordAudit(domain.AuditEntry{ActorUserID: actor.ActorUserID, ViaToken: actor.ViaToken,
 		Action: "telephony.routes.regenerate", Target: "telephony routes · instance"})
 	return f.TelephonyInbound(ctx)
 }
@@ -1121,7 +1271,7 @@ func (f *fakeStore) SaveProjectTelephony(ctx context.Context, projectID string, 
 		f.projectBlocks = map[string]domain.ProjectTelephony{}
 	}
 	f.projectBlocks[projectID] = pt
-	return f.RecordAudit(ctx, domain.AuditEntry{OrgID: proj.OrgID, ActorUserID: actor.ActorUserID,
+	return f.recordAudit(domain.AuditEntry{OrgID: proj.OrgID, ActorUserID: actor.ActorUserID,
 		ViaToken: actor.ViaToken, Action: "project.telephony.update", Target: "telephony · project " + proj.Name})
 }
 
@@ -1136,7 +1286,7 @@ func (f *fakeStore) DeleteProjectTelephony(ctx context.Context, projectID string
 		return f.telephonyRefusal
 	}
 	delete(f.projectBlocks, projectID)
-	return f.RecordAudit(ctx, domain.AuditEntry{OrgID: proj.OrgID, ActorUserID: actor.ActorUserID,
+	return f.recordAudit(domain.AuditEntry{OrgID: proj.OrgID, ActorUserID: actor.ActorUserID,
 		ViaToken: actor.ViaToken, Action: "project.telephony.delete", Target: "telephony · project " + proj.Name})
 }
 
@@ -1149,7 +1299,7 @@ func (f *fakeStore) RegenerateProjectTelephonyRoutes(ctx context.Context, projec
 	if !has || !domain.TelephonyProviderSupportsInbound(b.Provider) {
 		return domain.TelephonyInbound{}, store.ErrTelephonyNotConfigured
 	}
-	_ = f.RecordAudit(ctx, domain.AuditEntry{OrgID: proj.OrgID, ActorUserID: actor.ActorUserID,
+	_ = f.recordAudit(domain.AuditEntry{OrgID: proj.OrgID, ActorUserID: actor.ActorUserID,
 		ViaToken: actor.ViaToken, Action: "project.telephony.routes.regenerate", Target: "telephony routes · project " + proj.Name})
 	return f.ProjectTelephonyInbound(ctx, projectID)
 }
@@ -1171,9 +1321,22 @@ func (f *fakeStore) UpsertOIDCSettings(_ context.Context, s domain.OIDCSettings)
 // The fake models the retroactive contract, not just the row write: a window reaching back
 // over sealed facts demands a token bound to THIS mutation. A fake that accepted anything
 // would let the handler ship with the gate removed and the tests still green.
+// fakePrincipalValid refuses the actors the store refuses (store.AuditActor's check): no label, or a label
+// with neither a user nor the token flag. A handler that hands a principal door no principal then
+// fails its own tests here, as it would against the store.
+func fakePrincipalValid(a store.AuditActor) error {
+	if strings.TrimSpace(a.Label) == "" || (a.ActorUserID == "" && !a.ViaToken) {
+		return fmt.Errorf("fake store: an audited write needs a principal, got %+v", a)
+	}
+	return nil
+}
+
 func (f *fakeStore) CreateMaintenanceWindowChecked(
-	_ context.Context, mw domain.MaintenanceWindow, previewID string, rawRetention time.Duration,
+	_ context.Context, mw domain.MaintenanceWindow, previewID string, rawRetention time.Duration, actor store.AuditActor,
 ) (domain.MaintenanceWindow, error) {
+	if err := fakePrincipalValid(actor); err != nil {
+		return domain.MaintenanceWindow{}, err
+	}
 	if mw.StartsAt.Before(f.sealedThrough) {
 		if rawRetention > 0 && mw.StartsAt.Before(time.Now().Add(-rawRetention)) {
 			return domain.MaintenanceWindow{}, store.ErrUnrecomputableRange
@@ -1208,7 +1371,10 @@ func (f *fakeStore) PreviewMutationOf(
 	return p, nil
 }
 
-func (f *fakeStore) ArchiveMaintenanceWindow(_ context.Context, projectID, id string) error {
+func (f *fakeStore) ArchiveMaintenanceWindow(_ context.Context, projectID, id string, actor store.AuditActor) error {
+	if err := fakePrincipalValid(actor); err != nil {
+		return err
+	}
 	mw, ok := f.maintenance[id]
 	if !ok || mw.ProjectID != projectID {
 		return store.ErrNotFound
@@ -1220,7 +1386,10 @@ func (f *fakeStore) ArchiveMaintenanceWindow(_ context.Context, projectID, id st
 	return nil
 }
 
-func (f *fakeStore) AnnulMaintenanceWindow(_ context.Context, projectID, id, previewID string, rawRetention time.Duration) error {
+func (f *fakeStore) AnnulMaintenanceWindow(_ context.Context, projectID, id, previewID string, rawRetention time.Duration, actor store.AuditActor) error {
+	if err := fakePrincipalValid(actor); err != nil {
+		return err
+	}
 	mw, ok := f.maintenance[id]
 	if !ok || mw.ProjectID != projectID {
 		return store.ErrNotFound
@@ -1260,10 +1429,10 @@ func (f *fakeStore) CreateIncidentByPrincipal(ctx context.Context, inc domain.In
 	if f.createIncidentErr != nil {
 		return domain.Incident{}, f.createIncidentErr
 	}
-	return f.CreateIncidentBySystem(ctx, inc, openingBody, author)
+	return f.createIncidentAny(ctx, inc, openingBody, author)
 }
 
-func (f *fakeStore) CreateIncidentBySystem(_ context.Context, inc domain.Incident, openingBody, author string) (domain.Incident, error) {
+func (f *fakeStore) createIncidentAny(_ context.Context, inc domain.Incident, openingBody, author string) (domain.Incident, error) {
 	inc.ID = "inc-new"
 	inc.StartedAt = time.Now()
 	f.incidents[inc.ID] = inc
@@ -1272,6 +1441,28 @@ func (f *fakeStore) CreateIncidentBySystem(_ context.Context, inc domain.Inciden
 	})
 	return inc, nil
 }
+
+// WellFormedID: the fake names its entities p1, o1, inc1…, so it cannot tell a malformed id by its
+// shape alone. A text of a UUID's length or with braces is held to the one definition (domain.IsUUID),
+// the empty text names nothing, and the values this package's tests send as a malformed id are
+// named in fakeMalformedIDs; any other text names an entity or is the fake's not found. The rule
+// itself (requestvalues.go) is held on the database's store, whose ids are UUIDs
+// (TestRequestValuesAreNeverServerErrors, TestANonCanonicalIDIsOneAnswerWhoeverAsks,
+// TestMalformedIncidentIDIs400, appmux TestMalformedIDsAnswer400AndUnknownIDs404).
+func (f *fakeStore) WellFormedID(id string) bool {
+	// No id of the fake holds white space: one that does is malformed, as a UUID with it is.
+	if id == "" || fakeMalformedIDs[id] || strings.ContainsAny(id, " \t\r\n") {
+		return false
+	}
+	if len(id) >= 32 || strings.ContainsAny(id, "{}") {
+		return domain.IsUUID(id)
+	}
+	return true
+}
+
+// fakeMalformedIDs are the values the package's tests send where an id is malformed.
+var fakeMalformedIDs = map[string]bool{"not-a-uuid": true, "checkout": true}
+
 func (f *fakeStore) GetIncident(_ context.Context, id string) (domain.Incident, error) {
 	inc, ok := f.incidents[id]
 	if !ok {
@@ -1425,7 +1616,10 @@ func (f *fakeStore) MonitorRegions(_ context.Context, ids []string) (map[string]
 	}
 	return out, nil
 }
-func (f *fakeStore) CreateAgentToken(_ context.Context, name, region, hash string) (domain.AgentToken, error) {
+func (f *fakeStore) CreateAgentToken(_ context.Context, name, region, hash string, actor store.AuditActor) (created domain.AgentToken, err error) {
+	defer func() {
+		f.auditOnSuccess(&err, "", actor, "agenttoken.create", func() string { return store.AgentTokenAuditTarget(created) })
+	}()
 	if f.agentTokens == nil {
 		f.agentTokens = map[string]domain.AgentToken{}
 	}
@@ -1444,14 +1638,16 @@ func (f *fakeStore) ListAgentTokens(_ context.Context) ([]domain.AgentToken, err
 	}
 	return out, nil
 }
-func (f *fakeStore) RevokeAgentToken(_ context.Context, id string) error {
+func (f *fakeStore) RevokeAgentToken(_ context.Context, id string, actor store.AuditActor) (bool, error) {
 	for h, t := range f.agentTokens {
 		if t.ID == id {
 			delete(f.agentTokens, h)
-			return nil
+			var err error
+			f.auditOnSuccess(&err, "", actor, "agenttoken.revoke", func() string { return store.AgentTokenAuditTarget(t) })
+			return true, nil
 		}
 	}
-	return store.ErrNotFound
+	return false, store.ErrNotFound
 }
 
 func (f *fakeStore) CreateEscalationPolicy(_ context.Context, p domain.EscalationPolicy) (domain.EscalationPolicy, error) {
@@ -1640,10 +1836,10 @@ func (f *fakeStore) AddIncidentUpdateByPrincipal(ctx context.Context, upd domain
 	if f.addIncidentUpdateErr != nil {
 		return domain.IncidentUpdate{}, f.addIncidentUpdateErr
 	}
-	return f.AddIncidentUpdateBySystem(ctx, upd)
+	return f.writeIncidentUpdate(ctx, upd)
 }
 
-func (f *fakeStore) AddIncidentUpdateBySystem(_ context.Context, upd domain.IncidentUpdate) (domain.IncidentUpdate, error) {
+func (f *fakeStore) writeIncidentUpdate(_ context.Context, upd domain.IncidentUpdate) (domain.IncidentUpdate, error) {
 	upd.ID = "iu-new"
 	// The fake records what the HANDLER sent, before resolving anything, because that is what the
 	// handler's regression is about: an empty status is the keep-current INTENT, and materializing
@@ -1686,13 +1882,20 @@ func (f *fakeStore) GetPostmortem(_ context.Context, incidentID string) (domain.
 	return pm, nil
 }
 
-func (f *fakeStore) CreateStatusPage(_ context.Context, sp domain.StatusPage) (domain.StatusPage, error) {
+func (f *fakeStore) CreateStatusPage(_ context.Context, sp domain.StatusPage, actor store.AuditActor) (created domain.StatusPage, err error) {
+	defer func() {
+		f.auditOnSuccess(&err, created.OrgID, actor, "statuspage.create", func() string { return store.StatusPageCreateAuditTarget(created) })
+	}()
 	sp.ID = "sp-new"
 	f.pages[sp.ID] = sp
 	return sp, nil
 }
 
-func (f *fakeStore) UpdateStatusPage(_ context.Context, sp domain.StatusPage) (domain.StatusPage, error) {
+func (f *fakeStore) UpdateStatusPage(_ context.Context, sp domain.StatusPage, actor store.AuditActor) (updated domain.StatusPage, err error) {
+	before := f.pages[sp.ID]
+	defer func() {
+		f.auditOnSuccess(&err, updated.OrgID, actor, "statuspage.update", func() string { return store.StatusPageUpdateAuditTarget(before, updated) })
+	}()
 	if _, ok := f.pages[sp.ID]; !ok {
 		return domain.StatusPage{}, store.ErrNotFound
 	}
@@ -1700,7 +1903,11 @@ func (f *fakeStore) UpdateStatusPage(_ context.Context, sp domain.StatusPage) (d
 	return sp, nil
 }
 
-func (f *fakeStore) DeleteStatusPage(_ context.Context, id string) error {
+func (f *fakeStore) DeleteStatusPage(_ context.Context, id string, actor store.AuditActor) (err error) {
+	gone := f.pages[id]
+	defer func() {
+		f.auditOnSuccess(&err, gone.OrgID, actor, "statuspage.delete", func() string { return store.StatusPageAuditTarget(gone) })
+	}()
 	if _, ok := f.pages[id]; !ok {
 		return store.ErrNotFound
 	}
@@ -1731,7 +1938,10 @@ func (f *fakeStore) ListStatusPagesByOrg(_ context.Context, orgID string) ([]dom
 	}
 	return out, nil
 }
-func (f *fakeStore) CreateComponent(_ context.Context, c domain.Component) (domain.Component, error) {
+func (f *fakeStore) CreateComponent(_ context.Context, c domain.Component, actor store.AuditActor) (created domain.Component, err error) {
+	defer func() {
+		f.auditOnSuccess(&err, f.pages[c.StatusPageID].OrgID, actor, "statuspage.component.create", func() string { return store.ComponentAuditTarget(f.pages[c.StatusPageID].Slug, created) })
+	}()
 	if f.createComponentErr != nil {
 		return domain.Component{}, f.createComponentErr
 	}
@@ -1811,7 +2021,7 @@ func TestFakeStoreComponentCreateContract(t *testing.T) {
 				MonitorID:    componentContractRefID(contract.Monitor),
 				ServiceID:    componentContractRefID(contract.Service),
 			}
-			created, err := fs.CreateComponent(context.Background(), component)
+			created, err := fs.CreateComponent(context.Background(), component, fixtureAuditActor)
 			if got := componentContractError(err); got != contract.WantError {
 				t.Fatalf("error class = %q, want %q: %v", got, contract.WantError, err)
 			}
@@ -1898,6 +2108,9 @@ func componentContractError(err error) contracttest.ComponentError {
 
 // The page's incident/maintenance context, batched. Each carries a call counter, because the
 // difference between "batched" and "looped" is invisible in the payload ([318] P1-1).
+// DatabaseNow is the fake's database clock: this process's.
+func (f *fakeStore) DatabaseNow(context.Context) (time.Time, error) { return time.Now(), nil }
+
 func (f *fakeStore) IncidentsForPage(ctx context.Context, projectIDs []string, since, until time.Time, recentLimit int) (store.PageIncidents, error) {
 	f.pageIncidentCalls++
 	out := store.PageIncidents{Active: []domain.Incident{}, Recent: []domain.Incident{}}
@@ -2015,7 +2228,11 @@ func (f *fakeStore) PostmortemsForIncidents(ctx context.Context, incidentIDs []s
 	return out, nil
 }
 
-func (f *fakeStore) UpdateComponent(_ context.Context, orgID string, c domain.Component) (domain.Component, error) {
+func (f *fakeStore) UpdateComponent(_ context.Context, orgID string, c domain.Component, actor store.AuditActor) (updated domain.Component, err error) {
+	before := f.components[c.ID]
+	defer f.auditOnSuccess(&err, orgID, actor, "statuspage.component.update", func() string {
+		return store.ComponentUpdateAuditTarget(f.pages[before.StatusPageID].Slug, before, updated)
+	})
 	cur, ok := f.components[c.ID]
 	if !ok || cur.OrgID != orgID {
 		return domain.Component{}, store.ErrNotFound
@@ -2301,7 +2518,11 @@ func (f *fakeStore) GetComponent(_ context.Context, id string) (domain.Component
 	}
 	return c, nil
 }
-func (f *fakeStore) DeleteComponent(_ context.Context, id string) error {
+func (f *fakeStore) DeleteComponent(_ context.Context, id string, actor store.AuditActor) (err error) {
+	gone := f.components[id]
+	defer func() {
+		f.auditOnSuccess(&err, f.pages[gone.StatusPageID].OrgID, actor, "statuspage.component.delete", func() string { return store.ComponentAuditTarget(f.pages[gone.StatusPageID].Slug, gone) })
+	}()
 	if _, ok := f.components[id]; !ok {
 		return store.ErrNotFound
 	}
@@ -2318,7 +2539,10 @@ func (f *fakeStore) ListOpenIncidentsByProject(_ context.Context, projectID stri
 	return out, nil
 }
 
-func (f *fakeStore) CreateApiToken(_ context.Context, t domain.ApiToken, hash string) (domain.ApiToken, error) {
+func (f *fakeStore) CreateApiToken(_ context.Context, t domain.ApiToken, hash string, actor store.AuditActor) (created domain.ApiToken, err error) {
+	defer func() {
+		f.auditOnSuccess(&err, created.OrgID, actor, "token.create", func() string { return store.TokenAuditTarget(created) })
+	}()
 	t.ID = "tok-new"
 	f.apiTokens[t.ID] = t
 	return t, nil
@@ -2339,7 +2563,9 @@ func (f *fakeStore) GetApiToken(_ context.Context, id string) (domain.ApiToken, 
 	}
 	return t, nil
 }
-func (f *fakeStore) DeleteApiToken(_ context.Context, id string) error {
+func (f *fakeStore) DeleteApiToken(_ context.Context, id string, actor store.AuditActor) (err error) {
+	gone := f.apiTokens[id]
+	defer func() { f.auditOnSuccess(&err, gone.OrgID, actor, "token.delete", func() string { return gone.Name }) }()
 	if _, ok := f.apiTokens[id]; !ok {
 		return store.ErrNotFound
 	}
@@ -2347,12 +2573,18 @@ func (f *fakeStore) DeleteApiToken(_ context.Context, id string) error {
 	return nil
 }
 
-func (f *fakeStore) CreateWebhook(_ context.Context, h domain.Webhook) (domain.Webhook, error) {
+func (f *fakeStore) CreateWebhook(_ context.Context, h domain.Webhook, actor store.AuditActor) (created domain.Webhook, err error) {
+	defer func() {
+		f.auditOnSuccess(&err, created.OrgID, actor, "webhook.create", func() string { return created.AuditTarget() })
+	}()
 	h.ID = "wh-new"
 	f.webhooks[h.ID] = h
 	return h, nil
 }
-func (f *fakeStore) SetWebhookEnabled(_ context.Context, id string, enabled bool) error {
+func (f *fakeStore) SetWebhookEnabled(_ context.Context, id string, enabled bool, actor store.AuditActor) (err error) {
+	defer func() {
+		f.auditOnSuccess(&err, f.webhooks[id].OrgID, actor, "webhook.toggle", func() string { return f.webhooks[id].ToggleAuditTarget(enabled) })
+	}()
 	h, ok := f.webhooks[id]
 	if !ok {
 		return store.ErrNotFound
@@ -2398,7 +2630,11 @@ func (f *fakeStore) ListWebhooksByOrg(_ context.Context, orgID string) ([]domain
 	}
 	return out, nil
 }
-func (f *fakeStore) DeleteWebhook(_ context.Context, id string) error {
+func (f *fakeStore) DeleteWebhook(_ context.Context, id string, actor store.AuditActor) (err error) {
+	gone := f.webhooks[id]
+	defer func() {
+		f.auditOnSuccess(&err, gone.OrgID, actor, "webhook.delete", func() string { return gone.AuditTarget() })
+	}()
 	if _, ok := f.webhooks[id]; !ok {
 		return store.ErrNotFound
 	}
@@ -2456,12 +2692,18 @@ func (f *fakeStore) LinkMonitorChannel(_ context.Context, monitorID, channelID s
 }
 func (f *fakeStore) UnlinkMonitorChannel(_ context.Context, monitorID, channelID string) error {
 	kept := f.monLinks[monitorID][:0]
+	removed := false
 	for _, c := range f.monLinks[monitorID] {
 		if c != channelID {
 			kept = append(kept, c)
+		} else {
+			removed = true
 		}
 	}
 	f.monLinks[monitorID] = kept
+	if !removed {
+		return store.ErrNotFound // as the store: no link to remove
+	}
 	return nil
 }
 func (f *fakeStore) ListMonitorChannels(_ context.Context, monitorID string) ([]domain.NotificationChannel, error) {
@@ -2487,7 +2729,10 @@ func (f *fakeStore) ListDeadOutbox(_ context.Context, limit int) ([]domain.Outbo
 
 // ReplayDeadOutbox requeues the named dead event and, as the store does (FR-048 D6), every other dead
 // incident_event naming the same non-empty incident; it returns how many it requeued.
-func (f *fakeStore) ReplayDeadOutbox(_ context.Context, id string) (int, error) {
+func (f *fakeStore) ReplayDeadOutbox(_ context.Context, id string, actor store.AuditActor) (n int, err error) {
+	defer func() {
+		f.auditOnSuccess(&err, "", actor, "outbox.replay", func() string { return store.OutboxReplayAuditTarget(id, n) })
+	}()
 	if f.replayDeadErr != nil {
 		return 0, f.replayDeadErr
 	}
@@ -2506,7 +2751,7 @@ func (f *fakeStore) ReplayDeadOutbox(_ context.Context, id string) (int, error) 
 		}
 		return p.Incident.ID
 	}
-	n := 1
+	n = 1
 	delete(f.deadOutbox, id) // requeued
 	if inc := incidentOf(named); inc != "" {
 		for other, e := range f.deadOutbox {
@@ -2519,11 +2764,14 @@ func (f *fakeStore) ReplayDeadOutbox(_ context.Context, id string) (int, error) 
 	return n, nil
 }
 
-func (f *fakeStore) ReplayAllDeadOutbox(_ context.Context) (int, error) {
+func (f *fakeStore) ReplayAllDeadOutbox(_ context.Context, actor store.AuditActor) (n int, err error) {
+	defer func() {
+		f.auditOnSuccess(&err, "", actor, "outbox.replay_all", func() string { return store.OutboxReplayAllAuditTarget(n) })
+	}()
 	if f.replayDeadErr != nil {
 		return 0, f.replayDeadErr
 	}
-	n := len(f.deadOutbox)
+	n = len(f.deadOutbox)
 	f.deadOutbox = map[string]domain.OutboxEventView{}
 	return n, nil
 }
@@ -3087,7 +3335,10 @@ func (f *fakeStore) ListSubscribersByPage(_ context.Context, pageID string) ([]d
 	sort.Slice(out, func(i, j int) bool { return out[i].Email < out[j].Email })
 	return out, nil
 }
-func (f *fakeStore) DeleteSubscriber(_ context.Context, pageID, id string) error {
+func (f *fakeStore) DeleteSubscriber(_ context.Context, pageID, id string, actor store.AuditActor) (err error) {
+	defer func() {
+		f.auditOnSuccess(&err, f.pages[pageID].OrgID, actor, "subscriber.remove", func() string { return store.SubscriberRemoveAuditTarget(f.pages[pageID].Slug) })
+	}()
 	// The fake map is keyed by confirm token; match on the row id.
 	for tok, sub := range f.subscribers {
 		if sub.ID == id && sub.StatusPageID == pageID {
@@ -3160,10 +3411,21 @@ func (f *fakeStore) ListProjectsForUser(_ context.Context, userID string) ([]dom
 	return out, nil
 }
 
-func (f *fakeStore) RecordAudit(_ context.Context, e domain.AuditEntry) error {
+// recordAudit prepends one audit row, newest first, as the real store's in-transaction writers do.
+func (f *fakeStore) recordAudit(e domain.AuditEntry) error {
 	e.ID = "au-new"
-	f.audit = append([]domain.AuditEntry{e}, f.audit...) // newest first
+	f.audit = append([]domain.AuditEntry{e}, f.audit...)
 	return nil
+}
+
+// auditOnSuccess records, when the act succeeded, the audit row the real store writes in the act's
+// own transaction (iter-0232 round 7, step 13), newest first.
+func (f *fakeStore) auditOnSuccess(err *error, orgID string, actor store.AuditActor, action string, target func() string) {
+	if *err != nil {
+		return
+	}
+	_ = f.recordAudit(domain.AuditEntry{OrgID: orgID, ActorUserID: actor.ActorUserID, ViaToken: actor.ViaToken,
+		Action: action, Target: target()})
 }
 func (f *fakeStore) ListAuditByOrg(_ context.Context, orgID string, limit int) ([]domain.AuditEntry, error) {
 	var out []domain.AuditEntry
@@ -3178,7 +3440,10 @@ func (f *fakeStore) ListAuditByOrg(_ context.Context, orgID string, limit int) (
 	return out, nil
 }
 
-func (f *fakeStore) DeleteProjectSLATarget(_ context.Context, projectID, window string) error {
+func (f *fakeStore) DeleteProjectSLATarget(_ context.Context, projectID, window string, actor store.AuditActor) (err error) {
+	defer func() {
+		f.auditOnSuccess(&err, f.projects[projectID].OrgID, actor, "project.sla_target_clear", func() string { return store.ProjectSLAAuditTarget(f.projects[projectID].Slug, window) })
+	}()
 	key := projectID + "|" + window
 	if _, ok := f.projectTargets[key]; !ok {
 		return store.ErrNotFound
@@ -3194,7 +3459,10 @@ func (f *fakeStore) GetProjectSLATarget(_ context.Context, projectID, window str
 	return domain.SLATarget{}, store.ErrNotFound
 }
 
-func (f *fakeStore) UpsertProjectSLATarget(_ context.Context, projectID, window string, objective float64) (domain.SLATarget, error) {
+func (f *fakeStore) UpsertProjectSLATarget(_ context.Context, projectID, window string, objective float64, actor store.AuditActor) (_ domain.SLATarget, err error) {
+	defer func() {
+		f.auditOnSuccess(&err, f.projects[projectID].OrgID, actor, "project.sla_target", func() string { return store.ProjectSLAAuditTarget(f.projects[projectID].Slug, window) })
+	}()
 	if f.projectTargets == nil {
 		f.projectTargets = map[string]domain.SLATarget{}
 	}
@@ -3535,8 +3803,11 @@ func (f *fakeStore) ServiceDetail(_ context.Context, projectID, serviceID string
 
 func (f *fakeStore) PutServiceDeclaration(
 	_ context.Context, projectID, serviceID string,
-	decl domain.ServiceDeclaration, expectedRevision int64, opts store.DeclarationOptions,
+	decl domain.ServiceDeclaration, expectedRevision int64, opts store.DeclarationOptions, actor store.AuditActor,
 ) (domain.DefinitionRevision, domain.EvaluationEpoch, error) {
+	if err := fakePrincipalValid(actor); err != nil {
+		return domain.DefinitionRevision{}, domain.EvaluationEpoch{}, err
+	}
 	fs, ok := f.serviceStore()[serviceID]
 	if !ok || fs.svc.ProjectID != projectID {
 		return domain.DefinitionRevision{}, domain.EvaluationEpoch{}, store.ErrNotFound
@@ -3574,7 +3845,10 @@ func (f *fakeStore) PutServiceDeclaration(
 	return rev, epoch, nil
 }
 
-func (f *fakeStore) DeleteService(_ context.Context, projectID, serviceID string) error {
+func (f *fakeStore) DeleteService(_ context.Context, projectID, serviceID string, actor store.AuditActor) error {
+	if err := fakePrincipalValid(actor); err != nil {
+		return err
+	}
 	fs, ok := f.serviceStore()[serviceID]
 	if !ok || fs.svc.ProjectID != projectID {
 		return store.ErrNotFound
@@ -3725,8 +3999,11 @@ func (f *fakeStore) ServiceAlertingState(
 
 func (f *fakeStore) UpdateServiceAlertPolicy(
 	_ context.Context, projectID, serviceID string, patch store.ServiceAlertPolicyPatch,
-	actor store.AlertActor,
+	actor store.AuditActor,
 ) (domain.ServiceAlertPolicy, error) {
+	if err := fakePrincipalValid(actor); err != nil {
+		return domain.ServiceAlertPolicy{}, err
+	}
 	fs, ok := f.serviceStore()[serviceID]
 	if !ok || fs.svc.ProjectID != projectID {
 		return domain.ServiceAlertPolicy{}, store.ErrNotFound
@@ -3742,7 +4019,7 @@ func (f *fakeStore) UpdateServiceAlertPolicy(
 		return domain.ServiceAlertPolicy{}, err
 	}
 	fs.alertWrites++
-	fs.alertActors = append(fs.alertActors, actor)
+	fs.alertActors = append(fs.alertActors, store.AlertActor{ActorUserID: actor.ActorUserID, ViaToken: actor.ViaToken})
 	fs.alerting = &next
 	return next, nil
 }

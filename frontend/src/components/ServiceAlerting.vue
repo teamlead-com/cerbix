@@ -17,6 +17,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import { api } from "@/api/client";
+import { refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import { IMPACT_ORDER, impactBadge, impactRank } from "@/lib/incident";
 
@@ -109,7 +110,7 @@ async function refreshState() {
     // Both settled failure shapes count too: a transport that threw, and a response that resolved
     // carrying an error instead of a body. Treating the second as "nothing to do" is how a 500 every
     // cadence reads as a healthy green badge.
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       unavailable.value = true;
       return;
     }
@@ -195,8 +196,13 @@ async function loadPolicies() {
       params: { path: { projectID: props.projectId } },
     });
     if (!current()) return;
+    // iter-0232 round 3, item 8: an empty refusal, or a 2xx without a body, is no list either.
+    if (unread(res)) {
+      policies.value = [];
+      policyError.value = "could not load escalation policies";
+      return;
+    }
     policies.value = res.data ?? [];
-    if (res.error) policyError.value = "could not load escalation policies";
   } catch {
     if (current()) policyError.value = "could not load escalation policies";
   }
@@ -213,7 +219,7 @@ async function savePolicy() {
       body: { escalation_policy_id: policyDraft.value },
     })) as { data?: { escalation_policy_id?: string }; error?: { error?: string } };
     if (mine !== generation) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       // Each refusal renders as itself: `owner_not_in_project` and `managed_by_file` are different
       // answers and an operator can act on exactly one of them.
       policyError.value = res.error?.error ?? "could not save the escalation policy";
@@ -396,7 +402,7 @@ async function save() {
       body: changedFields(),
     })) as { data?: Alerting; error?: { error?: string } };
     if (mine !== generation) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       // Every refusal renders as ITSELF, from the payload's own message: a file-managed service, an
       // out-of-range confirmation and an unknown state are three different answers.
       error.value = res.error?.error ?? "could not save";

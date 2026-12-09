@@ -37,13 +37,22 @@ func rollupTestStore(t *testing.T) (*Store, context.Context) {
 
 func TestRollupDailyAvailability(t *testing.T) {
 	st, ctx := rollupTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	mon, _ := st.CreateMonitor(ctx, domain.Monitor{
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "api", Type: domain.MonitorHTTP, Target: "https://x",
 		IntervalSeconds: 60, TimeoutSeconds: 10, Enabled: true,
 	})
+	if err != nil {
+		t.Fatalf("create monitor mon: %v", err)
+	}
 
 	today := time.Now().UTC().Truncate(24 * time.Hour)
 	yesterdayNoon := today.Add(-12 * time.Hour)
@@ -94,7 +103,10 @@ func TestRollupDailyAvailability(t *testing.T) {
 	if err := st.RollupDailyAvailability(ctx, today.Add(-95*24*time.Hour), today); err != nil {
 		t.Fatalf("re-rollup after maintenance: %v", err)
 	}
-	days, _ = st.MonitorDailyAvailability(ctx, mon.ID, today.Add(-3*24*time.Hour))
+	days, err = st.MonitorDailyAvailability(ctx, mon.ID, today.Add(-3*24*time.Hour))
+	if err != nil {
+		t.Fatalf("MonitorDailyAvailability: %v", err)
+	}
 	// Yesterday's heartbeats are all within the window → excluded → only today remains.
 	if len(days) != 1 || days[0].Total != 2 {
 		t.Fatalf("after maintenance, expected only today (total 2), got %+v", days)
@@ -103,12 +115,28 @@ func TestRollupDailyAvailability(t *testing.T) {
 
 func TestProjectDailyAvailabilityLive(t *testing.T) {
 	st, ctx := rollupTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	m1, _ := st.CreateMonitor(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "a", Type: domain.MonitorHTTP, Target: "https://a", IntervalSeconds: 60, TimeoutSeconds: 10, Enabled: true})
-	m2, _ := st.CreateMonitor(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "b", Type: domain.MonitorHTTP, Target: "https://b", IntervalSeconds: 60, TimeoutSeconds: 10, Enabled: true})
-	_ = st.InsertHeartbeat(ctx, domain.Heartbeat{MonitorID: m1.ID, Up: true, Code: 200})
-	_ = st.InsertHeartbeat(ctx, domain.Heartbeat{MonitorID: m2.ID, Up: false, Code: 500})
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	m1, err := st.CreateMonitor(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "a", Type: domain.MonitorHTTP, Target: "https://a", IntervalSeconds: 60, TimeoutSeconds: 10, Enabled: true})
+	if err != nil {
+		t.Fatalf("create monitor m1: %v", err)
+	}
+	m2, err := st.CreateMonitor(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "b", Type: domain.MonitorHTTP, Target: "https://b", IntervalSeconds: 60, TimeoutSeconds: 10, Enabled: true})
+	if err != nil {
+		t.Fatalf("create monitor m2: %v", err)
+	}
+	if err := st.InsertHeartbeat(ctx, domain.Heartbeat{MonitorID: m1.ID, Up: true, Code: 200}); err != nil {
+		t.Fatalf("InsertHeartbeat: %v", err)
+	}
+	if err := st.InsertHeartbeat(ctx, domain.Heartbeat{MonitorID: m2.ID, Up: false, Code: 500}); err != nil {
+		t.Fatalf("InsertHeartbeat: %v", err)
+	}
 
 	today := time.Now().UTC().Truncate(24 * time.Hour)
 	days, err := st.ProjectDailyAvailability(ctx, proj.ID, today.Add(-3*24*time.Hour))

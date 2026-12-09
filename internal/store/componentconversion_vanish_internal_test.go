@@ -177,7 +177,7 @@ func vanishFixture(t *testing.T) (*Store, context.Context, projFixture, domain.C
 	f := seedProjection(t, st, ctx)
 	c, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "Payments API", MonitorID: f.monitorID,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("component: %v", err)
 	}
@@ -193,7 +193,7 @@ func orgPageCascadeFixture(t *testing.T) (*Store, context.Context, projFixture, 
 	f := seedProjection(t, st, ctx)
 	c, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageOrg, Name: "Checkout", ServiceID: f.serviceID,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("component: %v", err)
 	}
@@ -420,7 +420,7 @@ func TestConfirmOfAComponentRemovedUnderThePageLockIsNotFound(t *testing.T) {
 func TestConfirmWhoseTargetMonitorIsDeletedMeanwhileIsATargetRefusal(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
 	f := seedProjection(t, st, ctx)
-	c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "Status line"})
+	c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "Status line"}, fixtureActor)
 	if err != nil {
 		t.Fatalf("component: %v", err)
 	}
@@ -457,7 +457,7 @@ func TestConfirmWhoseTargetMonitorIsDeletedMeanwhileIsATargetRefusal(t *testing.
 func TestConfirmWhoseTargetServiceIsDeletedMeanwhileIsATargetRefusal(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
 	f := seedProjection(t, st, ctx)
-	c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "Status line"})
+	c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "Status line"}, fixtureActor)
 	if err != nil {
 		t.Fatalf("component: %v", err)
 	}

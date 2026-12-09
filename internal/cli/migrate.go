@@ -51,7 +51,8 @@ func executeMigrate(opts migrateOptions, stdout, stderr io.Writer) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if err := store.Migrate(ctx, cfg.Database.DSN); err != nil {
+	if err := store.MigrateWithLedgerPolicy(ctx, cfg.Database.DSN,
+		cfg.Ledger.ExpectedRunRetentionDays, cfg.Ledger.ExpectedRunGapWindowsMax); err != nil {
 		logging.Critical(logger, "db_migrate_failed", "error", err.Error())
 		return printedExit(1)
 	}

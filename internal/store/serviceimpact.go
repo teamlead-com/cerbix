@@ -32,8 +32,9 @@ import (
 //     redelivery against unchanged state selects the identical set. Overflow
 //     is returned for the caller to log and count — never silent ([276] P1-3,
 //     [278] conditions, accepted [280]).
-//   - Every involved incident row is locked FOR UPDATE in ascending id order
-//     and its open state RECHECKED under the lock: a link or note landing in a
+//   - Every service a link names is locked FOR KEY SHARE in ascending id order,
+//     then every involved incident row FOR UPDATE in ascending id order, and
+//     its open state RECHECKED under the lock: a link or note landing in a
 //     just-resolved incident would rewrite closed history.
 //   - Link inserts are ON CONFLICT DO NOTHING; a 🕸 note is written only for
 //     an incident that gained at least one NEW row, in this same transaction —
@@ -219,6 +220,22 @@ func (s *Store) CorrelateIncident(ctx context.Context, incidentID string) ([]dom
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	// The services the links name come first, FOR KEY SHARE in id order (lock_order.go, "Rows of
+	// incidents": a service's row before its incidents). Each link's foreign key takes that lock at its
+	// insert; taken there, after the incidents, it waited for a live evaluation that holds the service
+	// FOR UPDATE while it waits for one of these incidents — a cycle (iter-0232 round 6).
+	linkServices := map[string]bool{}
+	for _, c := range byKey {
+		linkServices[c.service] = true
+	}
+	serviceIDs := make([]string, 0, len(linkServices))
+	for id := range linkServices {
+		serviceIDs = append(serviceIDs, id)
+	}
+	if _, err := tx.Exec(ctx,
+		`SELECT 1 FROM services WHERE id = ANY($1::uuid[]) ORDER BY id FOR KEY SHARE`, serviceIDs); err != nil {
+		return nil, 0, fmt.Errorf("store: key-share the linked services: %w", err)
+	}
 	stillOpen := map[string]string{} // id → current status, open rows only
 	rows, err := tx.Query(ctx,
 		`SELECT id, status FROM incidents WHERE id = ANY($1) ORDER BY id FOR UPDATE`, ids)
@@ -263,6 +280,7 @@ func (s *Store) CorrelateIncident(ctx context.Context, incidentID string) ([]dom
 			continue // the evidence resolved under us: no link without a live witness
 		}
 		var newRow bool
+		// lock-order: the links' services, held FOR KEY SHARE in id order above before the first insert.
 		err := tx.QueryRow(ctx, `
 			INSERT INTO incident_service_impacts (incident_id, service_id, project_id, role, path)
 			VALUES ($1, $2, $3, $4, $5)

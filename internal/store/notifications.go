@@ -357,6 +357,8 @@ func (s *Store) LinkMonitorChannel(ctx context.Context, monitorID, channelID str
 	}
 
 	var projectID string
+	// lock-order: one row of each table, the monitor (step 4 of "Rows of monitors") and then the channel
+	// (step 5) — the order of the FOR … OF list.
 	err = tx.QueryRow(ctx,
 		`SELECT m.project_id::text
 		   FROM monitors m
@@ -381,12 +383,59 @@ func (s *Store) LinkMonitorChannel(ctx context.Context, monitorID, channelID str
 	return nil
 }
 
+// linkMonitorChannelsTx links a monitor its caller's transaction has just created to channelIDs,
+// inside that transaction, which holds the tenant: every channel FOR KEY SHARE in id order — each one
+// of the monitor's project — then one link each. The ids are compared in lower case, so one channel
+// named twice is one link. An id that is not a uuid, or that names no channel of the project, is
+// ErrRoutingReferenceNotInProject (the caller rolls the whole create back). None: nothing to do.
+func linkMonitorChannelsTx(ctx context.Context, tx pgx.Tx, monitorID, projectID string, channelIDs []string) error {
+	if len(channelIDs) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(channelIDs))
+	seen := make(map[string]bool, len(channelIDs))
+	for _, id := range channelIDs {
+		id = strings.ToLower(id)
+		if !pgUUIDText(id) {
+			return ErrRoutingReferenceNotInProject
+		}
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	rows, err := tx.Query(ctx, `SELECT id::text FROM notification_channels
+		 WHERE project_id = $1 AND id = ANY($2::uuid[]) ORDER BY id FOR KEY SHARE`, projectID, ids)
+	if err != nil {
+		return fmt.Errorf("store: lock the monitor's channels: %w", err)
+	}
+	locked, err := collectIDs(rows)
+	if err != nil {
+		return err
+	}
+	if len(locked) != len(ids) {
+		return ErrRoutingReferenceNotInProject
+	}
+	for _, channelID := range locked {
+		if _, err := tx.Exec(ctx, `INSERT INTO monitor_notifications (monitor_id, channel_id, project_id)
+			 VALUES ($1, $2, $3)`, monitorID, channelID, projectID); err != nil {
+			return fmt.Errorf("store: link monitor channel: %w", err)
+		}
+	}
+	return nil
+}
+
 // UnlinkMonitorChannel removes a monitor↔channel link.
 func (s *Store) UnlinkMonitorChannel(ctx context.Context, monitorID, channelID string) error {
-	_, err := s.pool.Exec(ctx,
+	tag, err := s.pool.Exec(ctx,
 		`DELETE FROM monitor_notifications WHERE monitor_id = $1 AND channel_id = $2`, monitorID, channelID)
 	if err != nil {
 		return fmt.Errorf("store: unlink monitor channel: %w", err)
+	}
+	// No link to remove — the channel does not exist, is another project's, or is not linked to this
+	// monitor: ErrNotFound, as every other delete of a nested object answers (iter-0232 round 3).
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
 	}
 	return nil
 }

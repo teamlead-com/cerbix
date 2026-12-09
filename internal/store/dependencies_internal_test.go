@@ -14,9 +14,18 @@ import (
 // cascade, and the idempotent suppression note.
 func TestMonitorDependencies(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	other, _ := st.CreateProject(ctx, org.ID, "web", "Web")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	other, err := st.CreateProject(ctx, org.ID, "web", "Web")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mk := func(projID, name string) domain.Monitor {
 		m, err := st.CreateMonitor(ctx, domain.Monitor{
 			RecoveryThreshold: 1,
@@ -34,29 +43,32 @@ func TestMonitorDependencies(t *testing.T) {
 	foreign := mk(other.ID, "outsider")
 
 	// checkout → api-svc → postgres-main
-	if err := st.ReplaceMonitorDependencies(ctx, apiSvc.ID, proj.ID, []string{pg.ID}); err != nil {
+	if err := st.ReplaceMonitorDependenciesForTest(ctx, apiSvc.ID, proj.ID, []string{pg.ID}); err != nil {
 		t.Fatalf("set api deps: %v", err)
 	}
-	if err := st.ReplaceMonitorDependencies(ctx, checkout.ID, proj.ID, []string{apiSvc.ID}); err != nil {
+	if err := st.ReplaceMonitorDependenciesForTest(ctx, checkout.ID, proj.ID, []string{apiSvc.ID}); err != nil {
 		t.Fatalf("set checkout deps: %v", err)
 	}
 	// depends_on comes back with the monitor.
-	got, _ := st.GetMonitor(ctx, apiSvc.ID)
+	got, err := st.GetMonitor(ctx, apiSvc.ID)
+	if err != nil {
+		t.Fatalf("GetMonitor: %v", err)
+	}
 	if len(got.DependsOn) != 1 || got.DependsOn[0] != pg.ID {
 		t.Fatalf("depends_on round-trip: %v", got.DependsOn)
 	}
 
 	// Rejections: foreign project, self, direct cycle, transitive cycle.
-	if err := st.ReplaceMonitorDependencies(ctx, apiSvc.ID, proj.ID, []string{foreign.ID}); !errors.Is(err, ErrDependencyForeign) {
+	if err := st.ReplaceMonitorDependenciesForTest(ctx, apiSvc.ID, proj.ID, []string{foreign.ID}); !errors.Is(err, ErrDependencyForeign) {
 		t.Fatalf("foreign parent: %v", err)
 	}
-	if err := st.ReplaceMonitorDependencies(ctx, apiSvc.ID, proj.ID, []string{apiSvc.ID}); !errors.Is(err, ErrDependencyForeign) {
+	if err := st.ReplaceMonitorDependenciesForTest(ctx, apiSvc.ID, proj.ID, []string{apiSvc.ID}); !errors.Is(err, ErrDependencyForeign) {
 		t.Fatalf("self parent: %v", err)
 	}
-	if err := st.ReplaceMonitorDependencies(ctx, pg.ID, proj.ID, []string{apiSvc.ID}); !errors.Is(err, ErrDependencyCycle) {
+	if err := st.ReplaceMonitorDependenciesForTest(ctx, pg.ID, proj.ID, []string{apiSvc.ID}); !errors.Is(err, ErrDependencyCycle) {
 		t.Fatalf("direct cycle: %v", err)
 	}
-	if err := st.ReplaceMonitorDependencies(ctx, pg.ID, proj.ID, []string{checkout.ID}); !errors.Is(err, ErrDependencyCycle) {
+	if err := st.ReplaceMonitorDependenciesForTest(ctx, pg.ID, proj.ID, []string{checkout.ID}); !errors.Is(err, ErrDependencyCycle) {
 		t.Fatalf("transitive cycle: %v", err)
 	}
 
@@ -73,7 +85,9 @@ func TestMonitorDependencies(t *testing.T) {
 		t.Fatalf("transitive down ancestor: %+v err=%v", anc, err)
 	}
 	// The root itself has no down ancestors.
-	if anc, _ := st.DownAncestors(ctx, pg.ID); len(anc) != 0 {
+	if anc, err := st.DownAncestors(ctx, pg.ID); err != nil {
+		t.Fatalf("DownAncestors: %v", err)
+	} else if len(anc) != 0 {
 		t.Fatalf("root must have no down ancestors: %v", anc)
 	}
 
@@ -81,19 +95,21 @@ func TestMonitorDependencies(t *testing.T) {
 	if _, err := st.pool.Exec(ctx, `UPDATE monitors SET status='up' WHERE id=$1`, pg.ID); err != nil {
 		t.Fatal(err)
 	}
-	inc, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+	inc, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 		ProjectID: proj.ID, MonitorID: pg.ID, Title: "postgres-main is down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, "auto", "system")
 	if err != nil {
 		t.Fatalf("open incident: %v", err)
 	}
-	if anc, _ := st.DownAncestors(ctx, apiSvc.ID); len(anc) != 1 {
+	if anc, err := st.DownAncestors(ctx, apiSvc.ID); err != nil {
+		t.Fatalf("DownAncestors: %v", err)
+	} else if len(anc) != 1 {
 		t.Fatalf("open auto-incident must count as down: %v", anc)
 	}
 
 	// Suppression note on the child's open auto-incident — once.
-	childInc, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+	childInc, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 		ProjectID: proj.ID, MonitorID: apiSvc.ID, Title: "api-svc is down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, "auto", "system")
@@ -106,7 +122,10 @@ func TestMonitorDependencies(t *testing.T) {
 	if added, err := st.AppendSuppressionNote(ctx, apiSvc.ID, "postgres-main"); err != nil || added {
 		t.Fatalf("second note must be a no-op: added=%v err=%v", added, err)
 	}
-	ups, _ := st.ListIncidentUpdates(ctx, childInc.ID)
+	ups, err := st.ListIncidentUpdates(ctx, childInc.ID)
+	if err != nil {
+		t.Fatalf("ListIncidentUpdates: %v", err)
+	}
 	notes := 0
 	for _, u := range ups {
 		if strings.HasPrefix(u.Body, domain.SuppressionMarker) {
@@ -122,7 +141,10 @@ func TestMonitorDependencies(t *testing.T) {
 	if err := st.DeleteMonitor(ctx, pg.ID); err != nil {
 		t.Fatalf("delete parent: %v", err)
 	}
-	got, _ = st.GetMonitor(ctx, apiSvc.ID)
+	got, err = st.GetMonitor(ctx, apiSvc.ID)
+	if err != nil {
+		t.Fatalf("GetMonitor: %v", err)
+	}
 	if len(got.DependsOn) != 0 {
 		t.Fatalf("edges must cascade on parent delete: %v", got.DependsOn)
 	}

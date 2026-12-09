@@ -314,9 +314,9 @@ func TestPhoneFallbackSource(t *testing.T) {
 	if err := w.st.pool.QueryRow(w.ctx, `SELECT ref FROM incidents WHERE id = $1`, inc.ID).Scan(&ref); err != nil {
 		t.Fatal(err)
 	}
-	mon, err := w.st.CreateMonitorByPrincipal(w.ctx, domain.Monitor{ProjectID: w.project, Name: "payments-api",
+	mon, err := w.st.CreateMonitorWithLinksByPrincipal(w.ctx, domain.Monitor{ProjectID: w.project, Name: "payments-api",
 		Type: domain.MonitorTCP, Target: "10.0.0.1:80", IntervalSeconds: 60, TimeoutSeconds: 5, FailureThreshold: 1,
-		RecoveryThreshold: 1, Enabled: true}, AuditActor{ViaToken: true, Label: "token:test"})
+		RecoveryThreshold: 1, Enabled: true}, MonitorLinks{}, AuditActor{ViaToken: true, Label: "token:test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +444,7 @@ func TestPhoneFallbackSweepRacesDeletes(t *testing.T) {
 					remove := func() error {
 						switch what {
 						case "project":
-							return w.st.deleteProjectOnce(w.ctx, w.org, w.project)
+							return w.st.deleteProjectOnce(w.ctx, w.org, w.project, fixtureActor)
 						case "phone channel":
 							return w.st.DeletePhoneChannel(w.ctx, channels[i%len(channels)], w.actor, nil)
 						default:
@@ -538,7 +538,7 @@ func TestPhoneFallbackRelease(t *testing.T) {
 		t.Fatalf("a stale release dropped the new holder's claim: %+v", r)
 	}
 	// A project deleted meanwhile: nothing to release, no error.
-	if err := w.st.DeleteProject(w.ctx, w.org, w.project); err != nil {
+	if err := w.st.DeleteProject(w.ctx, w.org, w.project, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.st.ReleasePhoneFallback(w.ctx, c); err != nil {

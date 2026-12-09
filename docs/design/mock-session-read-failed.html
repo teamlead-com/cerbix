@@ -1,0 +1,374 @@
+<title>Cerbix Session Read Failed</title>
+
+<style>
+/* Tokens VERBATIM from frontend/src/style.css (the block every approved mock carries). This change adds
+   NO colour and no status. The one new element is a card on the page background, in the grammar of the
+   sign-in card (LoginView.vue: grid min-h-screen place-items-center p-6, a 400 px card, rounded border,
+   shadow-card) — the only surface the SPA already draws before it knows who the visitor is. iter-0232
+   round 2, item 6 (the owner's decision on round 1's item 11). */
+:root {
+  --bg:#fafafb; --surface:#ffffff; --surface-2:#f5f5f8; --inset:#f0f0f4;
+  --border:#e9e9ef; --border-strong:#dadae4;
+  --ink:#17171f; --ink-2:#55556a; --ink-3:#8a8a9d;
+  --accent:#5854f2; --accent-2:#625ee8; --accent-ink:#ffffff; --accent-weak:rgba(88,84,242,.10);
+  --focus:#5854f2;
+  --up:#12a05c; --up-weak:rgba(18,160,92,.10);
+  --down:#e0393f; --down-weak:rgba(224,57,63,.12);
+  --degraded:#b97800; --degraded-weak:rgba(185,120,0,.13);
+  --maint:#3a7de5; --maint-weak:rgba(58,125,229,.12);
+  --pending:#8a8a9d; --pending-weak:rgba(138,138,157,.12);
+  --shadow:0 1px 2px rgba(20,20,40,.04), 0 4px 16px rgba(20,20,40,.04);
+  --note:#5854f2; --note-bg:rgba(88,84,242,.055); --note-border:rgba(88,84,242,.28);
+  color-scheme:light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg:#0b0b0f; --surface:#141419; --surface-2:#1a1a20; --inset:#101015;
+    --border:#262630; --border-strong:#34343f;
+    --ink:#f2f2f6; --ink-2:#a4a4b6; --ink-3:#6c6c7e;
+    --accent:#7d79ff; --accent-2:#928fff; --accent-ink:#0b0b0f; --accent-weak:rgba(125,121,255,.15);
+    --focus:#7d79ff;
+    --up:#35c67f; --up-weak:rgba(53,198,127,.15);
+    --down:#ff5f64; --down-weak:rgba(255,95,100,.15);
+    --degraded:#e0a53a; --degraded-weak:rgba(224,165,58,.15);
+    --maint:#5c9bff; --maint-weak:rgba(92,155,255,.15);
+    --pending:#6c6c7e; --pending-weak:rgba(108,108,126,.15);
+    --shadow:0 1px 2px rgba(0,0,0,.4), 0 6px 20px rgba(0,0,0,.3);
+    --note:#928fff; --note-bg:rgba(125,121,255,.09); --note-border:rgba(125,121,255,.32);
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg:#0b0b0f; --surface:#141419; --surface-2:#1a1a20; --inset:#101015;
+  --border:#262630; --border-strong:#34343f;
+  --ink:#f2f2f6; --ink-2:#a4a4b6; --ink-3:#6c6c7e;
+  --accent:#7d79ff; --accent-2:#928fff; --accent-ink:#0b0b0f; --accent-weak:rgba(125,121,255,.15);
+  --focus:#7d79ff;
+  --up:#35c67f; --up-weak:rgba(53,198,127,.15);
+  --down:#ff5f64; --down-weak:rgba(255,95,100,.15);
+  --degraded:#e0a53a; --degraded-weak:rgba(224,165,58,.15);
+  --maint:#5c9bff; --maint-weak:rgba(92,155,255,.15);
+  --pending:#6c6c7e; --pending-weak:rgba(108,108,126,.15);
+  --shadow:0 1px 2px rgba(0,0,0,.4), 0 6px 20px rgba(0,0,0,.3);
+  --note:#928fff; --note-bg:rgba(125,121,255,.09); --note-border:rgba(125,121,255,.32);
+  color-scheme:dark;
+}
+/* Section 5 draws both themes at once, whatever the switch says. */
+.force-light{
+  --bg:#fafafb; --surface:#ffffff; --surface-2:#f5f5f8; --border:#e9e9ef; --border-strong:#dadae4;
+  --ink:#17171f; --ink-2:#55556a; --ink-3:#8a8a9d; --accent:#5854f2; --accent-2:#625ee8; --accent-ink:#ffffff;
+  --shadow:0 1px 2px rgba(20,20,40,.04), 0 4px 16px rgba(20,20,40,.04);
+}
+.force-dark{
+  --bg:#0b0b0f; --surface:#141419; --surface-2:#1a1a20; --border:#262630; --border-strong:#34343f;
+  --ink:#f2f2f6; --ink-2:#a4a4b6; --ink-3:#6c6c7e; --accent:#7d79ff; --accent-2:#928fff; --accent-ink:#0b0b0f;
+  --shadow:0 1px 2px rgba(0,0,0,.4), 0 6px 20px rgba(0,0,0,.3);
+}
+
+*{box-sizing:border-box}
+body{
+  margin:0; background:var(--bg); color:var(--ink);
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+:focus-visible{outline:2px solid var(--focus); outline-offset:2px; border-radius:4px}
+.mono{font-family:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace; font-variant-numeric:tabular-nums}
+.lbl{font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.07em; color:var(--ink-3)}
+h1,h2,h3,h4{margin:0; text-wrap:balance}
+p{margin:0}
+code{font-family:ui-monospace,Menlo,Consolas,monospace; font-size:.92em}
+button{font:inherit; color:inherit}
+
+.page{max-width:1180px; margin:0 auto; padding-block:28px 80px; padding-left:max(16px, env(safe-area-inset-left, 0px)); padding-right:max(16px, env(safe-area-inset-right, 0px)); display:flex; flex-direction:column; gap:40px}
+.head{display:flex; flex-direction:column; gap:10px; max-width:84ch}
+.head h1{font-size:24px; font-weight:600; letter-spacing:-.01em}
+.head p{color:var(--ink-2)}
+.eyebrow{display:flex; gap:10px; align-items:center; flex-wrap:wrap}
+.themes{display:inline-flex; border:1px solid var(--border); border-radius:6px; overflow:hidden; margin-left:auto}
+.themes button{border:0; background:var(--surface); padding:4px 10px; font-size:12px; color:var(--ink-3); cursor:pointer}
+.themes button.on{background:var(--accent-weak); color:var(--accent); font-weight:600}
+
+/* annotation grammar, as in every approved mock: NEW = added by this change */
+.new{display:inline-flex; align-items:center; height:18px; padding:0 7px; border-radius:999px;
+  background:var(--note-bg); border:1px solid var(--note-border); color:var(--note);
+  font-size:10.5px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; vertical-align:middle}
+.note{border:1px solid var(--note-border); background:var(--note-bg); border-radius:6px; padding:12px 14px; color:var(--ink-2); font-size:13px; line-height:1.55}
+.note b{color:var(--note); font-weight:600}
+
+section{display:flex; flex-direction:column; gap:14px}
+section > header{display:flex; flex-direction:column; gap:4px}
+section > header h2{font-size:16px; font-weight:600}
+section > header .where{font-size:12.5px; color:var(--ink-3); max-width:110ch}
+section > header .where code{font-size:12px; color:var(--ink-2)}
+
+.contract{display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); border:1px solid var(--border); border-radius:6px; background:var(--surface); box-shadow:var(--shadow); overflow:hidden}
+.contract > div{padding:14px 16px; border-right:1px solid var(--border); border-bottom:1px solid var(--border); display:flex; flex-direction:column; gap:4px; min-width:0}
+.contract .v{font-size:15px; font-weight:600}
+.contract .d{font-size:12.5px; color:var(--ink-2)}
+
+.two{display:grid; grid-template-columns:1fr 1fr; gap:14px}
+@media (max-width:900px){.two{grid-template-columns:1fr}}
+.stateline{display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-size:11.5px; color:var(--ink-3); margin-bottom:8px}
+.stateline .tagv{border:1px solid var(--note-border); border-radius:3px; padding:1px 7px; font-size:10.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--note); background:var(--note-bg)}
+
+/* A browser window: the whole viewport of the SPA, nothing else drawn around it. */
+.win{border:1px solid var(--border-strong); border-radius:8px; overflow:hidden; background:var(--bg); min-width:0}
+.win .bar{display:flex; align-items:center; gap:6px; height:28px; padding:0 10px; background:var(--surface-2); border-bottom:1px solid var(--border)}
+.win .bar i{width:8px; height:8px; border-radius:50%; background:var(--border-strong)}
+.win .bar .url{margin-left:8px; flex:1; min-width:0; height:18px; border-radius:4px; background:var(--surface); border:1px solid var(--border); font:11px/16px ui-monospace,Menlo,monospace; color:var(--ink-3); padding:0 8px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.vp{display:grid; place-items:center; min-height:380px; padding:24px; background:var(--bg); color:var(--ink)}
+.vp.blank{color:var(--ink-3); font-size:12px}
+.phone{max-width:360px; width:100%; margin:0 auto}
+.phone .vp{min-height:560px}
+
+/* ── The new element: SessionUnavailable.vue, Tailwind classes noted beside each rule ─────────── */
+/* w-full max-w-[400px] overflow-hidden rounded border border-border bg-surface shadow-card */
+.su{width:100%; max-width:400px; border:1px solid var(--border); border-radius:8px; background:var(--surface); box-shadow:var(--shadow); overflow:hidden}
+/* px-7 pb-6 pt-7 */
+.su .in{padding:28px 28px 24px}
+/* mb-6 flex items-center gap-[10px] — the sign-in card's brand row, unchanged */
+.su .brand{display:flex; align-items:center; gap:10px; margin-bottom:24px}
+.su .tile{display:grid; place-items:center; width:30px; height:30px; border-radius:4px; background:var(--accent); color:var(--accent-ink)}
+.su .wm{font-family:ui-monospace,Menlo,Consolas,monospace; font-size:17px; font-weight:600; letter-spacing:-.01em}
+/* mb-1 text-lg font-semibold tracking-tight */
+.su h3{font-size:18px; font-weight:600; letter-spacing:-.01em; margin-bottom:4px}
+/* mb-5 text-[13px] text-ink-3 */
+.su p{font-size:13px; color:var(--ink-3); margin-bottom:20px}
+/* flex h-10 w-full items-center justify-center rounded-sm bg-accent text-sm font-semibold text-accent-ink hover:bg-accent-2 disabled:opacity-60 */
+.su .btn{display:flex; width:100%; height:40px; align-items:center; justify-content:center; gap:8px; border:0; border-radius:4px; background:var(--accent); color:var(--accent-ink); font-size:14px; font-weight:600; cursor:pointer}
+.su .btn:hover{background:var(--accent-2)}
+.su .btn[disabled]{opacity:.6; cursor:default}
+.hl{outline:1.5px dashed var(--note); outline-offset:3px}
+
+table.ref{width:100%; border-collapse:collapse; font-size:12.5px; background:var(--surface); border:1px solid var(--border); border-radius:6px; overflow:hidden}
+.ref th{text-align:left; font-size:10.5px; font-weight:600; text-transform:uppercase; letter-spacing:.06em; color:var(--ink-3); padding:9px 14px; border-bottom:1px solid var(--border)}
+.ref td{padding:10px 14px; border-bottom:1px solid var(--border); vertical-align:top; color:var(--ink-2)}
+.ref tr:last-child td{border-bottom:0}
+.tbl-wrap{overflow-x:auto}
+
+ul.plain{margin:0; padding-left:18px; color:var(--ink-2); font-size:13px; display:flex; flex-direction:column; gap:7px}
+ul.plain b{color:var(--ink)}
+
+.dec{counter-reset:d; display:flex; flex-direction:column; gap:10px; margin:0; padding:0; list-style:none}
+.dec li{border:1px solid var(--border); border-radius:8px; background:var(--surface); padding:12px 14px 12px 54px; position:relative; font-size:13px; color:var(--ink-2); line-height:1.55}
+.dec li::before{counter-increment:d; content:"D-" counter(d); position:absolute; left:12px; top:12px; font-family:ui-monospace,Menlo,monospace; font-size:11px; font-weight:700; color:var(--note)}
+.dec li b{color:var(--ink); font-weight:600}
+.dec .alt{display:block; margin-top:5px; font-size:12.5px; color:var(--ink-3)}
+.dec .alt::before{content:"Alternative: "; font-weight:600; color:var(--ink-3)}
+
+@media (prefers-reduced-motion: reduce){*{transition:none!important; animation:none!important}}
+</style>
+
+<div class="page">
+
+  <div class="head">
+    <div class="eyebrow">
+      <span class="lbl">Design mock · session read failed · iter-0232 round 2, item 6 · for the owner's approval</span>
+      <span class="themes" role="group" aria-label="Theme">
+        <button type="button" data-t="" class="on">Auto</button><button type="button" data-t="light">Light</button><button type="button" data-t="dark">Dark</button>
+      </span>
+    </div>
+    <h1>A protected page whose session cannot be read says the server is unavailable, and offers to try again</h1>
+    <p>Round 1 (iter-0232 item 11) made a failed read of <span class="mono">/api/v1/me</span> stop being a sign-out: only a <span class="mono">401</span> sends the visitor to the login page, and a protected page waits while the session is read again after 0.5, 1, 2 and 4 s and then every 5 s. Its trade-off was a <b>blank page</b> for as long as the server does not answer. The owner's decision replaces the blank page — once the first read has failed — with one card: a sentence that the server is unavailable and a <b>Retry now</b> button. Nothing else on any page changes.</p>
+  </div>
+
+  <div class="contract">
+    <div><span class="lbl">Shown when</span><span class="v">a read has failed</span><span class="d">a protected route is waiting for the session and the last read of <span class="mono">/me</span> was a network failure, a 5xx, any refusal but a 401, or a 2xx without a body</span></div>
+    <div><span class="lbl">Never</span><span class="v">a redirect to /login</span><span class="d">only a 401 signs out — round 1's rule, unchanged; a public route (<span class="mono">/login</span>, <span class="mono">/status/…</span>) never shows the card</span></div>
+    <div><span class="lbl">Automatic reads</span><span class="v">keep running</span><span class="d">0.5 s, 1 s, 2 s, 4 s, then every 5 s, behind the card; the page opens by itself on the first answer</span></div>
+    <div><span class="lbl">Retry now</span><span class="v">reads at once</span><span class="d">wakes the waiting loop for one read now; a failure continues the schedule where it was</span></div>
+  </div>
+
+  <section>
+    <header>
+      <h2>Texts <span class="new">new strings</span></h2>
+      <div class="where">exact English, the only strings this change adds. The product name in the brand row is the instance's branding (<code>branding.productName</code>, “cerbix” until it is read), as on the sign-in card.</div>
+    </header>
+    <div class="tbl-wrap">
+      <table class="ref">
+        <thead><tr><th>Where</th><th>Text</th></tr></thead>
+        <tbody>
+          <tr><td>Heading</td><td><b style="color:var(--ink)">The server is unavailable</b></td></tr>
+          <tr><td>Sentence</td><td>Your session could not be read. This page keeps trying and opens as soon as the server answers.</td></tr>
+          <tr><td>Button, idle</td><td>Retry now</td></tr>
+          <tr><td>Button, busy</td><td>Retrying…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <header>
+      <h2>1 · Pending — the first read has not answered yet <span class="lbl">unchanged</span></h2>
+      <div class="where">what the SPA shows today, kept: the router's first navigation waits for <code>/me</code>, and <code>&lt;RouterView&gt;</code> renders nothing until it resolves. On a healthy server this lasts one round trip, and drawing anything here would only flash.</div>
+    </header>
+    <div class="win">
+      <div class="bar"><i></i><i></i><i></i><span class="url">https://cerbix.example.com/incidents</span></div>
+      <div class="vp blank">(the page background only)</div>
+    </div>
+  </section>
+
+  <section>
+    <header>
+      <h2>2 · Failed — a read has failed, the next automatic read is waiting <span class="new">new</span></h2>
+      <div class="where">the card replaces the empty <code>&lt;RouterView&gt;</code> (<code>frontend/src/App.vue</code>) at once, on the first failed read. No sidebar, no workspace switcher: nothing about the visitor is known yet.</div>
+    </header>
+    <div class="win">
+      <div class="bar"><i></i><i></i><i></i><span class="url">https://cerbix.example.com/incidents</span></div>
+      <div class="vp">
+        <div class="su hl" role="alert">
+          <div class="in">
+            <div class="brand"><span class="tile"><svg width="17" height="17" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" stroke-linejoin="round" aria-hidden="true"><path d="M21.4 9.5a8.5 8.5 0 1 0 .1 12.9"/><path d="M19.9 16h4.9"/></svg></span><span class="wm">cerbix</span></div>
+            <h3>The server is unavailable</h3>
+            <p>Your session could not be read. This page keeps trying and opens as soon as the server answers.</p>
+            <button type="button" class="btn">Retry now</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="note"><b>Role.</b> The card's text is a live <span class="mono">role="alert"</span> region, so a screen reader announces it once when it appears; the automatic reads change nothing on the card and announce nothing. <b>No code and no server text</b>: a network failure, a 502 from a proxy and a body-less 200 read the same, because the visitor can do the same about each — wait or try again.</div>
+  </section>
+
+  <section>
+    <header>
+      <h2>3 · Retrying — the visitor pressed Retry now <span class="new">new</span></h2>
+      <div class="where">the button is disabled (<code>disabled</code>, <code>aria-busy="true"</code>) and reads “Retrying…” until the read it started answers. The heading and sentence stay. Automatic reads do not put the button in this state.</div>
+    </header>
+    <div class="win">
+      <div class="bar"><i></i><i></i><i></i><span class="url">https://cerbix.example.com/incidents</span></div>
+      <div class="vp">
+        <div class="su" role="alert">
+          <div class="in">
+            <div class="brand"><span class="tile"><svg width="17" height="17" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" stroke-linejoin="round" aria-hidden="true"><path d="M21.4 9.5a8.5 8.5 0 1 0 .1 12.9"/><path d="M19.9 16h4.9"/></svg></span><span class="wm">cerbix</span></div>
+            <h3>The server is unavailable</h3>
+            <p>Your session could not be read. This page keeps trying and opens as soon as the server answers.</p>
+            <button type="button" class="btn hl" disabled aria-busy="true">Retrying…</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="tbl-wrap">
+      <table class="ref">
+        <thead><tr><th>The read answers</th><th>What the visitor sees next</th></tr></thead>
+        <tbody>
+          <tr><td>the session (200 with a user)</td><td>the card goes; the page they asked for opens, as on a healthy first load</td></tr>
+          <tr><td>401</td><td>the card goes; the login page, with <span class="mono">?redirect=</span> the page they asked for (round 1, unchanged)</td></tr>
+          <tr><td>anything else, or no answer</td><td>state 2 again; the automatic schedule goes on from where it was</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <header>
+      <h2>4 · A narrow screen (360 px) <span class="new">new</span></h2>
+      <div class="where">the sign-in card's layout: the card takes the width less the page's 24 px padding, the button its full width; nothing scrolls sideways.</div>
+    </header>
+    <div class="two">
+      <div class="phone">
+        <div class="stateline"><span class="tagv">failed</span></div>
+        <div class="win">
+          <div class="bar"><i></i><i></i><i></i><span class="url">cerbix.example.com/incidents</span></div>
+          <div class="vp">
+            <div class="su" role="alert">
+              <div class="in">
+                <div class="brand"><span class="tile"><svg width="17" height="17" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" stroke-linejoin="round" aria-hidden="true"><path d="M21.4 9.5a8.5 8.5 0 1 0 .1 12.9"/><path d="M19.9 16h4.9"/></svg></span><span class="wm">cerbix</span></div>
+                <h3>The server is unavailable</h3>
+                <p>Your session could not be read. This page keeps trying and opens as soon as the server answers.</p>
+                <button type="button" class="btn">Retry now</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="phone">
+        <div class="stateline"><span class="tagv">retrying</span></div>
+        <div class="win">
+          <div class="bar"><i></i><i></i><i></i><span class="url">cerbix.example.com/incidents</span></div>
+          <div class="vp">
+            <div class="su" role="alert">
+              <div class="in">
+                <div class="brand"><span class="tile"><svg width="17" height="17" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" stroke-linejoin="round" aria-hidden="true"><path d="M21.4 9.5a8.5 8.5 0 1 0 .1 12.9"/><path d="M19.9 16h4.9"/></svg></span><span class="wm">cerbix</span></div>
+                <h3>The server is unavailable</h3>
+                <p>Your session could not be read. This page keeps trying and opens as soon as the server answers.</p>
+                <button type="button" class="btn" disabled aria-busy="true">Retrying…</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <header>
+      <h2>5 · Both themes</h2>
+      <div class="where">the failed state in light and in dark side by side, whatever the switch above says. The card takes only the existing tokens: <code>--surface</code>, <code>--border</code>, <code>--ink</code> / <code>--ink-3</code>, <code>--accent</code> / <code>--accent-ink</code>.</div>
+    </header>
+    <div class="two">
+      <div class="win force-light">
+        <div class="bar"><i></i><i></i><i></i><span class="url">light</span></div>
+        <div class="vp">
+          <div class="su" role="alert"><div class="in">
+            <div class="brand"><span class="tile"><svg width="17" height="17" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" stroke-linejoin="round" aria-hidden="true"><path d="M21.4 9.5a8.5 8.5 0 1 0 .1 12.9"/><path d="M19.9 16h4.9"/></svg></span><span class="wm">cerbix</span></div>
+            <h3>The server is unavailable</h3>
+            <p>Your session could not be read. This page keeps trying and opens as soon as the server answers.</p>
+            <button type="button" class="btn">Retry now</button>
+          </div></div>
+        </div>
+      </div>
+      <div class="win force-dark">
+        <div class="bar"><i></i><i></i><i></i><span class="url">dark</span></div>
+        <div class="vp">
+          <div class="su" role="alert"><div class="in">
+            <div class="brand"><span class="tile"><svg width="17" height="17" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="square" stroke-linejoin="round" aria-hidden="true"><path d="M21.4 9.5a8.5 8.5 0 1 0 .1 12.9"/><path d="M19.9 16h4.9"/></svg></span><span class="wm">cerbix</span></div>
+            <h3>The server is unavailable</h3>
+            <p>Your session could not be read. This page keeps trying and opens as soon as the server answers.</p>
+            <button type="button" class="btn">Retry now</button>
+          </div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <header>
+      <h2>6 · Decisions the mock took (the owner approves or changes them)</h2>
+    </header>
+    <ol class="dec">
+      <li><b>The pending state stays as it is today</b> — the page background, nothing drawn — until the first read answers. <span class="alt">a “Loading…” line from the first moment; on a healthy server it would flash on every load.</span></li>
+      <li><b>The card appears on the first failed read</b>, not after a count of failures or a delay. <span class="alt">wait for the 2nd or 3rd failure — a blip would go unseen, but a real outage would stay blank for seconds more.</span></li>
+      <li><b>The automatic reads keep running behind the card</b>, on round 1's schedule (0.5, 1, 2, 4 s, then every 5 s), and the page opens by itself when the server answers; the visitor does not have to press anything. <span class="alt">stop after a few reads and leave it to the button — a wall screen or a tab left open would never recover on its own.</span></li>
+      <li><b>Retry now reads at once</b> and wakes the waiting loop; if that read fails, the schedule goes on where it was (it is not reset to 0.5 s). Pressed while an automatic read is already in flight, it sends no second request and waits for that one. <span class="alt">restart the schedule from 0.5 s on every press — repeated presses would turn into a fast poll of a struggling server.</span></li>
+      <li><b>“Retrying…” is shown only for a read the button started</b>; automatic reads change nothing on screen. <span class="alt">mark every read busy — with an every-5-s loop the button would flicker for as long as the outage lasts.</span></li>
+      <li><b>The card is the sign-in card's grammar</b> — brand row, heading, one muted sentence, one full-width accent button — <b>without the sign-in card's green uptime strip</b>: a row of green bars over “The server is unavailable” would read as health. <span class="alt">a red banner over an empty app shell — the shell needs the session it does not have.</span></li>
+      <li><b>One sentence for every kind of failure</b>, no status code and no server text. <span class="alt">“HTTP 502” or the proxy's body under the sentence — the visitor can do nothing different with it, and a body is untrusted text.</span></li>
+      <li><b>The same card serves any navigation to a protected page while the session is unknown</b> — the first load, and a move from a public page (the login page or a status page) to a protected one while <span class="mono">/me</span> still fails; it replaces the page shown until then. <span class="alt">keep the public page on screen and wait silently — the click would seem to do nothing.</span></li>
+    </ol>
+  </section>
+
+  <section>
+    <header>
+      <h2>7 · What this mock does not change</h2>
+      <div class="where">named, so the absence reads as a decision.</div>
+    </header>
+    <ul class="plain">
+      <li><b>Public routes</b> (<span class="mono">/login</span>, <span class="mono">/forgot</span>, <span class="mono">/reset</span>, <span class="mono">/status/:slug</span>…) read the session once and open whatever it answers, as round 1 left them; they never show the card.</li>
+      <li><b>A session already known</b>: once <span class="mono">/me</span> has answered, a later failed read keeps the visitor signed in and shows nothing (round 1); the card is only for a session the page does not know yet.</li>
+      <li><b>A 401</b> is the only sign-out, now as before.</li>
+      <li><b>The views' own read errors</b> (a list that failed to load, a refused save) keep their existing lines; the card is not used for them.</li>
+    </ul>
+  </section>
+</div>
+
+<script>
+/* Theme switch for the mock only (Auto follows the OS, as the app does). */
+document.querySelectorAll(".themes button").forEach(function (b) {
+  b.addEventListener("click", function () {
+    var t = b.getAttribute("data-t");
+    if (t) document.documentElement.setAttribute("data-theme", t);
+    else document.documentElement.removeAttribute("data-theme");
+    document.querySelectorAll(".themes button").forEach(function (x) { x.classList.toggle("on", x === b); });
+  });
+});
+</script>

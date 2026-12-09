@@ -229,13 +229,12 @@ func (h *Handler) putTelephonySettings(w http.ResponseWriter, r *http.Request) {
 	}) {
 		return
 	}
-	if err := h.settings.SaveTelephony(r.Context(), ts, opts); err != nil {
+	if err := h.settings.SaveTelephony(r.Context(), ts, opts, h.requestActor(r)); err != nil {
 		if !writeTelephonySaveError(w, err) {
 			h.serverError(w, "save_telephony", err)
 		}
 		return
 	}
-	h.audit(r, "", "settings.telephony.update", "telephony")
 	h.logEvent(r, "settings_saved", "group", "telephony")
 	// `inbound` is read from the database; the rest of the view is the settings snapshot.
 	inbound, err := h.store.TelephonyInbound(r.Context())

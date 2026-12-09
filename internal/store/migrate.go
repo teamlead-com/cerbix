@@ -14,13 +14,26 @@ import (
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
+// The migrations are the embedded SQL files and one Go migration, 00128, which goose takes from its
+// registry (migration00128.go): the files hold no 00128.
+
+// MigrateWithLedgerPolicy is Migrate given the instance's expected-run ledger policy (ledger.
+// expected_run_retention_days, ledger.expected_run_gap_windows_max). A migration that creates a
+// monitor's configuration generation closes its schedule segment as a PATCH does (00128), and the
+// windows that close materializes are bounded by this policy; Migrate applies the defaults. A value
+// outside its bounds is the default, as Store.WithExpectedRunPolicy takes it.
+func MigrateWithLedgerPolicy(ctx context.Context, dsn string, retentionDays, gapWindowsMax int) error {
+	return migrate(context.WithValue(ctx, migrateLedgerPolicyKey{},
+		migrateLedgerPolicy{retentionDays: retentionDays, gapWindowsMax: gapWindowsMax}), dsn)
+}
+
 // Migrate applies all pending schema migrations against the given DSN. It uses
 // goose as a library with embedded SQL, so no external goose CLI is required.
-// migrateLockKey is the advisory-lock key that serializes concurrent migrators. Every role
+// MigrateLockKey is the advisory-lock key that serializes concurrent migrators. Every role
 // runs Migrate at startup, so in a distributed deploy several processes race goose — and a
 // loser fails with "relation already exists". Holding this session lock on a dedicated
 // connection makes the first process migrate while the rest block, then run a no-op.
-const migrateLockKey int64 = 0x6365726269780002 // "cerbix" + slot 2 (distinct from the scheduler lock)
+const MigrateLockKey int64 = 0x6365726269780002 // "cerbix" + slot 2 (distinct from the scheduler lock)
 
 // minServerVersionNum is the oldest PostgreSQL cerbix's SCHEMA can be created on, expressed the way
 // the server reports it: 150000 is 15.0. It is a schema fact, not a preference — see the check in
@@ -40,7 +53,10 @@ const minServerVersionNum = 150000
 // that states a different one, whatever words it uses around it.
 var pg15Migrations = []string{"00070", "00080", "00081", "00082", "00084", "00093", "00122"}
 
-func Migrate(ctx context.Context, dsn string) error {
+// Migrate applies every pending migration with the default expected-run ledger policy.
+func Migrate(ctx context.Context, dsn string) error { return migrate(ctx, dsn) }
+
+func migrate(ctx context.Context, dsn string) error {
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return fmt.Errorf("store: open migrate db: %w", err)
@@ -88,10 +104,10 @@ func Migrate(ctx context.Context, dsn string) error {
 			"(migrations %s). Nothing has been applied",
 			serverNum/10000, serverNum%100, minServerVersionNum/10000, strings.Join(pg15Migrations, ", "))
 	}
-	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, migrateLockKey); err != nil {
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, MigrateLockKey); err != nil {
 		return fmt.Errorf("store: acquire migrate lock: %w", err)
 	}
-	defer func() { _, _ = conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, migrateLockKey) }()
+	defer func() { _, _ = conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, MigrateLockKey) }()
 
 	goose.SetBaseFS(migrationsFS)
 	if err := goose.SetDialect("postgres"); err != nil {

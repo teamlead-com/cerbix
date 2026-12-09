@@ -23,8 +23,14 @@ import (
 func TestDormantBindingCannotEscapeTenancy(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
 	f := seedProjection(t, st, ctx)
-	org2, _ := st.CreateOrganization(ctx, "other", "Other")
-	proj2, _ := st.CreateProject(ctx, org2.ID, "p2", "P2")
+	org2, err := st.CreateOrganization(ctx, "other", "Other")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj2, err := st.CreateProject(ctx, org2.ID, "p2", "P2")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	alien, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj2.ID, Name: "alien-http", Type: domain.MonitorHTTP,
@@ -60,7 +66,7 @@ func TestDormantBindingCannotEscapeTenancy(t *testing.T) {
 	// The legitimate shape still works: a purely manual component with neither.
 	if _, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "Third-party CDN",
-	}); err != nil {
+	}, fixtureActor); err != nil {
 		t.Fatalf("a plain manual component was refused: %v", err)
 	}
 }
@@ -169,14 +175,14 @@ func TestDeletingARenderedMonitorTurnsItsComponentManual(t *testing.T) {
 	f := seedProjection(t, st, ctx)
 	active, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "Payments API", MonitorID: f.monitorID,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("active component: %v", err)
 	}
 	// A second component holds the SAME monitor as a dormant binding behind a service source.
 	dormantHolder, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageProj, Name: "Checkout", ServiceID: f.serviceID,
-	})
+	}, fixtureActor)
 	if err != nil {
 		t.Fatalf("service component: %v", err)
 	}
@@ -229,11 +235,11 @@ func TestProjectCascadeAdvancesTheSurvivingPageGeneration(t *testing.T) {
 	}
 	if _, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: f.pageOrg, Name: "Victim", ServiceID: victimSvc.ID,
-	}); err != nil {
+	}, fixtureActor); err != nil {
 		t.Fatalf("victim component: %v", err)
 	}
 	// A survivor on the same page, whose operator holds a preview.
-	survivor, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageOrg, Name: "Survivor"})
+	survivor, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageOrg, Name: "Survivor"}, fixtureActor)
 	if err != nil {
 		t.Fatalf("survivor: %v", err)
 	}
@@ -243,7 +249,7 @@ func TestProjectCascadeAdvancesTheSurvivingPageGeneration(t *testing.T) {
 		t.Fatalf("preview: %v", err)
 	}
 
-	if err := st.DeleteProject(ctx, f.orgID, f.otherProj); err != nil {
+	if err := st.DeleteProject(ctx, f.orgID, f.otherProj, fixtureActor); err != nil {
 		t.Fatalf("delete project: %v", err)
 	}
 	if gen := pageGeneration(t, st, ctx, f.pageOrg); gen == plan.PageGeneration {
@@ -268,7 +274,7 @@ func TestProjectCascadeAdvancesTheSurvivingPageGeneration(t *testing.T) {
 func TestComponentMutationsCannotDeadlock(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
 	f := seedProjection(t, st, ctx)
-	c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "A"})
+	c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "A"}, fixtureActor)
 	if err != nil {
 		t.Fatalf("component: %v", err)
 	}
@@ -290,7 +296,7 @@ func TestComponentMutationsCannotDeadlock(t *testing.T) {
 	go func() {
 		_, err := st.UpdateComponent(ctx, f.orgID, domain.Component{
 			ID: c.ID, StatusPageID: c.StatusPageID, Name: "A renamed",
-		})
+		}, fixtureActor)
 		t2done <- err
 	}()
 	// Give T2 time to reach whatever it locks first.
@@ -370,18 +376,18 @@ func TestPageComponentCeilingOnlyShrinks(t *testing.T) {
 		t.Fatalf("ceiling = %d before any removal, want 60", ceiling(t, st, ctx, f.pageProj))
 	}
 	// One remediation: 60 → 59, and the page cannot grow back.
-	if err := st.DeleteComponent(ctx, ids[0]); err != nil {
+	if err := st.DeleteComponent(ctx, ids[0], fixtureActor); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 	if got := ceiling(t, st, ctx, f.pageProj); got != 59 {
 		t.Fatalf("ceiling = %d after removing one of 60, want 59", got)
 	}
-	if _, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "regrow"}); !errors.Is(err, ErrPageComponentCeiling) {
+	if _, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "regrow"}, fixtureActor); !errors.Is(err, ErrPageComponentCeiling) {
 		t.Fatalf("the page regrew to its old size: %v", err)
 	}
 	// Repeated remediation keeps working, and stops at the floor of 50.
 	for i := 1; i <= 15; i++ {
-		if err := st.DeleteComponent(ctx, ids[i]); err != nil {
+		if err := st.DeleteComponent(ctx, ids[i], fixtureActor); err != nil {
 			t.Fatalf("delete %d: %v", i, err)
 		}
 	}
@@ -407,7 +413,7 @@ func TestPageComponentCeilingOnlyShrinks(t *testing.T) {
 func TestCountersMoveOnEveryMutation(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
 	f := seedProjection(t, st, ctx)
-	c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "one"})
+	c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageProj, Name: "one"}, fixtureActor)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -466,12 +472,12 @@ func ceiling(t *testing.T, st *Store, ctx context.Context, pageID string) int {
 func TestMovingAComponentBumpsBothPages(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
 	f := seedProjection(t, st, ctx)
-	c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageOrg, Name: "Mover"})
+	c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageOrg, Name: "Mover"}, fixtureActor)
 	if err != nil {
 		t.Fatalf("component: %v", err)
 	}
 	// A neighbour on the SOURCE page whose operator holds a preview.
-	neighbour, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageOrg, Name: "Neighbour"})
+	neighbour, err := st.CreateComponent(ctx, domain.Component{StatusPageID: f.pageOrg, Name: "Neighbour"}, fixtureActor)
 	if err != nil {
 		t.Fatalf("neighbour: %v", err)
 	}

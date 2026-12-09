@@ -1,7 +1,8 @@
 import { flushPromises, mount } from "@vue/test-utils";
 import { nextTick, reactive } from "vue";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { UserFacingError } from "@/lib/apiResult";
 import DashboardView from "@/views/DashboardView.vue";
 
 const apiMock = vi.hoisted(() => ({ GET: vi.fn() }));
@@ -418,7 +419,7 @@ describe("Dashboard onboarding", () => {
       if (initCalls === 1) {
         reactiveWorkspace.transitionError =
           "Could not load projects for the selected organization.";
-        throw new Error("first project read failed");
+        throw new UserFacingError("first project read failed");
       }
       expect(force).toBe(true);
       reactiveWorkspace.transitionError = "";
@@ -479,7 +480,7 @@ describe("Dashboard onboarding", () => {
       initCalls++;
       if (initCalls === 1) {
         reactiveWorkspace.transitionError = "Could not load projects for the selected organization.";
-        throw new Error("first project read failed");
+        throw new UserFacingError("first project read failed");
       }
     });
 
@@ -493,5 +494,49 @@ describe("Dashboard onboarding", () => {
 
     expect(initCalls).toBe(1);
     expect(wrapper.text()).toContain("first project read failed");
+  });
+});
+
+// iter-0232 round 5, open defect 11. A test of this file left its Dashboard mounted; a Dashboard whose
+// guide waits for a first result polls on a real 2 s timer, and on a loaded machine that timer fired in a
+// LATER test: it called the later test's `ws.init` (":411 — init called 3 times instead of 2") or its
+// freshly reset `api.GET`, which returns undefined ("Cannot read properties of undefined (reading
+// 'catch')", unhandled, from `pollOnboarding`). Every wrapper is unmounted when its test ends
+// (`enableAutoUnmount` in vitest.setup.ts); these two tests, in this order, hold it with fake timers
+// instead of the machine's speed.
+describe("a Dashboard ends with its test", () => {
+  beforeEach(() => {
+    apiMock.GET.mockReset();
+    workspaceMock.orgs = [{ id: "o1", name: "Acme" }];
+    workspaceMock.orgId = "o1";
+    workspaceMock.projectId = "p1";
+    workspaceMock.transitionPending = false;
+    workspaceMock.transitionError = "";
+    workspaceMock.init.mockReset().mockResolvedValue(undefined);
+  });
+  afterAll(() => {
+    vi.useRealTimers();
+  });
+
+  it("a guide that waits for a first result arms its poll", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    apiMock.GET.mockImplementation((path: string) =>
+      Promise.resolve(path.includes("/monitors/{monitorID}/heartbeats") ? { data: [] } : response(path)),
+    );
+    const wrapper = mount(DashboardView, {
+      global: { stubs: { RouterLink: { props: ["to"], template: "<a><slot /></a>" } } },
+    });
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="onboarding-guide"]').exists()).toBe(true);
+    expect(vi.getTimerCount(), "the 2 s poll is armed").toBe(1);
+  });
+
+  it("and the poll ends with that test: nothing of the next test is called", async () => {
+    vi.advanceTimersByTime(60_000);
+    await flushPromises();
+
+    expect(apiMock.GET).not.toHaveBeenCalled();
+    expect(workspaceMock.init).not.toHaveBeenCalled();
   });
 });

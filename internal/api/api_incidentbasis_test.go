@@ -129,7 +129,7 @@ func TestTheBasisAppearsNowhereElse(t *testing.T) {
 
 func TestNoRouteEditsAnExistingIncidentsImpact(t *testing.T) {
 	fs := seededStore()
-	fs.incidents["incR"] = domain.Incident{ID: "incR", ProjectID: "p1", Title: "done",
+	fs.incidents["inc-resolved"] = domain.Incident{ID: "inc-resolved", ProjectID: "p1", Title: "done",
 		Status: domain.IncidentResolved, Impact: domain.ImpactMinor, Source: domain.SourceManual}
 	h := newHandler(fs)
 
@@ -137,7 +137,7 @@ func TestNoRouteEditsAnExistingIncidentsImpact(t *testing.T) {
 		`{"body":"x","impact":"critical"}`); rec.Code != http.StatusBadRequest {
 		t.Errorf("update with impact = %d, want 400: %s", rec.Code, rec.Body.String())
 	}
-	if rec := do(h, p1Editor, http.MethodPut, "/api/v1/incidents/incR/postmortem",
+	if rec := do(h, p1Editor, http.MethodPut, "/api/v1/incidents/inc-resolved/postmortem",
 		`{"body":"x","impact":"critical"}`); rec.Code != http.StatusBadRequest {
 		t.Errorf("postmortem with impact = %d, want 400: %s", rec.Code, rec.Body.String())
 	}

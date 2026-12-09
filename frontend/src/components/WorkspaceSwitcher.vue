@@ -52,7 +52,21 @@ function pickProject(id: string) {
 }
 
 async function retry() {
-  if (!failedOrgId.value) return;
+  if (!failedOrgId.value) {
+    // iter-0232 round 4, item 13: no organization failed — the organizations themselves could not be
+    // read, and Retry did nothing. It reads them again; a failure keeps the menu open on the store's
+    // sentence, which it shows.
+    try {
+      await ws.init(true);
+    } catch {
+      return;
+    }
+    if (ws.orgId) {
+      close();
+      emit("organization-selected", ws.orgId);
+    }
+    return;
+  }
   if (await ws.selectOrg(failedOrgId.value)) {
     close();
     emit("organization-selected", failedOrgId.value);

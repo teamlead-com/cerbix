@@ -11,17 +11,32 @@ import (
 
 func TestListAllUsers(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
-	admin, _ := st.CreateLocalUser(ctx, "root@x.com", "Root", "hash", true)
-	ada, _ := upsertHuman(ctx, st, "https://idp.test", "sub-ada", "ada@x.com", "Ada")
-	orphan, _ := upsertHuman(ctx, st, "https://idp.test", "sub-orphan", "lone@x.com", "Lone Wolf")
+	admin, err := st.CreateLocalUser(ctx, "root@x.com", "Root", "hash", true)
+	if err != nil {
+		t.Fatalf("CreateLocalUser: %v", err)
+	}
+	ada, err := upsertHuman(ctx, st, "https://idp.test", "sub-ada", "ada@x.com", "Ada")
+	if err != nil {
+		t.Fatalf("upsert user ada: %v", err)
+	}
+	orphan, err := upsertHuman(ctx, st, "https://idp.test", "sub-orphan", "lone@x.com", "Lone Wolf")
+	if err != nil {
+		t.Fatalf("upsert user orphan: %v", err)
+	}
 
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: admin.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin}); err != nil {
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: admin.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin}, storeFixtureActor); err != nil {
 		t.Fatalf("org membership: %v", err)
 	}
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: ada.ID, OrgID: org.ID, ProjectID: proj.ID, Role: domain.RoleViewer}); err != nil {
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: ada.ID, OrgID: org.ID, ProjectID: proj.ID, Role: domain.RoleViewer}, storeFixtureActor); err != nil {
 		t.Fatalf("project membership: %v", err)
 	}
 
@@ -72,9 +87,15 @@ func TestListAllUsers(t *testing.T) {
 
 func TestDeleteUserCascades(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	u, _ := st.CreateLocalUser(ctx, "gone@x.com", "Gone", "hash", false)
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: u.ID, OrgID: org.ID, Role: domain.RoleEditor}); err != nil {
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	u, err := st.CreateLocalUser(ctx, "gone@x.com", "Gone", "hash", false)
+	if err != nil {
+		t.Fatalf("CreateLocalUser: %v", err)
+	}
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: u.ID, OrgID: org.ID, Role: domain.RoleEditor}, storeFixtureActor); err != nil {
 		t.Fatalf("membership: %v", err)
 	}
 	// An audit entry by this user must survive with a NULL actor.
@@ -82,20 +103,30 @@ func TestDeleteUserCascades(t *testing.T) {
 		t.Fatalf("audit: %v", err)
 	}
 
-	if err := st.DeleteUser(ctx, u.ID); err != nil {
+	if err := st.DeleteUser(ctx, u.ID, storeFixtureActor); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 	if _, err := st.GetUser(ctx, u.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("user still readable: %v", err)
 	}
-	if members, _ := st.ListOrgMembers(ctx, org.ID); len(members) != 0 {
+	if members, err := st.ListOrgMembers(ctx, org.ID); err != nil {
+		t.Fatalf("ListOrgMembers: %v", err)
+	} else if len(members) != 0 {
 		t.Fatalf("memberships not cascaded: %+v", members)
 	}
+	// The fixture's grant wrote its own member.add row, naming the fixture's token (iter-0232 round 7,
+	// step 13); the entry the person wrote is the one with target "x".
 	entries, err := st.ListAuditByOrg(ctx, org.ID, 10)
-	if err != nil || len(entries) != 1 || entries[0].ActorUserID != "" {
-		t.Fatalf("audit after delete = %+v (err %v), want 1 entry with NULL actor", entries, err)
+	var theirs []domain.AuditEntry
+	for _, e := range entries {
+		if e.Target == "x" {
+			theirs = append(theirs, e)
+		}
 	}
-	if err := st.DeleteUser(ctx, u.ID); !errors.Is(err, store.ErrNotFound) {
+	if err != nil || len(theirs) != 1 || theirs[0].ActorUserID != "" {
+		t.Fatalf("audit after delete = %+v (err %v), want the person's 1 entry with NULL actor", entries, err)
+	}
+	if err := st.DeleteUser(ctx, u.ID, storeFixtureActor); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("second delete = %v, want ErrNotFound", err)
 	}
 }
@@ -105,17 +136,24 @@ func TestCountGlobalAdminsAndNullOrgAudit(t *testing.T) {
 	if n, err := st.CountGlobalAdmins(ctx); err != nil || n != 0 {
 		t.Fatalf("empty count = %d (err %v)", n, err)
 	}
-	a, _ := st.CreateLocalUser(ctx, "a@x.com", "A", "hash", true)
+	a, err := st.CreateLocalUser(ctx, "a@x.com", "A", "hash", true)
+	if err != nil {
+		t.Fatalf("CreateLocalUser: %v", err)
+	}
 	if _, err := st.CreateLocalUser(ctx, "b@x.com", "B", "hash", false); err != nil {
 		t.Fatalf("create b: %v", err)
 	}
-	if n, _ := st.CountGlobalAdmins(ctx); n != 1 {
+	if n, err := st.CountGlobalAdmins(ctx); err != nil {
+		t.Fatalf("CountGlobalAdmins: %v", err)
+	} else if n != 1 {
 		t.Fatalf("count = %d, want 1", n)
 	}
 	if err := st.SetGlobalAdmin(ctx, a.ID, false); err != nil {
 		t.Fatalf("demote: %v", err)
 	}
-	if n, _ := st.CountGlobalAdmins(ctx); n != 0 {
+	if n, err := st.CountGlobalAdmins(ctx); err != nil {
+		t.Fatalf("CountGlobalAdmins: %v", err)
+	} else if n != 0 {
 		t.Fatalf("count after demote = %d, want 0", n)
 	}
 	// Instance-level audit rows (empty org) are accepted after migration 00047.
@@ -126,8 +164,14 @@ func TestCountGlobalAdminsAndNullOrgAudit(t *testing.T) {
 
 func TestInsertHeartbeatForDeletedMonitor(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "gone", Type: domain.MonitorTCP, Target: "localhost:1",
@@ -148,8 +192,14 @@ func TestInsertHeartbeatForDeletedMonitor(t *testing.T) {
 
 func TestInsertHeartbeatsBulkSkipsDeletedMonitor(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	live, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "live", Type: domain.MonitorTCP, Target: "localhost:1",
@@ -158,11 +208,14 @@ func TestInsertHeartbeatsBulkSkipsDeletedMonitor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create live: %v", err)
 	}
-	gone, _ := st.CreateMonitor(ctx, domain.Monitor{
+	gone, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "gone", Type: domain.MonitorTCP, Target: "localhost:2",
 		IntervalSeconds: 30, TimeoutSeconds: 5, Region: domain.DefaultRegion,
 	})
+	if err != nil {
+		t.Fatalf("create monitor gone: %v", err)
+	}
 	if err := st.DeleteMonitor(ctx, gone.ID); err != nil {
 		t.Fatalf("delete gone: %v", err)
 	}

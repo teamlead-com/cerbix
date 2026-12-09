@@ -253,11 +253,11 @@ describe("GateDecisionsView — refusals render as themselves (check 3)", () => 
     expect(t(w, "gate-decisions-error").attributes("data-status")).toBe("429");
   });
 
-  it("a network failure: the transport's words, verbatim, status 0", async () => {
+  it("a network failure: one fixed sentence, never the browser's words, status 0", async () => {
     serve(() => Promise.reject(new Error("Failed to fetch")));
     const w = mountView();
     await settle();
-    expect(t(w, "gate-decisions-error").text()).toBe("Could not reach the server: Failed to fetch");
+    expect(t(w, "gate-decisions-error").text()).toBe("Could not reach the server.");
     expect(t(w, "gate-decisions-error").attributes("data-status")).toBe("0");
   });
 

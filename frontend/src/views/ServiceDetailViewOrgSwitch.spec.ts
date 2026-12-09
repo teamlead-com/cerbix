@@ -135,7 +135,7 @@ describe("ServiceDetailView — organization and project switch (iter-0223)", ()
 
     Object.assign(wsMock.ws, { orgId: "orgB", projectId: "pB" });
     await settle();
-    read("pB").resolve({ error: { error: "not_found" } });
+    read("pB").resolve({ error: { error: "not_found" }, response: { ok: false, status: 404 } });
     await settle();
     expect(w.text()).toContain("This service does not exist");
     expect(w.text()).not.toContain("Checkout");

@@ -304,11 +304,11 @@ func forceChainRace(t *testing.T, st *Store, ctx context.Context, hold lockOrder
 func newLockOrderOrgPageComponent(t *testing.T, st *Store, ctx context.Context, lt lockOrderTenant, slug string) (domain.StatusPage, domain.Component, domain.Service) {
 	t.Helper()
 	svc := newLockOrderService(t, st, ctx, lt.project, "svc-"+slug)
-	page, err := st.CreateStatusPage(ctx, domain.StatusPage{OrgID: lt.org, Slug: "lo-" + slug, Title: slug, Visibility: domain.VisibilityPublic})
+	page, err := st.CreateStatusPage(ctx, domain.StatusPage{OrgID: lt.org, Slug: "lo-" + slug, Title: slug, Visibility: domain.VisibilityPublic}, fixtureActor)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: page.ID, Name: "API", ServiceID: svc.ID})
+	c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: page.ID, Name: "API", ServiceID: svc.ID}, fixtureActor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,7 +330,7 @@ func TestDeleteProjectDoesNotDeadlockWithDeleteOrganizationOverAnOrganizationPag
 		{"DeleteProject/org page", []string{byOrgDeletion}, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
 			lt := newLockOrderTenant(t, st, ctx, "")
 			page, _, _ := newLockOrderOrgPageComponent(t, st, ctx, lt, "org")
-			r := lt.rig(func(ctx context.Context) error { return st.deleteProjectOnce(ctx, lt.org, lt.project) })
+			r := lt.rig(func(ctx context.Context) error { return st.deleteProjectOnce(ctx, lt.org, lt.project, fixtureActor) })
 			r.holds = map[string]lockOrderHold{byOrgDeletion: holdRow("status_pages", page.ID)}
 			return r
 		}},
@@ -350,11 +350,11 @@ func TestProjectDeletionsDoNotDeadlockOverSharedOrganizationPages(t *testing.T) 
 			}
 			s1 := newLockOrderService(t, st, ctx, lt.project, "one")
 			s2 := newLockOrderService(t, st, ctx, second.ID, "two")
-			a, err := st.CreateStatusPage(ctx, domain.StatusPage{OrgID: lt.org, Slug: "lo-a", Title: "A", Visibility: domain.VisibilityPublic})
+			a, err := st.CreateStatusPage(ctx, domain.StatusPage{OrgID: lt.org, Slug: "lo-a", Title: "A", Visibility: domain.VisibilityPublic}, fixtureActor)
 			if err != nil {
 				t.Fatal(err)
 			}
-			b, err := st.CreateStatusPage(ctx, domain.StatusPage{OrgID: lt.org, Slug: "lo-b", Title: "B", Visibility: domain.VisibilityPublic})
+			b, err := st.CreateStatusPage(ctx, domain.StatusPage{OrgID: lt.org, Slug: "lo-b", Title: "B", Visibility: domain.VisibilityPublic}, fixtureActor)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -364,11 +364,11 @@ func TestProjectDeletionsDoNotDeadlockOverSharedOrganizationPages(t *testing.T) 
 				{StatusPageID: b.ID, Name: "two on B", ServiceID: s2.ID},
 				{StatusPageID: a.ID, Name: "two on A", ServiceID: s2.ID},
 			} {
-				if _, err := st.CreateComponent(ctx, c); err != nil {
+				if _, err := st.CreateComponent(ctx, c, fixtureActor); err != nil {
 					t.Fatal(err)
 				}
 			}
-			r := lt.rig(func(ctx context.Context) error { return st.deleteProjectOnce(ctx, lt.org, second.ID) })
+			r := lt.rig(func(ctx context.Context) error { return st.deleteProjectOnce(ctx, lt.org, second.ID, fixtureActor) })
 			r.holds = map[string]lockOrderHold{byProjectDeletion: holdRow("status_pages", a.ID)}
 			return r
 		}},
@@ -390,14 +390,14 @@ func TestComponentWritersDoNotDeadlockWithTheirSourceProjectsDeletion(t *testing
 			_, c, _ := newLockOrderOrgPageComponent(t, st, ctx, lt, "upd")
 			c.Name = "API (renamed)"
 			return onComponent(lt.rig(func(ctx context.Context) error {
-				_, err := st.UpdateComponent(ctx, lt.org, c)
+				_, err := st.UpdateComponent(ctx, lt.org, c, fixtureActor)
 				return err
 			}), c.ID)
 		}},
 		{"DeleteComponent", proj, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
 			lt := newLockOrderTenant(t, st, ctx, "")
 			_, c, _ := newLockOrderOrgPageComponent(t, st, ctx, lt, "del")
-			return onComponent(lt.rig(func(ctx context.Context) error { return st.DeleteComponent(ctx, c.ID) }), c.ID)
+			return onComponent(lt.rig(func(ctx context.Context) error { return st.DeleteComponent(ctx, c.ID, fixtureActor) }), c.ID)
 		}},
 		{"ConfirmComponentConversion/to manual", proj, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
 			lt := newLockOrderTenant(t, st, ctx, "")
@@ -415,7 +415,7 @@ func TestComponentWritersDoNotDeadlockWithTheirSourceProjectsDeletion(t *testing
 		{"DeleteStatusPage/org page", proj, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
 			lt := newLockOrderTenant(t, st, ctx, "")
 			page, c, _ := newLockOrderOrgPageComponent(t, st, ctx, lt, "page")
-			return onComponent(lt.rig(func(ctx context.Context) error { return st.DeleteStatusPage(ctx, page.ID) }), c.ID)
+			return onComponent(lt.rig(func(ctx context.Context) error { return st.DeleteStatusPage(ctx, page.ID, fixtureActor) }), c.ID)
 		}},
 	})
 }
@@ -431,7 +431,9 @@ func TestSystemResolveDoesNotDeadlockUnderAnotherCascadeOrder(t *testing.T) {
 	})
 	both := []string{byOrgDeletion, byProjectDeletion}
 	runLockOrderCasesOn(t, storeFor, []lockOrderCase{
-		{"AddIncidentUpdateBySystem/resolve", both, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
+		// The reconciler's door (iter-0232 round 3): the tenant, the monitor's row, then the incident
+		// and its ACK codes.
+		{"ResolveAutoIncidentOfTransition", both, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
 			c, err := secret.New(randKey(t))
 			if err != nil {
 				t.Fatal(err)
@@ -440,18 +442,24 @@ func TestSystemResolveDoesNotDeadlockUnderAnotherCascadeOrder(t *testing.T) {
 			lt := newLockOrderTenant(t, st, ctx, "")
 			w := phoneChannelWorld{st: st, ctx: ctx, c: c, org: lt.org, project: lt.project, admin: lt.user, actor: lt.actor}
 			w.telephony(t, true, domain.TelephonyProviderTwilio)
-			ch := w.numberChannel(t, domain.ChannelSMS, "+15550100777")
-			inc := newLockOrderIncident(t, st, ctx, lt)
+			ch := w.numberChannel(t, domain.ChannelSMS, "+15550100778")
+			m := newLockOrderMonitor(t, st, ctx, lt.project, "web")
+			owedTransition(t, st, ctx, st.pool, m.ID, domain.StatusDown)
+			inc, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{ProjectID: lt.project, MonitorID: m.ID,
+				Title: "web is down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "auto")
+			if err != nil {
+				t.Fatal(err)
+			}
+			up := owedTransition(t, st, ctx, st.pool, m.ID, domain.StatusUp)
 			var delivery string
 			if err := st.pool.QueryRow(ctx, `INSERT INTO phone_deliveries (project_id, channel_id, incident_id, number_hash,
 				    number_masked, kind, alert_kind, reason, segments, attempts, ack_code, ack_open)
-				VALUES ($1, $2, $3, 'h', '+1•••••0777', 'sms', 'down', 'sent', 1, 1, '482193', true) RETURNING id::text`,
+				VALUES ($1, $2, $3, 'h', '+1•••••0778', 'sms', 'down', 'sent', 1, 1, '482194', true) RETURNING id::text`,
 				lt.project, ch.ID, inc.ID).Scan(&delivery); err != nil {
 				t.Fatalf("seed delivery: %v", err)
 			}
 			r := lt.rig(func(ctx context.Context) error {
-				_, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{IncidentID: inc.ID,
-					Status: domain.IncidentResolved, Body: "recovered", Author: "system"})
+				_, err := st.ResolveAutoIncidentOfTransition(ctx, m.ID, up, "recovered", "system")
 				return err
 			})
 			hold := holdRow("phone_deliveries", delivery)
@@ -581,11 +589,11 @@ func TestMachineFlipTakesItsTenantsBeforeItsUserRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: machine.ID, OrgID: lt.org, Role: domain.RoleOrgAdmin}); err != nil {
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: machine.ID, OrgID: lt.org, Role: domain.RoleOrgAdmin}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: machine.ID, OrgID: lt.org, ProjectID: lt.project,
-		Role: domain.RoleProjectAdmin}); err != nil {
+		Role: domain.RoleProjectAdmin}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	holder, err := st.pool.Begin(ctx)
@@ -776,7 +784,7 @@ func TestMonitorRetirementTakesEveryRemainingMemberBeforeAService(t *testing.T) 
 	declare := func(svc string, monitors, sli []string, expected int64, from time.Time) {
 		t.Helper()
 		if _, _, err := st.PutServiceDeclaration(ctx, lt.project, svc, domain.ServiceDeclaration{Monitors: monitors, SLI: sli},
-			expected, DeclarationOptions{CreatedBy: "op", BackfillFrom: from}); err != nil {
+			expected, DeclarationOptions{CreatedBy: "op", BackfillFrom: from}, fixtureActor); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -807,7 +815,7 @@ func TestServiceDeletionTakesItsSupersededMonitorsBeforeTheService(t *testing.T)
 	svc := newLockOrderService(t, st, ctx, lt.project, "svc-sup")
 	if _, _, err := st.PutServiceDeclaration(ctx, lt.project, svc.ID, domain.ServiceDeclaration{
 		Monitors: []string{m.ID}, SLI: []string{m.ID}}, 0,
-		DeclarationOptions{CreatedBy: "op", BackfillFrom: time.Now().Add(-10 * time.Minute)}); err != nil {
+		DeclarationOptions{CreatedBy: "op", BackfillFrom: time.Now().Add(-10 * time.Minute)}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.pool.Exec(ctx, `UPDATE monitors SET superseded_by_service_id = $2 WHERE id = $1`, m.ID, svc.ID); err != nil {
@@ -816,7 +824,7 @@ func TestServiceDeletionTakesItsSupersededMonitorsBeforeTheService(t *testing.T)
 	ts := governingFrom(t, st, ctx, svc.ID).Add(30 * time.Second)
 	hb := domain.Heartbeat{MonitorID: m.ID, Ts: ts, Up: true, ExecutionRevision: resultRevision(t, st, ctx, m.ID)}
 	answers := forceChainRace(t, st, ctx, holdMonitor(m.ID), recordResultStep(st, hb),
-		func(ctx context.Context) error { return st.deleteServiceOnce(ctx, lt.project, svc.ID) })
+		func(ctx context.Context) error { return st.deleteServiceOnce(ctx, lt.project, svc.ID, lt.actor) })
 	assertNoResultCycle(t, answers, "the service deletion")
 	if n := countSQL(t, st, ctx, `SELECT count(*) FROM services WHERE id = $1`, svc.ID); n != 0 {
 		t.Fatal("the service is still there")

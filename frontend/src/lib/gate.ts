@@ -10,8 +10,8 @@
 //     adds no colour, and status is never colour alone: dot + text, always.
 //   * how a chip is drawn (CHIP_*), and how a reason's TONE follows the D4 algebra (reasonTone).
 //   * how a refusal is spelled (GATE_ERROR_TEXT, describeFailure): one code→message map, the
-//     Retry-After of a 429, the transport's own words for a network failure, an unknown code
-//     verbatim — never swallowed.
+//     Retry-After of a 429, one fixed sentence for a network failure (never the browser's text,
+//     iter-0232 round 4 item 8), an unknown code verbatim — never swallowed.
 import type { components } from "@/api/schema";
 import { isoInstant, localDatetimeInputValue } from "@/lib/datekeys";
 import { textLength } from "@/lib/textBounds";
@@ -360,7 +360,7 @@ export interface GateFailure {
   code: string;
   /** `Retry-After` in whole seconds, when the server sent one (429). */
   retryAfter: number | null;
-  /** The transport's own words when `status` is 0 (see `transportFailure`); absent for an HTTP refusal. */
+  /** The network failure's sentence when `status` is 0 (see `transportFailure`); absent for an HTTP refusal. */
   message?: string;
 }
 
@@ -395,10 +395,18 @@ export function isAbort(e: unknown): boolean {
   return (e instanceof DOMException && e.name === "AbortError") || (e instanceof Error && e.name === "AbortError");
 }
 
-/** The transport's own words, verbatim — a network failure is never paraphrased into a guess. */
-export function transportFailure(e: unknown): string {
-  const msg = e instanceof Error ? e.message : String(e);
-  return `Could not reach the server: ${msg || "network error"}`;
+/** What every surface says when a request got no answer at all. */
+export const TRANSPORT_FAILURE_TEXT = "Could not reach the server.";
+
+/**
+ * A request that got no answer — rejected by the browser, aborted by our own deadline — said in one
+ * fixed sentence. iter-0232 round 4, item 8: the browser's text ("Failed to fetch", "NetworkError when
+ * attempting to fetch resource.", "Load failed") differs per browser and says nothing more to an
+ * operator, so it is never shown. The thrown value is taken so that every caller hands over what it
+ * caught, and is not read.
+ */
+export function transportFailure(_thrown: unknown): string {
+  return TRANSPORT_FAILURE_TEXT;
 }
 
 /** A thrown transport error as a failure the same reader can spell. */
@@ -419,7 +427,7 @@ export function isConflict(f: GateFailure): boolean {
  * caller's own sentence, because "does not exist" means a different thing for a project, a decision
  * and a service — or the code's, when the caller gave none; 429 carries `Retry-After` when present;
  * a 503 and every other code is its code's sentence, or the body verbatim when the code is
- * unfamiliar; a transport failure is the transport's own words.
+ * unfamiliar; a transport failure is `transportFailure`'s fixed sentence.
  */
 export function describeFailure(
   f: GateFailure,

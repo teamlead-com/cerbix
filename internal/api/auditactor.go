@@ -1,6 +1,8 @@
 package api
 
 import (
+	"net/http"
+
 	"github.com/teamlead-com/cerbix/internal/authz"
 	"github.com/teamlead-com/cerbix/internal/store"
 )
@@ -18,4 +20,11 @@ func auditActor(p authz.Principal) store.AuditActor {
 		ViaToken:    p.ViaToken,
 		Label:       p.AuditActorLabel(),
 	}
+}
+
+// requestActor is auditActor of the request's principal, for a handler that hands the store nothing
+// else of it.
+func (h *Handler) requestActor(r *http.Request) store.AuditActor {
+	p, _ := h.principal(r)
+	return auditActor(p)
 }

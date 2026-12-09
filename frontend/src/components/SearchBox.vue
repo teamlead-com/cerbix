@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref } from "vue";
 import { useRouter } from "vue-router";
 import { api } from "@/api/client";
+import { unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import { useWorkspace } from "@/stores/workspace";
 
@@ -83,7 +84,8 @@ async function runSearch(term: string, mine: number) {
       params: { query: { q: term } },
       signal: controller.signal,
     });
-    if (res.error || (res.response && !res.response.ok)) throw new Error("Search request failed");
+    // iter-0232 round 4, item 14: a 2xx without a body is no answer either — it said "No matches".
+    if (unread(res)) throw new Error("Search request failed");
     if (!isCurrent(mine, request)) return;
     hits.value = res.data?.hits ?? [];
     announce(

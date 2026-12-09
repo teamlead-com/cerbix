@@ -17,10 +17,16 @@ import (
 // scope pages now.
 func TestProjectObjectiveIsStoredAndCannotPage(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
-	t1, err := st.UpsertProjectSLATarget(ctx, proj.ID, "30d", 99.9)
+	t1, err := st.UpsertProjectSLATarget(ctx, proj.ID, "30d", 99.9, fixtureActor)
 	if err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
@@ -31,7 +37,7 @@ func TestProjectObjectiveIsStoredAndCannotPage(t *testing.T) {
 		t.Errorf("a project target was stored with burn alerting: %+v", t1)
 	}
 	// The upsert REPLACES the objective rather than creating a second row for the same window.
-	if _, err := st.UpsertProjectSLATarget(ctx, proj.ID, "30d", 99.95); err != nil {
+	if _, err := st.UpsertProjectSLATarget(ctx, proj.ID, "30d", 99.95, fixtureActor); err != nil {
 		t.Fatalf("re-upsert: %v", err)
 	}
 	var rows int

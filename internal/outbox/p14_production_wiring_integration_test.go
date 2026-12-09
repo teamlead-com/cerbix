@@ -96,7 +96,7 @@ func TestP14NoPhoneProjectGoldenProductionWiring(t *testing.T) {
 				Enabled: true, Provider: domain.TelephonyProviderTwilio, PublicBaseURL: "https://cerbix.p14.example",
 				Twilio: domain.TelephonyTwilio{AccountSID: p14AccountSID,
 					AuthToken: "p14-token", From: "+15005550006"},
-			}, domain.TelephonySaveOptions{}); err != nil {
+			}, domain.TelephonySaveOptions{}, fixtureAuditActor); err != nil {
 				t.Fatalf("save telephony: %v", err)
 			}
 			if ts := settingsSvc.Telephony(); !ts.Enabled || ts.Provider != domain.TelephonyProviderTwilio {

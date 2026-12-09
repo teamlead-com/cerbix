@@ -130,9 +130,15 @@ func TestCompositeQuorumTranslation(t *testing.T) {
 			regions: map[string]int{domain.DefaultRegion: 2, "eu": 2},
 			wantErr: ErrCompositeQuorumNotTranslatable,
 		},
+		// A quorum outside 1..members is its own refusal, not the multi-region one (iter-0232 round 7,
+		// step 11): the children here are all in one region.
 		{
 			mode: "quorum", quorum: "9", members: 3, regions: single,
-			wantErr: ErrCompositeQuorumNotTranslatable,
+			wantErr: ErrCompositeQuorumOutOfRange,
+		},
+		{
+			mode: "quorum", quorum: "2", members: 1, regions: single,
+			wantErr: ErrCompositeQuorumOutOfRange,
 		},
 	}
 	for _, c := range cases {
@@ -144,6 +150,13 @@ func TestCompositeQuorumTranslation(t *testing.T) {
 		if c.wantErr != nil {
 			if !errors.Is(err, c.wantErr) {
 				t.Errorf("mode=%s quorum=%s: err = %v, want %v", c.mode, c.quorum, err, c.wantErr)
+			}
+			// Each refusal is the one it names: the region sentence only for children in more than
+			// one region, the range sentence only for a quorum outside 1..members.
+			for _, other := range []error{ErrCompositeQuorumNotTranslatable, ErrCompositeQuorumOutOfRange} {
+				if other != c.wantErr && errors.Is(err, other) {
+					t.Errorf("mode=%s quorum=%s: err = %v is also %v", c.mode, c.quorum, err, other)
+				}
 			}
 			continue
 		}
@@ -326,7 +339,7 @@ func TestCompositeLifecycleScopeAndFileOwnership(t *testing.T) {
 	if _, err := st.SetMonitorSuccessor(ctx, f.projectID, comp.ID, f.serviceID, convActor); err != nil {
 		t.Fatalf("re-annotate: %v", err)
 	}
-	if err := st.DeleteService(ctx, f.projectID, f.serviceID); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, f.serviceID, fixtureActor); err != nil {
 		t.Fatalf("delete service: %v", err)
 	}
 	after, err := st.GetMonitor(ctx, comp.ID)

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -306,6 +307,27 @@ func TestCompositeWithoutLookup(t *testing.T) {
 	}
 }
 
+// TestCompositeWithoutChildrenIsDown pins what a composite with no child does (iter-0232 round 6,
+// P1-1: migration 00128 pauses a quorum composite left with none; since round 7 any composite). Its check is a down result with a
+// fixed message, in every mode, and the children's statuses are not read. Recorded like any other
+// down result, it takes the monitor down and notifies.
+func TestCompositeWithoutChildrenIsDown(t *testing.T) {
+	r := NewRunner().WithChildStatus(func(context.Context, []string) (map[string]domain.MonitorStatus, error) {
+		t.Fatal("the children's statuses were read for a composite with no child")
+		return nil, nil
+	})
+	for _, config := range []map[string]string{
+		{"children": "", "mode": "quorum", "quorum": "2"},
+		{"children": " , ,", "mode": "all"},
+		{"mode": "any"},
+	} {
+		m := domain.Monitor{ID: "x", ProjectID: "p", Name: "c", Type: domain.MonitorComposite, IntervalSeconds: 60, Config: config}
+		if hb := r.Run(context.Background(), m); hb.Up || hb.Msg != "composite has no child monitors" {
+			t.Errorf("composite %v = up %v %q, want down \"composite has no child monitors\"", config, hb.Up, hb.Msg)
+		}
+	}
+}
+
 func TestPostgresProber(t *testing.T) {
 	dsn := os.Getenv("CERBIX_TEST_DATABASE_DSN")
 	if dsn == "" {
@@ -563,4 +585,21 @@ func TestPromQLProberBasicAuth(t *testing.T) {
 func parseBasic(header string) (string, string, bool) {
 	req := &http.Request{Header: http.Header{"Authorization": []string{header}}}
 	return req.BasicAuth()
+}
+
+// iter-0232 item 22: a composite whose children's statuses cannot be read is down with a sentence of
+// its own. The check result is shown to every reader of the monitor, so it never carries the reader's
+// error — a database's text, with the stored value it refused.
+func TestCompositeWhoseChildStatusesCannotBeReadCarriesNoErrorText(t *testing.T) {
+	dbText := `store: monitor statuses: ERROR: invalid input syntax for type uuid: "not-a-uuid" (SQLSTATE 22P02)`
+	r := NewRunner().WithChildStatus(func(_ context.Context, _ []string) (map[string]domain.MonitorStatus, error) {
+		return nil, errors.New(dbText)
+	})
+	hb := r.Run(context.Background(), domain.Monitor{
+		ID: "x", ProjectID: "p", Name: "comp", Type: domain.MonitorComposite,
+		IntervalSeconds: 60, Config: map[string]string{"children": "not-a-uuid", "mode": "all"},
+	})
+	if hb.Up || hb.Msg != compositeStatusesUnreadable {
+		t.Fatalf("composite with unreadable child statuses = up %v, msg %q; want down with %q", hb.Up, hb.Msg, compositeStatusesUnreadable)
+	}
 }

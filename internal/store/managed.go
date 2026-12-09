@@ -25,6 +25,23 @@ type FileManagement struct {
 	Orphaned   bool
 }
 
+// ServiceDeclaresMonitorError is the refusal of a UI delete of a monitor that a file-owned service
+// declares (§15.1): the delete would rewrite the provider's declaration. It is ErrServiceManagedByFile
+// (errors.Is), and it carries the provenance of the service that refuses — the first such service in
+// id order, read under the delete's locks — since the monitor has none of its own (iter-0232 round 3,
+// item 4). Its text names the provider only.
+type ServiceDeclaresMonitorError struct {
+	ServiceID string
+	Service   FileManagement
+}
+
+func (e *ServiceDeclaresMonitorError) Error() string {
+	return fmt.Sprintf("%v: a service owned by %q declares this monitor", ErrServiceManagedByFile, e.Service.Provider)
+}
+
+// Unwrap makes the refusal ErrServiceManagedByFile.
+func (e *ServiceDeclaresMonitorError) Unwrap() error { return ErrServiceManagedByFile }
+
 // MonitorProvenance returns a monitor's file-provider provenance. ok=false means the monitor
 // is UI/API-managed (no provenance row) or does not exist. An orphaned row is still returned
 // (Orphaned=true) — the resource remains owned.

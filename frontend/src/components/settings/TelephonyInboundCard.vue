@@ -11,6 +11,7 @@
 // speak of "this project"; without it, everything is the instance's, exactly as before.
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { api } from "@/api/client";
+import { refused } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import { phoneErrorMessage } from "@/lib/phone";
 
@@ -136,7 +137,7 @@ async function regenerate() {
       ? await api.POST("/api/v1/projects/{projectID}/telephony/regenerate-routes", { params: { path: { projectID: pid } } })
       : await api.POST("/api/v1/settings/telephony/regenerate-routes");
     if (!current()) return;
-    if (res.data) {
+    if (!refused(res) && res.data) {
       regenerated.value = true;
       if (pid) emit("update:inbound", res.data, pid);
       else emit("update:inbound", res.data);

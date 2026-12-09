@@ -125,8 +125,14 @@ func TestChangeCompareEqualsTheBucketsAndTheSeriesForEveryHorizonAndAlignment(t 
 	// The overlays make the alignments distinguishable — the odd change's 15m `after` and the
 	// boundary change's both hold the two unknown-only minutes, but at different offsets, so
 	// their durations agree on unknown time and differ elsewhere.
-	odd, _ := st.ServiceReliabilityCompare(ctx, f.projectID, f.serviceID, "ci", "odd", 15*time.Minute)
-	bnd, _ := st.ServiceReliabilityCompare(ctx, f.projectID, f.serviceID, "ci", "boundary", 15*time.Minute)
+	odd, err := st.ServiceReliabilityCompare(ctx, f.projectID, f.serviceID, "ci", "odd", 15*time.Minute)
+	if err != nil {
+		t.Fatalf("ServiceReliabilityCompare: %v", err)
+	}
+	bnd, err := st.ServiceReliabilityCompare(ctx, f.projectID, f.serviceID, "ci", "boundary", 15*time.Minute)
+	if err != nil {
+		t.Fatalf("ServiceReliabilityCompare: %v", err)
+	}
 	if odd.After.Figure.UnknownSeconds != 60 || bnd.After.Figure.UnknownSeconds != 60 || odd.Before.Figure.Durations == bnd.Before.Figure.Durations {
 		t.Fatalf("the fixture is not distinguishing alignments: odd=%+v boundary=%+v", odd.Before.Figure, bnd.Before.Figure)
 	}

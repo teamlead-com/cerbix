@@ -25,8 +25,14 @@ func TestUpdateNotificationChannelRewritesNameAndConfig(t *testing.T) {
 	}
 	st.WithCipher(cipher)
 
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	ch, err := st.CreateNotificationChannel(ctx, domain.NotificationChannel{
 		ProjectID: proj.ID, Type: domain.ChannelTelegram, Name: "tg", Enabled: true,
 		Config: map[string]string{"bot_token": "OLD-TOKEN", "chat_id": "42"},
@@ -79,7 +85,9 @@ func TestUpdateNotificationChannelRewritesNameAndConfig(t *testing.T) {
 	}); err == nil {
 		t.Fatal("update without chat_id must fail")
 	}
-	if again, _ := st.GetNotificationChannel(ctx, ch.ID); again.Config["chat_id"] != "77" {
+	if again, err := st.GetNotificationChannel(ctx, ch.ID); err != nil {
+		t.Fatalf("GetNotificationChannel: %v", err)
+	} else if again.Config["chat_id"] != "77" {
 		t.Fatalf("refused update mutated the row: %+v", again)
 	}
 

@@ -166,6 +166,7 @@ columns are nullable exactly where it says so:
 | Field | Present |
 |---|---|
 | `schema_version`, `decision_id`, `evaluated_at`, `state`, `reasons[]` | **always** |
+| `evaluated_windows[]` | **always** (iter-0232 round 6, D-0297): the windows an all-windows decision evaluated (FR-024 all-windows); `[]` for a one-window decision, a `NOT_CONFIGURED` one and an all-windows decision of a service with no target |
 | `action`, `unoverridden_action` | every state except `NOT_CONFIGURED` |
 | `policy_revision`, `window`, `unknown_behavior`, `max_seal_lag_seconds` | when a policy exists |
 | `target_id`, `objective`, `objective_updated_at` | when the window's target exists; absent with reason `window_target_missing` |
@@ -903,7 +904,7 @@ numbers, not against a limiter that does not exist.
 4. `reasons[]` is total — every matching or unavailable clause — and `state`/`action` follow the
    algebra of D4 exactly;
 5. the response follows the D7 presence table exactly: `schema_version`, `decision_id`, `evaluated_at`,
-   `state` and `reasons[]` always; every other field present when its condition holds and absent with
+   `state`, `reasons[]` and `evaluated_windows[]` always; every other field present when its condition holds and absent with
    the named reason otherwise; `facts_fresh_until` follows the ONE formula of D7 (invariant 16) and there
    is no `valid_until`;
 6. the decision path reads only SEALED facts and has no heartbeat access by construction;
@@ -1035,7 +1036,7 @@ decision is un-overridden · a policy DELETE revokes it too · `expires_at` of 8
 bump, no audit row · stale `expected_revision` 409 · file-managed service: policy write 200 while a
 paging write is still 409.
 
-*Presence:* raw JSON pinned for `NOT_CONFIGURED` (no `action`, no policy fields), for
+*Presence:* raw JSON pinned for `NOT_CONFIGURED` (no `action`, no policy fields, `evaluated_windows` `[]`), for
 `window_target_missing` (policy fields present, no target/objective) and for `never_sealed` (no
 `sealed_through`, no `fact_revisions`) — the D7 table is the assertion.
 

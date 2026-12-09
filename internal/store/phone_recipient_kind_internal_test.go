@@ -139,7 +139,7 @@ func TestPhoneDeliveryRecipientKindIsTheChannelsAsOfTheSend(t *testing.T) {
 
 	// Ada is deleted: her channels survive, disabled, naming nobody (recipient_user_id NULL); her
 	// deliveries stay `user` deliveries.
-	if err := w.st.DeleteUser(w.ctx, w.ada); err != nil {
+	if err := w.st.DeleteUser(w.ctx, w.ada, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	check("after Ada's deletion")

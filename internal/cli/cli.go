@@ -278,7 +278,7 @@ func (p pullTester) RunJobTest(ctx context.Context, job dispatch.CheckJob) (doma
 		case <-ctx.Done():
 			return domain.Heartbeat{}, ctx.Err()
 		case <-deadline.C:
-			return domain.Heartbeat{}, fmt.Errorf("no agent responded in region %q", m.Region)
+			return domain.Heartbeat{}, fmt.Errorf("%w: no agent responded in region %q", dispatch.ErrTestUnanswered, m.Region)
 		case <-poll.C:
 			raw, ok, err := p.store.GetPullTestResult(ctx, id)
 			if err != nil {
@@ -347,7 +347,7 @@ func (t materializingTester) RunTest(ctx context.Context, m domain.Monitor) (dom
 		return domain.Heartbeat{}, err
 	}
 	if item.Reason != "" {
-		return domain.Heartbeat{}, fmt.Errorf("credential test rejected: %s", item.Reason)
+		return domain.Heartbeat{}, fmt.Errorf("%w: %s", dispatch.ErrTestCredentialRejected, item.Reason)
 	}
 	return t.routes.RunJobTest(ctx, item.Job)
 }
@@ -474,7 +474,8 @@ func serveRuntime(opts serveOptions, stdout, stderr io.Writer) int {
 	// self-healing); readiness then tracks live connectivity. No DB → scaffold
 	// mode, ready immediately.
 	if cfg.Database.DSN != "" {
-		if err := store.Migrate(ctx, cfg.Database.DSN); err != nil {
+		if err := store.MigrateWithLedgerPolicy(ctx, cfg.Database.DSN,
+			cfg.Ledger.ExpectedRunRetentionDays, cfg.Ledger.ExpectedRunGapWindowsMax); err != nil {
 			logging.Critical(logger, "db_migrate_failed", "error", err.Error())
 			return 1
 		}
@@ -785,7 +786,15 @@ func serveRuntime(opts serveOptions, stdout, stderr io.Writer) int {
 		}
 		runner := prober.NewRunnerWithGuard(prober.NewGuard(cfg.Prober.AllowPrivateIPs, cfg.Prober.AllowMetadataIPs))
 		if st != nil {
-			runner.WithChildStatus(st.MonitorStatuses) // composite monitors read child statuses
+			// Composite monitors read child statuses. A failed read is logged here, with its error; the
+			// check result carries a sentence of its own (item 22, iter-0232).
+			runner.WithChildStatus(func(ctx context.Context, ids []string) (map[string]domain.MonitorStatus, error) {
+				statuses, err := st.MonitorStatuses(ctx, ids)
+				if err != nil {
+					logger.Warn("composite_child_statuses_unreadable", "children", len(ids), "error", err.Error())
+				}
+				return statuses, err
+			})
 		}
 		// FR-029 invariant 6. The announcement is derived from the RUNNER, never from a constant:
 		// what this process can execute is the only honest thing to announce, and a token that

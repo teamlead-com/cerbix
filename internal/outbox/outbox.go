@@ -363,7 +363,7 @@ func (w *Worker) process(ctx context.Context, e domain.OutboxEvent, claimedAt ti
 		if w.metrics != nil {
 			w.metrics.RecordOutboxDelivered()
 		}
-		w.logger.Info("outbox_delivered", "id", e.ID, "topic", e.Topic, "attempt", e.Attempts+1)
+		w.logger.Info("outbox_delivered", "id", e.ID, "topic", e.Topic, "attempt", e.Attempts)
 		return
 	}
 	applied, ferr := w.store.FailOutbox(ctx, e.ID, e.ClaimToken, err.Error(), maxAttempts)

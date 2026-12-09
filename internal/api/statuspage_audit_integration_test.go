@@ -86,7 +86,7 @@ func newTenantBViewer(t *testing.T, d *boundsDB, b tenantB) authz.Principal {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := d.st.CreateMembership(d.ctx, domain.Membership{UserID: u.ID, OrgID: b.orgID, Role: domain.RoleViewer})
+	m, err := d.st.CreateMembership(d.ctx, domain.Membership{UserID: u.ID, OrgID: b.orgID, Role: domain.RoleViewer}, fixtureAuditActor)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -57,42 +57,14 @@ type ApplyResult struct {
 // fileprovider, then apply create/update/dependency_update/noop/orphan/restore with the
 // D-0142 config-write contract, dependency edges, provenance, monotonic generation, and the
 // scheduler NOTIFY — all atomic, deterministic-ordered, and per-project fault-isolated.
-// ApplyFileManagedBundle runs the reconcile on a POOL connection (used by tests and any
-// non-leader caller). The leadership-fenced path is LeaderSession.ApplyFileManagedBundle.
 // allowAbsence governs whether this apply may act on a UID's ABSENCE from the desired set
 // (orphan-mark + grace-disable). It MUST be false whenever the surrounding directory scan is
 // ambiguous — an unbound decode/scope error or a scan-level rejection — because absence then
 // cannot be trusted as intent; the apply stays non-destructive (create/update/dependency/noop/
 // restore only), keeping last-known-good for every absent UID (spec §9.1). The caller computes
 // it PROVIDER-WIDE before applying any bundle.
-func (s *Store) ApplyFileManagedBundle(ctx context.Context, providerID string, desired *fileprovider.DesiredProject, sourcePath string, orphanGrace time.Duration, maxManaged int, allowAbsence bool) (ApplyResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, applyBundleTimeout)
-	defer cancel()
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return ApplyResult{}, fmt.Errorf("store: begin apply bundle: %w", err)
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
-	// Bound the whole transaction: a stuck statement or lock must not wedge the reconcile loop
-	// (spec §17). SET LOCAL is tx-scoped. Whoever opens the transaction sets its bounds: this pool
-	// variant here, the leader's through its fenced opening (FR-049 D3); the shared body sets none.
-	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '20s'`); err != nil {
-		return ApplyResult{}, fmt.Errorf("store: set statement_timeout: %w", err)
-	}
-	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '10s'`); err != nil {
-		return ApplyResult{}, fmt.Errorf("store: set lock_timeout: %w", err)
-	}
-	res, err := s.applyBundleTx(ctx, tx, providerID, desired, sourcePath, orphanGrace, maxManaged, allowAbsence)
-	if err != nil {
-		return ApplyResult{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return ApplyResult{}, fmt.Errorf("store: commit apply bundle: %w", err)
-	}
-	return res, nil
-}
-
-// ApplyFileManagedBundle runs the reconcile in a FENCED transaction of the leader's session (FR-049):
+//
+// It runs the reconcile in a FENCED transaction of the leader's session (FR-049):
 // its fence statement holds the leader's epoch row, so a successor's acquisition waits for the
 // apply in flight and a former leader's next apply is refused — a former leader can never commit
 // after losing leadership (fencing, spec §17). The transaction is bounded 20 s / 10 s with an idle
@@ -269,6 +241,70 @@ func (s *Store) applyBundleTx(ctx context.Context, tx pgx.Tx, providerID string,
 		return ApplyResult{}, bindFileSecretRefError(berr, failedUID, desired)
 	}
 
+	// A restore writes its monitor only when the desired state differs from the stored one (below).
+	restoreWrites := func(uid string) bool {
+		return enabledByUID[uid] != desired.Monitors[uid].Monitor.Enabled || desired.Monitors[uid].Hash != curHash[uid]
+	}
+	// The UIDs whose grace has elapsed, disabled after phase 1 (deterministic UID order).
+	graced := s.gracedUIDs(current, desired, enabledByUID, orphanedAt, dbNow, orphanGrace, allowAbsence)
+	// The project's monitors by slug, for the services' members: the existing ones now, the ones this
+	// apply creates added in phase 1. A monitor another transaction creates meanwhile is not named.
+	slugToID, err := monitorIDsBySlug(ctx, tx, projID)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+
+	// Every existing monitor this apply locks, in ONE pass in id order, before phase 1 writes the first
+	// (lock_order.go, "Rows of monitors"): FOR UPDATE each one it writes — an update, a restore that
+	// writes, a grace-disable — and FOR KEY SHARE each other one it names — a dependency's child or
+	// parent, a service's member. Taking each monitor as its entry came, with the services' epochs and
+	// the counters written in between and the services' members key-shared last, closed a cycle with a
+	// secret's rotation or rename, which locks the same rows in id order (iter-0232 round 5). The
+	// monitors this apply creates are its own rows and outside the pass.
+	var writes, names []string
+	for _, e := range plan.Entries {
+		switch {
+		case e.Action == fileprovider.ActionUpdate,
+			e.Action == fileprovider.ActionRestore && restoreWrites(e.UID):
+			writes = append(writes, idByUID[e.UID])
+		}
+		if e.Action == fileprovider.ActionCreate || e.Action == fileprovider.ActionRestore || e.DependencyChange {
+			if id, ok := idByUID[e.UID]; ok {
+				names = append(names, id)
+			}
+			for _, depUID := range desired.Monitors[e.UID].DependsOn {
+				if id, ok := idByUID[depUID]; ok {
+					names = append(names, id)
+				}
+			}
+		}
+	}
+	for _, uid := range graced {
+		writes = append(writes, idByUID[uid])
+	}
+	for _, svc := range desired.Services {
+		for _, list := range [][]string{svc.Monitors, svc.SLI} {
+			for _, slug := range list {
+				if id, ok := slugToID[slug]; ok {
+					names = append(names, id)
+				}
+			}
+		}
+	}
+	if _, err := lockMonitorRowsTx(ctx, tx, projID, writes, names); err != nil {
+		return ApplyResult{}, err
+	}
+	// Then every existing service this apply locks, in ONE pass in id order (lock_order.go, "Rows of
+	// services"): FOR UPDATE each one the bundle declares, which the services' phase writes, and FOR NO
+	// KEY UPDATE each one whose SLI names a monitor phase 1 writes, whose epoch that write opens. Taking
+	// the epochs' services monitor by monitor and the declared ones in the order of their slugs, with
+	// the epoch counter between them, closed a cycle with every path that takes the same services in
+	// id order (iter-0232 round 7). The membership lock keeps both sets true until this commits; the
+	// services this apply creates are its own rows.
+	if err := lockBundleServicesTx(ctx, tx, projID, desired, writes); err != nil {
+		return ApplyResult{}, err
+	}
+
 	// Phase 1 — monitors + provenance.
 	for _, e := range plan.Entries {
 		switch e.Action {
@@ -285,12 +321,20 @@ func (s *Store) applyBundleTx(ctx context.Context, tx pgx.Tx, providerID string,
 			}
 			created, cerr := insertMonitorTx(ctx, tx, s, m)
 			if cerr != nil {
+				// The bundle's slug is explicit and never moves: one another monitor of the project
+				// holds — made in the interface, or by another provider — is a named refusal, not
+				// the unique index's error (iter-0232 round 3).
+				if isMonitorSlugTaken(cerr) {
+					return ApplyResult{}, &fileprovider.BundleError{Reason: fileprovider.ReasonSlugTaken, UID: e.UID,
+						Slug: m.Slug, Msg: fmt.Sprintf("the slug %q is held by another monitor of the project", m.Slug)}
+				}
 				return ApplyResult{}, cerr
 			}
 			if err := replaceMonitorSecretRefsTx(ctx, tx, created.ID, projID, bindings); err != nil {
 				return ApplyResult{}, err
 			}
 			idByUID[e.UID] = created.ID
+			slugToID[created.Slug] = created.ID
 			if _, err := tx.Exec(ctx,
 				`INSERT INTO managed_monitors (monitor_id, provider_id, org_id, project_id, source_uid, spec_hash, source_path, generation, applied_at)
 				 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
@@ -326,7 +370,7 @@ func (s *Store) applyBundleTx(ctx context.Context, tx pgx.Tx, providerID string,
 			// that is already disabled) only CLEARS the orphan mark; it must NOT bump
 			// execution_revision, reset the watermark, notify, or count as an execution change.
 			id := idByUID[e.UID]
-			if enabledByUID[e.UID] != desired.Monitors[e.UID].Monitor.Enabled || desired.Monitors[e.UID].Hash != curHash[e.UID] {
+			if restoreWrites(e.UID) {
 				m := desired.Monitors[e.UID].Monitor
 				m.ID, m.ProjectID = id, projID
 				if kept, ok := keepName[e.UID]; ok {
@@ -392,44 +436,24 @@ func (s *Store) applyBundleTx(ctx context.Context, tx pgx.Tx, providerID string,
 		}
 	}
 
-	// Grace-elapsed disable: an already-orphaned, still-enabled, still-absent UID past its
-	// grace window is disabled through the config-write path (§10). Deterministic UID order.
-	// Suppressed entirely when absence is untrusted this scan (§9.1) — a former orphan must
-	// not tick toward disable while the snapshot is ambiguous.
-	if allowAbsence && orphanGrace >= 0 {
-		var graced []string
-		for _, c := range current {
-			if !c.Orphaned {
-				continue
-			}
-			if _, present := desired.Monitors[c.UID]; present {
-				continue
-			}
-			if !enabledByUID[c.UID] {
-				continue
-			}
-			if dbNow.Sub(orphanedAt[c.UID]) >= orphanGrace {
-				graced = append(graced, c.UID)
-			}
+	// Grace-elapsed disable through the config-write path (§10), the UIDs gracedUIDs chose and the
+	// pass above locked.
+	for _, uid := range graced {
+		m, gerr := getMonitorTx(ctx, tx, s, idByUID[uid])
+		if gerr != nil {
+			return ApplyResult{}, gerr
 		}
-		sort.Strings(graced)
-		for _, uid := range graced {
-			m, gerr := getMonitorTx(ctx, tx, s, idByUID[uid])
-			if gerr != nil {
-				return ApplyResult{}, gerr
-			}
-			m.Enabled = false
-			// A grace-disable changes no credential, so the stored references are carried
-			// forward unchanged rather than rewritten to empty.
-			stored, serr := monitorSecretRefsTx(ctx, tx, m.ID)
-			if serr != nil {
-				return ApplyResult{}, serr
-			}
-			if _, uerr := updateMonitorTx(ctx, tx, s, m, stored); uerr != nil {
-				return ApplyResult{}, uerr
-			}
-			execChanged, stateChanged = true, true
+		m.Enabled = false
+		// A grace-disable changes no credential, so the stored references are carried
+		// forward unchanged rather than rewritten to empty.
+		stored, serr := monitorSecretRefsTx(ctx, tx, m.ID)
+		if serr != nil {
+			return ApplyResult{}, serr
 		}
+		if _, uerr := updateMonitorTx(ctx, tx, s, m, stored); uerr != nil {
+			return ApplyResult{}, uerr
+		}
+		execChanged, stateChanged = true, true
 	}
 
 	// Phase 2 — dependency edges for created/restored/dep-changed monitors (deterministic).
@@ -461,7 +485,7 @@ func (s *Store) applyBundleTx(ctx context.Context, tx pgx.Tx, providerID string,
 	// Services (bundle format 2). They come AFTER the monitors, in the same transaction,
 	// because a declaration names monitor slugs and those rows must already exist — and
 	// because the service and the monitors it names have to become visible together.
-	svcCounts, err := s.applyBundleServicesTx(ctx, tx, providerID, orgID, projID, sourcePath, desired, newGen, dbNow)
+	svcCounts, err := s.applyBundleServicesTx(ctx, tx, providerID, orgID, projID, sourcePath, desired, newGen, dbNow, slugToID)
 	if err != nil {
 		return ApplyResult{}, err
 	}
@@ -532,6 +556,33 @@ func (s *Store) applyBundleTx(ctx context.Context, tx pgx.Tx, providerID string,
 		Changed: execChanged, NoChange: !stateChanged,
 		Services: svcCounts,
 	}, nil
+}
+
+// gracedUIDs returns, in UID order, the UIDs whose grace has elapsed: an already-orphaned, still-enabled,
+// still-absent UID past its grace window. None when absence is untrusted this scan (§9.1) — a former
+// orphan must not tick toward disable while the snapshot is ambiguous.
+func (s *Store) gracedUIDs(current []fileprovider.CurrentMonitor, desired *fileprovider.DesiredProject,
+	enabledByUID map[string]bool, orphanedAt map[string]time.Time, dbNow time.Time, orphanGrace time.Duration, allowAbsence bool) []string {
+	if !allowAbsence || orphanGrace < 0 {
+		return nil
+	}
+	var graced []string
+	for _, c := range current {
+		if !c.Orphaned {
+			continue
+		}
+		if _, present := desired.Monitors[c.UID]; present {
+			continue
+		}
+		if !enabledByUID[c.UID] {
+			continue
+		}
+		if dbNow.Sub(orphanedAt[c.UID]) >= orphanGrace {
+			graced = append(graced, c.UID)
+		}
+	}
+	sort.Strings(graced)
+	return graced
 }
 
 // bindFileSecretRefError converts a store resolution miss into the file provider's
@@ -857,17 +908,53 @@ func insertMonitorTx(ctx context.Context, tx pgx.Tx, s *Store, m domain.Monitor)
 	if err != nil {
 		return domain.Monitor{}, err
 	}
-	slug, err := resolveMonitorSlugTx(ctx, tx, m)
-	if err != nil {
-		return domain.Monitor{}, err
+	// A DERIVED slug is chosen by a read, and the read cannot see a concurrent create of the same name
+	// that has not committed: both resolve the same free slug, and the second INSERT met the first's
+	// row in monitors_project_slug_uniq — 23505, answered 500 (iter-0232 round 2, defect 11). Its
+	// INSERT therefore yields on that index instead of failing: ON CONFLICT (project_id, slug) DO
+	// NOTHING waits for the other transaction like any insert, and when that one committed the row
+	// it inserts nothing. The slug is then resolved again — the next statement's snapshot sees the
+	// committed row — and the next free one taken. The LAST attempt bypasses the counter and takes the
+	// slug carrying the new row's own id, which no other row can take (iter-0232 round 3, P3-1): a
+	// lost race does not leave its slug taken for good when the winner is deleted meanwhile, so the
+	// counter alone bounds nothing, and only that slug makes derivedSlugInsertAttempts suffice. An
+	// EXPLICIT slug is the caller's: it never moves, and a taken one fails as before.
+	var created domain.Monitor
+	onConflict := ""
+	if m.Slug == "" {
+		onConflict = ` ON CONFLICT (project_id, slug) DO NOTHING`
 	}
-	row := tx.QueryRow(ctx,
-		`INSERT INTO monitors (project_id, name, slug, type, target, interval_seconds, timeout_seconds, retries, conditions, enabled, push_token_hash, push_token_enc, method, grace_seconds, config, auto_incident, failure_threshold, renotify_seconds, tags, region, escalation_policy_id, confirm_interval_seconds, description, recovery_threshold)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) RETURNING `+monitorColumns,
-		m.ProjectID, m.Name, slug, string(m.Type), m.Target, m.IntervalSeconds, m.TimeoutSeconds, m.Retries, conditions, m.Enabled, pushHash, pushEnc, methodOrGet(m), m.GraceSeconds, config, m.AutoIncident, m.FailureThreshold, m.RenotifySeconds, tags, region, nullableID(m.EscalationPolicyID), m.ConfirmIntervalSeconds, m.Description, m.RecoveryThreshold)
-	created, err := s.scanMonitorNoSecrets(row)
-	if err != nil {
-		return domain.Monitor{}, fmt.Errorf("store: insert monitor: %w", err)
+	for attempt := 1; ; attempt++ {
+		// id is "" unless the slug was derived from it; then the row is inserted with exactly that id.
+		slug, id, err := resolveMonitorSlugTx(ctx, tx, m, attempt == derivedSlugInsertAttempts)
+		if err != nil {
+			return domain.Monitor{}, err
+		}
+		if derivedSlugAttemptHook != nil && onConflict != "" {
+			derivedSlugAttemptHook(attempt, slug)
+		}
+		row := tx.QueryRow(ctx,
+			// lock-order: the new monitor's own row, and the escalation policy it names, FOR KEY SHARE through
+			// the foreign key after every monitors and services row the caller locks — a create's pass, the
+			// file apply's two (lock_order.go, "Rows of escalation policies and on-call rotations").
+			`INSERT INTO monitors (id, project_id, name, slug, type, target, interval_seconds, timeout_seconds, retries, conditions, enabled, push_token_hash, push_token_enc, method, grace_seconds, config, auto_incident, failure_threshold, renotify_seconds, tags, region, escalation_policy_id, confirm_interval_seconds, description, recovery_threshold)
+			 VALUES (COALESCE($25::uuid, gen_random_uuid()),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`+onConflict+` RETURNING `+monitorColumns,
+			m.ProjectID, m.Name, slug, string(m.Type), m.Target, m.IntervalSeconds, m.TimeoutSeconds, m.Retries, conditions, m.Enabled, pushHash, pushEnc, methodOrGet(m), m.GraceSeconds, config, m.AutoIncident, m.FailureThreshold, m.RenotifySeconds, tags, region, nullableID(m.EscalationPolicyID), m.ConfirmIntervalSeconds, m.Description, m.RecoveryThreshold, nullableID(id))
+		created, err = s.scanMonitorNoSecrets(row)
+		if onConflict != "" && noRows(err) {
+			if attempt < derivedSlugInsertAttempts {
+				continue // a concurrent create took the slug and committed: resolve again
+			}
+			// The last attempt's slug carries the row's own id: nothing else can hold it.
+			return domain.Monitor{}, fmt.Errorf("store: insert monitor: the slug derived from the new monitor's id was taken")
+		}
+		if gone := escalationPolicyGone(err, m.EscalationPolicyID); gone != nil {
+			return domain.Monitor{}, gone
+		}
+		if err != nil {
+			return domain.Monitor{}, fmt.Errorf("store: insert monitor: %w", err)
+		}
+		break
 	}
 	// A monitor is CREATED at generation 1, and that generation needs its row exactly as a bumped
 	// one does (FR-032 invariant 13a). Creation is not a bump, so `revisionFenceSetSQL` never
@@ -943,4 +1030,11 @@ func sortUniq(in []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// isMonitorSlugTaken reports whether err is the unique index on a project's monitor slugs refusing
+// an insert.
+func isMonitorSlugTaken(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "monitors_project_slug_uniq"
 }

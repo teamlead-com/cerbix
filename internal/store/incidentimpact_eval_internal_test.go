@@ -170,7 +170,7 @@ func TestARisingIncidentUsesItsFrozenMapping(t *testing.T) {
 
 	live := domain.ImpactMapping{Degraded: domain.ImpactMinor, Down: domain.ImpactCritical, Unknown: domain.ImpactNone}
 	if _, err := st.UpdateServiceAlertPolicy(ctx, f.projectID, f.serviceID,
-		ServiceAlertPolicyPatch{ImpactByState: &live}, AlertActor{}); err != nil {
+		ServiceAlertPolicyPatch{ImpactByState: &live}, fixtureActor); err != nil {
 		t.Fatalf("edit mapping: %v", err)
 	}
 	if impact := incidentImpact(t, st, ctx, inc.ID); impact != domain.ImpactMinor {
@@ -392,7 +392,7 @@ func TestAConfirmedStateThePolicyDoesNotPageDoesNotRaise(t *testing.T) {
 		Policies: domain.ServicePolicies{
 			Aggregation: domain.AggregationPolicy{Mode: domain.AggQuorum, DegradedMin: 1, HealthyMin: 2},
 		},
-	}, 1, DeclarationOptions{CreatedBy: "test"}); err != nil {
+	}, 1, DeclarationOptions{CreatedBy: "test"}, fixtureActor); err != nil {
 		t.Fatalf("declaration: %v", err)
 	}
 	for _, q := range []string{
@@ -413,7 +413,7 @@ func TestAConfirmedStateThePolicyDoesNotPageDoesNotRaise(t *testing.T) {
 	}
 	mapping := domain.ImpactMapping{Degraded: domain.ImpactCritical, Down: domain.ImpactMajor, Unknown: domain.ImpactNone}
 	if _, err := st.UpdateServiceAlertPolicy(ctx, f.projectID, f.serviceID,
-		ServiceAlertPolicyPatch{ImpactByState: &mapping}, AlertActor{}); err != nil {
+		ServiceAlertPolicyPatch{ImpactByState: &mapping}, fixtureActor); err != nil {
 		t.Fatalf("mapping: %v", err)
 	}
 	beatBoth := func(a, b bool) {

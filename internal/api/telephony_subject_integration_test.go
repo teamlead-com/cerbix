@@ -17,6 +17,7 @@ import (
 	"github.com/teamlead-com/cerbix/internal/api"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/notify"
+	"github.com/teamlead-com/cerbix/internal/store"
 	"github.com/teamlead-com/cerbix/internal/telephony"
 )
 
@@ -68,7 +69,7 @@ func newSubjectRig(t *testing.T, encoding string, segments int) *subjectRig {
 	ts.Storm = domain.TelephonyStorm{PerIncidentPerHour: 1000, PerNumberPerHour: 1000}
 	ts.SMSEncoding, ts.SMSMaxSegments = encoding, segments
 	ts.Normalize()
-	if err := d.st.SaveTelephonySettings(d.ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := d.st.SaveTelephonySettings(d.ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureAuditActor); err != nil {
 		t.Fatalf("save telephony settings: %v", err)
 	}
 	c := &smsCapture{}
@@ -84,7 +85,7 @@ func (r *subjectRig) namedMonitor(name string) string {
 	r.t.Helper()
 	m := domain.Monitor{RecoveryThreshold: 1, ProjectID: r.project, Name: name, Type: domain.MonitorHTTP,
 		Target: "https://m" + r.uuid()[:8] + ".example.com/", IntervalSeconds: 30, Region: "core", Enabled: true, AutoIncident: true}
-	out, err := r.st.CreateMonitorByPrincipal(r.ctx, m, r.actor)
+	out, err := r.st.CreateMonitorWithLinksByPrincipal(r.ctx, m, store.MonitorLinks{}, r.actor)
 	if err != nil {
 		r.t.Fatalf("monitor: %v", err)
 	}

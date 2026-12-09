@@ -3,64 +3,59 @@
 # role=all owns the master/materializer and a separate DB-less role=agent owns only its
 # regional dispatch key. No source/dev database is touched.
 set -euo pipefail
+cd "$(dirname "$0")/.."
+# shellcheck source=e2e/smoke-lib.sh
+. e2e/smoke-lib.sh
 
-# The smoke provisions its OWN throwaway Postgres when the named container is absent, so
+# The smoke provisions its OWN throwaway Postgres unless PG_CONTAINER names one, so
 # `make secret-smoke` works on a clean checkout. Previously it depended on a container that
 # nothing in the repository created, which made the only live proof of FR-020 unrunnable
 # for anyone but the machine it was written on — an unrunnable check is not a check.
-PG_CONTAINER="${PG_CONTAINER:-cerbix-secret-smoke-pg}"
-PG_PORT="${PG_PORT:-55452}"
+# Every container, database, role and port is this run's own (e2e/smoke-lib.sh): in a container
+# it is handed, the run creates and drops only its own database and role, and it removes only the
+# containers it started — two runs at once do not meet (iter-0232 round 3 item 32).
 PG_USER="${PG_USER:-postgres}"
 PG_PASSWORD="${PG_PASSWORD:-pass}"
-OWN_CONTAINER=""
-# A REAL auth-less Redis. It is the control for the fail-open pin: an anonymous PING
-# against it answers +PONG, so if a stripped credential ever reached a prober the monitor
-# would report UP. Nothing else in the smoke can demonstrate that lie end to end.
-REDIS_CONTAINER="cerbix-secret-smoke-redis"
-REDIS_PORT="${REDIS_PORT:-56379}"
-
-if ! docker inspect "$PG_CONTAINER" >/dev/null 2>&1; then
-  OWN_CONTAINER="$PG_CONTAINER"
-  docker run -d --name "$PG_CONTAINER" \
-    -e POSTGRES_USER="$PG_USER" -e POSTGRES_PASSWORD="$PG_PASSWORD" \
-    -p "$PG_PORT":5432 postgres:16-alpine >/dev/null
-  for _ in $(seq 1 60); do
-    if docker exec "$PG_CONTAINER" pg_isready -U "$PG_USER" >/dev/null 2>&1; then break; fi
-    sleep 1
-  done
-fi
-DB_NAME="cerbix_secret_inventory_smoke"
-BASE_URL="http://127.0.0.1:18082"
+PG_OWN=0
+DB_NAME="cerbix_secret_inventory_smoke_$SMOKE_RUN"
 TOKEN="cbx_secret_inventory_smoke"
 VALUE="secret-smoke-value"
-TARGET_USER="cerbix_secret_smoke_user"
+TARGET_USER="cerbix_secret_smoke_user_$SMOKE_RUN"
 TMP="$(mktemp -d)"
 mkdir -p "$TMP/monitoring.d"
 
 cleanup() {
+  local rc=$?
   if [ -n "${AGENT_PID:-}" ]; then kill "$AGENT_PID" 2>/dev/null || true; wait "$AGENT_PID" 2>/dev/null || true; fi
   if [ -n "${CERBIX_PID:-}" ]; then kill "$CERBIX_PID" 2>/dev/null || true; wait "$CERBIX_PID" 2>/dev/null || true; fi
-  docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d postgres -c "DROP DATABASE IF EXISTS $DB_NAME WITH (FORCE)" >/dev/null 2>&1 || true
-  docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d postgres -c "DROP ROLE IF EXISTS $TARGET_USER" >/dev/null 2>&1 || true
-  # Only remove a container this run created: a pre-existing one may belong to someone else.
-  if [ -n "$OWN_CONTAINER" ]; then docker rm -f "$OWN_CONTAINER" >/dev/null 2>&1 || true; fi
-  docker rm -f "$REDIS_CONTAINER" >/dev/null 2>&1 || true
+  if [ "$PG_OWN" = 0 ] && [ -n "${PG_CONTAINER:-}" ]; then
+    docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d postgres -c "DROP DATABASE IF EXISTS $DB_NAME WITH (FORCE)" >/dev/null 2>&1 || true
+    docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d postgres -c "DROP ROLE IF EXISTS $TARGET_USER" >/dev/null 2>&1 || true
+  fi
+  smoke_cleanup_containers
+  if [ "$rc" = 0 ]; then rm -rf "$TMP"; else echo "smoke: the run's files and logs are in $TMP"; fi
 }
 trap cleanup EXIT
 
-docker rm -f "$REDIS_CONTAINER" >/dev/null 2>&1 || true
-docker run -d --name "$REDIS_CONTAINER" -p "$REDIS_PORT":6379 redis:7-alpine >/dev/null
+smoke_postgres "$PG_USER" "$PG_PASSWORD"
+
+# A REAL auth-less Redis. It is the control for the fail-open pin: an anonymous PING
+# against it answers +PONG, so if a stripped credential ever reached a prober the monitor
+# would report UP. Nothing else in the smoke can demonstrate that lie end to end.
+smoke_container cerbix-smoke-redis 6379 redis:7-alpine
+REDIS_CONTAINER="$SMOKE_NAME"
+REDIS_PORT="$SMOKE_PORT"
 for _ in $(seq 1 60); do docker exec "$REDIS_CONTAINER" redis-cli ping 2>/dev/null | grep -q PONG && break; sleep 0.5; done
 docker exec "$REDIS_CONTAINER" redis-cli ping 2>/dev/null | grep -q PONG || { echo "FAIL: auth-less redis control did not start"; exit 1; }
 
 go build -buildvcs=false -o "$TMP/cerbix" ./cmd/cerbix
-docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d postgres -c "DROP DATABASE IF EXISTS $DB_NAME WITH (FORCE)" >/dev/null
-docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d postgres -c "DROP ROLE IF EXISTS $TARGET_USER" >/dev/null
 docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d postgres -c "CREATE DATABASE $DB_NAME" >/dev/null
 docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d postgres -c "CREATE ROLE $TARGET_USER LOGIN PASSWORD '$VALUE'; GRANT CONNECT ON DATABASE $DB_NAME TO $TARGET_USER" >/dev/null
 
-cat >"$TMP/config.yaml" <<YAML
-server: {listen: "127.0.0.1:18082"}
+# The configurations are written for the port each process is started on (smoke_serve).
+write_server_config() {
+  cat >"$TMP/config.yaml" <<YAML
+server: {listen: "127.0.0.1:$1"}
 database: {dsn: "postgres://$PG_USER:$PG_PASSWORD@127.0.0.1:$PG_PORT/$DB_NAME?sslmode=disable"}
 log: {level: info}
 prober: {allow_private_ips: true, allow_metadata_ips: false}
@@ -84,36 +79,32 @@ providers:
       orphan_grace_period: 30s
       scope: {type: instance}
 YAML
+  echo "$TMP/config.yaml"
+}
 
-cat >"$TMP/agent-bad.yaml" <<YAML
-server: {listen: "127.0.0.1:18083"}
+# write_agent_config <file> <dispatch key> <port>
+write_agent_config() {
+  cat >"$TMP/$1" <<YAML
+server: {listen: "127.0.0.1:$3"}
 log: {level: info}
 prober: {allow_private_ips: true, allow_metadata_ips: false}
 security:
   dispatch:
     regions:
       edge:
-        primary: {id: "smoke-2026a", key: "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="}
+        primary: {id: "smoke-2026a", key: "$2"}
         previous: []
 secrets: {enabled: true, dispatch_envelope: "enforced"}
 pull: {server_url: "$BASE_URL", token: "$TOKEN"}
 YAML
+  echo "$TMP/$1"
+}
+# The wrong key: the right key id with other bytes. The good one is the server's own.
+write_agent_bad()  { write_agent_config agent-bad.yaml  "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=" "$1"; }
+write_agent_good() { write_agent_config agent-good.yaml "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=" "$1"; }
 
-cat >"$TMP/agent-good.yaml" <<YAML
-server: {listen: "127.0.0.1:18084"}
-log: {level: info}
-prober: {allow_private_ips: true, allow_metadata_ips: false}
-security:
-  dispatch:
-    regions:
-      edge:
-        primary: {id: "smoke-2026a", key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="}
-        previous: []
-secrets: {enabled: true, dispatch_envelope: "enforced"}
-pull: {server_url: "$BASE_URL", token: "$TOKEN"}
-YAML
-
-"$TMP/cerbix" migrate --config "$TMP/config.yaml" >/dev/null
+# migrate binds nothing; the listen address only has to be valid.
+"$TMP/cerbix" migrate --config "$(write_server_config "$(smoke_free_port)")" >/dev/null
 TOKEN_HASH="$(printf %s "$TOKEN" | sha256sum | awk '{print $1}')"
 docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 -c \
   "INSERT INTO organizations(slug,name) VALUES('acme','Acme');
@@ -123,7 +114,8 @@ docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 
 PSQL() { docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$DB_NAME" -tAc "$1" | tr -d '[:space:]'; }
 PROJECT_ID="$(PSQL "SELECT id FROM projects WHERE slug='payments'")"
 
-"$TMP/cerbix" serve --config "$TMP/config.yaml" >"$TMP/serve.log" 2>&1 & CERBIX_PID=$!
+smoke_serve CERBIX_PID SERVER_PORT "$TMP/serve.log" write_server_config "$TMP/cerbix"
+BASE_URL="http://127.0.0.1:$SERVER_PORT"
 for _ in $(seq 1 40); do curl -sf "$BASE_URL/readyz" >/dev/null 2>&1 && break; sleep 0.25; done
 curl -sf "$BASE_URL/readyz" >/dev/null
 
@@ -159,7 +151,7 @@ MONITOR_ID="$(PSQL "SELECT id FROM monitors WHERE name='Database'")"
 # A v2-capable agent with the right key id but wrong key bytes remains process-live,
 # reports decrypt_auth_failed as a diagnostic (never a heartbeat/DOWN), and degrades
 # both local readiness and its central credential_ready capability.
-"$TMP/cerbix" serve --config "$TMP/agent-bad.yaml" --role agent --region edge >"$TMP/agent-bad.log" 2>&1 & AGENT_PID=$!
+smoke_serve AGENT_PID AGENT_BAD_PORT "$TMP/agent-bad.log" write_agent_bad "$TMP/cerbix" --role agent --region edge
 for _ in $(seq 1 120); do [ "$(PSQL "SELECT COALESCE(last_probe_error_reason,'') FROM monitors WHERE id='$MONITOR_ID'")" = decrypt_auth_failed ] && break; sleep 0.25; done
 [ "$(PSQL "SELECT COALESCE(last_probe_error_reason,'') FROM monitors WHERE id='$MONITOR_ID'")" = decrypt_auth_failed ] || { echo "FAIL: wrong-key agent did not report decrypt_auth_failed"; cat "$TMP/agent-bad.log" "$TMP/serve.log"; exit 1; }
 [ "$(PSQL "SELECT count(*) FROM heartbeats WHERE monitor_id='$MONITOR_ID'")" = 0 ] || { echo "FAIL: probe_error was stored as a heartbeat"; exit 1; }
@@ -167,20 +159,20 @@ for _ in $(seq 1 120); do [ "$(PSQL "SELECT COALESCE(last_probe_error_reason,'')
 # payload is a per-job diagnostic, so this polls for the transition instead of assuming it
 # has already happened the instant the first probe_error is recorded.
 for _ in $(seq 1 160); do
-  [ "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18083/readyz)" = 503 ] && break
+  [ "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:$AGENT_BAD_PORT/readyz)" = 503 ] && break
   sleep 0.25
 done
-[ "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18083/readyz)" = 503 ] || { echo "FAIL: wrong-key agent readiness did not degrade"; cat "$TMP/agent-bad.log"; exit 1; }
+[ "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:$AGENT_BAD_PORT/readyz)" = 503 ] || { echo "FAIL: wrong-key agent readiness did not degrade"; cat "$TMP/agent-bad.log"; exit 1; }
 for _ in $(seq 1 80); do [ "$(PSQL "SELECT count(*) FROM agent_heartbeats WHERE region='edge' AND NOT credential_ready")" -gt 0 ] && break; sleep 0.25; done
 [ "$(PSQL "SELECT count(*) FROM agent_heartbeats WHERE region='edge' AND NOT credential_ready")" -gt 0 ] || { echo "FAIL: central capability did not record degraded agent"; exit 1; }
 kill "$AGENT_PID"; wait "$AGENT_PID" 2>/dev/null || true; unset AGENT_PID
 
 # A correctly keyed replacement agent recovers capability/readiness and executes the
 # next authoritative v2 job against a real PostgreSQL target.
-"$TMP/cerbix" serve --config "$TMP/agent-good.yaml" --role agent --region edge >"$TMP/agent-good.log" 2>&1 & AGENT_PID=$!
+smoke_serve AGENT_PID AGENT_GOOD_PORT "$TMP/agent-good.log" write_agent_good "$TMP/cerbix" --role agent --region edge
 for _ in $(seq 1 160); do [ "$(PSQL "SELECT count(*) FROM heartbeats WHERE monitor_id='$MONITOR_ID' AND up")" -gt 0 ] 2>/dev/null && break; sleep 0.25; done
 [ "$(PSQL "SELECT count(*) FROM heartbeats WHERE monitor_id='$MONITOR_ID' AND up")" -gt 0 ] || { echo "FAIL: credentialed postgres probe did not become UP: $(PSQL "SELECT msg FROM heartbeats WHERE monitor_id='$MONITOR_ID' ORDER BY ts DESC LIMIT 1")"; cat "$TMP/serve.log"; exit 1; }
-[ "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18084/readyz)" = 200 ] || { echo "FAIL: correctly keyed agent is not ready"; exit 1; }
+[ "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:$AGENT_GOOD_PORT/readyz)" = 200 ] || { echo "FAIL: correctly keyed agent is not ready"; exit 1; }
 [ "$(PSQL "SELECT count(*) FROM agent_heartbeats WHERE region='edge' AND credential_ready")" -gt 0 ] || { echo "FAIL: central capability did not recover"; exit 1; }
 
 [ "$(PSQL "SELECT config->>'password_ref' FROM monitors WHERE id='$MONITOR_ID'")" = db-password ] || { echo "FAIL: monitor reference was not persisted"; exit 1; }
@@ -243,7 +235,7 @@ done
 # The attack: delete one JSON member. No key, no forgery.
 PSQL "UPDATE pull_jobs SET payload = payload - 'credential_envelope' WHERE payload->'monitor'->>'id'='$REDIS_MONITOR_ID'" >/dev/null
 
-"$TMP/cerbix" serve --config "$TMP/agent-good.yaml" --role agent --region edge >"$TMP/agent-strip.log" 2>&1 & AGENT_PID=$!
+smoke_serve AGENT_PID AGENT_STRIP_PORT "$TMP/agent-strip.log" write_agent_good "$TMP/cerbix" --role agent --region edge
 # Wait for EITHER outcome, then assert. The order matters: if the gate ever regresses the
 # run must fail saying the monitor reported UP, because that is the defect — a probe_error
 # that failed to appear is only its symptom.

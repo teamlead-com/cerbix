@@ -1169,10 +1169,10 @@ describe("the snooze limit never comes from the reader's clock (§5.5, P2)", () 
     expect(states.slice(flip).every((x) => x === "ended")).toBe(true);
     expect(ticks[flip]).toBeGreaterThanOrEqual(ms("15:20:31"));
     expect(ticks[flip] - 1000).toBeLessThan(ms("15:20:31"));
-    for (const x of strips) {
-      expect(x?.state !== "limit" && x?.cap.granted).toBe("65 min");
-      expect(x?.state !== "limit" && x?.cap.left).toBe("2 h 55 min");
-    }
+    // Every tick in one comparison each — the same claim as an assertion per tick, without 2 402 of
+    // them (iter-0232 round 5, open defect 11).
+    expect(strips.map((x) => x?.state !== "limit" && x?.cap.granted)).toEqual(ticks.map(() => "65 min"));
+    expect(strips.map((x) => x?.state !== "limit" && x?.cap.left)).toEqual(ticks.map(() => "2 h 55 min"));
     const before = strips[flip - 1];
     const after = strips[flip];
     if (before?.state !== "running" || after?.state !== "ended") throw new Error("no transition");

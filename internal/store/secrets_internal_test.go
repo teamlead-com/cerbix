@@ -388,7 +388,9 @@ func TestProjectSecretDeleteAndRenameGuards(t *testing.T) {
 	if !errors.As(err, &renamedInUse) || renamedInUse.Count != 1 {
 		t.Fatalf("rename err = %v, want SecretRenamedInUseError{Count: 1}", err)
 	}
-	if list, _ := st.ListProjectSecrets(ctx, projID); list[0].UsedByFileManaged != 1 {
+	if list, err := st.ListProjectSecrets(ctx, projID); err != nil {
+		t.Fatalf("ListProjectSecrets: %v", err)
+	} else if list[0].UsedByFileManaged != 1 {
 		t.Fatalf("file-managed count = %d, want 1", list[0].UsedByFileManaged)
 	}
 
@@ -731,7 +733,7 @@ func TestProjectSecretProjectDeleteCascade(t *testing.T) {
 	// The deferred NO ACTION FK keeps the cascade order-independent: secrets and
 	// monitors (→ refs) both vanish inside the delete tx, and the commit-time check
 	// passes because both sides are gone (spec §4.3).
-	if err := st.DeleteProject(ctx, orgID, projID); err != nil {
+	if err := st.DeleteProject(ctx, orgID, projID, fixtureActor); err != nil {
 		t.Fatalf("delete project: %v", err)
 	}
 	for _, q := range []string{

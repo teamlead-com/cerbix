@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -72,7 +73,40 @@ func (s *Store) GetUserByOIDCSub(ctx context.Context, sub string) (domain.User, 
 	return u, nil
 }
 
-// SetGlobalAdmin toggles a user's global-admin flag (used for bootstrap).
+// SetGlobalAdminByPrincipal toggles a user's global-admin flag for a person or a token, and writes its
+// `user.global_admin` audit row (instance-level) in the same transaction, naming the actor and the
+// user's email as the flipped row holds it (iter-0232 round 7, step 13). ErrNotFound for no such user.
+func (s *Store) SetGlobalAdminByPrincipal(ctx context.Context, id string, admin bool, actor AuditActor) error {
+	if err := actor.valid(); err != nil {
+		return err
+	}
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := keyShareActorTx(ctx, tx, actor); err != nil {
+			return err
+		}
+		var email string
+		err := tx.QueryRow(ctx,
+			`UPDATE users SET is_global_admin = $2, updated_at = now() WHERE id = $1 RETURNING email`, id, admin).Scan(&email)
+		if noRows(err) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		return insertAuditTx(ctx, tx, "", actor, "user.global_admin", UserGlobalAdminAuditTarget(email, id, admin))
+	})
+	if errors.Is(err, ErrNotFound) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("store: set global admin: %w", err)
+	}
+	return nil
+}
+
+// SetGlobalAdmin toggles a user's global-admin flag for the bootstrap (a machine: the configured
+// bootstrap admin's first sign-in), which writes no audit row. A person's or a token's flip is
+// SetGlobalAdminByPrincipal.
 func (s *Store) SetGlobalAdmin(ctx context.Context, id string, admin bool) error {
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE users SET is_global_admin = $2, updated_at = now() WHERE id = $1`, id, admin)

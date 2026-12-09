@@ -21,7 +21,7 @@ func adoptedService(t *testing.T, st *Store, ctx context.Context, sli ...string)
 	}
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: sli,
-	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: time.Now().UTC().Add(-2 * time.Hour)}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: time.Now().UTC().Add(-2 * time.Hour)}, fixtureActor); err != nil {
 		t.Fatalf("adopt: %v", err)
 	}
 	return f
@@ -125,7 +125,7 @@ func TestHistoricalHeartbeatUsesMembershipAsOfItsBucket(t *testing.T) {
 	// Revision 2 drops it from the SLI, effective from the NEXT boundary.
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: []string{f.redis},
-	}, 1, DeclarationOptions{CreatedBy: "op"}); err != nil {
+	}, 1, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 		t.Fatalf("revision 2: %v", err)
 	}
 
@@ -155,7 +155,7 @@ func TestHeartbeatBeforeMembershipDoesNotMark(t *testing.T) {
 	// Promote redis into the SLI now.
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: []string{f.http, f.redis},
-	}, 1, DeclarationOptions{CreatedBy: "op"}); err != nil {
+	}, 1, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 		t.Fatalf("revision 2: %v", err)
 	}
 	// A heartbeat for that OLD bucket still must not mark it: redis was not a member then.
@@ -273,7 +273,7 @@ func TestDuplicatePushPingDoesNotMarkTwice(t *testing.T) {
 	}
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{push.ID}, SLI: []string{push.ID},
-	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: time.Now().UTC().Add(-2 * time.Hour)}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: time.Now().UTC().Add(-2 * time.Hour)}, fixtureActor); err != nil {
 		t.Fatalf("declaration: %v", err)
 	}
 

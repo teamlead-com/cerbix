@@ -2,6 +2,8 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api } from "@/api/client";
+import { refusalText, refused, unread } from "@/lib/apiResult";
+import { managedByFileSentence } from "@/lib/managedByFile";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
 import SinceChip from "@/components/SinceChip.vue";
@@ -582,7 +584,8 @@ async function pageExpectedRuns(
         query: { from: isoInstant(from), to: isoInstant(to), limit: expectedRunPageLimit, cursor },
       },
     });
-    if (!res.data) return null;
+    // A refused page (with or without a body, a 2xx without one) is no answer: the panel stays as FR-031 left it.
+    if (unread(res) || !res.data) return null;
     if (typeof res.data.retention_days === "number" && res.data.retention_days > 0) {
       expectedRunRetentionDays = res.data.retention_days;
       expectedRunRetentionLearned = true;
@@ -703,11 +706,13 @@ function clearMonitorData() {
   openIncident.value = null;
   expectedRuns.value = null;
   escalationPolicyName.value = "";
+  extrasError.value = "";
 }
 
-/** A read failed when it was rejected (transport) or answered with an error. */
-function readFailed<T extends { error?: unknown }>(r: PromiseSettledResult<T>): boolean {
-  return r.status === "rejected" || !!r.value.error;
+/** A read failed when it was rejected (transport), refused — with an empty body too — or answered a
+ * 2xx without a body (iter-0232 round 3, item 8). */
+function readFailed<T extends { data?: unknown; error?: unknown }>(r: PromiseSettledResult<T>): boolean {
+  return r.status === "rejected" || unread(r.value);
 }
 
 async function load() {
@@ -740,39 +745,59 @@ async function load() {
     }
     monitor.value = mon.value.data;
     // A failed SLA or checks read leaves its data empty, and the error block, not an empty card, says so.
-    windows.value = sla.status === "fulfilled" && !sla.value.error ? (sla.value.data?.windows ?? []) : [];
-    heartbeats.value = hb.status === "fulfilled" && !hb.value.error ? (hb.value.data ?? []) : [];
+    windows.value = !readFailed(sla) && sla.status === "fulfilled" ? (sla.value.data?.windows ?? []) : [];
+    heartbeats.value = !readFailed(hb) && hb.status === "fulfilled" ? (hb.value.data ?? []) : [];
     const failed = [readFailed(sla) && "SLA", readFailed(hb) && "recent checks"].filter(Boolean);
     if (failed.length) loadError.value = `Could not load this monitor's ${failed.join(" and ")}.`;
 
     const pid = monitor.value?.project_id;
     if (pid) {
-      await ws.init();
+      // iter-0232 round 4, item 13: a failed workspace read was swallowed by the catch below, and the
+      // extras it gates — never read — were drawn as an empty strip, no open incident and no
+      // dependency. They are named in the extras line as unread, as a refused read of each is.
+      try {
+        await ws.init();
+      } catch {
+        if (ticket !== loadTicket) return;
+        const parts = ["90-day availability", "open incident", "dependencies"];
+        if (monitor.value?.escalation_policy_id) parts.push("escalation policy");
+        extrasError.value = `Could not load this monitor's ${parts.join(", ")}.`;
+        return;
+      }
       if (ticket !== loadTicket || ws.transitionPending) return;
       // FR-032 §13a. The window the panel actually drew, so the ledger answer and the points
       // describe the same span: asking for a fixed range would fetch windows for time the panel is
       // not showing, and — worse — could miss the ones it is.
       const drawn = panelPoints.value;
+      // iter-0232 round 3 (rule 3): each read settles on its own; a refused one — with or without a
+      // body, a 2xx without one, a rejection (null) — is named in the extras line, never drawn as an
+      // empty strip, no open incident or no dependency; what was read is shown.
       const [av, inc, mons, runs] = await Promise.all([
-        api.GET("/api/v1/monitors/{monitorID}/availability", { params: { path: { monitorID }, query: { days: 90 } } }),
-        api.GET("/api/v1/projects/{projectID}/incidents", { params: { path: { projectID: pid } } }),
-        api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: pid } } }),
-        fetchExpectedRuns(pid, monitorID, drawn),
+        api.GET("/api/v1/monitors/{monitorID}/availability", { params: { path: { monitorID }, query: { days: 90 } } }).catch(() => null),
+        api.GET("/api/v1/projects/{projectID}/incidents", { params: { path: { projectID: pid } } }).catch(() => null),
+        api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: pid } } }).catch(() => null),
+        fetchExpectedRuns(pid, monitorID, drawn).catch(() => null),
       ]);
       if (ticket !== loadTicket) return;
       // A failed or absent answer leaves the panel exactly as FR-031 left it: points, no stroke.
       // That is the honest default — the alternative is a line drawn because nothing said not to.
       expectedRuns.value = runs;
-      availability.value = av.data ?? [];
-      projectMonitors.value = mons.data ?? [];
-      openIncident.value = (inc.data ?? []).find((i) => i.monitor_id === monitorID && i.status !== "resolved") ?? null;
+      const unreadParts: string[] = [];
+      if (av === null || unread(av)) unreadParts.push("90-day availability");
+      else availability.value = av.data ?? [];
+      if (inc === null || unread(inc)) unreadParts.push("open incident");
+      else openIncident.value = (inc.data ?? []).find((i) => i.monitor_id === monitorID && i.status !== "resolved") ?? null;
+      if (mons === null || unread(mons)) unreadParts.push("dependencies");
+      else projectMonitors.value = mons.data ?? [];
       // Resolve the attached escalation policy's name for the Configuration card.
       if (monitor.value?.escalation_policy_id) {
-        const pol = await api.GET("/api/v1/projects/{projectID}/escalation-policies", { params: { path: { projectID: pid } } });
+        const pol = await api.GET("/api/v1/projects/{projectID}/escalation-policies", { params: { path: { projectID: pid } } }).catch(() => null);
         // A load the workspace or the route has moved past writes nothing, its loading reset included.
         if (ticket !== loadTicket) return;
-        escalationPolicyName.value = (pol.data ?? []).find((p) => p.id === monitor.value?.escalation_policy_id)?.name ?? "";
+        if (pol === null || unread(pol)) unreadParts.push("escalation policy");
+        else escalationPolicyName.value = (pol.data ?? []).find((p) => p.id === monitor.value?.escalation_policy_id)?.name ?? "";
       }
+      extrasError.value = unreadParts.length ? `Could not load this monitor's ${unreadParts.join(", ")}.` : "";
     }
   } catch {
     // What answered stays shown; what did not stays as the empty state says.
@@ -787,17 +812,27 @@ async function load() {
   }
 }
 
+// iter-0232 round 3, item 8: a refusal — with an empty body too — or a rejected request is said in the
+// page's action line, and the monitor is shown as the server still has it; both were silent.
 async function togglePause() {
   if (!monitor.value) return;
   const scope = tenantScope();
+  const failed = monitor.value.enabled ? "Could not pause the monitor." : "Could not resume the monitor.";
   pausing.value = true;
+  lifecycleError.value = "";
   try {
     const res = await api.PATCH("/api/v1/monitors/{monitorID}", {
       params: { path: { monitorID: id.value } },
       body: { enabled: !monitor.value.enabled },
     });
     if (!isCurrentTenant(scope)) return;
-    if (res.data) monitor.value = res.data;
+    if (refused(res) || !res.data) {
+      lifecycleError.value = monitorRefusal(res, failed);
+      return;
+    }
+    monitor.value = res.data;
+  } catch {
+    if (isCurrentTenant(scope)) lifecycleError.value = failed;
   } finally {
     if (isCurrentTenant(scope)) pausing.value = false;
   }
@@ -811,6 +846,12 @@ async function togglePause() {
 const services = ref<components["schemas"]["Service"][]>([]);
 const lifecycleBusy = ref(false);
 const lifecycleError = ref("");
+// iter-0232 round 3 (rule 3): the secondary reads that were refused, named; the primary cards stay.
+const extrasError = ref("");
+/** A refused action's sentence: `managed_by_file` in words, else the server's sentence or `fallback`. */
+function monitorRefusal(res: { error?: unknown }, fallback: string): string {
+  return managedByFileSentence(res.error) ?? refusalText(res, fallback);
+}
 const confirmingRetire = ref(false);
 const successorChoice = ref("");
 const isComposite = computed(() => monitor.value?.type === "composite");
@@ -827,8 +868,13 @@ async function loadServices() {
   if (!scope.project) return;
   const res = await api.GET("/api/v1/projects/{projectID}/services", {
     params: { path: { projectID: scope.project } },
-  });
+  }).catch(() => null);
   if (ticket !== servicesTicket || !isCurrentTenant(scope)) return;
+  // iter-0232 round 3 (rule 3): a refused read is said in the action line, never an empty picker.
+  if (res === null || unread(res)) {
+    lifecycleError.value = "Could not load the project's services.";
+    return;
+  }
   // The endpoint answers with SUMMARIES — the service is nested under `service`, alongside the
   // revision and coverage fields this picker has no use for. There is no cast here on purpose: the
   // generated `paths` type already describes the response, and the cast this line used to carry is
@@ -849,11 +895,16 @@ async function lifecycle(
   try {
     const res = await run(scope);
     if (!isCurrentTenant(scope)) return "stale";
-    if (res.error || !res.data) {
-      lifecycleError.value = (res.error as { error?: string })?.error || "The action did not complete.";
+    if (refused(res) || !res.data) {
+      lifecycleError.value = monitorRefusal(res, "The action did not complete.");
       return "failed";
     }
     return "ok";
+  } catch {
+    // iter-0232 round 3, item 8: a rejected request is said, never an unhandled rejection.
+    if (!isCurrentTenant(scope)) return "stale";
+    lifecycleError.value = "The action did not complete.";
+    return "failed";
   } finally {
     if (isCurrentTenant(scope)) lifecycleBusy.value = false;
   }
@@ -865,7 +916,7 @@ async function saveSuccessor() {
       params: { path: { monitorID: id.value } },
       body: { service_id: successorChoice.value } as never,
     });
-    if (res.data && isCurrentTenant(scope)) monitor.value = res.data;
+    if (!refused(res) && res.data && isCurrentTenant(scope)) monitor.value = res.data;
     return res;
   });
   if (outcome === "ok") successorChoice.value = "";
@@ -874,7 +925,7 @@ async function saveSuccessor() {
 async function retire() {
   const outcome = await lifecycle(async (scope) => {
     const res = await api.POST("/api/v1/monitors/{monitorID}/retire", { params: { path: { monitorID: id.value } } });
-    if (res.data && isCurrentTenant(scope)) monitor.value = res.data;
+    if (!refused(res) && res.data && isCurrentTenant(scope)) monitor.value = res.data;
     return res;
   });
   if (outcome !== "stale") confirmingRetire.value = false;
@@ -883,7 +934,7 @@ async function retire() {
 async function reactivate() {
   await lifecycle(async (scope) => {
     const res = await api.POST("/api/v1/monitors/{monitorID}/reactivate", { params: { path: { monitorID: id.value } } });
-    if (res.data && isCurrentTenant(scope)) monitor.value = res.data;
+    if (!refused(res) && res.data && isCurrentTenant(scope)) monitor.value = res.data;
     return res;
   });
 }
@@ -903,8 +954,13 @@ async function openConvert() {
   if (!scope.project) return;
   const res = await api.GET("/api/v1/projects/{projectID}/monitors", {
     params: { path: { projectID: scope.project } },
-  });
+  }).catch(() => null);
   if (!isCurrentTenant(scope)) return;
+  // iter-0232 round 3 (rule 3): the dialog does not open on child names it could not read.
+  if (res === null || unread(res)) {
+    lifecycleError.value = "Could not load the project's monitors.";
+    return;
+  }
   const byID = new Map((res.data ?? []).map((m) => [m.id, m.name]));
   childChoices.value = children.map((cid) => ({ id: cid, name: byID.get(cid) ?? cid, chosen: true }));
   convertOpen.value = true;
@@ -920,7 +976,7 @@ async function convertToService() {
       params: { path: { monitorID: id.value } },
       body: { sli: chosenSLI.value },
     });
-    if (res.data && isCurrentTenant(scope)) {
+    if (!refused(res) && res.data && isCurrentTenant(scope)) {
       // `monitor` is optional in the schema, so it is checked rather than asserted. The cast this
       // line used to carry claimed it was always there; the reload below keeps the screen honest if
       // a future response ever omits it.
@@ -934,15 +990,25 @@ async function convertToService() {
   if (outcome === "ok") convertOpen.value = false;
 }
 
+// iter-0232 round 3, item 23: a delete the server refused — an empty 502 or 503 included — stays on
+// this page and says so in the action line (it went to the monitors list, or said nothing); a rejected
+// request is said the same way; a 409 `managed_by_file` is said in words.
 async function remove() {
   const scope = tenantScope();
   deleting.value = true;
+  lifecycleError.value = "";
   try {
     const res = await api.DELETE("/api/v1/monitors/{monitorID}", { params: { path: { monitorID: id.value } } });
     // After a switch the monitor list would be the NEW workspace's: the deletion is done, and the
     // screen it was asked from is gone.
     if (!isCurrentTenant(scope)) return;
-    if (!res.error) router.push({ name: "monitors" });
+    if (refused(res)) {
+      lifecycleError.value = monitorRefusal(res, "Could not delete the monitor.");
+      return;
+    }
+    router.push({ name: "monitors" });
+  } catch {
+    if (isCurrentTenant(scope)) lifecycleError.value = "Could not delete the monitor.";
   } finally {
     if (isCurrentTenant(scope)) {
       deleting.value = false;
@@ -960,6 +1026,7 @@ function resetTenantState() {
   confirmingRetire.value = false;
   confirmingDelete.value = false;
   lifecycleError.value = "";
+  extrasError.value = "";
   lifecycleBusy.value = false;
   pausing.value = false;
   deleting.value = false;
@@ -1169,6 +1236,7 @@ watch(
       </div>
 
       <p v-if="lifecycleError" class="mb-4 text-[12.5px] text-down" data-testid="lifecycle-error">{{ lifecycleError }}</p>
+      <p v-if="extrasError" class="mb-4 text-[12.5px] text-down" data-testid="monitor-extras-error">{{ extrasError }}</p>
 
       <div v-if="monitor?.last_probe_error_reason" data-testid="monitor-probe-error" class="mb-4 rounded border border-degraded/50 bg-degraded-weak px-4 py-3 text-[13px] text-ink-2">
         <div class="font-semibold text-degraded">Executor could not run the latest credentialed probe</div>

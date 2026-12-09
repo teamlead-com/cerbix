@@ -442,16 +442,42 @@ func (a *Agent) bufferResults(hbs []domain.Heartbeat) {
 }
 
 // flushBuffer posts the edge buffer as HISTORICAL backfill; keeps it on failure to retry.
+//
+// Except a refusal of what the batch holds (iter-0232 rounds 5 and 6): the server would refuse it
+// however often it is sent, so a buffer kept for it would block every later backfill until the ring
+// overflowed. The batch is dropped, with one ERROR naming its count, the status and the server's
+// sentence — never the results' content — and later results flush. Which answers those are is
+// backfillRefusalDrops'. Every other failure (a 5xx, the network, a refused token, a region being put
+// right, a request the server asks for later) keeps the buffer for the next flush.
 func (a *Agent) flushBuffer(ctx context.Context) {
 	if len(a.buf) == 0 {
 		return
 	}
 	if err := a.postBackfill(ctx, a.buf); err != nil {
+		var refused *postRefusedError
+		if errors.As(err, &refused) && backfillRefusalDrops(refused.status) {
+			a.logger.Error("agent_backfill_refused", "count", len(a.buf), "status", refused.status, "error", refused.sentence())
+			a.buf = nil
+			return
+		}
 		a.logger.Warn("agent_backfill_failed", "error", err.Error(), "buffered", len(a.buf))
 		return
 	}
 	a.logger.Info("agent_backfill_flushed", "count", len(a.buf))
 	a.buf = nil
+}
+
+// backfillRefusalDrops reports whether a backfill the server answered with status is dropped rather
+// than sent again (the owner's word, iter-0232 round 6): every 4xx is a refusal of the request itself,
+// except 401 and 403 — the token or its region, which an operator puts right while the results wait —
+// and 408 and 429, the server asking for the request later. Those four, every 5xx and any other
+// status keep the batch.
+func backfillRefusalDrops(status int) bool {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return false
+	}
+	return status >= 400 && status < 500
 }
 
 func (a *Agent) claim(ctx context.Context) (jobs []json.RawMessage, tokens []string, protocolVersions []int, err error) {
@@ -793,9 +819,38 @@ func (a *Agent) postHeartbeats(ctx context.Context, path string, results []domai
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("%s status %d: %s", path, resp.StatusCode, string(b))
+		return &postRefusedError{path: path, status: resp.StatusCode, body: string(b)}
 	}
 	return nil
+}
+
+// postRefusedError is a results or backfill POST the server answered with a status other than 200.
+type postRefusedError struct {
+	path   string
+	status int
+	body   string
+}
+
+func (e *postRefusedError) Error() string {
+	return fmt.Sprintf("%s status %d: %s", e.path, e.status, e.body)
+}
+
+// refusalSentenceMax bounds the server's sentence an agent logs: the API's refusals are one short
+// fixed sentence, and a body that is not one (a proxy's page) is cut.
+const refusalSentenceMax = 256
+
+// sentence is the server's own sentence for the refusal — the "error" of the API's JSON answer, or
+// the body itself when it is not one — cleaned of what a log line should not carry and cut to
+// refusalSentenceMax bytes. The API's 400 sentences name no value of the request.
+func (e *postRefusedError) sentence() string {
+	var answer struct {
+		Error string `json:"error"`
+	}
+	s := e.body
+	if json.Unmarshal([]byte(e.body), &answer) == nil && answer.Error != "" {
+		s = answer.Error
+	}
+	return domain.CutText(strings.TrimSpace(domain.StorableText(s)), refusalSentenceMax)
 }
 
 // announcedWorkflowKinds is what this agent claims it can execute. Derived from the prober registry

@@ -5,11 +5,13 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/teamlead-com/cerbix/internal/dispatch"
 	"github.com/teamlead-com/cerbix/internal/domain"
+	"github.com/teamlead-com/cerbix/internal/ingest"
 	"github.com/teamlead-com/cerbix/internal/store"
 )
 
@@ -413,5 +415,65 @@ func TestRoleAllStillAnnouncesNothingForAPullServedRegion(t *testing.T) {
 	fs.mu.Unlock()
 	if !strings.Contains(beats[0].Msg, "no_capable_runner") {
 		t.Errorf("the shortage reads %q, want no_capable_runner for a pull region with no agent", beats[0].Msg)
+	}
+}
+
+// openingRecorder is a reconciler's store that records the automatic incidents opened through it.
+type openingRecorder struct {
+	mu     sync.Mutex
+	bodies []string
+}
+
+func (r *openingRecorder) GetMonitor(_ context.Context, id string) (domain.Monitor, error) {
+	return domain.Monitor{ID: id, ProjectID: "p-1", Name: "canary", AutoIncident: true}, nil
+}
+
+func (r *openingRecorder) OpenAutoIncidentOfTransition(_ context.Context, inc domain.Incident, body, _ string, _ int64) (domain.Incident, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bodies = append(r.bodies, body)
+	inc.ID = "i-1"
+	return inc, nil
+}
+
+func (r *openingRecorder) ResolveAutoIncidentOfTransition(context.Context, string, int64, string, string) (string, error) {
+	return "", nil
+}
+
+func (r *openingRecorder) SettleIncidentDue(context.Context, string, int64) (bool, error) {
+	return true, nil
+}
+
+func (r *openingRecorder) opened() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.bodies...)
+}
+
+// iter-0232 round 3 (D-0297, P2-4): a shortage that turns the monitor down opens its automatic
+// incident at once, through the reconciler, as every other origin of a transition does — not two
+// minutes later through the leader's repair — and the opening says why: the shortage's reason.
+func TestACanaryShortageOpensItsIncidentAtOnce(t *testing.T) {
+	fs := &fakeStore{leader: true, monitors: []domain.Monitor{canaryScheduleMonitor()}}
+	rec := &openingRecorder{}
+	s := New(fs, dispatch.NewInProc(8), testLogger()).WithReconciler(ingest.NewReconciler(rec, nil, nil, testLogger()))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.Run(ctx)
+
+	deadline := time.After(3 * time.Second)
+	for len(rec.opened()) == 0 {
+		select {
+		case <-deadline:
+			fs.mu.Lock()
+			beats := len(fs.canaryHeartbeats)
+			fs.mu.Unlock()
+			t.Fatalf("a shortage that turned the monitor down (%d results recorded) opened no incident", beats)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if got := rec.opened()[0]; got != "Automatically opened: dispatch: no_capable_runner" {
+		t.Fatalf("the opening reads %q; want the shortage's reason", got)
 	}
 }

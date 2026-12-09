@@ -208,7 +208,7 @@ func TestProjectTelephonyAPIOnPostgres(t *testing.T) {
 	// The master switch (PLAN L7): with the instance off the project's test SMS is refused.
 	inst := inSettings()
 	inst.Enabled = false
-	if err := d.st.SaveTelephonySettings(d.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := d.st.SaveTelephonySettings(d.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureAuditActor); err != nil {
 		t.Fatal(err)
 	}
 	assertReason(t, "test SMS under the instance's switch off", do(d.app, d.admin, http.MethodPost, d.path()+"/test-sms", ""),
@@ -313,7 +313,7 @@ func TestChannelCodeThroughTheProjectsBlockOnPostgres(t *testing.T) {
 	d.putBlock(true, "")
 	inst := inSettings()
 	inst.Enabled = false
-	if err := d.st.SaveTelephonySettings(d.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := d.st.SaveTelephonySettings(d.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureAuditActor); err != nil {
 		t.Fatal(err)
 	}
 	rec = do(d.app, d.admin, http.MethodPost, send, "")
@@ -404,7 +404,7 @@ func TestInboundOnAProjectsKeyOnPostgres(t *testing.T) {
 	d.putBlock(true, "")
 	inst := inSettings()
 	inst.Enabled = false
-	if err := d.st.SaveTelephonySettings(d.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := d.st.SaveTelephonySettings(d.ctx, inst, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureAuditActor); err != nil {
 		t.Fatal(err)
 	}
 	if code, _ := d.reply(key, blkToken(), p.number, "ACK"); code != http.StatusForbidden {

@@ -272,19 +272,36 @@ func (h *Handler) agentJobsProtocol(w http.ResponseWriter, r *http.Request, prot
 
 // enforceRegionScope rejects (403) a result batch that contains a heartbeat for a
 // monitor outside the agent's region — so a compromised region token cannot forge
-// results for another region's monitors. Skipped when region is empty (catch-all token
-// or an agent that does not send its region). Heartbeats for deleted monitors are
+// results for another region's monitors. Heartbeats for deleted monitors are
 // tolerated (they fall out at insert). Returns false and writes the error on rejection.
+// /results calls it; /backfill skips such a result alone instead (agentBackfill).
 func (h *Handler) enforceRegionScope(w http.ResponseWriter, r *http.Request, region string, hbs []domain.Heartbeat) bool {
+	regions, ok := h.agentMonitorRegions(w, r, region, hbs)
+	if !ok {
+		return false
+	}
+	for _, hb := range hbs {
+		if reg, known := regions[hb.MonitorID]; known && reg != region {
+			writeError(w, http.StatusForbidden, "result for monitor "+hb.MonitorID+" is outside region "+region)
+			return false
+		}
+	}
+	return true
+}
+
+// agentMonitorRegions reads the region of each monitor an agent's batch names, keyed by monitor id;
+// a monitor that does not exist (deleted, or never created) has no entry. A scoped ingest without a
+// region is refused (400), as a store failure is (500); either returns false with the answer written.
+func (h *Handler) agentMonitorRegions(w http.ResponseWriter, r *http.Request, region string, hbs []domain.Heartbeat) (map[string]string, bool) {
 	if region == "" {
 		// A scoped ingest without a region cannot be verified — reject rather than
 		// wave it through. (The catch-all token can reach here region-less; a
 		// per-region/DB token is already rejected at agentAuth.)
 		writeError(w, http.StatusBadRequest, "region is required")
-		return false
+		return nil, false
 	}
 	if len(hbs) == 0 {
-		return true
+		return map[string]string{}, true
 	}
 	ids := make([]string, 0, len(hbs))
 	seen := map[string]bool{}
@@ -297,11 +314,24 @@ func (h *Handler) enforceRegionScope(w http.ResponseWriter, r *http.Request, reg
 	regions, err := h.store.MonitorRegions(r.Context(), ids)
 	if err != nil {
 		h.serverError(w, "agent_monitor_regions", err)
-		return false
+		return nil, false
 	}
-	for id, reg := range regions {
-		if reg != region {
-			writeError(w, http.StatusForbidden, "result for monitor "+id+" is outside region "+region)
+	return regions, true
+}
+
+// agentResultIDsWellFormed answers 400 for the first malformed id of an agent's results — a
+// monitor's, a job's — under the one rule for an id, before any of them is published or stored: a
+// batch is accepted or refused whole (iter-0232 round 3). A result names its monitor, so an empty
+// monitor_id is malformed; a job id is optional (a push or an older executor carries none). Every
+// id is rewritten to its canonical spelling (iter-0232 round 4).
+func (h *Handler) agentResultIDsWellFormed(w http.ResponseWriter, results []domain.Heartbeat) bool {
+	for i := range results {
+		hb := &results[i]
+		var probeJob *string
+		if hb.ProbeError != nil {
+			probeJob = &hb.ProbeError.JobID
+		}
+		if !h.requiredIDs(w, &hb.MonitorID) || !h.optionalIDs(w, &hb.JobID, probeJob) {
 			return false
 		}
 	}
@@ -309,7 +339,9 @@ func (h *Handler) enforceRegionScope(w http.ResponseWriter, r *http.Request, reg
 }
 
 // agentResults ingests heartbeats produced by the agent into the same pipeline as
-// RabbitMQ results (via the result sink).
+// RabbitMQ results (via the result sink). Every id of the request — the results' and the acked
+// claim tokens — is checked before the first result is published, so a malformed ack cannot leave
+// the batch published and its jobs unacked.
 func (h *Handler) agentResults(w http.ResponseWriter, r *http.Request) {
 	if h.results == nil {
 		writeError(w, http.StatusNotImplemented, "result ingestion is not available")
@@ -319,17 +351,23 @@ func (h *Handler) agentResults(w http.ResponseWriter, r *http.Request) {
 		Results []domain.Heartbeat `json:"results"`
 		Ack     []string           `json:"ack"` // claim tokens of the jobs these results complete
 	}
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || !h.agentResultIDsWellFormed(w, body.Results) || !h.idList(w, body.Ack) {
 		return
 	}
-	if !h.enforceRegionScope(w, r, r.URL.Query().Get("region"), body.Results) {
+	region := r.URL.Query().Get("region")
+	if !h.enforceRegionScope(w, r, region, body.Results) {
 		return
 	}
+	accepted := 0
 	for _, hb := range body.Results {
+		if !h.agentResultKept(hb, region) {
+			continue
+		}
 		if err := h.results.PublishResult(r.Context(), hb); err != nil {
 			h.serverError(w, "agent_publish_result", err)
 			return
 		}
+		accepted++
 	}
 	// Ack only after the results are accepted into the pipeline: acking deletes the
 	// leased jobs, so a failure above leaves them to re-lease and be retried. A stale
@@ -338,7 +376,47 @@ func (h *Handler) agentResults(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "agent_ack_jobs", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"accepted": len(body.Results)})
+	writeJSON(w, http.StatusOK, map[string]any{"accepted": accepted})
+}
+
+// agentResultKept holds each result of an agent's batch, once the batch as a whole was taken, to the
+// one rule a result is dropped alone by (domain.ResultDropReason, the rule the results consumer
+// applies to every transport; iter-0232 rounds 4 and 5): a result whose canary_run_key cannot be held
+// is dropped here — one WARN agent_result_dropped naming the region and one count — so the answer's
+// accepted counts only results taken, and the batch goes on. /results and /backfill both call it. A
+// result's message and a probe error's reason are kept as said: /results publishes them as sent and
+// the results consumer makes them storable (domain.StorableResult); /backfill, which stores without
+// the consumer, applies the same function.
+func (h *Handler) agentResultKept(hb domain.Heartbeat, region string) bool {
+	reason := domain.ResultDropReason(hb)
+	if reason == "" {
+		return true
+	}
+	h.agentResultDropped(reason, hb, region)
+	return false
+}
+
+// agentResultForeignRegion is the reason a backfilled result is skipped alone for when its monitor is
+// now in another region than the agent's (iter-0232 round 6): the reason of the WARN
+// agent_result_dropped and the label of cerbix_result_rejected_total.
+const agentResultForeignRegion = "foreign_region"
+
+// agentResultDropped names one result of an agent's batch dropped alone: one WARN agent_result_dropped
+// (reason, monitor_id, the agent's region, then the reason's own fields) and one count of
+// cerbix_result_rejected_total under the reason.
+func (h *Handler) agentResultDropped(reason string, hb domain.Heartbeat, region string, more ...any) {
+	h.logger.Warn("agent_result_dropped", append([]any{"reason", reason, "monitor_id", hb.MonitorID, "region", region}, more...)...)
+	if m, ok := h.metrics.(AgentResultMetrics); ok {
+		m.RecordResultRejected(reason)
+	}
+}
+
+// AgentResultMetrics counts an agent's result dropped at the door: cerbix_result_rejected_total
+// {reason="unstorable_canary_run_key"}, and {reason="foreign_region"} for a backfilled result of a
+// monitor now in another region. Satisfied by *metrics.Registry, reached through WithMetrics
+// by a type assertion (as PhoneInboundMetrics is).
+type AgentResultMetrics interface {
+	RecordResultRejected(reason string)
 }
 
 // agentBackfill ingests HISTORICAL heartbeats buffered by an agent during a network
@@ -346,17 +424,43 @@ func (h *Handler) agentResults(w http.ResponseWriter, r *http.Request) {
 // incidents, escalations) and only append to the heartbeats table for SLA/SLI
 // continuity — replaying old down→up events must not fire alerts after the fact. It is
 // idempotent, so a re-sent buffer is not double-counted.
+//
+// Each result is taken as /results takes it (iter-0232 round 5): its text made storable by the
+// function the results consumer applies, and a result whose canary_run_key cannot be held dropped
+// alone (agentResultKept). Before, one result whose message held a NUL made the whole batch 400, and
+// the agent kept re-sending it. A dropped result is counted in skipped.
+//
+// A result whose monitor is now in another region than the agent's is skipped alone too (iter-0232
+// round 6): one WARN agent_result_dropped reason=foreign_region naming the monitor's region, counted
+// in skipped, and the batch goes on — a batch of only such results answers 200. A backfill holds
+// results the agent took while its monitor was in the agent's region, and a monitor moved since must
+// not refuse the whole batch: the agent would keep re-sending it, and no later result of any monitor
+// would reach the store until its ring overflowed. Such a result is still not stored, so a region's
+// token cannot write another region's history; /results keeps the 403 (enforceRegionScope).
 func (h *Handler) agentBackfill(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Results []domain.Heartbeat `json:"results"`
 	}
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || !h.agentResultIDsWellFormed(w, body.Results) {
 		return
 	}
-	if !h.enforceRegionScope(w, r, r.URL.Query().Get("region"), body.Results) {
+	region := r.URL.Query().Get("region")
+	regions, ok := h.agentMonitorRegions(w, r, region, body.Results)
+	if !ok {
 		return
 	}
-	inserted, skipped, err := h.store.RecordHistoricalResults(r.Context(), body.Results)
+	kept := make([]domain.Heartbeat, 0, len(body.Results))
+	for _, hb := range body.Results {
+		if reg, known := regions[hb.MonitorID]; known && reg != region {
+			h.agentResultDropped(agentResultForeignRegion, hb, region, "monitor_region", reg)
+			continue
+		}
+		if h.agentResultKept(hb, region) {
+			kept = append(kept, domain.StorableResult(hb))
+		}
+	}
+	inserted, skipped, err := h.store.RecordHistoricalResults(r.Context(), kept)
+	skipped += len(body.Results) - len(kept)
 	if err != nil {
 		h.serverError(w, "agent_backfill", err)
 		return
@@ -437,6 +541,9 @@ func (h *Handler) agentTestResult(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.ID == "" {
 		writeError(w, http.StatusBadRequest, "id is required")
+		return
+	}
+	if !h.requiredIDs(w, &body.ID) {
 		return
 	}
 	// Scope the write to the agent's own region: agentAuth has already proven the
@@ -560,14 +667,12 @@ func (h *Handler) createAgentToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	plaintext := generateTokenSecret()
-	created, err := h.store.CreateAgentToken(r.Context(), body.Name, body.Region, store.HashToken(plaintext))
+	created, err := h.store.CreateAgentToken(r.Context(), body.Name, body.Region, store.HashToken(plaintext), h.requestActor(r))
 	if err != nil {
 		h.serverError(w, "create_agent_token", err)
 		return
 	}
 	h.logEvent(r, "agent_token_issued", "token_id", created.ID, "name", created.Name, "region", created.Region)
-	// iter-0230 D: a global admin's instance act (org NULL). The token's value and hash stay out.
-	h.audit(r, "", "agenttoken.create", agentTokenAuditTarget(created))
 	// The secret is shown only here — configure it as the agent's pull.token.
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id": created.ID, "name": created.Name, "region": created.Region, "token": plaintext,
@@ -583,7 +688,7 @@ func (h *Handler) listAgentTokens(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "list_agent_tokens", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, tokens)
+	writeJSON(w, http.StatusOK, emptyIfNil(tokens))
 }
 
 func (h *Handler) revokeAgentToken(w http.ResponseWriter, r *http.Request) {
@@ -591,24 +696,16 @@ func (h *Handler) revokeAgentToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("tokenID")
-	// The token's name and region, for the audit row, are read before the revoke; the row is
-	// best-effort like every audit write, so a failed read leaves the id alone in it.
-	target := agentTokenAuditTarget(domain.AgentToken{ID: id})
-	if tokens, err := h.store.ListAgentTokens(r.Context()); err == nil {
-		for _, t := range tokens {
-			if t.ID == id {
-				target = agentTokenAuditTarget(t)
-				break
-			}
-		}
-	}
-	if err := h.store.RevokeAgentToken(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+	// iter-0230 D: a global admin's instance act — audited, by the store in the revoke's transaction,
+	// when it changed something. A repeated revoke of a revoked token is answered 204 as before and
+	// writes no row (iter-0232 item 20).
+	_, err := h.store.RevokeAgentToken(r.Context(), id, h.requestActor(r))
+	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	} else if err != nil {
 		h.serverError(w, "revoke_agent_token", err)
 		return
 	}
-	h.audit(r, "", "agenttoken.revoke", target) // iter-0230 D: a global admin's instance act
 	w.WriteHeader(http.StatusNoContent)
 }

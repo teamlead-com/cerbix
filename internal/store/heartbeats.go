@@ -146,16 +146,6 @@ func (s *Store) recordHistoricalResultsOnce(ctx context.Context, hbs []domain.He
 		return accepted[i].Ts.Before(accepted[j].Ts)
 	})
 
-	batch := &pgx.Batch{}
-	queued := make([]domain.Heartbeat, 0, len(accepted))
-	for _, hb := range accepted {
-		queued = append(queued, domain.Heartbeat{MonitorID: hb.MonitorID, Ts: hb.Ts})
-		batch.Queue(
-			`INSERT INTO heartbeats (monitor_id, ts, up, latency_ms, code, msg, observed_at)
-			 VALUES ($1,$2,$3,$4,$5,$6,$2) ON CONFLICT (monitor_id, ts) DO NOTHING`,
-			hb.MonitorID, hb.Ts, hb.Up, hb.LatencyMS, hb.Code, domain.CutCheckMessage(hb.Msg)) // FR-046 D2
-	}
-
 	// The batch runs inside an EXPLICIT transaction so the service-ingest marks commit with
 	// the rows that caused them. §10.4 covers agent historical backfill by name, and the
 	// first implementation went straight to the pool with raw inserts — so a backfilled
@@ -167,6 +157,43 @@ func (s *Store) recordHistoricalResultsOnce(ctx context.Context, hbs []domain.He
 		return 0, skipped, fmt.Errorf("store: begin backfill: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+
+	// The batch's monitors, FOR KEY SHARE in ONE pass in id order (lock_order.go, "Rows of
+	// monitors"), before the first insert: the lock each insert's foreign key takes. A monitor deleted
+	// since the filter above is not locked and its rows are skipped like any monitor gone; before, its
+	// insert met the foreign key (23503) and failed the whole batch (iter-0232 round 7).
+	monitorIDs := make([]string, 0, len(accepted))
+	for i, hb := range accepted {
+		if i == 0 || hb.MonitorID != accepted[i-1].MonitorID {
+			monitorIDs = append(monitorIDs, hb.MonitorID)
+		}
+	}
+	lockedRows, err := tx.Query(ctx, `SELECT id::text FROM monitors WHERE id = ANY($1) ORDER BY id FOR KEY SHARE`, monitorIDs)
+	if err != nil {
+		return 0, skipped, fmt.Errorf("store: backfill lock monitors: %w", err)
+	}
+	lockedMonitors, err := collectIDs(lockedRows)
+	if err != nil {
+		return 0, skipped, fmt.Errorf("store: backfill lock monitors: %w", err)
+	}
+	stillLive := make(map[string]bool, len(lockedMonitors))
+	for _, id := range lockedMonitors {
+		stillLive[id] = true
+	}
+
+	batch := &pgx.Batch{}
+	queued := make([]domain.Heartbeat, 0, len(accepted))
+	for _, hb := range accepted {
+		if !stillLive[hb.MonitorID] {
+			skipped++ // monitor gone
+			continue
+		}
+		queued = append(queued, domain.Heartbeat{MonitorID: hb.MonitorID, Ts: hb.Ts})
+		batch.Queue(
+			`INSERT INTO heartbeats (monitor_id, ts, up, latency_ms, code, msg, observed_at)
+			 VALUES ($1,$2,$3,$4,$5,$6,$2) ON CONFLICT (monitor_id, ts) DO NOTHING`,
+			hb.MonitorID, hb.Ts, hb.Up, hb.LatencyMS, hb.Code, domain.CutCheckMessage(hb.Msg)) // FR-046 D2
+	}
 
 	br := tx.SendBatch(ctx, batch)
 	landed := make([]domain.Heartbeat, 0, len(queued))

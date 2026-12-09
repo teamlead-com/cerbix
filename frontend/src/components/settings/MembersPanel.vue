@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { api } from "@/api/client";
+import { refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import { useSession } from "@/stores/session";
 import { useWorkspace } from "@/stores/workspace";
@@ -118,35 +119,50 @@ function orgChanged() {
   void load();
 }
 
+// iter-0232 (D-0297) item 9: a role change or a removal is refused by any error answer — one with an
+// empty body included, which the client answers with no `error` — and a rejected request is said in the
+// action line too. `load()` never clears that line, so the re-read after a failed role change keeps it.
+
 async function changeRole(m: Member, role: Role) {
   if (role === m.role) return;
   actionError.value = "";
   const req = beginRequest();
-  const res = await api.PATCH("/api/v1/organizations/{orgID}/members/{membershipID}", {
-    params: { path: { orgID: req.org, membershipID: m.id! } },
-    body: { role },
-  });
-  if (!isCurrent(req)) return;
-  if (res.error || !res.data) {
-    actionError.value = (res.error as { error?: string })?.error || "Could not change the role.";
-    await load(); // revert the <select> to server truth
-    return;
+  try {
+    const res = await api.PATCH("/api/v1/organizations/{orgID}/members/{membershipID}", {
+      params: { path: { orgID: req.org, membershipID: m.id! } },
+      body: { role },
+    });
+    if (!isCurrent(req)) return;
+    if (refused(res) || !res.data) {
+      actionError.value = (res.error as { error?: string } | undefined)?.error || "Could not change the role.";
+    } else {
+      const idx = members.value.findIndex((x) => x.id === m.id);
+      if (idx >= 0) members.value[idx].role = res.data.role;
+      return;
+    }
+  } catch {
+    if (!isCurrent(req)) return;
+    actionError.value = "Could not change the role.";
   }
-  const idx = members.value.findIndex((x) => x.id === m.id);
-  if (idx >= 0) members.value[idx].role = res.data.role;
+  await load(); // revert the <select> to server truth
 }
 
 async function removeMember(m: Member) {
   actionError.value = "";
   const req = beginRequest();
-  const res = await api.DELETE("/api/v1/organizations/{orgID}/members/{membershipID}", {
-    params: { path: { orgID: req.org, membershipID: m.id! } },
-  });
-  if (!isCurrent(req)) return;
-  if (res.error) {
-    actionError.value = (res.error as { error?: string })?.error || "Could not remove the member.";
-  } else {
-    members.value = members.value.filter((x) => x.id !== m.id);
+  try {
+    const res = await api.DELETE("/api/v1/organizations/{orgID}/members/{membershipID}", {
+      params: { path: { orgID: req.org, membershipID: m.id! } },
+    });
+    if (!isCurrent(req)) return;
+    if (refused(res)) {
+      actionError.value = (res.error as { error?: string } | undefined)?.error || "Could not remove the member.";
+    } else {
+      members.value = members.value.filter((x) => x.id !== m.id);
+    }
+  } catch {
+    if (!isCurrent(req)) return;
+    actionError.value = "Could not remove the member.";
   }
   confirmRemoveId.value = "";
 }
@@ -187,7 +203,7 @@ async function load() {
     // iter-0230 (D-0295) E: a refusal is any error answer, one with an empty body included; only a 403
     // is about rights — any other is said as a rejected read is. Round 2 (P2-3): so is a 2xx answer
     // without a body, which is no list.
-    if (res.error !== undefined || res.response?.ok === false || res.data === undefined) {
+    if (unread(res)) {
       error.value = res.response?.status === 403 ? "You need org-admin rights to view members." : "Could not load members.";
       members.value = [];
       return;
@@ -236,7 +252,7 @@ async function loadAudit() {
   try {
     const a = await api.GET("/api/v1/organizations/{orgID}/audit", { params: { path: { orgID: req.org }, query: { limit: auditLimit.value } } });
     if (!current()) return;
-    if (a.error !== undefined || a.response?.ok === false || a.data === undefined) {
+    if (unread(a)) {
       failed();
       return;
     }
@@ -276,7 +292,7 @@ async function sendInvite() {
       body,
     });
     if (!isCurrent(req)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       inviteError.value = (res.error as { error?: string })?.error || "Could not add the member.";
       return;
     }

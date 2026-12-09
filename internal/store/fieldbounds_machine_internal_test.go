@@ -45,8 +45,14 @@ func storedMsg(t *testing.T, st *Store, monitorID string, ts time.Time) string {
 // space at its ends included — byte for byte (I6, I8).
 func TestFR046HeartbeatWritersCutTheMessage(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	newMon := func(typ domain.MonitorType, token string) domain.Monitor {
 		m := domain.Monitor{ProjectID: proj.ID, Name: "m", Type: typ, IntervalSeconds: 60, FailureThreshold: 1,
 			RecoveryThreshold: 1, Enabled: true}
@@ -202,8 +208,14 @@ func TestFR046OIDCUpsertsRefuseANewLongSubject(t *testing.T) {
 // form is a candidate only when given.
 func TestFR046FindOpenIncidentByExternalKeyTakesASecondForm(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	who, err := st.CreateLocalUser(ctx, "who@example.com", "Who", "x", false)
 	if err != nil {
 		t.Fatal(err)

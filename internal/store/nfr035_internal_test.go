@@ -88,7 +88,7 @@ func nfr035Setup(t *testing.T, st *Store, ctx context.Context) (projectID string
 		}
 		if _, _, err := st.PutServiceDeclaration(ctx, proj.ID, svc.ID, domain.ServiceDeclaration{
 			Monitors: []string{mon.ID}, SLI: []string{mon.ID},
-		}, 0, DeclarationOptions{CreatedBy: "test"}); err != nil {
+		}, 0, DeclarationOptions{CreatedBy: "test"}, fixtureActor); err != nil {
 			t.Fatalf("declaration %s: %v", name, err)
 		}
 		// As armedService: the revision governs delegation, the epoch governs the evaluator, and
@@ -260,7 +260,7 @@ func TestTheMappingChangesNoReliabilityAlertingGateOrEscalationOutput(t *testing
 	// The one difference: b's mapping. a stays on the defaults, stored as NULL (R3).
 	mapped := domain.ImpactMapping{Degraded: domain.ImpactMinor, Down: domain.ImpactCritical, Unknown: domain.ImpactNone}
 	if _, err := st.UpdateServiceAlertPolicy(ctx, projectID, b.serviceID,
-		ServiceAlertPolicyPatch{ImpactByState: &mapped}, AlertActor{}); err != nil {
+		ServiceAlertPolicyPatch{ImpactByState: &mapped}, fixtureActor); err != nil {
 		t.Fatalf("map b: %v", err)
 	}
 	var aNull, bNull bool

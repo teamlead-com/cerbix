@@ -40,7 +40,15 @@ func userPhoneAAD(userID string) []byte { return secret.CanonicalAAD("user_phone
 // domain.ErrPhoneNumberInUse. None writes anything but number_in_use, which spends one of the
 // person's codes of the hour (recordPhoneRefusalTx, M-9): who holds a number cannot be asked
 // without limit. A person whose hour is spent is told send_limited before the number is looked at.
-func (s *Store) SetUserPhone(ctx context.Context, userID, number string, charge ...*domain.PhoneQuotaCharge) (domain.UserPhone, string, error) {
+//
+// A number written with its code writes the `user.phone.set` audit row (instance-level, "user <id>",
+// never the number) in its transaction, naming the actor (iter-0232 round 7, step 13); the verified
+// number again writes nothing and no row. The actor comes before the variadic quota charge, the one
+// place it cannot be the last argument.
+func (s *Store) SetUserPhone(ctx context.Context, userID, number string, actor AuditActor, charge ...*domain.PhoneQuotaCharge) (domain.UserPhone, string, error) {
+	if err := actor.valid(); err != nil {
+		return domain.UserPhone{}, "", err
+	}
 	normalized, hashes, err := s.phoneNumberHashes(number)
 	if err != nil {
 		return domain.UserPhone{}, "", err
@@ -66,6 +74,9 @@ func (s *Store) SetUserPhone(ctx context.Context, userID, number string, charge 
 	}
 	if kind != domain.UserKindHuman {
 		return domain.UserPhone{}, "", domain.ErrPhoneNotHuman
+	}
+	if err := keyShareActorTx(ctx, tx, actor); err != nil {
+		return domain.UserPhone{}, "", err
 	}
 
 	// The user's own phone row next, locked BEFORE any holder's row (pre-review 3): two people
@@ -153,6 +164,9 @@ func (s *Store) SetUserPhone(ctx context.Context, userID, number string, charge 
 	code, err := s.issuePhoneCodeTx(ctx, tx, domain.PhoneSubjectUser, userID, userID, hashes, quota)
 	if err != nil {
 		return domain.UserPhone{}, "", s.afterPhoneCodeError(ctx, tx, quota, err)
+	}
+	if err := insertAuditTx(ctx, tx, "", actor, "user.phone.set", UserAuditTarget(userID)); err != nil {
+		return domain.UserPhone{}, "", err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.UserPhone{}, "", fmt.Errorf("store: commit set user phone: %w", err)
@@ -302,10 +316,15 @@ func (s *Store) SendUserPhoneCode(ctx context.Context, userID string, charge ...
 }
 
 // VerifyUserPhone judges code against the user's active code (checkPhoneCodeTx's verdicts) and, on a
-// match, marks the number it was sent to verified. ErrNotFound without a stored number.
-func (s *Store) VerifyUserPhone(ctx context.Context, userID, code string) (domain.UserPhone, error) {
+// match, marks the number it was sent to verified. ErrNotFound without a stored number. A number
+// verified writes the `user.phone.verify` audit row (instance-level) in its transaction, naming the
+// actor (iter-0232 round 7, step 13); a refused attempt writes none.
+func (s *Store) VerifyUserPhone(ctx context.Context, userID, code string, actor AuditActor) (domain.UserPhone, error) {
 	if s.cipher == nil {
 		return domain.UserPhone{}, domain.ErrPhoneKeyMissing
+	}
+	if err := actor.valid(); err != nil {
+		return domain.UserPhone{}, err
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -316,6 +335,10 @@ func (s *Store) VerifyUserPhone(ctx context.Context, userID, code string) (domai
 	// The lock order of every phone write: the subject, the owning row, then the code row (in
 	// checkPhoneCodeTx). Verifying the other way round deadlocked against a concurrent resend.
 	if err := lockPhoneSubjectTx(ctx, tx, domain.PhoneSubjectUser, userID); err != nil {
+		return domain.UserPhone{}, err
+	}
+	// The actor before the person's phone row, which DeleteUser's cascade reaches holding the person.
+	if err := keyShareActorTx(ctx, tx, actor); err != nil {
 		return domain.UserPhone{}, err
 	}
 	err = tx.QueryRow(ctx, `SELECT 1 FROM user_phones WHERE user_id = $1 FOR NO KEY UPDATE`, userID).Scan(new(int))
@@ -346,20 +369,31 @@ func (s *Store) VerifyUserPhone(ctx context.Context, userID, code string) (domai
 	if err != nil {
 		return domain.UserPhone{}, fmt.Errorf("store: mark user phone verified: %w", err)
 	}
+	if err := insertAuditTx(ctx, tx, "", actor, "user.phone.verify", UserAuditTarget(userID)); err != nil {
+		return domain.UserPhone{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.UserPhone{}, fmt.Errorf("store: commit verify user phone: %w", err)
 	}
 	return phone, nil
 }
 
-// DeleteUserPhone removes the user's number and ends its active code. ErrNotFound without one.
-func (s *Store) DeleteUserPhone(ctx context.Context, userID string) error {
+// DeleteUserPhone removes the user's number and ends its active code. ErrNotFound without one. The
+// removal writes the `user.phone.delete` audit row (instance-level) in its transaction, naming the
+// actor (iter-0232 round 7, step 13).
+func (s *Store) DeleteUserPhone(ctx context.Context, userID string, actor AuditActor) error {
+	if err := actor.valid(); err != nil {
+		return err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: begin delete user phone: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := lockPhoneSubjectTx(ctx, tx, domain.PhoneSubjectUser, userID); err != nil {
+		return err
+	}
+	if err := keyShareActorTx(ctx, tx, actor); err != nil {
 		return err
 	}
 	tag, err := tx.Exec(ctx, `DELETE FROM user_phones WHERE user_id = $1`, userID)
@@ -370,6 +404,9 @@ func (s *Store) DeleteUserPhone(ctx context.Context, userID string) error {
 		return ErrNotFound
 	}
 	if err := expirePhoneCodesTx(ctx, tx, domain.PhoneSubjectUser, userID); err != nil {
+		return err
+	}
+	if err := insertAuditTx(ctx, tx, "", actor, "user.phone.delete", UserAuditTarget(userID)); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {

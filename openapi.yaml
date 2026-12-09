@@ -23,12 +23,40 @@ info:
     `Content-Type: application/json`; body-less requests need no content type.
 
     A value of the request PostgreSQL cannot take is the request's fault, answered 400 and never
-    500 (iter-0230): an id that is not a UUID — in the path, the query or the body — is
-    `{"error":"an id in the request is not a UUID"}` where the store is what finds it out (an
-    operation that checks the id itself names it, e.g. `serviceID must be a UUID`), and a text with a
-    NUL character, or bytes that are not UTF-8, is `{"error":"a text value contains a NUL character
-    or is not valid UTF-8"}`. Where an operation answered 404 for a malformed id before, it still
-    does. No answer carries the text of a database error.
+    500 (iter-0230). One rule holds for an id on every operation (iter-0232): an id that is not a
+    UUID — in the path, a UUID query parameter or a UUID field of the body — is 400
+    `{"error":"an id in the request is not a UUID"}`, and one with a NUL character, or bytes that are
+    not UTF-8, is 400 `{"error":"a text value contains a NUL character or is not valid UTF-8"}`, as
+    is any other text with one that cannot be stored — a path value that is not an id (a slug, a
+    secret's name, a token) included. A UUID is one form on every operation: 32 hexadecimal digits,
+    either case, hyphenated 8-4-4-4-12; no other spelling (no hyphens, braces, other groupings) is
+    an id. A path id, and a UUID query parameter, is checked right after authentication, before
+    rights or existence, so a malformed one is the same 400 whoever asks; a body's ids are checked
+    before anything the request would change; a well-formed id that names nothing is the
+    operation's 404. An id the operation needs and every element of a list of ids is never empty:
+    `""` there is a malformed id, 400 before anything is read, published or written; an optional
+    id's `""` is the field left out. Either case names the same entity: every id is turned to lower
+    case where it enters — the path, the query and the body — so one id spelled in two cases is one
+    id (one dependency, one member, one participant), and an id is answered and stored in lower
+    case. An incident's short reference is not held to it (an unreadable one is 404), nor
+    is a provider's callback under `/api/v1/telephony/`, which is answered in the provider's terms.
+    No answer carries the text of a database error, and a refusal's sentence never carries the
+    server's `store: `.
+
+    Two answers hold for every operation without being listed on it (iter-0232 round 7), and only
+    where the operation does not answer the case itself: a request whose transaction PostgreSQL
+    aborted to break a deadlock with another one is 503
+    `{"error":"the request conflicted with another one; try again"}` with `Retry-After: 1`
+    (`#/components/responses/RequestConflicted`), and a write whose record it refers to was deleted
+    by another request meanwhile is 409
+    `{"error":"a record the request refers to was deleted meanwhile; try again"}`
+    (`#/components/responses/ReferenceDeletedMeanwhile`). Nothing of the request was kept in either
+    case; it may be sent again. An operation that answers one of these cases itself keeps its own
+    answer — a deleted acting person is 401, a parent deleted meanwhile is the operation's 404 or 400
+    where it documents one — and a provider's callback under `/api/v1/telephony/` answers both with
+    an empty `<Response/>`. `/auth/login` and `/auth/callback`, whose every refusal is plain text for
+    the browser that followed a redirect, answer both as `text/plain`: the sentence alone, with the
+    same status and `Retry-After` (iter-0232 round 8).
 
 servers:
   - url: /
@@ -53,6 +81,9 @@ tags:
   - name: search
   - name: admin
   - name: telephony
+  - name: escalation
+  - name: agent
+  - name: public
 
 # Endpoints accept either an interactive session cookie or a service-account
 # bearer token; authorization is role-driven regardless of which was presented.
@@ -71,7 +102,10 @@ paths:
         answer 429 (all derived from local.login_rate_limit_per_minute = L): L per
         client IP per minute (checked before the body is read), min(L, max(2, (L+1)/2)) per (IP,
         email), and 5L failed logins per email. The body is sent as `Content-Type:
-        application/json`; any other type is 415 before every limiter, so it spends no attempt.
+        application/json`; any other type is 415 before every limiter, so it spends no attempt. A
+        `username` with a NUL character or bytes that are not UTF-8 is 400 `a text value contains a
+        NUL character or is not valid UTF-8`, before the account is looked up, and counts no failed
+        login.
       requestBody:
         required: true
         content:
@@ -96,10 +130,14 @@ paths:
       security: []
       description: >
         Emails a one-time reset link if the address belongs to a local account.
-        Always returns 200 with a generic body so it cannot enumerate accounts.
+        Always returns 200 with a generic body so it cannot enumerate accounts — also when the
+        database refuses the work behind it, a deadlock or a record deleted meanwhile included
+        (iter-0232 round 8); no link is sent then, and the request may be sent again.
         Requires outbound email (mail) to be configured; see /auth/config
         password_reset. The body is capped at 4 KiB; limited per client IP
-        (shared with reset/confirm) and per (IP, email).
+        (shared with reset/confirm) and per (IP, email). An `email` with a NUL character or bytes
+        that are not UTF-8 is 400 `a text value contains a NUL character or is not valid UTF-8`,
+        before any account is looked up.
       requestBody:
         required: true
         content:
@@ -174,18 +212,76 @@ paths:
         - in: query
           name: redirect
           schema: { type: string }
-          description: Local path to return to after login.
+          description: >-
+            Local path to return to after login. Anything else is `/`: a value that does not start
+            with a single `/`, or that holds a backslash, a control character (a NUL included) or
+            bytes that are not UTF-8.
       responses:
         '302': { description: Redirect to the identity provider. }
+        '409':
+          description: >-
+            `a record the request refers to was deleted meanwhile; try again`, as plain text: the
+            general rule's answer to a write whose record was deleted meanwhile (iter-0232 round 8).
+            Nothing was kept; sign in again.
+          content:
+            text/plain:
+              schema: { type: string }
+        '503':
+          description: >-
+            Plain text: `sso is not available` while no identity provider is configured, or `the
+            request conflicted with another one; try again` with `Retry-After: 1` — the general
+            rule's answer to a deadlock (iter-0232 round 8). Nothing was kept; sign in again.
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
+              description: '`1`, for a deadlock; absent while no identity provider is configured.'
+          content:
+            text/plain:
+              schema: { type: string }
 
   /auth/callback:
     get:
       tags: [auth]
       summary: OIDC redirect URI (exchanges code, sets the session cookie)
       security: []
+      description: >-
+        The identity provider's redirect. A `state`, `code` or `error` with a NUL character or bytes
+        that are not UTF-8 is 400 `a text value contains a NUL character or is not valid UTF-8`
+        before anything else, the pending sign-in included, is looked at. The refusals are plain
+        text, for the browser that followed the redirect.
+      parameters:
+        - { in: query, name: state, schema: { type: string }, description: The state the sign-in's start issued. }
+        - { in: query, name: code, schema: { type: string }, description: The provider's authorization code. }
+        - { in: query, name: error, schema: { type: string }, description: The provider's error code, sent instead of a code. }
       responses:
         '302': { description: Redirect to the post-login path. }
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '400':
+          description: >-
+            The provider's error, a state or code missing, a state no pending sign-in has, or a value
+            that cannot be stored.
+          content:
+            text/plain:
+              schema: { type: string }
+        '409':
+          description: >-
+            `a record the request refers to was deleted meanwhile; try again`, as plain text: the
+            general rule's answer to a write whose record was deleted meanwhile (iter-0232 round 8).
+            Nothing was kept; sign in again.
+          content:
+            text/plain:
+              schema: { type: string }
+        '503':
+          description: >-
+            Plain text: `sso is not available` while no identity provider is configured, or `the
+            request conflicted with another one; try again` with `Retry-After: 1` — the general
+            rule's answer to a deadlock (iter-0232 round 8). Nothing was kept; sign in again.
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
+              description: '`1`, for a deadlock; absent while no identity provider is configured.'
+          content:
+            text/plain:
+              schema: { type: string }
 
   /auth/logout:
     post:
@@ -199,7 +295,10 @@ paths:
         `//…`, with no backslash or control character) or an http(s) URL with a host, and `/`
         otherwise — the value is checked when served, whatever its source. A browser client
         navigates with `window.location.assign(redirect_to)`; a script that followed the 302 now
-        reads the JSON instead. `GET /auth/logout` is 405.
+        reads the JSON instead. `GET /auth/logout` is 405. A session the database could not delete
+        because a deadlock chose the delete as its victim is still valid: that is 503 and the cookie
+        is kept (iter-0232 round 8). Any other failure to delete it still answers 200 and clears the
+        cookie.
       responses:
         '200':
           description: Signed out.
@@ -213,6 +312,18 @@ paths:
                     type: string
                     description: Where to navigate after sign-out — a local path or an http(s) URL; `/` when none is configured or the configured one is refused.
         '403': { $ref: '#/components/responses/CrossOriginRefused' }
+        '503':
+          description: >-
+            `{"error": "the request conflicted with another one; try again"}`: the session's delete was
+            chosen by PostgreSQL to break a deadlock (iter-0232 round 8). The session is still valid and
+            the cookie is not cleared; send the sign-out again.
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
+              description: Always `1`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
   /api/v1/me:
     get:
@@ -229,7 +340,8 @@ paths:
         own quiet hours (FR-041c §6.4) with `active`, judged by the server; they are returned to that
         person only. When a read of the phone part
         fails, the answer is still 200 with `phone: null`, `telephony_enabled: false`,
-        `telephony_can_call: false` and `telephony_voice_language: null`.
+        `telephony_can_call: false` and `telephony_voice_language: null`. 401 also when the person
+        was deleted while this request ran.
       responses:
         '200':
           description: OK
@@ -430,7 +542,8 @@ paths:
         active) and returns it plus an otpauth:// URI for an authenticator app.
         Confirm with POST /api/v1/me/totp/enable. 400 when 2FA is already enabled — also when
         a confirmation committed while this request ran: an enrollment never replaces the
-        secret of an enabled 2FA (it must be disabled first).
+        secret of an enabled 2FA (it must be disabled first). 401 when the person was deleted
+        while this request ran.
       responses:
         '200':
           description: OK
@@ -438,6 +551,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/TOTPEnrollResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
   /api/v1/me/totp/enable:
@@ -609,6 +723,7 @@ paths:
               schema: { $ref: '#/components/schemas/Membership' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
 
   /api/v1/organizations/{orgID}/audit:
@@ -850,6 +965,50 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
 
+  /api/v1/projects/{projectID}/monitor-sets:
+    parameters: [ { $ref: '#/components/parameters/ProjectID' } ]
+    post:
+      tags: [monitors]
+      summary: Create a multi-region set — members and their quorum composite — in one request (editor+)
+      description: >
+        Creates 2 to 32 member monitors and one composite over them in ONE transaction: every monitor,
+        its dependency edges, its channel links and one `monitor.create` audit record per monitor, or
+        nothing at all — a refusal or a failure of any monitor writes no monitor, edge, link or audit
+        record. Each member is exactly a `POST …/monitors` body and is checked as that create checks it
+        (ids, text values, defaults, validation, slug, secret references, channels and parents of the
+        project); a member may not be a composite, and two members may not have one region (compared
+        in lower case, an empty region being `core`). The composite is a create body of type `composite`
+        without `config.children`, `config.mode` and `config.quorum` (each present is refused): the
+        server sets `children` to the ids of the members it creates, in the request's order, `mode` to
+        `quorum` and `quorum` to the request's value. It may carry `notification_channel_ids`,
+        `depends_on` and `escalation_policy_id` as any create. A refusal of one monitor answers 400 with
+        that create's sentence, unchanged, and `member`: the member's 0-based index in `members`, or
+        `"composite"`. The body's own faults — `members` outside 2…32, a repeated region, `quorum` out
+        of range, a forbidden `config` key, an unknown field — answer 400 with no `member`; an unknown
+        field of a member or of the composite names it. Every id of every monitor is held to the rule
+        for ids before any other check. A deadlock victim is run again, as a single create is.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateMonitorSet' }
+      responses:
+        '201':
+          description: Created — the composite and the members, each as `POST …/monitors` answers a monitor.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MonitorSet' }
+        '400':
+          description: >
+            A monitor of the set was refused (`member` names it, the sentence is the single create's),
+            or the body itself was (no `member`). Nothing was written.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MonitorSetRefusal' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
   /api/v1/projects/{projectID}/monitors/test:
     parameters: [ { $ref: '#/components/parameters/ProjectID' } ]
     post:
@@ -860,7 +1019,11 @@ paths:
         is dispatched to a worker in the spec's `region`, so a geo target is tested
         from its own region rather than from core. Push and composite monitors are not
         testable (400). If no worker in the target region answers, returns 502 — the
-        result is unknown (start a worker with `--region <name>`), not a target outage.
+        result is unknown (start a worker with `--region <name>`), not a target outage. The 502 says
+        why: `the test was not answered: …` (no worker or agent of the region took it), `credential
+        test rejected: <reason>`, `probe_error: <reason>` (the executor refused the job), or `the test
+        could not be dispatched to region "<region>"; the result is unknown` (the server's failure,
+        logged).
       requestBody:
         required: true
         content:
@@ -888,7 +1051,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '502':
-          description: No worker in the target region answered the test probe.
+          description: The test probe produced no result in the target region; the body says why.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -1135,8 +1298,9 @@ paths:
         '400':
           description: >
             `sli_not_in_monitors` (an SLI member outside the evaluation context would be a
-            number with no visible source), `retroactive_not_first_revision`, or a malformed
-            body.
+            number with no visible source), `monitor_not_in_project` (a member that is not a
+            monitor of this project: deleted, of another project, or never there),
+            `retroactive_not_first_revision`, or a malformed body.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -1476,6 +1640,7 @@ paths:
               properties:
                 escalation_policy_id:
                   type: string
+                  format: uuid
                   description: 'The policy id, or an empty string to clear it.'
       responses:
         '200':
@@ -1920,6 +2085,7 @@ paths:
           in: query
           required: false
           schema: { type: string, format: uuid }
+          description: An empty value is the parameter left out.
         - name: state
           in: query
           required: false
@@ -2299,13 +2465,11 @@ paths:
   /api/v1/projects/{projectID}/sla-target:
     parameters:
       - { $ref: '#/components/parameters/ProjectID' }
-      - in: query
-        name: window
-        required: false
-        schema: { type: string, default: "30d" }
     get:
       tags: [sla]
       summary: The project's SLO objective for a window (viewer+)
+      parameters:
+        - { in: query, name: window, required: false, schema: { type: string, default: "30d" } }
       description: >
         404 when the project has no objective for that window. Absent is the answer: a project without
         an objective has no error budget, and returning 99.9 would be a number nobody chose.
@@ -2354,6 +2518,8 @@ paths:
         quiet success on a mis-typed window would read as "cleared". Clearing the objective clears the
         budget with it: the budget is derived, never stored, so the window returns to dashes rather than
         to 100%.
+      parameters:
+        - { in: query, name: window, required: false, schema: { type: string, default: "30d" } }
       responses:
         '204': { description: Cleared }
         '400': { $ref: '#/components/responses/BadRequest' }
@@ -2453,6 +2619,14 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: >-
+            `managed_by_file`: a file provider owns this monitor; `management` is its provenance.
+            The refusal changes nothing — the fields and `depends_on` included: the ownership is
+            checked under the monitor's row lock before any write.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManagedByFileError' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
     delete:
       tags: [monitors]
@@ -2462,6 +2636,14 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: >-
+            `managed_by_file`: a file provider owns this monitor (`management` is its provenance),
+            or a service a file provider owns declares it — deleting it would rewrite that
+            declaration — and `management` is that service's provenance, with `via: service`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManagedByFileError' }
 
   /api/v1/monitors/{monitorID}/heartbeats:
     parameters:
@@ -2555,6 +2737,7 @@ paths:
               schema: { $ref: '#/components/schemas/SLATarget' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
 
   /api/v1/maintenance/{maintenanceID}:
@@ -2710,6 +2893,17 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: >
+            The preview timed out (`the preview timed out; try again`): its time budget ran out
+            before it could answer — the project's membership lock not taken in time, a read
+            before the first affected service, or the token's own write — so no token was
+            issued, not even an approximate one. Nothing changed; the same request may be sent
+            again. A budget spent inside a service's projection is not this answer: that
+            service is reported with `reason: wall_budget` in a 200.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
   /api/v1/projects/{projectID}/incidents:
     parameters: [ { $ref: '#/components/parameters/ProjectID' } ]
@@ -2766,7 +2960,10 @@ paths:
         same alert. An incident's title longer than 200 characters and an
         opening body longer than 10000 (Unicode code points) are cut, never refused: the white
         space at their ends is removed and, when still too long, the first 199 (or 9999)
-        characters are kept followed by "…".
+        characters are kept followed by "…". A NUL character or bytes that are not UTF-8 in any
+        text of the batch — an alert's status or fingerprint, a label's or an annotation's key or
+        value — is 400 `a text value contains a NUL character or is not valid UTF-8` for the whole
+        batch, answered before any alert is acted on, so it opens and resolves nothing.
       requestBody:
         required: true
         content:
@@ -3376,7 +3573,9 @@ paths:
       description: >-
         Renders the page twice — as it is and as it would be — and returns the two CAS tokens the
         confirmation must carry. Writes nothing, takes no locks, and expires nothing: an abandoned
-        preview leaves no state behind.
+        preview leaves no state behind. A component deleted while it is previewed, or with its page,
+        is 404. A component that changed while it was previewed — a binding it keeps for a revert
+        deleted meanwhile — is 409 `page_configuration_stale`, as at the confirmation: preview again.
       requestBody:
         required: true
         content:
@@ -3391,6 +3590,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
 
   /api/v1/components/{componentID}/conversion:
@@ -3445,7 +3645,7 @@ paths:
             schema:
               type: object
               properties:
-                service_id: { type: string, format: uuid, description: 'Empty clears the annotation.' }
+                service_id: { type: string, format: uuid, description: 'Empty, or the field left out, clears the annotation.' }
       responses:
         '200':
           description: OK
@@ -3478,7 +3678,13 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '409':
+          description: >-
+            `monitor is already retired`, or `managed_by_file`: a file provider owns this monitor
+            (`management` is its provenance).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManagedByFileError' }
 
   /api/v1/monitors/{monitorID}/reactivate:
     parameters: [ { $ref: '#/components/parameters/MonitorID' } ]
@@ -3498,7 +3704,13 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '409':
+          description: >-
+            `monitor is not retired`, or `managed_by_file`: a file provider owns this monitor
+            (`management` is its provenance).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManagedByFileError' }
 
   /api/v1/monitors/{monitorID}/convert-to-service:
     parameters: [ { $ref: '#/components/parameters/MonitorID' } ]
@@ -3531,7 +3743,11 @@ paths:
         a composite has two states and adding a degraded band would report more than it did on a
         customer-facing page. A quorum composite whose children span regions is REFUSED with 400,
         because a flat M-of-N is not expressible as per-region quorum plus a region rollup and
-        approximating it would silently redefine availability. A composite whose declared children
+        approximating it would silently redefine availability (`a quorum composite with children in
+        more than one region cannot be translated automatically: children span <n> regions`). A
+        quorum M outside 1..n, n being the children chosen in `sli`, is refused with 400 `a quorum
+        composite's quorum must be between 1 and the number of children chosen as reliability
+        inputs: quorum <M> is outside 1..<n>`. A composite whose declared children
         are not all live is refused too: converting on the survivors moves the aggregation's meaning
         without anybody stating it. These endpoints apply to COMPOSITE monitors only. A slug collision is a 409 naming the existing slug,
         never a suffixed twin. Re-confirming returns 200 with the existing service. The composite
@@ -3550,7 +3766,17 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '409':
+          description: >-
+            A slug collision (`a service with this slug already exists: "<slug>"`), a lost race
+            (`conflict`), edits of the composite's children that kept landing while it was converted
+            (`the composite's children changed while it was being converted; try again` — the
+            conversion reads the children, locks them with the composite and reads them again, and
+            runs again when they changed, three runs in all; nothing is written), or
+            `managed_by_file`: a file provider owns this composite (`management` is its provenance).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManagedByFileError' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
 
   /api/v1/public/status-pages/{slug}:
@@ -3754,7 +3980,9 @@ paths:
         '503':
           description: >-
             The result could not be recorded (a store failure, including a deadlock on every run of
-            the write): `{"error": "could not record the result"}`. Nothing was recorded; push again.
+            the write and a record deleted meanwhile): `{"error": "could not record the result"}`, with
+            no `Retry-After` — the push's own answer, not the general rule's 503 or 409. Nothing was
+            recorded; push again.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -3877,12 +4105,118 @@ paths:
       tags: [agent]
       summary: Revoke a pull-agent token (global admin)
       description: >-
-        Writes the instance audit row `agenttoken.revoke` (`<name> · region <region> · token <id>`).
+        Writes the instance audit row `agenttoken.revoke` (`<name> · region <region> · token <id>`)
+        when it revoked the token. Revoking a revoked token answers 204 again and changes nothing, so
+        it writes no second row.
       responses:
         '204': { description: Revoked. }
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/agent/results:
+    post:
+      tags: [agent]
+      summary: A pull agent's probe results (agent token)
+      security: [ { bearerAuth: [] } ]
+      description: >
+        One agent route described here for how its values are taken; the rest of the agent protocol
+        is outside this document. The bearer is an agent token of the region the query names (404
+        while no agent token is configured). Every id of the batch is checked before the first
+        result is published, under the rule for ids: a result's `monitor_id` and every element of
+        `ack` are required, so an empty one is malformed; `job_id` and `probe_error.job_id` may be
+        left out. A malformed id answers 400 for the whole batch, which then publishes and
+        acknowledges nothing. A result for a monitor outside the region is 403, also for the whole
+        batch. A NUL character or bytes that are not UTF-8 in a result's `msg` or
+        `probe_error.reason` are replaced by U+FFFD and the result is kept, as for every other
+        transport's results. A `probe_error.reason` outside the closed vocabulary is recorded as
+        `unknown`, with one WARN `probe_error_reason_unknown` naming the reason sent (cut to 64
+        bytes). A result whose
+        `canary_run_key` holds one is dropped alone, with one WARN `agent_result_dropped` and one
+        count of `cerbix_result_rejected_total{reason="unstorable_canary_run_key"}`; the batch's
+        other results are taken, its `ack` is acknowledged, and the answer is 200 with `accepted`
+        the number of results taken.
+      parameters:
+        - { in: query, name: region, required: true, schema: { type: string }, description: The agent's region. }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentResultBatch' }
+      responses:
+        '200':
+          description: Taken; the acknowledged jobs are done.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accepted: { type: integer, description: The results taken; a dropped result is not counted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { description: The bearer is no agent token of the region. }
+        '403': { description: A result names a monitor outside the region. }
+        '404': { description: No agent token is configured. }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '501': { description: Result ingestion is not available in this role. }
+
+  /api/v1/agent/backfill:
+    post:
+      tags: [agent]
+      summary: A pull agent's buffered historical results (agent token)
+      security: [ { bearerAuth: [] } ]
+      description: >
+        One agent route described here for how its values are taken; the rest of the agent protocol
+        is outside this document. The results an agent buffered while it could not deliver them are
+        stored as history only: no status, incident or alert follows from them, and a result already
+        stored (the same monitor and `ts`) is not stored again. The bearer is an agent token of the
+        region the query names (404 while no agent token is configured). Every `monitor_id` of the
+        batch is checked before anything is stored, under the rule for ids; an empty or malformed
+        one answers 400 for the whole batch, which then stores nothing. Each other result is taken
+        or skipped alone, and the answer is 200: a result whose monitor is now in another region
+        than the agent's is skipped, with one WARN `agent_result_dropped` reason `foreign_region`
+        and one count of `cerbix_result_rejected_total{reason="foreign_region"}` per result, so a
+        batch of only such results answers 200 with every result skipped (the route never answers
+        403 for a monitor's region; `POST /api/v1/agent/results` does). A result whose
+        `canary_run_key` holds a NUL character or bytes that are not UTF-8 is skipped, with one WARN
+        `agent_result_dropped` and one count of
+        `cerbix_result_rejected_total{reason="unstorable_canary_run_key"}`; a result of a monitor
+        that does not exist, or whose `ts` is missing, ahead of the server's clock by more than the
+        allowed skew or older than the retention, is skipped too. A NUL character or bytes that are
+        not UTF-8 in a result's `msg` are replaced by U+FFFD and the result is kept.
+      parameters:
+        - { in: query, name: region, required: true, schema: { type: string }, description: The agent's region. }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: The results the agent buffered.
+              properties:
+                results: { type: array, items: { $ref: '#/components/schemas/AgentResult' } }
+      responses:
+        '200':
+          description: >-
+            Taken. `inserted` + `skipped` is `received` less the results already stored.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [inserted, skipped, received]
+                properties:
+                  inserted: { type: integer, description: The results stored. }
+                  skipped:
+                    type: integer
+                    description: >-
+                      The results skipped: of a monitor now in another region, of a monitor that does
+                      not exist, with a `canary_run_key` that cannot be held, or with a `ts` out of
+                      bounds.
+                  received: { type: integer, description: The results the batch held. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { description: The bearer is no agent token of the region. }
+        '404': { description: No agent token is configured. }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { description: The store failed; nothing of the batch is stored. }
 
   /api/v1/organizations/{orgID}/webhooks:
     parameters: [ { $ref: '#/components/parameters/OrgID' } ]
@@ -4004,7 +4338,8 @@ paths:
           description: >-
             Invalid. For a phone channel `reason` is `number_invalid`, `recipient_not_eligible`,
             `recipient_fixed` (a `number` on a `user` channel or a `recipient_user_id` on a `number`
-            one — present, even empty), `voice_unsupported_by_provider`, `fallback_not_found`,
+            one — present, even empty; a `recipient_user_id` of `""` is the field left out),
+            `voice_unsupported_by_provider`, `fallback_not_found`,
             `fallback_is_phone` or `fallback_disabled` when it is one of those.
           content: { application/json: { schema: { $ref: '#/components/schemas/ReasonError' } } }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -4027,7 +4362,8 @@ paths:
         For an `sms` or `voice` channel: `name`, `enabled`, `recipient_user_id` (a `user` channel) or
         `number` (a `number` channel); `config` must be absent or empty and the recipient mode cannot
         change (400 `recipient_fixed`): a different `recipient`, or a field of the other mode — present,
-        even empty — is refused before its value is judged. A `recipient` that repeats the mode changes
+        even empty — is refused before its value is judged; an id sent `""` (`recipient_user_id`,
+        `fallback_channel_id`) is the field left out, on every channel type. A `recipient` that repeats the mode changes
         nothing, so a body with nothing else is the 400 of an empty edit. The rights are D28's alone (a
         token with project:manage edits and deletes a `number` channel without project:write), after
         the project's visibility (404). D28 is judged against the channel as stored AND as patched: an
@@ -4066,7 +4402,7 @@ paths:
       summary: Delete a notification channel (editor+)
       description: >-
         An `sms` or `voice` channel follows D28 as an edit does, and its delete is audited as
-        `notification_channel.delete`. A malformed id is a 404, as an unknown one. A channel that phone
+        `notification_channel.delete`. A malformed id is a 400, an unknown one 404. A channel that phone
         channels name as their fallback (FR-041c §6.3) is not deleted: 409 `fallback_in_use` with those
         phone channels, and nothing changes. Deleting the project is not refused.
       responses:
@@ -4249,7 +4585,14 @@ paths:
         '204': { description: Unlinked. }
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
+        '404':
+          description: >-
+            `not found`: the monitor is not there or not visible, or the channel is not linked to
+            it — a channel that does not exist, one of another project, one never linked and one
+            already unlinked alike, as every other delete of a nested object answers.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
   /api/v1/search:
     get:
@@ -4260,7 +4603,10 @@ paths:
           name: q
           required: true
           schema: { type: string, minLength: 2 }
-          description: Case-insensitive substring; a query under 2 chars returns no hits.
+          description: >-
+            Case-insensitive substring; a query under 2 chars returns no hits. One with a NUL
+            character or bytes that are not UTF-8 is 400 `a text value contains a NUL character or is
+            not valid UTF-8`, whatever its length.
       responses:
         '200':
           description: OK
@@ -4271,6 +4617,7 @@ paths:
                 properties:
                   query: { type: string }
                   hits: { type: array, items: { $ref: '#/components/schemas/SearchHit' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403':
           description: A token whose allow-list omits `project:read` (decided before the query is read).
           content:
@@ -4849,7 +5196,9 @@ paths:
         - in: query
           name: q
           required: false
-          description: Case-insensitive substring filter on email or display name.
+          description: >-
+            Case-insensitive substring filter on email or display name. One with a NUL character or
+            bytes that are not UTF-8 is 400 `a text value contains a NUL character or is not valid UTF-8`.
           schema: { type: string }
       responses:
         '200':
@@ -4857,6 +5206,7 @@ paths:
           content:
             application/json:
               schema: { type: array, items: { $ref: '#/components/schemas/AdminUser' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
   /api/v1/admin/users/{userID}:
@@ -5039,6 +5389,10 @@ components:
       name: orgID
       required: true
       schema: { type: string, format: uuid }
+      description: >-
+        An organization that does not exist answers 404 `not found` on every route, read and write —
+        for a global admin too, who has every organization in reach, and before the body is read.
+        For anyone else an organization they are not in answers as it does whether it exists or not.
     ProjectID:
       in: path
       name: projectID
@@ -5058,6 +5412,10 @@ components:
       in: path
       name: incidentID
       required: true
+      description: >-
+        The incident's id, a UUID only — its short reference resolves through
+        `/api/v1/incidents/by-ref/{ref}`. A value that is not a UUID is 400, as every malformed id is
+        (the rule for ids in this document's description), never 404.
       schema: { type: string, format: uuid }
     TelephonyRouteKey:
       in: path
@@ -5145,6 +5503,29 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
+    RequestConflicted:
+      description: >-
+        `{"error": "the request conflicted with another one; try again"}`: the request's transaction
+        was chosen by PostgreSQL to break a deadlock with another request (SQLSTATE 40P01, iter-0232
+        round 7). Nothing of the request was kept; send it again. Named by the general rule at the
+        beginning of this document; no operation lists it.
+      headers:
+        Retry-After:
+          schema: { type: integer, minimum: 1 }
+          description: Always `1`.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ReferenceDeletedMeanwhile:
+      description: >-
+        `{"error": "a record the request refers to was deleted meanwhile; try again"}`: a record the
+        request's write refers to was deleted by another request while it ran (SQLSTATE 23503,
+        iter-0232 round 7). Nothing of the request was kept; read again, and send it again if what it
+        refers to still exists. Named by the general rule at the beginning of this document; no
+        operation lists it.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
     NotFound:
       description: Not found or not visible to the caller (existence hidden).
       content:
@@ -5198,6 +5579,31 @@ components:
       type: object
       properties:
         error: { type: string }
+    ManagedByFileError:
+      type: object
+      description: >-
+        The refusal of a monitor a file provider owns (FR-017 §8): `error` is the code
+        `managed_by_file` and `management` the monitor's provenance, without `via` — on every
+        route that refuses a file-managed monitor. A monitor that is the UI's but that a
+        file-owned SERVICE declares is refused on delete with `management` the provenance of that
+        service (its provider, its uid and its bundle path) and `via: service`: the file to edit is
+        the service's. On a route with other conflicts, `error` may instead be one of their
+        sentences, without `management`.
+      required: [error]
+      properties:
+        error: { type: string, example: managed_by_file }
+        management:
+          allOf:
+            - { $ref: '#/components/schemas/MonitorManagement' }
+            - type: object
+              properties:
+                via:
+                  type: string
+                  enum: [service]
+                  description: >-
+                    Present only when the refusal comes from a file-owned service that declares
+                    the monitor; `provider`, `uid` and `path` are then that service's. Absent when
+                    the provenance is the monitor's own.
     Service:
       type: object
       required: [id, slug, name, created_at, updated_at]
@@ -5322,11 +5728,11 @@ components:
         depends_on:
           type: array
           items: { $ref: '#/components/schemas/ServiceGraphEdge' }
-          nullable: true
+          description: '`[]` when the service depends on none; never null.'
         depended_on_by:
           type: array
           items: { $ref: '#/components/schemas/ServiceGraphEdge' }
-          nullable: true
+          description: '`[]` when no service depends on this one; never null.'
 
     PutServiceDependenciesRequest:
       type: object
@@ -6548,7 +6954,7 @@ components:
         conditions: { type: array, items: { type: string } }
         tags: { type: array, items: { type: string }, description: 'Free-form labels (env:prod, team:x) for filtering.' }
         region: { type: string, description: 'Worker-pool region that probes this monitor; default core. Composite monitors must be core.' }
-        config: { type: object, additionalProperties: { type: string }, description: 'Per-type config; for websocket: {tls_skip_verify:"true"|"false"} — the handshake over a wss:// or https:// target verifies the certificate unless it is "true" (the target must be a ws, wss, http or https URL); for rabbitmq: {mode:"amqp"|"management"; management adds username + password|password_ref, tls, tls_skip_verify and path — default /api/overview, it starts with a single / (a relative path is refused), uses valid percent-encoding and reaches the server as written, so /api/aliveness-test/%2F checks the default vhost}; for composite: {children:"id1,id2", mode:"all|any"}; for promql: {query, and with auth_mode:"basic" also username + password|password_ref}; for synthetic: {scenario} plus one scenario_secret_<binding>_ref per credential, naming a project secret the scenario references as {{secret:<binding>}} — synthetic only, and refused on any other type. A credential-bearing header (authorization, cookie, x-api-key, ...) must hold exactly the placeholder, no placeholder may resolve into a URL, and a scenario carrying bindings is not testable before it is saved. For async_canary: {workflow} — ONE JSON document of kind async_transaction_v1, plus one canary_secret_<binding>_ref per binding, naming a project secret the document references as {"secret_ref":"<binding>"}; async_canary only, and refused on any other type. The document is nested and typed with closed unions and no free-form field: submit (http_json|multipart_fixture, POST only, 2xx accepted_status, its own submit_timeout <= the monitor timeout), correlate (response_json path | response_header name), completion (sse|poll_json, timeout <= the monitor timeout), result (max_latency, required_json_fields, lifecycle_path) and cleanup (lifecycle_prefix|none, where none requires acknowledged:true). {{ correlation_id }} is legal ONLY in completion.url and no other placeholder is legal anywhere; a credential-bearing header carries a secret_ref and never a value; a completion header may carry a binding only when the completion host equals the submit host. The server canonicalizes the document on write, so the stored form is byte-identical to the one a Monitoring-as-Code bundle produces.' }
+        config: { type: object, additionalProperties: { type: string }, description: 'Per-type config; for websocket: {tls_skip_verify:"true"|"false"} — the handshake over a wss:// or https:// target verifies the certificate unless it is "true" (the target must be a ws, wss, http or https URL); for rabbitmq: {mode:"amqp"|"management"; management adds username + password|password_ref, tls, tls_skip_verify and path — default /api/overview, it starts with a single / (a relative path is refused), uses valid percent-encoding and reaches the server as written, so /api/aliveness-test/%2F checks the default vhost}; for composite: {children:"id1,id2", mode:"all|any|quorum", and for mode quorum also quorum:"<M>" — down when at least M children are not up, M from 1 to the number of children} — every child is held to the rule for ids, an empty one between commas included, before any default or validation (400 `an id in the request is not a UUID`); the list is stored as lower-case ids joined by commas, a child named more than once, in either case, kept once where it is first named, so it is one vote and a quorum is judged against the children that remain; for promql: {query, and with auth_mode:"basic" also username + password|password_ref}; for synthetic: {scenario} plus one scenario_secret_<binding>_ref per credential, naming a project secret the scenario references as {{secret:<binding>}} — synthetic only, and refused on any other type. A credential-bearing header (authorization, cookie, x-api-key, ...) must hold exactly the placeholder, no placeholder may resolve into a URL, and a scenario carrying bindings is not testable before it is saved. For async_canary: {workflow} — ONE JSON document of kind async_transaction_v1, plus one canary_secret_<binding>_ref per binding, naming a project secret the document references as {"secret_ref":"<binding>"}; async_canary only, and refused on any other type. The document is nested and typed with closed unions and no free-form field: submit (http_json|multipart_fixture, POST only, 2xx accepted_status, its own submit_timeout <= the monitor timeout), correlate (response_json path | response_header name), completion (sse|poll_json, timeout <= the monitor timeout), result (max_latency, required_json_fields, lifecycle_path) and cleanup (lifecycle_prefix|none, where none requires acknowledged:true). {{ correlation_id }} is legal ONLY in completion.url and no other placeholder is legal anywhere; a credential-bearing header carries a secret_ref and never a value; a completion header may carry a binding only when the completion host equals the submit host. The server canonicalizes the document on write, so the stored form is byte-identical to the one a Monitoring-as-Code bundle produces.' }
         enabled: { type: boolean }
         auto_incident: { type: boolean, description: 'When true, an incident opens automatically when this monitor goes down.' }
         escalation_policy_id: { type: string, description: 'On-call escalation policy for down alerts. Empty = flat notification to all linked channels.' }
@@ -6557,8 +6963,8 @@ components:
         last_probe_error_reason:
           type: string
           readOnly: true
-          enum: [no_dispatch_key, unknown_key_id, decrypt_auth_failed, unsupported_version]
-          description: 'Latest executor credential-envelope failure. Diagnostic only; never changes target liveness.'
+          enum: [no_dispatch_key, unknown_key_id, decrypt_auth_failed, unsupported_version, unknown]
+          description: 'Latest executor credential-envelope failure. Diagnostic only; never changes target liveness. unknown: the executor sent a reason outside this list.'
         last_probe_error_at:
           type: string
           format: date-time
@@ -6656,6 +7062,10 @@ components:
           type: array
           items: { type: string, format: uuid }
           description: 'Parent monitors of the same project; cycles are rejected (400).'
+        notification_channel_ids:
+          type: array
+          items: { type: string, format: uuid }
+          description: 'Optional. Notification channels of the same project to link the new monitor to. The monitor, its dependencies and these links are written in ONE transaction: an id that is not a UUID, an empty id, or a channel that is not one of the project''s answers 400, and then nothing is created and no audit record is written. An id is compared in lower case, so one channel named twice is one link. Omitted or [] links none.'
         renotify_seconds: { type: integer, default: 0, description: 'Re-send the down alert every N seconds while down (0 = off).' }
         grace_seconds: { type: integer, default: 0, description: 'Push monitors: extra tolerance beyond the interval.' }
         conditions:
@@ -6664,10 +7074,76 @@ components:
           example: ["[STATUS] == 200", "[RESPONSE_TIME] < 500"]
         tags: { type: array, items: { type: string }, description: 'Free-form labels (env:prod, team:x) for filtering.' }
         region: { type: string, description: 'Worker-pool region that probes this monitor; default core. Composite monitors must be core.' }
-        config: { type: object, additionalProperties: { type: string }, description: 'Per-type config; for websocket: {tls_skip_verify:"true"|"false"} — the handshake over a wss:// or https:// target verifies the certificate unless it is "true" (the target must be a ws, wss, http or https URL); for rabbitmq: {mode:"amqp"|"management"; management adds username + password|password_ref, tls, tls_skip_verify and path — default /api/overview, it starts with a single / (a relative path is refused), uses valid percent-encoding and reaches the server as written, so /api/aliveness-test/%2F checks the default vhost}; for composite: {children:"id1,id2", mode:"all|any"}; for promql: {query, and with auth_mode:"basic" also username + password|password_ref}; for synthetic: {scenario} plus one scenario_secret_<binding>_ref per credential, naming a project secret the scenario references as {{secret:<binding>}} — synthetic only, and refused on any other type. A credential-bearing header (authorization, cookie, x-api-key, ...) must hold exactly the placeholder, no placeholder may resolve into a URL, and a scenario carrying bindings is not testable before it is saved. For async_canary: {workflow} — ONE JSON document of kind async_transaction_v1, plus one canary_secret_<binding>_ref per binding, naming a project secret the document references as {"secret_ref":"<binding>"}; async_canary only, and refused on any other type. The document is nested and typed with closed unions and no free-form field: submit (http_json|multipart_fixture, POST only, 2xx accepted_status, its own submit_timeout <= the monitor timeout), correlate (response_json path | response_header name), completion (sse|poll_json, timeout <= the monitor timeout), result (max_latency, required_json_fields, lifecycle_path) and cleanup (lifecycle_prefix|none, where none requires acknowledged:true). {{ correlation_id }} is legal ONLY in completion.url and no other placeholder is legal anywhere; a credential-bearing header carries a secret_ref and never a value; a completion header may carry a binding only when the completion host equals the submit host. The server canonicalizes the document on write, so the stored form is byte-identical to the one a Monitoring-as-Code bundle produces.' }
+        config: { type: object, additionalProperties: { type: string }, description: 'Per-type config; for websocket: {tls_skip_verify:"true"|"false"} — the handshake over a wss:// or https:// target verifies the certificate unless it is "true" (the target must be a ws, wss, http or https URL); for rabbitmq: {mode:"amqp"|"management"; management adds username + password|password_ref, tls, tls_skip_verify and path — default /api/overview, it starts with a single / (a relative path is refused), uses valid percent-encoding and reaches the server as written, so /api/aliveness-test/%2F checks the default vhost}; for composite: {children:"id1,id2", mode:"all|any|quorum", and for mode quorum also quorum:"<M>" — down when at least M children are not up, M from 1 to the number of children} — every child is held to the rule for ids, an empty one between commas included, before any default or validation (400 `an id in the request is not a UUID`); the list is stored as lower-case ids joined by commas, a child named more than once, in either case, kept once where it is first named, so it is one vote and a quorum is judged against the children that remain; for promql: {query, and with auth_mode:"basic" also username + password|password_ref}; for synthetic: {scenario} plus one scenario_secret_<binding>_ref per credential, naming a project secret the scenario references as {{secret:<binding>}} — synthetic only, and refused on any other type. A credential-bearing header (authorization, cookie, x-api-key, ...) must hold exactly the placeholder, no placeholder may resolve into a URL, and a scenario carrying bindings is not testable before it is saved. For async_canary: {workflow} — ONE JSON document of kind async_transaction_v1, plus one canary_secret_<binding>_ref per binding, naming a project secret the document references as {"secret_ref":"<binding>"}; async_canary only, and refused on any other type. The document is nested and typed with closed unions and no free-form field: submit (http_json|multipart_fixture, POST only, 2xx accepted_status, its own submit_timeout <= the monitor timeout), correlate (response_json path | response_header name), completion (sse|poll_json, timeout <= the monitor timeout), result (max_latency, required_json_fields, lifecycle_path) and cleanup (lifecycle_prefix|none, where none requires acknowledged:true). {{ correlation_id }} is legal ONLY in completion.url and no other placeholder is legal anywhere; a credential-bearing header carries a secret_ref and never a value; a completion header may carry a binding only when the completion host equals the submit host. The server canonicalizes the document on write, so the stored form is byte-identical to the one a Monitoring-as-Code bundle produces.' }
         enabled: { type: boolean, default: true }
         auto_incident: { type: boolean, default: true, description: 'Open an incident automatically when this monitor goes down.' }
-        escalation_policy_id: { type: string, description: 'On-call escalation policy for down alerts (requires auto_incident). Empty = flat notification.' }
+        escalation_policy_id: { type: string, format: uuid, description: 'On-call escalation policy for down alerts (requires auto_incident). Empty = flat notification.' }
+    CreateMonitorSet:
+      type: object
+      required: [members, composite, quorum]
+      additionalProperties: false
+      properties:
+        members:
+          type: array
+          minItems: 2
+          maxItems: 32
+          description: 'The member monitors, each a CreateMonitor body of any type but composite; no two with one region.'
+          items: { $ref: '#/components/schemas/CreateMonitorSetMember' }
+        composite: { $ref: '#/components/schemas/CreateMonitorSetComposite' }
+        quorum:
+          type: integer
+          minimum: 1
+          description: 'Down votes that take the composite down: 1 ≤ quorum ≤ the number of members.'
+    CreateMonitorSetMember:
+      description: >
+        A member of a multi-region set: a CreateMonitor body of any type but `composite`. A composite
+        member is refused with 400 `a member of a set cannot be a composite` and its `member` index.
+      allOf:
+        - $ref: '#/components/schemas/CreateMonitor'
+        - type: object
+          properties:
+            type: { type: string, enum: [http, tcp, icmp, dns, tls, grpc, postgres, mysql, redis, promql, rabbitmq, websocket, ssh, synthetic, async_canary, push] }
+    CreateMonitorSetComposite:
+      description: >
+        The quorum composite of a multi-region set: a CreateMonitor body of type `composite` (any other,
+        or none, is 400 `the set's composite must be of type composite`, `member` "composite"), whose
+        `config` has no `children`, `mode` or `quorum`: the server sets `children` to the ids of the
+        members it creates, `mode` to `quorum` and `quorum` to the set's. Each of the three present,
+        even empty, is 400 `the composite's config.children, config.mode and config.quorum are set by
+        the server` — after the rule for ids, which every monitor of the set is held to first: a
+        `children` that names a malformed id is that rule's 400, `member` "composite".
+      allOf:
+        - $ref: '#/components/schemas/CreateMonitor'
+        - type: object
+          properties:
+            type: { type: string, enum: [composite] }
+            config:
+              type: object
+              description: 'As `CreateMonitor.config`, without the three keys the server sets.'
+              additionalProperties: { type: string }
+              properties:
+                children: { not: {}, description: 'Set by the server: the members it creates, in the request''s order.' }
+                mode: { not: {}, description: 'Set by the server: quorum.' }
+                quorum: { not: {}, description: 'Set by the server: the set''s quorum.' }
+    MonitorSet:
+      type: object
+      required: [composite, members]
+      properties:
+        composite: { $ref: '#/components/schemas/Monitor' }
+        members:
+          type: array
+          description: 'The members, in the request''s order.'
+          items: { $ref: '#/components/schemas/Monitor' }
+    MonitorSetRefusal:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+        member:
+          description: 'The refused monitor: its 0-based index in members, or "composite". Absent for a fault of the body itself.'
+          oneOf:
+            - { type: integer, minimum: 0 }
+            - { type: string, enum: [composite] }
     UpdateMonitor:
       type: object
       description: Partial update; omitted fields are unchanged. Type is immutable.
@@ -6690,10 +7166,10 @@ components:
         conditions: { type: array, items: { type: string } }
         tags: { type: array, items: { type: string }, description: 'Free-form labels (env:prod, team:x) for filtering.' }
         region: { type: string, description: 'Worker-pool region that probes this monitor; default core. Composite monitors must be core.' }
-        config: { type: object, additionalProperties: { type: string }, description: 'Per-type config; for websocket: {tls_skip_verify:"true"|"false"} — the handshake over a wss:// or https:// target verifies the certificate unless it is "true" (the target must be a ws, wss, http or https URL); for rabbitmq: {mode:"amqp"|"management"; management adds username + password|password_ref, tls, tls_skip_verify and path — default /api/overview, it starts with a single / (a relative path is refused), uses valid percent-encoding and reaches the server as written, so /api/aliveness-test/%2F checks the default vhost}; for composite: {children:"id1,id2", mode:"all|any"}; for promql: {query, and with auth_mode:"basic" also username + password|password_ref}; for synthetic: {scenario} plus one scenario_secret_<binding>_ref per credential, naming a project secret the scenario references as {{secret:<binding>}} — synthetic only, and refused on any other type. A credential-bearing header (authorization, cookie, x-api-key, ...) must hold exactly the placeholder, no placeholder may resolve into a URL, and a scenario carrying bindings is not testable before it is saved. For async_canary: {workflow} — ONE JSON document of kind async_transaction_v1, plus one canary_secret_<binding>_ref per binding, naming a project secret the document references as {"secret_ref":"<binding>"}; async_canary only, and refused on any other type. The document is nested and typed with closed unions and no free-form field: submit (http_json|multipart_fixture, POST only, 2xx accepted_status, its own submit_timeout <= the monitor timeout), correlate (response_json path | response_header name), completion (sse|poll_json, timeout <= the monitor timeout), result (max_latency, required_json_fields, lifecycle_path) and cleanup (lifecycle_prefix|none, where none requires acknowledged:true). {{ correlation_id }} is legal ONLY in completion.url and no other placeholder is legal anywhere; a credential-bearing header carries a secret_ref and never a value; a completion header may carry a binding only when the completion host equals the submit host. The server canonicalizes the document on write, so the stored form is byte-identical to the one a Monitoring-as-Code bundle produces.' }
+        config: { type: object, additionalProperties: { type: string }, description: 'Per-type config; for websocket: {tls_skip_verify:"true"|"false"} — the handshake over a wss:// or https:// target verifies the certificate unless it is "true" (the target must be a ws, wss, http or https URL); for rabbitmq: {mode:"amqp"|"management"; management adds username + password|password_ref, tls, tls_skip_verify and path — default /api/overview, it starts with a single / (a relative path is refused), uses valid percent-encoding and reaches the server as written, so /api/aliveness-test/%2F checks the default vhost}; for composite: {children:"id1,id2", mode:"all|any|quorum", and for mode quorum also quorum:"<M>" — down when at least M children are not up, M from 1 to the number of children} — every child is held to the rule for ids, an empty one between commas included, before any default or validation (400 `an id in the request is not a UUID`); the list is stored as lower-case ids joined by commas, a child named more than once, in either case, kept once where it is first named, so it is one vote and a quorum is judged against the children that remain; for promql: {query, and with auth_mode:"basic" also username + password|password_ref}; for synthetic: {scenario} plus one scenario_secret_<binding>_ref per credential, naming a project secret the scenario references as {{secret:<binding>}} — synthetic only, and refused on any other type. A credential-bearing header (authorization, cookie, x-api-key, ...) must hold exactly the placeholder, no placeholder may resolve into a URL, and a scenario carrying bindings is not testable before it is saved. For async_canary: {workflow} — ONE JSON document of kind async_transaction_v1, plus one canary_secret_<binding>_ref per binding, naming a project secret the document references as {"secret_ref":"<binding>"}; async_canary only, and refused on any other type. The document is nested and typed with closed unions and no free-form field: submit (http_json|multipart_fixture, POST only, 2xx accepted_status, its own submit_timeout <= the monitor timeout), correlate (response_json path | response_header name), completion (sse|poll_json, timeout <= the monitor timeout), result (max_latency, required_json_fields, lifecycle_path) and cleanup (lifecycle_prefix|none, where none requires acknowledged:true). {{ correlation_id }} is legal ONLY in completion.url and no other placeholder is legal anywhere; a credential-bearing header carries a secret_ref and never a value; a completion header may carry a binding only when the completion host equals the submit host. The server canonicalizes the document on write, so the stored form is byte-identical to the one a Monitoring-as-Code bundle produces.' }
         enabled: { type: boolean }
         auto_incident: { type: boolean }
-        escalation_policy_id: { type: string }
+        escalation_policy_id: { type: string, format: uuid, description: 'An empty string clears it.' }
     Heartbeat:
       type: object
       properties:
@@ -6878,9 +7354,9 @@ components:
       type: object
       description: >
         The D7 response and, column for column, one ledger row (FR-024 D7, D10). The presence
-        contract: the five required fields always; `action` and `unoverridden_action` for every
-        state but `NOT_CONFIGURED`; `policy_revision`, `window`, `unknown_behavior`,
-        `max_seal_lag_seconds` when a policy exists; `target_id`, `objective`,
+        contract: the required fields always — `evaluated_windows` `[]` when no window was
+        evaluated; `action` and `unoverridden_action` for every state but `NOT_CONFIGURED`;
+        `policy_revision`, `window`, `unknown_behavior`, `max_seal_lag_seconds` when a policy exists; `target_id`, `objective`,
         `objective_updated_at` when the window's target exists; `sealed_through`, `seal_lag`,
         `fact_revisions` when any fact has been sealed; `governing_revision` when a declaration
         governs; `burn_leases` one per rule of the target; `coverage_lease_until`,
@@ -6888,7 +7364,7 @@ components:
         one was applied; `facts_fresh_until` when a decision-constraining horizon exists. Absent
         means "does not apply"; `service_id` is present and null once the service is deleted.
         There is no `valid_until`.
-      required: [schema_version, decision_id, evaluated_at, service_id, service_slug, service_name, state, reasons]
+      required: [schema_version, decision_id, evaluated_at, service_id, service_slug, service_name, state, reasons, evaluated_windows]
       properties:
         schema_version: { type: integer }
         decision_id: { type: string, format: uuid }
@@ -6907,7 +7383,10 @@ components:
         window: { type: string }
         evaluated_windows:
           type: array
-          description: Complete target inventory and its per-window evidence when window_mode is all.
+          description: >
+            Complete target inventory and its per-window evidence when window_mode is all. Always
+            present: `[]` for a one-window or `NOT_CONFIGURED` decision and for an all-windows decision
+            of a service with no target.
           items:
             type: object
             required: [window, burn_leases, reasons]
@@ -7173,7 +7652,7 @@ components:
         ref: { type: string, maxLength: 128, description: An opaque version or commit label; never interpreted. }
         url: { type: string, maxLength: 512, description: '`https://` with a host only; `http://` is refused (`url_invalid`).' }
         occurred_at: { type: string, format: date-time, description: Defaults to the server clock; bounded by `change.max_past` / `change.max_future` against the database clock. }
-        decision_id: { type: string, format: uuid, description: A gate decision of THIS service in THIS project, else 400 `decision_unknown`. }
+        decision_id: { type: string, format: uuid, description: 'A gate decision of THIS service in THIS project, else 400 `decision_unknown`. An empty string is the field left out. The id is judged as sent: white space alone, or an id with white space at an end, is a malformed id (400 `an id in the request is not a UUID`).' }
     ChangePhase:
       type: object
       description: >
@@ -7445,7 +7924,7 @@ components:
       required: [type, id]
       properties:
         type: { type: string, enum: [channel, schedule] }
-        id: { type: string, description: 'notification_channel id or oncall_schedule id' }
+        id: { type: string, format: uuid, description: 'notification_channel id or oncall_schedule id' }
     EscalationStep:
       type: object
       required: [after_seconds, targets]
@@ -7477,7 +7956,7 @@ components:
         name: { type: string }
         shift_seconds: { type: integer, description: 'Rotation period; e.g. 604800 for weekly.' }
         anchor_at: { type: string, format: date-time, description: 'Rotation epoch (slot 0 starts here).' }
-        participants: { type: array, items: { type: string }, description: 'Ordered notification_channel ids in the rotation.' }
+        participants: { type: array, items: { type: string, format: uuid }, description: 'Ordered notification_channel ids in the rotation.' }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
     CreateOnCallSchedule:
@@ -7487,7 +7966,7 @@ components:
         name: { type: string, description: 'At most 120 characters (Unicode code points), as sent; a longer name is refused with 400 `name must be at most 120 characters`. On the PUT of an existing schedule, a stored name that is itself longer (an older value) is kept as it is when this one equals it once the white space at the ends is removed.' }
         shift_seconds: { type: integer }
         anchor_at: { type: string, format: date-time }
-        participants: { type: array, items: { type: string } }
+        participants: { type: array, items: { type: string, format: uuid }, description: 'Ordered notification_channel ids. A participant that is not a UUID is 400 `an id in the request is not a UUID`; one that is no channel of the project is 400 `routing reference is not in this project`.' }
     OnCallOverride:
       type: object
       properties:
@@ -7501,7 +7980,7 @@ components:
       type: object
       required: [channel_id, starts_at, ends_at]
       properties:
-        channel_id: { type: string, description: 'notification_channel id that covers during the window' }
+        channel_id: { type: string, format: uuid, description: 'notification_channel id that covers during the window' }
         starts_at: { type: string, format: date-time }
         ends_at: { type: string, format: date-time }
     Announcement:
@@ -8017,7 +8496,7 @@ components:
         button_label: { type: string }
         bootstrap_admins: { type: array, items: { type: string } }
         machine_clients: { type: array, items: { type: string }, description: 'Client ids whose client-credentials tokens the JWT bearer path accepts; empty means that path is off.' }
-        reload_error: { type: string, description: 'Set when a save could not build the provider (e.g. IdP unreachable).' }
+        reload_error: { type: string, description: 'Set when a save could not build the provider (e.g. IdP unreachable): the identity provider''s answer, or `the saved settings could not be read back; single sign-on was not reloaded` when the server could not read them.' }
     SetOIDCSettings:
       type: object
       required: [enabled]
@@ -8384,6 +8863,41 @@ components:
               count: { type: integer }
         incidents: { type: array, items: { $ref: '#/components/schemas/IncidentDetail' }, description: 'At most 50, newest first (resolved_at, then id).' }
         next_cursor: { type: string, nullable: true, description: 'Pass as `cursor` for the next page of this month; null on the last page.' }
+    AgentResultBatch:
+      type: object
+      description: A batch of an agent's results and the claim tokens of the jobs they complete.
+      properties:
+        results: { type: array, items: { $ref: '#/components/schemas/AgentResult' } }
+        ack:
+          type: array
+          description: The claim tokens of the jobs these results complete; acknowledged once the results are taken.
+          items: { type: string, format: uuid }
+    AgentResult:
+      type: object
+      description: One probe result, a probe error or a claim of a job (an agent's heartbeat).
+      required: [monitor_id]
+      properties:
+        monitor_id: { type: string, format: uuid }
+        ts: { type: string, format: date-time }
+        up: { type: boolean }
+        latency_ms: { type: integer, format: int64 }
+        code: { type: integer }
+        msg: { type: string, description: The check message; a NUL character or bytes that are not UTF-8 are replaced by U+FFFD. }
+        execution_revision: { type: integer, format: int64 }
+        job_id: { type: string, format: uuid }
+        job_issued_at: { type: string, format: date-time }
+        due_at: { type: string, format: date-time }
+        canary_run_key: { type: string, description: The canary run the result answers; a result whose key holds a NUL character or bytes that are not UTF-8 is dropped. }
+        probe_error:
+          type: object
+          required: [reason]
+          properties:
+            reason: { type: string, description: 'One of no_dispatch_key, unknown_key_id, decrypt_auth_failed, unsupported_version; any other is recorded as unknown. A NUL character or bytes that are not UTF-8 are replaced by U+FFFD.' }
+            job_id: { type: string, format: uuid }
+        claim:
+          type: object
+          properties:
+            at: { type: string, format: date-time }
     AgentToken:
       type: object
       properties:
@@ -8584,9 +9098,9 @@ components:
             in `from` and in every element of `to`). No answer contains a value of `config`.
         enabled: { type: boolean, default: true, description: 'Ignored for a `number` channel, which is created disabled.' }
         recipient: { type: string, enum: [user, number], description: sms and voice only. }
-        recipient_user_id: { type: string, format: uuid, description: 'sms and voice, `user` mode only.' }
+        recipient_user_id: { type: string, format: uuid, description: 'sms and voice, `user` mode only. An empty string is the field left out, on any type; white space alone, or an id with white space at an end, is a malformed id (400 `an id in the request is not a UUID`).' }
         number: { type: string, writeOnly: true, description: 'sms and voice, `number` mode only: E.164; spaces, dashes, dots and parentheses are removed.' }
-        fallback_channel_id: { type: string, format: uuid, nullable: true, description: 'sms and voice only (FR-041c §6.3): an enabled non-phone channel of the same project; null or absent names none.' }
+        fallback_channel_id: { type: string, format: uuid, nullable: true, description: 'sms and voice only (FR-041c §6.3): an enabled non-phone channel of the same project; null or absent names none. An empty string is the field left out, on any type; white space alone, or an id with white space at an end, is a malformed id (400 `an id in the request is not a UUID`).' }
     UpdateNotificationChannel:
       type: object
       additionalProperties: false
@@ -8614,9 +9128,9 @@ components:
             than its limit are refused) and then keeps the stored value.
         enabled: { type: boolean }
         recipient: { type: string, enum: [user, number], description: 'sms and voice: accepted only when it is the stored mode (`recipient_fixed`).' }
-        recipient_user_id: { type: string, format: uuid, description: 'sms and voice, `user` mode: retarget the channel.' }
+        recipient_user_id: { type: string, format: uuid, description: 'sms and voice, `user` mode: retarget the channel. An empty string is the field left out, on any type; white space alone, or an id with white space at an end, is a malformed id (400 `an id in the request is not a UUID`).' }
         number: { type: string, writeOnly: true, description: 'sms and voice, `number` mode: replace the number; clears the verification and disables the channel.' }
-        fallback_channel_id: { type: string, format: uuid, nullable: true, description: 'sms and voice (FR-041c §6.3): an enabled non-phone channel of the same project; an explicit null clears it, an absent field keeps it.' }
+        fallback_channel_id: { type: string, format: uuid, nullable: true, description: 'sms and voice (FR-041c §6.3): an enabled non-phone channel of the same project; an explicit null clears it, an absent field keeps it, and an empty string is the field left out, on any type; white space alone, or an id with white space at an end, is a malformed id (400 `an id in the request is not a UUID`).' }
     OutboxEvent:
       type: object
       description: A durably-queued outbound event (dead-letter view).

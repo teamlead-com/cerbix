@@ -233,6 +233,7 @@ func shareChannelProjectTx(ctx context.Context, tx pgx.Tx, id string) error {
 // changes, so the unlocked read is the one the writer then locks). No channel: nothing to lock.
 func keyShareChannelOrgTx(ctx context.Context, tx pgx.Tx, id string) error {
 	var one int
+	// lock-order: one row, the organization of one channel's project.
 	err := tx.QueryRow(ctx, `SELECT 1 FROM organizations o JOIN projects p ON p.org_id = o.id
 		   JOIN notification_channels c ON c.project_id = p.id
 		 WHERE c.id = $1 FOR KEY SHARE OF o`, id).Scan(&one)

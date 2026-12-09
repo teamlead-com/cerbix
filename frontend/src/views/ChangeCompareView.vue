@@ -50,7 +50,7 @@ import {
 import { utcClockLabel, utcClockRangeLabel } from "@/lib/wallclock";
 import { CHIP_BASE, CHIP_PLAIN, describeFailure, failureOf, isAbort, transportFailure } from "@/lib/gate";
 import { sealedLabel } from "@/lib/services";
-import { useWorkspace } from "@/stores/workspace";
+import { useWorkspace, workspaceFailure } from "@/stores/workspace";
 
 type Detail = components["schemas"]["ServiceDetail"];
 
@@ -93,7 +93,16 @@ async function load() {
   errorStatus.value = null;
   cmp.value = null;
   try {
-    await ws.init();
+    // iter-0232 round 4, item 13: a failed workspace read is the store's sentence — the catch below
+    // spelled it as a transport failure, in the browser's words.
+    try {
+      await ws.init();
+    } catch (e) {
+      if (stale(mine)) return;
+      error.value = workspaceFailure(e);
+      errorStatus.value = 0;
+      return;
+    }
     if (stale(mine)) return;
     if (!ws.projectId || !serviceId.value) return;
     const path = { projectID: ws.projectId, serviceID: serviceId.value };

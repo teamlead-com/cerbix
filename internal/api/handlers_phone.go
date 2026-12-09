@@ -299,16 +299,6 @@ func (h *Handler) logCodeSendFailed(subjectKey, subjectID, via string, res telep
 		"http_status", res.HTTPStatus, "provider_code", res.Code)
 }
 
-// userAuditTarget is the target of a person's own phone row: "user <id>", never the number.
-//
-// The rows `user.phone.set`, `.verify` and `.delete` go to the instance trail (org NULL), not an
-// organization's (iter-0230 D, decided from the code): the request is `/api/v1/me/phone`, which names
-// no organization; the number is the person's (`user_phones` is keyed by the user alone), and every
-// `user`-mode phone channel in every project the person reaches pages it, whichever organization the
-// project is in; and a person may be in several organizations, or — a global admin — in none. No one
-// organization is the act's, so no organization's trail is chosen for it.
-func userAuditTarget(userID string) string { return "user " + userID }
-
 // writeMe completes GET /api/v1/me (§4.2): the phone as everyone sees it — the mask (D35) — or null,
 // whether the instance's telephony is on, so the SPA can say "phone alerts are off" without waiting
 // for a refusal, whether the instance can place calls — telephony on and a provider that calls (D3,
@@ -436,7 +426,7 @@ func (h *Handler) putMyPhone(w http.ResponseWriter, r *http.Request) {
 	// FR-041c §6.1: a person's code counts in the instance's quota — its SMS's segments, or a call
 	// minute — reserved before the code is stored; a spent quota stores nothing and sends nothing.
 	charge := codeCharge(via, "", true)
-	phone, code, err := h.store.SetUserPhone(r.Context(), p.UserID, number, charge)
+	phone, code, err := h.store.SetUserPhone(r.Context(), p.UserID, number, h.requestActor(r), charge)
 	if err != nil {
 		if !h.writeQuotaRefusal(w, err, quotaCodeSentence) && !writePhoneError(w, err) {
 			h.serverError(w, "set_user_phone", err)
@@ -447,8 +437,8 @@ func (h *Handler) putMyPhone(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, phone)
 		return
 	}
-	// The number is stored from here on, whether or not the provider takes the code.
-	h.audit(r, "", "user.phone.set", userAuditTarget(p.UserID))
+	// The number is stored from here on, whether or not the provider takes the code; its
+	// `user.phone.set` audit row was written with it (iter-0232 round 7, step 13).
 	language := instanceLanguage
 	if phone.Language != nil && *phone.Language != "" {
 		language = *phone.Language
@@ -561,14 +551,13 @@ func (h *Handler) verifyMyPhone(w http.ResponseWriter, r *http.Request) {
 		writeErrorReason(w, http.StatusBadRequest, reasonCodeIncorrect, "the code is six digits")
 		return
 	}
-	phone, err := h.store.VerifyUserPhone(r.Context(), p.UserID, body.Code)
+	phone, err := h.store.VerifyUserPhone(r.Context(), p.UserID, body.Code, h.requestActor(r))
 	if err != nil {
 		if !writePhoneError(w, err) {
 			h.serverError(w, "verify_user_phone", err)
 		}
 		return
 	}
-	h.audit(r, "", "user.phone.verify", userAuditTarget(p.UserID))
 	writeJSON(w, http.StatusOK, phone)
 }
 
@@ -578,13 +567,12 @@ func (h *Handler) deleteMyPhone(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := h.store.DeleteUserPhone(r.Context(), p.UserID); err != nil {
+	if err := h.store.DeleteUserPhone(r.Context(), p.UserID, h.requestActor(r)); err != nil {
 		if !writePhoneError(w, err) {
 			h.serverError(w, "delete_user_phone", err)
 		}
 		return
 	}
-	h.audit(r, "", "user.phone.delete", userAuditTarget(p.UserID))
 	w.WriteHeader(http.StatusNoContent)
 }
 

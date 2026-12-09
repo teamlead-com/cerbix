@@ -35,6 +35,11 @@ const (
 	ReasonDuplicateProject  Reason = "duplicate_project"
 	ReasonEmptyBundle       Reason = "empty_bundle"
 	ReasonQuotaExceeded     Reason = "max_managed_monitors"
+	// ReasonSlugTaken: a monitor the bundle creates has an explicit slug another monitor of the
+	// project already holds — one made in the interface, or by another provider (iter-0232 round 3).
+	// The refusal names the slug (BundleError.Slug), and a project's own monitor caused it, not the
+	// provider's files alone: it does not hold the provider's last_success back.
+	ReasonSlugTaken Reason = "slug_taken"
 )
 
 // BundleError is a reconcile-facing error carrying a bounded reason and a message that is
@@ -50,6 +55,8 @@ type BundleError struct {
 	// not be resolved (format/scope/tenant errors), which remain provider-wide.
 	Org     string
 	Project string
+	// Slug is the monitor slug a slug_taken refusal names, for the log line and last_error.
+	Slug string
 }
 
 func (e *BundleError) Error() string {

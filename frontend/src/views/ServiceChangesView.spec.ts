@@ -486,7 +486,7 @@ describe("ServiceChangesView — the empty state and the notes", () => {
     expect(t(w, "changes-view-empty").text()).toContain("(rollback · source argo)");
   });
 
-  it("401/403/404 leave no table behind, and the transport keeps its own words", async () => {
+  it("401/403/404 leave no table behind, and a network failure is one fixed sentence", async () => {
     for (const [status, text] of [
       [401, "Your session has ended — sign in again."],
       [403, "You cannot see this service's changes."],
@@ -504,7 +504,7 @@ describe("ServiceChangesView — the empty state and the notes", () => {
     serve({ list: () => Promise.reject(new Error("Failed to fetch")) });
     const w = mountView();
     await settle();
-    expect(t(w, "changes-view-error").text()).toBe("Could not reach the server: Failed to fetch");
+    expect(t(w, "changes-view-error").text()).toBe("Could not reach the server.");
     expect(t(w, "changes-view-error").attributes("data-status")).toBe("0");
   });
 

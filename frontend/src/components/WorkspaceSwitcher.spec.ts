@@ -21,6 +21,7 @@ const wsMock = vi.hoisted(() => ({
   transition: { failedOrgId: "" },
   selectOrg: vi.fn(),
   selectProject: vi.fn(),
+  init: vi.fn(),
 }));
 
 const sessionMock = vi.hoisted(() => ({ isGlobalAdmin: true }));
@@ -72,6 +73,53 @@ describe("WorkspaceSwitcher", () => {
     await flushPromises();
     expect(wsMock.selectOrg).toHaveBeenCalledWith("org-b");
     expect(wrapper.emitted("update:open")?.at(-1)).toEqual([false]);
+  });
+
+  // iter-0232 round 4, item 13: the organizations themselves could not be read — no organization failed,
+  // so `failedOrgId` is empty — and Retry did nothing. It reads them again.
+  it("Retry reads the organizations again when no organization failed", async () => {
+    wsMock.orgId = "";
+    wsMock.projectsEmpty = false;
+    wsMock.transitionError = "Could not load organizations.";
+    wsMock.transition.failedOrgId = "";
+    wsMock.selectOrg.mockClear();
+    wsMock.init.mockReset().mockImplementationOnce(async () => {
+      wsMock.transitionError = "";
+      wsMock.orgId = "org-a";
+    });
+    const wrapper = mountOpen();
+
+    expect(wrapper.text()).toContain("Could not load organizations.");
+    await wrapper.findAll("button").find((button) => button.text() === "Retry")!.trigger("click");
+    await flushPromises();
+    expect(wsMock.init, "the organizations are read again, forced").toHaveBeenCalledWith(true);
+    expect(wsMock.selectOrg).not.toHaveBeenCalled();
+    expect(wrapper.emitted("update:open")?.at(-1)).toEqual([false]);
+    expect(wrapper.emitted("organization-selected")?.at(-1)).toEqual(["org-a"]);
+  });
+
+  it("a Retry that fails again keeps the menu open on the store's sentence, with no unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      wsMock.orgId = "";
+      wsMock.transitionError = "Could not load organizations.";
+      wsMock.transition.failedOrgId = "";
+      wsMock.init.mockReset().mockRejectedValueOnce(new Error("Could not load organizations."));
+      const wrapper = mountOpen();
+
+      await wrapper.findAll("button").find((button) => button.text() === "Retry")!.trigger("click");
+      await flushPromises();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(wsMock.init).toHaveBeenCalledWith(true);
+      expect(unhandled).toEqual([]);
+      expect(wrapper.emitted("update:open")).toBeUndefined();
+      expect(wrapper.text()).toContain("Could not load organizations.");
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      wsMock.orgId = "org-a";
+    }
   });
 
   it("closes only after a project selection is accepted", async () => {

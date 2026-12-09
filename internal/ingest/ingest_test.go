@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -38,8 +39,56 @@ type fakeStore struct {
 	// (nil = success); createCalls counts how many times it was invoked.
 	createErrs  []error
 	createCalls int
-	// covered lists the open incidents CreateIncidentBySystem found instead of opening one.
+	// covered lists the open incidents openAutoIncident found instead of opening one.
 	covered []string
+	// settled lists the owed reconciles cleared, as "<monitor>@<seq>".
+	settled []string
+	// updateErr, if set, is what the resolve of an open automatic incident answers.
+	updateErr error
+}
+
+// SettleIncidentDue records the settled debt; every transition of the fake is its monitor's current.
+func (f *fakeStore) SettleIncidentDue(_ context.Context, monitorID string, seq int64) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.settled = append(f.settled, fmt.Sprintf("%s@%d", monitorID, seq))
+	return true, nil
+}
+
+// OpenAutoIncidentOfTransition opens as openAutoIncident does and, as the store's door, settles
+// the transition's debt with the opening (or with the open incident that covers it).
+func (f *fakeStore) OpenAutoIncidentOfTransition(ctx context.Context, inc domain.Incident, body, author string, seq int64) (domain.Incident, error) {
+	created, err := f.openAutoIncident(ctx, inc, body, author)
+	if err == nil || errors.Is(err, store.ErrAlreadyOpen) {
+		_, _ = f.SettleIncidentDue(ctx, inc.MonitorID, seq)
+	}
+	return created, err
+}
+
+// ResolveAutoIncidentOfTransition resolves the monitor's open automatic incident, if any, through
+// addSystemUpdate and, as the store's door, settles the debt with it.
+func (f *fakeStore) ResolveAutoIncidentOfTransition(ctx context.Context, monitorID string, seq int64, body, author string) (string, error) {
+	inc, err := f.FindOpenAutoIncidentByMonitor(ctx, monitorID)
+	if errors.Is(err, store.ErrNotFound) {
+		_, _ = f.SettleIncidentDue(ctx, monitorID, seq)
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if _, err := f.addSystemUpdate(ctx, domain.IncidentUpdate{IncidentID: inc.ID,
+		Status: domain.IncidentResolved, Body: body, Author: author}); err != nil {
+		return "", err
+	}
+	_, _ = f.SettleIncidentDue(ctx, monitorID, seq)
+	return inc.ID, nil
+}
+
+// reconcileFlip reconciles a flip as ReconcileOutcome does the store's outcome of one.
+func reconcileFlip(rc *Reconciler, ctx context.Context, hb domain.Heartbeat, prev, cur domain.MonitorStatus,
+	suppressed bool, recovery *domain.RecoverySnapshot) {
+	rc.ReconcileOutcome(ctx, hb, store.ResultOutcome{Applied: true, Prev: prev, Cur: cur, Suppressed: suppressed,
+		Recovery: recovery, Seq: 1})
 }
 
 func newFakeStore() *fakeStore {
@@ -66,6 +115,14 @@ func (f *fakeStore) RecordScheduledResult(_ context.Context, hb domain.Heartbeat
 	defer f.mu.Unlock()
 	if f.forceReason != "" {
 		return store.ResultOutcome{Reason: f.forceReason}, nil // not applied, not inserted
+	}
+	// What PostgreSQL's text refuses, the real store's insert refuses (SQLSTATE 22021); a run key
+	// is read first, by the canary release.
+	if domain.UnstorableText(hb.CanaryRunKey) {
+		return store.ResultOutcome{}, errors.New("store: release canary in-flight: invalid byte sequence for encoding \"UTF8\" (SQLSTATE 22021)")
+	}
+	if domain.UnstorableText(hb.Msg) {
+		return store.ResultOutcome{}, errors.New("store: record result insert: invalid byte sequence for encoding \"UTF8\" (SQLSTATE 22021)")
 	}
 	ts := hb.Ts
 	if ts.IsZero() {
@@ -115,6 +172,10 @@ func (f *fakeStore) RecordScheduledResult(_ context.Context, hb domain.Heartbeat
 
 func (f *fakeStore) RecordProbeError(_ context.Context, hb domain.Heartbeat) (store.ProbeErrorOutcome, error) {
 	monitorID, revision, probeErr := hb.MonitorID, hb.ExecutionRevision, *hb.ProbeError
+	// The real store refuses a reason outside the closed vocabulary.
+	if !domain.ValidProbeErrorReason(probeErr.Reason) {
+		return store.ProbeErrorOutcome{}, errors.New("store: invalid probe_error result")
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	m, ok := f.monitors[monitorID]
@@ -167,7 +228,7 @@ func (f *fakeStore) FindOpenAutoIncidentByMonitor(_ context.Context, monitorID s
 	return domain.Incident{}, store.ErrNotFound
 }
 
-func (f *fakeStore) CreateIncidentBySystem(_ context.Context, inc domain.Incident, openingBody, author string) (domain.Incident, error) {
+func (f *fakeStore) openAutoIncident(_ context.Context, inc domain.Incident, openingBody, author string) (domain.Incident, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.createCalls++
@@ -192,9 +253,12 @@ func (f *fakeStore) CreateIncidentBySystem(_ context.Context, inc domain.Inciden
 	return inc, nil
 }
 
-func (f *fakeStore) AddIncidentUpdateBySystem(_ context.Context, upd domain.IncidentUpdate) (domain.IncidentUpdate, error) {
+func (f *fakeStore) addSystemUpdate(_ context.Context, upd domain.IncidentUpdate) (domain.IncidentUpdate, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.updateErr != nil {
+		return domain.IncidentUpdate{}, f.updateErr
+	}
 	f.updates[upd.IncidentID] = append(f.updates[upd.IncidentID], upd)
 	if inc, ok := f.incidents[upd.IncidentID]; ok {
 		inc.Status = upd.Status
@@ -632,13 +696,13 @@ func TestReconcilerClosesIncidentOnPendingToUp(t *testing.T) {
 	ctx := context.Background()
 
 	// No open incident: pending→up must not create or resolve anything.
-	rc.Reconcile(ctx, domain.Heartbeat{MonitorID: "m1", Up: true}, domain.StatusPending, domain.StatusUp, false, nil)
+	reconcileFlip(rc, ctx, domain.Heartbeat{MonitorID: "m1", Up: true}, domain.StatusPending, domain.StatusUp, false, nil)
 	if o, r := fs.openAutoIncidentCount("m1"); o != 0 || r != 0 {
 		t.Fatalf("pending→up with nothing open: open=%d resolved=%d, want 0/0", o, r)
 	}
 
 	// Seed an open auto-incident (as if opened before a disable), then recover as pending→up.
-	if _, err := fs.CreateIncidentBySystem(ctx, domain.Incident{
+	if _, err := fs.openAutoIncident(ctx, domain.Incident{
 		ProjectID: "p1", MonitorID: "m1", Title: "down", Status: domain.IncidentInvestigating,
 		Source: domain.SourceAuto,
 	}, "auto opened", "system"); err != nil {
@@ -647,7 +711,7 @@ func TestReconcilerClosesIncidentOnPendingToUp(t *testing.T) {
 	if o, _ := fs.openAutoIncidentCount("m1"); o != 1 {
 		t.Fatalf("precondition: want 1 open incident, got %d", o)
 	}
-	rc.Reconcile(ctx, domain.Heartbeat{MonitorID: "m1", Up: true}, domain.StatusPending, domain.StatusUp, false, nil)
+	reconcileFlip(rc, ctx, domain.Heartbeat{MonitorID: "m1", Up: true}, domain.StatusPending, domain.StatusUp, false, nil)
 	if o, r := fs.openAutoIncidentCount("m1"); o != 0 || r != 1 {
 		t.Fatalf("pending→up must resolve the stale incident: open=%d resolved=%d, want 0/1", o, r)
 	}
@@ -870,7 +934,7 @@ func TestReconcilerResolvingUpdateCarriesTheRecoverySentence(t *testing.T) {
 			// commit reset it and an edit raised the threshold. The sentence must ignore both.
 			fs.monitors["m1"] = domain.Monitor{ID: "m1", ProjectID: "p1", Name: "api", AutoIncident: true, RecoveryThreshold: 7}
 			ctx := context.Background()
-			inc, err := fs.CreateIncidentBySystem(ctx, domain.Incident{
+			inc, err := fs.openAutoIncident(ctx, domain.Incident{
 				ProjectID: "p1", MonitorID: "m1", Title: "api is down", Status: domain.IncidentInvestigating,
 				Source: domain.SourceAuto,
 			}, "Automatically opened: the monitor is failing its checks.", autoIncidentAuthor)
@@ -878,7 +942,7 @@ func TestReconcilerResolvingUpdateCarriesTheRecoverySentence(t *testing.T) {
 				t.Fatal(err)
 			}
 			rc := NewReconciler(fs, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-			rc.Reconcile(ctx, domain.Heartbeat{MonitorID: "m1", Up: true}, domain.StatusDown, domain.StatusUp, false, c.recovery)
+			reconcileFlip(rc, ctx, domain.Heartbeat{MonitorID: "m1", Up: true}, domain.StatusDown, domain.StatusUp, false, c.recovery)
 			ups := fs.updates[inc.ID]
 			if len(ups) != 2 || ups[1].Status != domain.IncidentResolved {
 				t.Fatalf("updates = %+v, want the opening and one resolving update", ups)
@@ -896,7 +960,7 @@ func TestTheReconcilerLeavesTheImpactToTheProjectDefault(t *testing.T) {
 	fs := newFakeStore()
 	fs.monitors["m1"] = domain.Monitor{ID: "m1", ProjectID: "p1", Name: "api", AutoIncident: true}
 	rc := NewReconciler(fs, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	rc.Reconcile(context.Background(), domain.Heartbeat{MonitorID: "m1"}, domain.StatusUp, domain.StatusDown, false, nil)
+	reconcileFlip(rc, context.Background(), domain.Heartbeat{MonitorID: "m1"}, domain.StatusUp, domain.StatusDown, false, nil)
 	if len(fs.incidents) != 1 {
 		t.Fatalf("incidents = %d, want 1", len(fs.incidents))
 	}
@@ -929,7 +993,7 @@ func TestFR046AutoIncidentBlankAfterTheCutReadsTheStandardBody(t *testing.T) {
 			fs := newFakeStore()
 			fs.monitors["m1"] = domain.Monitor{ID: "m1", ProjectID: "p1", Name: "api", AutoIncident: true}
 			rc := NewReconciler(fs, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-			rc.Reconcile(context.Background(), domain.Heartbeat{MonitorID: "m1", Msg: c.msg}, domain.StatusUp, domain.StatusDown, false, nil)
+			reconcileFlip(rc, context.Background(), domain.Heartbeat{MonitorID: "m1", Msg: c.msg}, domain.StatusUp, domain.StatusDown, false, nil)
 			if len(fs.incidents) != 1 {
 				t.Fatalf("incidents = %d, want 1", len(fs.incidents))
 			}
@@ -951,4 +1015,109 @@ func trimForLog(s string) string {
 		return s[:60] + "..."
 	}
 	return s
+}
+
+// iter-0232 round 5 (open defect 2): a result's text is cleaned in one place for every transport,
+// the results consumer, so an AMQP worker's or an in-process result whose message holds a NUL or
+// bytes that are not UTF-8 is stored with U+FFFD in their place. Before, only the agent door cleaned,
+// and such a worker result failed the insert (ERROR record_result_failed) and was lost.
+func TestTheConsumerCleansAResultsTextWhateverItsTransport(t *testing.T) {
+	fs := newFakeStore()
+	var logs strings.Builder
+	c := New(fs, dispatch.NewInProc(1), &fakeRecorder{}, slog.New(slog.NewTextHandler(&logs, nil)))
+	c.handle(context.Background(), domain.Heartbeat{MonitorID: "m1", Up: false, Msg: "rpc error: reset\x00 by peer"})
+	c.handle(context.Background(), domain.Heartbeat{MonitorID: "m2", Up: false, Msg: "bad \xff\xfe bytes"})
+	if strings.Contains(logs.String(), "record_result_failed") {
+		t.Errorf("a result was lost:\n%s", logs.String())
+	}
+	got := map[string]string{}
+	fs.mu.Lock()
+	for _, hb := range fs.hbs {
+		got[hb.MonitorID] = hb.Msg
+	}
+	fs.mu.Unlock()
+	if got["m1"] != "rpc error: reset\uFFFD by peer" || got["m2"] != "bad \uFFFD bytes" {
+		t.Errorf("stored messages %q, want each NUL and each run of bytes that are not UTF-8 replaced by U+FFFD", got)
+	}
+}
+
+// iter-0232 round 5 (open defect 3): a probe error whose reason is outside the closed vocabulary is
+// recorded with the vocabulary's reason for an unknown one, and one WARN names the reason sent,
+// cleaned and cut to 64 bytes. Before, the store refused it (ERROR record_probe_error_failed) and the
+// diagnostic was lost.
+func TestAProbeErrorOutsideTheVocabularyIsRecordedAsUnknown(t *testing.T) {
+	for _, c := range []struct {
+		name, sent, logged string
+	}{
+		{"a reason the core does not know", "foo", "sent_reason=foo"},
+		{"a long reason with a NUL", "x\x00" + strings.Repeat("y", 200), "sent_reason=\"x\uFFFD" + strings.Repeat("y", 60) + "\""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fs := newFakeStore()
+			fs.monitors["m1"] = domain.Monitor{ID: "m1", ExecutionRevision: 3}
+			rec := &fakeRecorder{}
+			var logs strings.Builder
+			consumer := New(fs, dispatch.NewInProc(1), rec, slog.New(slog.NewTextHandler(&logs, nil)))
+			consumer.handle(context.Background(), domain.Heartbeat{MonitorID: "m1", ExecutionRevision: 3,
+				ProbeError: &domain.ProbeError{Reason: c.sent}})
+			if got := fs.monitors["m1"].LastProbeErrorReason; got != domain.ProbeErrorUnknown {
+				t.Errorf("recorded reason %q, want %q", got, domain.ProbeErrorUnknown)
+			}
+			rec.mu.Lock()
+			n := rec.probeErrors[domain.ProbeErrorUnknown]
+			rec.mu.Unlock()
+			if n != 1 {
+				t.Errorf("cerbix_executor_probe_error_total{reason=\"unknown\"} counted %d, want 1", n)
+			}
+			out := logs.String()
+			if strings.Contains(out, "level=ERROR") {
+				t.Errorf("an ERROR was logged:\n%s", out)
+			}
+			if k := strings.Count(out, "probe_error_reason_unknown"); k != 1 ||
+				!strings.Contains(out, "level=WARN msg=probe_error_reason_unknown monitor_id=m1 "+c.logged+"\n") {
+				t.Errorf("want one WARN probe_error_reason_unknown with %s, got:\n%s", c.logged, out)
+			}
+		})
+	}
+}
+
+// iter-0232 round 5 (the coordinator's addition to open defect 2): a result whose canary_run_key holds
+// a NUL or bytes that are not UTF-8 is dropped alone by the consumer, whatever its transport — one
+// WARN result_dropped and one count of cerbix_result_rejected_total{reason="unstorable_canary_run_key"}
+// — and the results around it are stored. Before, only the agent door dropped one; a worker's reached
+// the store's canary release and failed (ERROR record_result_failed).
+func TestTheConsumerDropsAResultWhoseRunKeyCannotBeHeldAlone(t *testing.T) {
+	fs := newFakeStore()
+	rec := &fakeRecorder{}
+	var logs strings.Builder
+	c := New(fs, dispatch.NewInProc(1), rec, slog.New(slog.NewTextHandler(&logs, nil)))
+	ctx := context.Background()
+	c.handle(ctx, domain.Heartbeat{MonitorID: "before", Up: true, Msg: "ok"})
+	c.handle(ctx, domain.Heartbeat{MonitorID: "bad", Up: true, Msg: "ok", CanaryRunKey: "run\x00key"})
+	c.handle(ctx, domain.Heartbeat{MonitorID: "bad-utf8", Up: true, Msg: "ok", CanaryRunKey: "run\xffkey"})
+	c.handle(ctx, domain.Heartbeat{MonitorID: "after", Up: true, Msg: "ok", CanaryRunKey: "1700000000"})
+	stored := map[string]bool{}
+	fs.mu.Lock()
+	for _, hb := range fs.hbs {
+		stored[hb.MonitorID] = true
+	}
+	fs.mu.Unlock()
+	if !stored["before"] || !stored["after"] || stored["bad"] || stored["bad-utf8"] || len(stored) != 2 {
+		t.Errorf("stored %v, want before and after only: the two results whose run key cannot be held dropped alone", stored)
+	}
+	out := logs.String()
+	if strings.Contains(out, "level=ERROR") {
+		t.Errorf("an ERROR was logged:\n%s", out)
+	}
+	for _, m := range []string{"bad", "bad-utf8"} {
+		if !strings.Contains(out, "level=WARN msg=result_dropped reason=unstorable_canary_run_key monitor_id="+m+"\n") {
+			t.Errorf("no WARN result_dropped for %s in:\n%s", m, out)
+		}
+	}
+	if n := strings.Count(out, "result_dropped"); n != 2 {
+		t.Errorf("%d result_dropped line(s), want 2:\n%s", n, out)
+	}
+	if n := rec.outcomeCount(domain.ResultDropUnstorableRunKey); n != 2 {
+		t.Errorf("counted %d unstorable_canary_run_key outcome(s), want 2", n)
+	}
 }

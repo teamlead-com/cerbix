@@ -165,6 +165,7 @@ func (s *Store) CreateGateOverride(
 	}
 
 	var id string
+	// lock-order: one service row, the override's.
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO service_gate_overrides
 		    (service_id, project_id, policy_revision, policy_source, policy_owner_id, actor_user_id, via_token, actor_label, reason, expires_at, created_at)

@@ -634,7 +634,7 @@ type createPageErrStore struct {
 	err error
 }
 
-func (s createPageErrStore) CreateStatusPage(context.Context, domain.StatusPage) (domain.StatusPage, error) {
+func (s createPageErrStore) CreateStatusPage(context.Context, domain.StatusPage, store.AuditActor) (domain.StatusPage, error) {
 	return domain.StatusPage{}, fmt.Errorf("store: create status page: %w", s.err)
 }
 
@@ -675,16 +675,17 @@ func TestCreateStatusPageStoreErrorsRealStore(t *testing.T) {
 	d := newBoundsDB(t)
 	path := "/api/v1/organizations/" + d.orgID + "/status-pages"
 	d.created("first page", d.do(http.MethodPost, path, `{"slug":"taken","title":"T"}`))
-	for _, tc := range []struct{ name, body string }{
-		{"slug taken", `{"slug":"taken","title":"T"}`},
-		{"unknown project", `{"slug":"p1","title":"T","project_id":"00000000-0000-4000-8000-000000000001"}`},
-		{"malformed project id", `{"slug":"p2","title":"T","project_id":"not-a-uuid"}`},
+	for _, tc := range []struct{ name, body, want string }{
+		{"slug taken", `{"slug":"taken","title":"T"}`, "could not create status page"},
+		{"unknown project", `{"slug":"p1","title":"T","project_id":"00000000-0000-4000-8000-000000000001"}`, "could not create status page"},
+		// The one rule for a malformed id (iter-0232 round 2), before the store is asked.
+		{"malformed project id", `{"slug":"p2","title":"T","project_id":"not-a-uuid"}`, "an id in the request is not a UUID"},
 	} {
 		rec := d.do(http.MethodPost, path, tc.body)
 		var body map[string]string
 		_ = json.Unmarshal(rec.Body.Bytes(), &body)
-		if rec.Code != http.StatusBadRequest || body["error"] != "could not create status page" || len(body) != 1 {
-			t.Errorf("%s = %d %s, want 400 {\"error\":\"could not create status page\"}", tc.name, rec.Code, truncate(rec.Body.String()))
+		if rec.Code != http.StatusBadRequest || body["error"] != tc.want || len(body) != 1 {
+			t.Errorf("%s = %d %s, want 400 {\"error\":%q}", tc.name, rec.Code, truncate(rec.Body.String()), tc.want)
 		}
 	}
 	d.created("a page of the organization's project", d.do(http.MethodPost, path, `{"slug":"p3","title":"T","project_id":"`+d.projID+`"}`))

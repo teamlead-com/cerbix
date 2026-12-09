@@ -290,22 +290,22 @@ func TestPhoneRetryOnLeaderChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: admin.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin}); err != nil {
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: admin.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin}, fixtureAuditActor); err != nil {
 		t.Fatal(err)
 	}
 	ada, err := st.CreateLocalUser(ctx, "ada@example.com", "Ada", "x", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.CreateProjectMembership(ctx, proj.ID, ada.ID, domain.RoleEditor); err != nil {
+	if _, err := st.CreateProjectMembership(ctx, proj.ID, ada.ID, domain.RoleEditor, fixtureAuditActor); err != nil {
 		t.Fatal(err)
 	}
 	const number = "+905551236869"
-	_, code, err := st.SetUserPhone(ctx, ada.ID, number)
+	_, code, err := st.SetUserPhone(ctx, ada.ID, number, fixtureAuditActor)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.VerifyUserPhone(ctx, ada.ID, code); err != nil {
+	if _, err := st.VerifyUserPhone(ctx, ada.ID, code, fixtureAuditActor); err != nil {
 		t.Fatal(err)
 	}
 	ch, err := st.CreatePhoneChannel(ctx, domain.NotificationChannel{ProjectID: proj.ID, Type: domain.ChannelVoice,
@@ -314,15 +314,15 @@ func TestPhoneRetryOnLeaderChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mon, err := st.CreateMonitorByPrincipal(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "api",
-		Type: domain.MonitorHTTP, Target: "https://api.example.com/", IntervalSeconds: 30, Region: "core", Enabled: true},
+	mon, err := st.CreateMonitorWithLinksByPrincipal(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "api",
+		Type: domain.MonitorHTTP, Target: "https://api.example.com/", IntervalSeconds: 30, Region: "core", Enabled: true}, store.MonitorLinks{},
 		store.AuditActor{ActorUserID: admin.ID, Label: "admin@example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// In its first outage, the sequence the DOWN below carries (D32 revision 14).
 	exec(`UPDATE monitors SET auto_incident = true, state_sequence = 1 WHERE id = $1`, mon.ID)
-	if _, err := st.CreateIncidentBySystem(ctx, domain.Incident{ProjectID: proj.ID, MonitorID: mon.ID, Title: "down",
+	if _, err := testdb.OpenAutoIncident(ctx, pool, st, domain.Incident{ProjectID: proj.ID, MonitorID: mon.ID, Title: "down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "monitor reported down", "system"); err != nil {
 		t.Fatal(err)
 	}

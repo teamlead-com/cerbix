@@ -1,6 +1,7 @@
 import { flushPromises, mount } from "@vue/test-utils";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { UserFacingError } from "@/lib/apiResult";
 import IncidentRefView from "@/views/IncidentRefView.vue";
 
 // FR-041a D21, mock §5: `/i/:ref` — the link in a phone message. The view normalises the reference
@@ -49,10 +50,10 @@ type Ws = {
   transition: { failedOrgId: string };
 };
 const wsState = vi.hoisted(() => ({}) as Ws);
-vi.mock("@/stores/workspace", async () => {
+vi.mock("@/stores/workspace", async (importOriginal) => {
   const { reactive: r } = await import("vue");
   const ws = r(wsState);
-  return { useWorkspace: () => ws };
+  return { ...(await importOriginal<Record<string, unknown>>()), useWorkspace: () => ws };
 });
 
 const NAMES: Record<string, string> = { o1: "Home Org", o2: "Acme", p1: "home", p2: "prod", p3: "staging", "p-first": "first" };
@@ -249,10 +250,12 @@ describe("IncidentRefView (/i/:ref)", () => {
   });
 
   it("a transport failure shows a failure line, not 5d", async () => {
-    apiMock.GET.mockRejectedValue(new Error("offline"));
+    apiMock.GET.mockRejectedValue(new TypeError("Failed to fetch"));
     const w = mountAt("X7K2P9QM");
     await flushPromises();
-    expect(w.find('[data-testid="incident-ref-failed"]').text()).toContain("Could not reach the server");
+    expect(w.find('[data-testid="incident-ref-failed"]').text()).toContain("Could not reach the server.");
+    // iter-0232 round 4, item 8: never the browser's words.
+    expect(w.find('[data-testid="incident-ref-failed"]').text()).not.toContain("Failed to fetch");
     expect(routerMock.replace).not.toHaveBeenCalled();
   });
 
@@ -372,7 +375,8 @@ describe("IncidentRefView — the workspace it finds", () => {
       Object.assign(wsState, { orgId: "o2", orgName: "Acme", projects: [], projectId: "", projectName: "" });
       wsState.transitionError = ERR;
       wsState.transition = { failedOrgId: "o2" };
-      throw new Error(ERR);
+      // The store's own error: a sentence for the person (iter-0232 round 4, item 13).
+      throw new UserFacingError(ERR);
     });
     const succeed = wsState.selectOrg.getMockImplementation()!;
     wsState.selectOrg = vi.fn(async () => false);

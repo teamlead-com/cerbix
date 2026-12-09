@@ -82,10 +82,7 @@ func (h *Handler) getServiceDependencies(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	v, err := h.store.GetServiceDependencies(r.Context(), proj.ID, serviceID)
 	if h.writeServiceError(w, "get_service_dependencies", err) {
 		return
@@ -112,10 +109,7 @@ func (h *Handler) putServiceDependencies(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	var req putServiceDependenciesRequest
 	if !decodeJSONBody(w, r, serviceMaxBody, &req) {
 		return
@@ -128,7 +122,7 @@ func (h *Handler) putServiceDependencies(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "graph_generation is required (0 for a service with no edge writes yet)")
 		return
 	}
-	if !validDependsOn(w, *req.DependsOn) {
+	if !h.validDependsOn(w, *req.DependsOn) {
 		return
 	}
 	v, err := h.store.ReplaceServiceDependencies(r.Context(),
@@ -143,16 +137,10 @@ func (h *Handler) putServiceDependencies(w http.ResponseWriter, r *http.Request)
 // the replace-set PUT and create-with-edges ([292]): transport owns request
 // FORMAT, so a malformed or empty id must never reach the store's uuid-typed
 // membership query — that is a pgx cast error surfacing as a 500, not the
-// actionable 400 the contract promises. Writes the 400 itself and reports
-// whether the handler may continue.
-func validDependsOn(w http.ResponseWriter, ids []string) bool {
-	for _, id := range ids {
-		if !serviceUUIDPattern.MatchString(id) {
-			writeError(w, http.StatusBadRequest, "depends_on entries must be UUIDs")
-			return false
-		}
-	}
-	return true
+// actionable 400 the contract promises. Writes the 400 itself (the one rule for
+// an id, idList) and reports whether the handler may continue.
+func (h *Handler) validDependsOn(w http.ResponseWriter, ids []string) bool {
+	return h.idList(w, ids)
 }
 
 // graphActor is the typed audit attribution of §14.2: canonical user id when

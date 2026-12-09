@@ -429,7 +429,7 @@ func (s *Store) adoptServiceFactMonth(ctx context.Context, name string, month ti
 	}
 	fctx, cancel := context.WithDeadline(ctx, deadline.Add(schedulingTolerance))
 	defer cancel()
-	rawTx, err := s.pool.Begin(fctx)
+	rawTx, err := beginUnder(fctx, s.pool)
 	if err != nil {
 		return fmt.Errorf("store: begin adoption cutover: %w", err)
 	}

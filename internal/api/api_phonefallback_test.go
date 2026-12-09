@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/teamlead-com/cerbix/internal/authz"
@@ -229,20 +230,57 @@ func TestPhoneFallbackRouteVia(t *testing.T) {
 	}
 }
 
-// T3 review: an empty fallback_channel_id — present, not null — names no channel: 400
-// fallback_not_found on create and PATCH, as an empty recipient_user_id is refused. Only null clears.
-func TestPhoneFallbackEmptyIDIsRefused(t *testing.T) {
+// iter-0232 round 5 (P2-2): an empty fallback_channel_id is the field left out, on create and PATCH,
+// as every optional id's "" is — it replaced T3 review's 400 fallback_not_found. A PATCH naming it
+// alone names nothing to edit (the empty body's 400), and with another field keeps the stored
+// fallback; a create names none. White space, alone or at an end of an id, is a malformed id
+// (iter-0232 round 6; round 5 answered it fallback_not_found), and only null clears.
+func TestPhoneFallbackEmptyIDIsTheFieldLeftOut(t *testing.T) {
 	fs, _, h := phoneChannelFixture()
 	seedFallbackFixture(fs)
-	if rec := do(h, pcProjAdmin, http.MethodPatch, "/api/v1/notification-channels/ch-ed", `{"fallback_channel_id":"nc1"}`); rec.Code != http.StatusOK {
+	path := "/api/v1/notification-channels/ch-ed"
+	if rec := do(h, pcProjAdmin, http.MethodPatch, path, `{"fallback_channel_id":"nc1"}`); rec.Code != http.StatusOK {
 		t.Fatal(rec.Body.String())
 	}
-	assertReason(t, "patch", do(h, pcProjAdmin, http.MethodPatch, "/api/v1/notification-channels/ch-ed", `{"fallback_channel_id":""}`),
-		http.StatusBadRequest, "fallback_not_found")
-	if got := fs.channels["ch-ed"].FallbackChannelID.ID; got != "nc1" {
-		t.Fatalf("the refused PATCH changed the fallback to %q", got)
+	wantError(t, "patch with only an empty fallback", do(h, pcProjAdmin, http.MethodPatch, path, `{"fallback_channel_id":""}`),
+		http.StatusBadRequest, "name, enabled, recipient_user_id, number or fallback_channel_id is required")
+	if rec := do(h, pcProjAdmin, http.MethodPatch, path, `{"fallback_channel_id":"","name":"renamed"}`); rec.Code != http.StatusOK {
+		t.Fatalf("patch with an empty fallback and a name = %d %s, want 200", rec.Code, rec.Body.String())
 	}
-	assertReason(t, "create", do(h, pcProjAdmin, http.MethodPost, projectChannelsPath,
-		`{"type":"sms","name":"x","recipient":"user","recipient_user_id":"u-ed","fallback_channel_id":""}`),
-		http.StatusBadRequest, "fallback_not_found")
+	if got := fs.channels["ch-ed"].FallbackChannelID.ID; got != "nc1" {
+		t.Fatalf("an empty fallback changed the stored one to %q, want it kept (nc1)", got)
+	}
+	for _, v := range []string{" ", " nc1 "} {
+		wantError(t, "patch with "+strconv.Quote(v), do(h, pcProjAdmin, http.MethodPatch, path, `{"fallback_channel_id":`+strconv.Quote(v)+`}`),
+			http.StatusBadRequest, "an id in the request is not a UUID")
+	}
+	if got := fs.channels["ch-ed"].FallbackChannelID.ID; got != "nc1" {
+		t.Fatalf("a refused fallback changed the stored one to %q, want it kept (nc1)", got)
+	}
+	rec := do(h, pcProjAdmin, http.MethodPost, projectChannelsPath,
+		`{"type":"sms","name":"x","recipient":"user","recipient_user_id":"u-ed","fallback_channel_id":""}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create with an empty fallback = %d %s, want 201 with none", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		FallbackChannelID *string `json:"fallback_channel_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || created.FallbackChannelID != nil {
+		t.Fatalf("created = %s, want fallback_channel_id null", rec.Body.String())
+	}
+	for _, v := range []string{" ", " nc1 "} {
+		wantError(t, "create with "+strconv.Quote(v), do(h, pcProjAdmin, http.MethodPost, projectChannelsPath,
+			`{"type":"sms","name":"y","recipient":"user","recipient_user_id":"u-ed","fallback_channel_id":`+strconv.Quote(v)+`}`),
+			http.StatusBadRequest, "an id in the request is not a UUID")
+	}
+	// An empty recipient_user_id on a number channel is no field of the other mode.
+	if rec := do(h, pcProjAdmin, http.MethodPost, projectChannelsPath,
+		`{"type":"sms","name":"z","recipient":"number","number":"+905321116870","recipient_user_id":""}`); rec.Code != http.StatusCreated {
+		t.Fatalf("create a number channel with an empty recipient_user_id = %d %s, want 201", rec.Code, rec.Body.String())
+	}
+	// On one of the four other types an empty phone id is no phone field either.
+	if rec := do(h, pcProjAdmin, http.MethodPatch, "/api/v1/notification-channels/nc1",
+		`{"fallback_channel_id":"","recipient_user_id":"","name":"hook"}`); rec.Code != http.StatusOK {
+		t.Fatalf("a webhook edit with empty phone ids = %d %s, want 200", rec.Code, rec.Body.String())
+	}
 }

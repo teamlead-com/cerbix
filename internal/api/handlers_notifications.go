@@ -50,8 +50,15 @@ func (b createChannelRequest) hasPhoneFields() bool {
 	return b.Recipient != nil || b.RecipientUserID != nil || b.Number != nil || b.FallbackChannelID != nil
 }
 
+// emptyIDsOmitted reads the body's optional ids sent as "" as the fields left out, before anything
+// asks whether they are present (iter-0232 round 5): on every type, and in either recipient mode.
+func (b *createChannelRequest) emptyIDsOmitted() {
+	emptyIDsOmitted(&b.RecipientUserID, &b.FallbackChannelID)
+}
+
 // updateChannelRequest is the PATCH body (openapi UpdateNotificationChannel). fallback_channel_id
-// tells an absent field (keep) from an explicit null (clear) and from an empty string (refused).
+// tells an absent field (keep) from an explicit null (clear); an empty string is the field left out
+// (iter-0232 round 5), as an empty recipient_user_id is.
 type updateChannelRequest struct {
 	Name              *string           `json:"name"`
 	Config            map[string]string `json:"config"`
@@ -66,8 +73,17 @@ func (b updateChannelRequest) hasPhoneFields() bool {
 	return b.Recipient != nil || b.RecipientUserID != nil || b.Number != nil || b.FallbackChannelID.Present
 }
 
+// emptyIDsOmitted reads the body's optional ids sent as "" as the fields left out, before anything
+// asks whether they are present (iter-0232 round 5).
+func (b *updateChannelRequest) emptyIDsOmitted() {
+	emptyIDsOmitted(&b.RecipientUserID)
+	if id := b.FallbackChannelID.ID; id != nil && *id == "" {
+		b.FallbackChannelID = optionalNullID{}
+	}
+}
+
 // optionalNullID is a PATCH field with three states and a value: absent (Present false), null (ID
-// nil), or a string — "" included, which the handler refuses rather than reading as null.
+// nil), or a string — "" included, which emptyIDsOmitted then reads as absent.
 type optionalNullID struct {
 	Present bool
 	ID      *string
@@ -106,6 +122,7 @@ func (h *Handler) createChannel(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	body.emptyIDsOmitted()
 	if domain.IsPhoneChannelType(domain.ChannelType(body.Type)) {
 		h.createPhoneChannel(w, r, proj, body)
 		return
@@ -178,6 +195,7 @@ func (h *Handler) updateChannel(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	body.emptyIDsOmitted()
 	if domain.IsPhoneChannelType(ch.Type) {
 		h.updatePhoneChannel(w, r, ch, proj, body)
 		return
@@ -226,6 +244,9 @@ func (h *Handler) updateChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Enabled != nil {
 		if err := h.store.SetNotificationChannelEnabled(r.Context(), ch.ID, *body.Enabled); err != nil {
+			if targetGone(w, err) { // deleted after the access check (iter-0232 round 7)
+				return
+			}
 			h.serverError(w, "set_channel_enabled", err)
 			return
 		}
@@ -361,7 +382,7 @@ func (h *Handler) linkMonitorChannel(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ChannelID string `json:"channel_id"`
 	}
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || !h.requiredIDs(w, &body.ChannelID) {
 		return
 	}
 	if err := h.store.LinkMonitorChannel(r.Context(), mon.ID, body.ChannelID); h.routingReferenceError(w, "link_monitor_channel", err) {
@@ -370,13 +391,18 @@ func (h *Handler) linkMonitorChannel(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// unlinkMonitorChannel removes a monitor↔channel link (editor+).
+// unlinkMonitorChannel removes a monitor↔channel link (editor+). A link that is not there answers
+// 404 "not found", as every other delete of a nested object does (iter-0232 round 3).
 func (h *Handler) unlinkMonitorChannel(w http.ResponseWriter, r *http.Request) {
 	mon, _, ok := h.monitorAccess(w, r, authz.ActionProjectWrite)
 	if !ok {
 		return
 	}
 	if err := h.store.UnlinkMonitorChannel(r.Context(), mon.ID, r.PathValue("channelID")); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
 		h.serverError(w, "unlink_monitor_channel", err)
 		return
 	}

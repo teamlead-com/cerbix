@@ -14,4 +14,5 @@ import (
 var (
 	_ api.TelephonyInboundSource = (*telephony.Service)(nil)
 	_ api.PhoneInboundMetrics    = (*metrics.Registry)(nil)
+	_ api.AgentResultMetrics     = (*metrics.Registry)(nil) // iter-0232 round 4: an agent's dropped result
 )

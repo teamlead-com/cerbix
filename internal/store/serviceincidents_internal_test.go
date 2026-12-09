@@ -35,8 +35,14 @@ func TestAnIncidentHasAtMostOneAnchor(t *testing.T) {
 	}
 
 	// (2) the anchor cannot cross tenants (FR-022 invariant 2), even by direct SQL.
-	otherOrg, _ := st.CreateOrganization(ctx, "globex", "Globex")
-	otherProj, _ := st.CreateProject(ctx, otherOrg.ID, "other", "Other")
+	otherOrg, err := st.CreateOrganization(ctx, "globex", "Globex")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	otherProj, err := st.CreateProject(ctx, otherOrg.ID, "other", "Other")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	if _, err := st.pool.Exec(ctx,
 		`INSERT INTO incidents (project_id, service_id, title, source) VALUES ($1, $2, 'cross tenant', 'manual')`,
 		otherProj.ID, f.serviceID); err == nil {
@@ -60,7 +66,7 @@ func TestDeletingAServiceClearsTheAnchorAndKeepsTheIncident(t *testing.T) {
 		t.Fatalf("stored anchors = service %q / monitor %q", inc.ServiceID, inc.MonitorID)
 	}
 
-	if err := st.DeleteService(ctx, f.projectID, f.serviceID); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, f.serviceID, fixtureActor); err != nil {
 		t.Fatalf("delete service: %v", err)
 	}
 	after, err := st.GetIncident(ctx, inc.ID)
@@ -283,7 +289,7 @@ func TestTheSuppressionNoteKeepsOneHomeWhenBothIncidentsAreOpen(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
 	f := armedService(t, st, ctx)
 
-	monitorInc, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+	monitorInc, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 		ProjectID: f.projectID, MonitorID: f.monitorID, Title: "checkout-http is down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, "monitor reported down", "system")
@@ -486,7 +492,7 @@ func TestDisowningAServiceEndsItsIncidentAndNotJustItsAlert(t *testing.T) {
 	// The operator turns paging ownership off while the outage is live.
 	off := false
 	if _, err := st.UpdateServiceAlertPolicy(ctx, f.projectID, f.serviceID,
-		ServiceAlertPolicyPatch{OwnsPaging: &off}, AlertActor{}); err != nil {
+		ServiceAlertPolicyPatch{OwnsPaging: &off}, fixtureActor); err != nil {
 		t.Fatalf("disown: %v", err)
 	}
 
@@ -517,7 +523,7 @@ func TestDisowningAServiceEndsItsIncidentAndNotJustItsAlert(t *testing.T) {
 	// The service can now own paging again and the NEXT outage opens its own incident.
 	on := true
 	if _, err := st.UpdateServiceAlertPolicy(ctx, f.projectID, f.serviceID,
-		ServiceAlertPolicyPatch{OwnsPaging: &on}, AlertActor{}); err != nil {
+		ServiceAlertPolicyPatch{OwnsPaging: &on}, fixtureActor); err != nil {
 		t.Fatalf("re-own: %v", err)
 	}
 	next := openLiveOccurrence(t, st, ctx, f)

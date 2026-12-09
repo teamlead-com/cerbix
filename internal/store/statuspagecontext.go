@@ -65,9 +65,22 @@ var pastIncidentsPageSQL = `
 	 ORDER BY i.resolved_at DESC, i.id DESC
 	 LIMIT $4`
 
+// DatabaseNow is the database's clock. A status page bounds its reads by it, never by the API
+// process's clock (iter-0232 round 6 item 15): every `resolved_at` is the database's clock at the
+// resolve, so a window ending at a process clock that runs behind the database's drops an incident
+// resolved within that lag from both lists of the page and from its history — resolved, so not
+// active; "after" the window, so not past.
+func (s *Store) DatabaseNow(ctx context.Context) (time.Time, error) {
+	var now time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+		return time.Time{}, fmt.Errorf("store: database clock: %w", err)
+	}
+	return now, nil
+}
+
 // IncidentsForPage reads the open incidents and the newest `recentLimit` past incidents of MANY
 // projects in TWO statements. The window is (since, until]: `since` is now − 90 days and `until`
-// the render's now. One row beyond the
+// the render's now — the database's (DatabaseNow). One row beyond the
 // limit is read only to set RecentMore; it is dropped here, so no caller can render or enrich it
 // (§13.3, AC-0203-2). The open incidents are not limited: §6 renders every one of them.
 func (s *Store) IncidentsForPage(ctx context.Context, projectIDs []string, since, until time.Time, recentLimit int) (PageIncidents, error) {

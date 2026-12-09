@@ -15,8 +15,14 @@ import (
 func TestRecordScheduledResultPipeline(t *testing.T) {
 	st, ctx := outboxTestStore(t)
 	st.WithResultPolicy(5*time.Minute, 30*time.Minute)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "r", Type: domain.MonitorTCP, Target: "10.0.0.1:80",
@@ -72,7 +78,9 @@ func TestRecordScheduledResultPipeline(t *testing.T) {
 	if o := rec(domain.Heartbeat{MonitorID: mon.ID, Ts: now, Up: false, Code: 500}); o.Reason != ReasonDuplicate || o.Applied || o.Inserted {
 		t.Fatalf("duplicate: %+v", o)
 	}
-	if got, _ := st.GetMonitor(ctx, mon.ID); got.ConsecutiveFailures != 1 {
+	if got, err := st.GetMonitor(ctx, mon.ID); err != nil {
+		t.Fatalf("GetMonitor: %v", err)
+	} else if got.ConsecutiveFailures != 1 {
 		t.Fatalf("duplicate must not re-bump failures: %d", got.ConsecutiveFailures)
 	}
 
@@ -96,7 +104,9 @@ func TestRecordScheduledResultPipeline(t *testing.T) {
 	if hbCount() != 2 {
 		t.Fatalf("out-of-order must insert for SLA: hb=%d, want 2", hbCount())
 	}
-	if got, _ := st.GetMonitor(ctx, mon.ID); got.Status != domain.StatusDown {
+	if got, err := st.GetMonitor(ctx, mon.ID); err != nil {
+		t.Fatalf("GetMonitor: %v", err)
+	} else if got.Status != domain.StatusDown {
 		t.Fatalf("out-of-order up must not override live state: %v", got.Status)
 	}
 
@@ -111,8 +121,14 @@ func TestRecordScheduledResultPipeline(t *testing.T) {
 
 func TestRecordScheduledResultRefusesDisabledMonitor(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "disabled-result-org", "Disabled result org")
-	proj, _ := st.CreateProject(ctx, org.ID, "app", "App")
+	org, err := st.CreateOrganization(ctx, "disabled-result-org", "Disabled result org")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "app", "App")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "disabled-result", Type: domain.MonitorTCP,
@@ -147,8 +163,14 @@ func TestRecordScheduledResultRefusesDisabledMonitor(t *testing.T) {
 // current-state re-check dropping a ping to a now-disabled monitor.
 func TestRecordPushResult(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "cron", Type: domain.MonitorPush,
@@ -201,8 +223,14 @@ func TestRecordPushResult(t *testing.T) {
 // revision and resets the watermark.
 func TestRevisionGate(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "r", Type: domain.MonitorTCP, Target: "10.0.0.1:80",
@@ -220,25 +248,35 @@ func TestRevisionGate(t *testing.T) {
 	}
 
 	// enforce (default): mismatched revision → reject, no insert.
-	if o, _ := st.RecordScheduledResult(ctx, hb(2, now)); o.Reason != ReasonStaleRevision || o.Inserted {
+	if o, err := st.RecordScheduledResult(ctx, hb(2, now)); err != nil {
+		t.Fatalf("RecordScheduledResult: %v", err)
+	} else if o.Reason != ReasonStaleRevision || o.Inserted {
 		t.Fatalf("mismatched revision: %+v, want stale_revision/no-insert", o)
 	}
 	// enforce: missing revision (0) → reject.
-	if o, _ := st.RecordScheduledResult(ctx, hb(0, now.Add(time.Second))); o.Reason != ReasonMissingRevision || o.Inserted {
+	if o, err := st.RecordScheduledResult(ctx, hb(0, now.Add(time.Second))); err != nil {
+		t.Fatalf("RecordScheduledResult: %v", err)
+	} else if o.Reason != ReasonMissingRevision || o.Inserted {
 		t.Fatalf("missing revision (enforce): %+v, want missing_revision/no-insert", o)
 	}
 	// matching revision → applied.
-	if o, _ := st.RecordScheduledResult(ctx, hb(1, now.Add(2*time.Second))); !o.Applied {
+	if o, err := st.RecordScheduledResult(ctx, hb(1, now.Add(2*time.Second))); err != nil {
+		t.Fatalf("RecordScheduledResult: %v", err)
+	} else if !o.Applied {
 		t.Fatalf("matching revision: %+v, want applied", o)
 	}
 
 	// observe mode: missing revision is tolerated (applied) and flagged.
 	st.WithResultRevisionMode("observe")
-	if o, _ := st.RecordScheduledResult(ctx, hb(0, now.Add(3*time.Second))); !o.Applied || !o.MissingRevisionObserved {
+	if o, err := st.RecordScheduledResult(ctx, hb(0, now.Add(3*time.Second))); err != nil {
+		t.Fatalf("RecordScheduledResult: %v", err)
+	} else if !o.Applied || !o.MissingRevisionObserved {
 		t.Fatalf("missing revision (observe): %+v, want applied + MissingRevisionObserved", o)
 	}
 	// A PRESENT mismatch is still rejected even under observe.
-	if o, _ := st.RecordScheduledResult(ctx, hb(99, now.Add(4*time.Second))); o.Reason != ReasonStaleRevision {
+	if o, err := st.RecordScheduledResult(ctx, hb(99, now.Add(4*time.Second))); err != nil {
+		t.Fatalf("RecordScheduledResult: %v", err)
+	} else if o.Reason != ReasonStaleRevision {
 		t.Fatalf("observe present-mismatch: %+v, want stale_revision", o)
 	}
 	st.WithResultRevisionMode("enforce")
@@ -255,10 +293,14 @@ func TestRevisionGate(t *testing.T) {
 		t.Fatalf("update must reset last_result_ts, got %v", last)
 	}
 	// Old-generation result now rejected; new-generation applies.
-	if o, _ := st.RecordScheduledResult(ctx, hb(1, now.Add(5*time.Second))); o.Reason != ReasonStaleRevision {
+	if o, err := st.RecordScheduledResult(ctx, hb(1, now.Add(5*time.Second))); err != nil {
+		t.Fatalf("RecordScheduledResult: %v", err)
+	} else if o.Reason != ReasonStaleRevision {
 		t.Fatalf("old-gen result after bump: %+v, want stale_revision", o)
 	}
-	if o, _ := st.RecordScheduledResult(ctx, hb(2, now.Add(6*time.Second))); !o.Applied {
+	if o, err := st.RecordScheduledResult(ctx, hb(2, now.Add(6*time.Second))); err != nil {
+		t.Fatalf("RecordScheduledResult: %v", err)
+	} else if !o.Applied {
 		t.Fatalf("new-gen result after bump: %+v, want applied", o)
 	}
 }
@@ -269,8 +311,14 @@ func TestRevisionGate(t *testing.T) {
 // revision, or disable since the cutoff drops it.
 func TestRecordDeadmanResult(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "cron", Type: domain.MonitorPush,
@@ -316,14 +364,18 @@ func TestRecordDeadmanResult(t *testing.T) {
 	}
 	// Wrong revision → dropped.
 	setLast(now.Add(-time.Hour))
-	if o, _ := st.RecordDeadmanResult(ctx, mon.ID, rev+1, cutoff); o.Applied || o.Inserted {
+	if o, err := st.RecordDeadmanResult(ctx, mon.ID, rev+1, cutoff); err != nil {
+		t.Fatalf("RecordDeadmanResult: %v", err)
+	} else if o.Applied || o.Inserted {
 		t.Fatalf("stale-revision deadman must drop: %+v", o)
 	}
 	// Disabled → dropped.
 	if _, err := st.pool.Exec(ctx, `UPDATE monitors SET enabled=false WHERE id=$1`, mon.ID); err != nil {
 		t.Fatalf("disable: %v", err)
 	}
-	if o, _ := st.RecordDeadmanResult(ctx, mon.ID, rev, cutoff); o.Applied || o.Inserted {
+	if o, err := st.RecordDeadmanResult(ctx, mon.ID, rev, cutoff); err != nil {
+		t.Fatalf("RecordDeadmanResult: %v", err)
+	} else if o.Applied || o.Inserted {
 		t.Fatalf("disabled deadman must drop: %+v", o)
 	}
 	if hbCount() != 1 {

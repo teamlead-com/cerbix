@@ -158,6 +158,17 @@ describe("IncidentsView: a refused read is an error, not empty data", () => {
     expect(vm(v).loading).toBe(false);
   });
 
+  // iter-0232 round 4, item 14: the list was judged by refused() alone, so a 2xx without a body was
+  // "No active incidents.".
+  it("the list read answered 200 without a body: the page says it could not load the incidents", async () => {
+    const v = await mountView();
+    take("GET", LIST, "pA").resolve({ data: undefined, error: undefined, response: { ok: true, status: 200 } });
+    await settle();
+    expect(loadError(v).exists(), "the body-less answer is shown as unread").toBe(true);
+    expect(loadError(v).text()).toBe("Could not load incidents.");
+    expect(v.text()).not.toContain("No active incidents.");
+  });
+
   it("the timeline read refused: the error is in the Timeline, not \"No updates yet.\"", async () => {
     const v = await mountView();
     await listA(v);
@@ -514,5 +525,30 @@ describe("IncidentsView: the affected monitor is read together with the timeline
     expect(unhandled, "no unhandled rejection").toEqual([]);
     expect(detailError(v).exists(), "A's failure is not shown on B").toBe(false);
     expect(v.text()).toContain("bravo timeline note");
+  });
+});
+
+// iter-0232 round 3 (follow-up, rule 3): the timeline read was judged with `refused()` and then taken as
+// `data ?? []`, so a 2xx WITHOUT a body was an empty timeline ("No updates yet."). It is unread; a JSON
+// `null` is still an empty timeline.
+describe("IncidentsView: a timeline answered 200 without a body (iter-0232 round 3, rule 3)", () => {
+  it("is said as unread, not \"No updates yet.\"", async () => {
+    const v = await mountView();
+    await listA(v);
+    take("GET", UPDATES, "iA").resolve({ data: undefined, error: undefined, response: { ok: true, status: 200 } });
+    take("GET", POSTMORTEM, "iA").resolve(refused(404, { error: "not found" }));
+    await settle();
+    expect(detailError(v).text()).toBe("Could not load the timeline.");
+    expect(v.text()).not.toContain("No updates yet.");
+  });
+
+  it("a JSON null timeline is an empty timeline", async () => {
+    const v = await mountView();
+    await listA(v);
+    take("GET", UPDATES, "iA").resolve(ok(null));
+    take("GET", POSTMORTEM, "iA").resolve(refused(404, { error: "not found" }));
+    await settle();
+    expect(detailError(v).exists()).toBe(false);
+    expect(v.text()).toContain("No updates yet.");
   });
 });

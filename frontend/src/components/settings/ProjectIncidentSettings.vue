@@ -14,6 +14,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 
 import { api } from "@/api/client";
+import { refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import { IMPACT_ORDER, impactBadge } from "@/lib/incident";
 
@@ -57,7 +58,7 @@ async function load() {
     })) as { data?: Project; error?: unknown };
     if (mine !== generation) return;
     const value = res.data?.default_incident_impact;
-    if (res.error || !value) {
+    if (unread(res) || !value) {
       unavailable.value = true;
       return;
     }
@@ -90,7 +91,7 @@ async function save() {
     })) as { data?: Project; error?: { error?: string } };
     if (mine !== generation) return;
     const echoed = res.data?.default_incident_impact;
-    if (res.error || !echoed) {
+    if (refused(res) || !echoed) {
       // The refusal renders as itself — a 403 when the role was revoked while the page was open
       // is a different answer from a transport failure.
       error.value = res.error?.error ?? "Could not save the project's incident settings.";

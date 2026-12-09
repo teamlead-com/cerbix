@@ -44,6 +44,18 @@ var ErrAlreadyOpen = errors.New("store: auto-incident already open")
 // service, blocking the NEXT outage from opening its own.
 var ErrIncidentTerminal = errors.New("store: incident is resolved")
 
+// ErrIncidentMonitorNotInProject is a principal's incident naming a monitor that is not one of the
+// project's — deleted while the incident was created included (iter-0232 round 6, item 10).
+var ErrIncidentMonitorNotInProject = errors.New("store: the incident's monitor is not in this project")
+
+// ErrMaintenanceMonitorNotInProject is a maintenance window naming a monitor that is not one of the
+// project's — deleted while the window was created included (iter-0232 round 7, step 9).
+var ErrMaintenanceMonitorNotInProject = errors.New("store: the maintenance window's monitor is not in this project")
+
+// ErrProjectNotInOrganization is a project-scoped API token or webhook naming a project that is not
+// one of the organization's — deleted while it was created included (iter-0232 round 7, step 9).
+var ErrProjectNotInOrganization = errors.New("store: the project is not in this organization")
+
 // ErrStatusRegression is returned when an update would move an incident BACKWARD through its
 // lifecycle. The lifecycle is documented as forward-flowing, and until now only its last step was
 // enforced: `resolved` was terminal, while `monitoring → identified` was accepted without comment.
@@ -57,6 +69,21 @@ var ErrConflict = errors.New("store: conflict")
 func isUniqueViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
+
+// isOrgFKViolation reports an insert whose organization does not exist — named by a well-formed id
+// that names nothing, or deleted under the write (23503 on the table's `<table>_org_id_fkey`). The
+// write is then an organization not found, as a read of it would be (iter-0232 round 2).
+func isOrgFKViolation(err error, table string) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == table+"_org_id_fkey"
+}
+
+// isFKViolationOn reports a write refused by the named foreign key (23503): the row it refers to
+// does not exist, or was deleted under the write.
+func isFKViolationOn(err error, constraint string) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == constraint
 }
 
 // isDeadlockError reports a transaction Postgres aborted to break a deadlock (40P01).
@@ -104,6 +131,33 @@ type openConfig struct {
 
 // Option customizes Open (pool sizing so far).
 type Option func(*openConfig)
+
+// lockKeySet is the advisory-lock keys of the store's own single-owner work: the gate maintenance
+// session, the audit retention session, and the lock that serialises an outbox replay against held
+// settlings. Advisory locks are per database, so every process of a deployment takes the same keys,
+// productLockKeys.
+type lockKeySet struct {
+	gateMaintenance int64
+	auditRetention  int64
+	outboxReplay    int64
+}
+
+// productLockKeys are the fixed slots every deployment takes: GateMaintenanceLockKey,
+// AuditRetentionMaintenanceLockKey and outboxReplayLockKey (slots 3, 4 and 5 of the cerbix
+// namespace).
+func productLockKeys() lockKeySet {
+	return lockKeySet{
+		gateMaintenance: GateMaintenanceLockKey,
+		auditRetention:  AuditRetentionMaintenanceLockKey,
+		outboxReplay:    outboxReplayLockKey,
+	}
+}
+
+// openLockKeys is the lockKeySet Open gives a store: productLockKeys. It is a variable for this
+// package's tests alone, which point every store they open at keys of their own test process
+// (lockkeys_internal_test.go), so that two test processes on one database never take each other's
+// lock — nor a deployment's (iter-0232 round 2 item 23). Nothing else assigns it.
+var openLockKeys = productLockKeys
 
 // WithFileProviderPool tells Open that up to fileProviders Monitoring-as-Code file
 // providers will run in this process, each pinning ONE lock connection for its whole
@@ -249,6 +303,9 @@ type Store struct {
 	// shared is the store's FR-049 state (storeShared). It sits behind a pointer so that a Store
 	// value stays copyable — a test copies one to swap its pool — and every copy shares it.
 	shared *storeShared
+	// lockKeys are the advisory-lock keys of the store's single-owner work (lockKeySet): the
+	// product's fixed slots (openLockKeys).
+	lockKeys lockKeySet
 }
 
 // storeShared is the state of a Store that must not be copied (FR-049).
@@ -441,7 +498,7 @@ func Open(ctx context.Context, dsn string, opts ...Option) (*Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("store: ping: %w", err)
 	}
-	s := &Store{pool: pool, shared: &storeShared{}}
+	s := &Store{pool: pool, shared: &storeShared{}, lockKeys: openLockKeys()}
 	if err := s.detectTimescale(ctx); err != nil {
 		pool.Close()
 		return nil, err

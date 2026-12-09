@@ -434,3 +434,51 @@ describe("ServiceDependencies — [298] fix pass", () => {
     expect(apiMock.PUT).not.toHaveBeenCalled();
   });
 });
+
+// iter-0232 round 3 (follow-up): `guarded()` turned a rejected request into `{ error: { error:
+// e.message } }`, so the card showed the browser's words ("Failed to fetch") as if the server had said
+// them. A rejection says the card's own sentence.
+describe("ServiceDependencies: a rejected request is said in the card's words, never the browser's", () => {
+  it("a rejected read", async () => {
+    const { wrapper } = mountWith({ graphRejects: true });
+    await flushPromises();
+    expect(wrapper.get('[data-testid="svc-dep-error"]').text()).toBe("Could not read the dependencies.");
+    expect(wrapper.text()).not.toContain("fetch failed");
+  });
+
+  it("a rejected candidates read", async () => {
+    const { wrapper } = mountWith({ graph: { graph_generation: 1, depends_on: [], depended_on_by: [] } });
+    apiMock.GET.mockImplementation((path: string) =>
+      path.endsWith("/dependencies")
+        ? Promise.resolve({ data: { graph_generation: 1, depends_on: [], depended_on_by: [] } })
+        : Promise.reject(new TypeError("fetch failed")),
+    );
+    await flushPromises();
+    await wrapper.get('[data-testid="svc-dep-edit"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.get('[data-testid="svc-dep-candidates-error"]').text()).toContain("Could not list this project's services.");
+    expect(wrapper.text()).not.toContain("fetch failed");
+  });
+
+  it("a rejected save", async () => {
+    const { wrapper } = mountWith({ graph: { graph_generation: 1, depends_on: [], depended_on_by: [] }, putRejects: true });
+    await flushPromises();
+    await wrapper.get('[data-testid="svc-dep-edit"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="svc-dep-save"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.get('[data-testid="svc-dep-save-error"]').text()).toContain("Could not save the dependencies.");
+    expect(wrapper.text()).not.toContain("fetch failed");
+  });
+
+  it("a 200 without a body is no graph", async () => {
+    apiMock.GET.mockReset();
+    apiMock.GET.mockImplementation(() => Promise.resolve({ data: undefined, response: { ok: true, status: 200 } }));
+    const wrapper = mount(ServiceDependencies, {
+      props: { projectId: "p1", serviceId: "svc-checkout", canWrite: true },
+      global: { stubs: { RouterLink } },
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-testid="svc-dep-error"]').text()).toBe("Could not read the dependencies.");
+  });
+});

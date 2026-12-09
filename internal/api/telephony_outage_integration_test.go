@@ -13,6 +13,7 @@ import (
 
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // downOf is a DOWN SMS to p about monitorID of the outage seq, reserved by the real reservation and
@@ -57,7 +58,7 @@ func TestSMSAckOfANewOutageCoveredByTheOpenIncident(t *testing.T) {
 	}
 
 	// The reconciler's opener finds the incident open and opens no second one.
-	if _, err := d.st.CreateIncidentBySystem(d.ctx, domain.Incident{ProjectID: d.project, MonitorID: mon, Title: "down",
+	if _, err := testdb.OpenAutoIncident(d.ctx, d.conn, d.st, domain.Incident{ProjectID: d.project, MonitorID: mon, Title: "down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "system"); !errors.Is(err, store.ErrAlreadyOpen) {
 		t.Fatalf("the opener: %v; want ErrAlreadyOpen", err)
 	}

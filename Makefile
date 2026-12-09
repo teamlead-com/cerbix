@@ -46,7 +46,7 @@ override DEV_LEDGER_CARRIER := $(shell awk '/^ledger:[[:space:]]*$$/{f=1;next} f
 DISTRIBUTED_E2E_ARGS ?= tests/file-providers.spec.ts tests/monitors.spec.ts tests/probers.spec.ts
 GEO_E2E_ARGS ?= tests/topology-geo.spec.ts tests/monitors.spec.ts tests/probers.spec.ts
 
-.PHONY: build spa-snapshot test race race-both lint docs-check version clean \
+.PHONY: build spa-snapshot test race race-both lint fmt-check docs-check version clean \
 	dev-init geo-init dev-compose-check geo-compose-check \
 	dev-build dev-build-single dev-build-distributed geo-build \
 	dev-up dev-up-single dev-up-distributed geo-up geo-up-all \
@@ -56,6 +56,41 @@ GEO_E2E_ARGS ?= tests/topology-geo.spec.ts tests/monitors.spec.ts tests/probers.
 	dev-down geo-down
 
 .NOTPARALLEL: dev-up dev-up-single dev-up-distributed geo-up geo-up-all dev-down geo-down
+
+# Every worktree runs the SAME Compose project (`cerbix`, `cerbix-geo`): the retained volumes are
+# named after it, so the name cannot vary. Without this guard `make dev-up` in a second worktree
+# recreates the first worktree's containers from its own files, `make dev-down` there removes
+# them, and `make dev-build` there retags the image (`cerbix-cerbix`, geo `cerbix:local`) the first
+# worktree's containers are recreated from — so the build targets are guarded too. Compose labels
+# every container it creates with the directory of the first `-f` file
+# (com.docker.compose.project.working_dir, i.e. <worktree>/docker; measured with Compose v5.5.1),
+# so a container of the project whose label names another directory belongs to another worktree.
+# Stopped containers count: `up` recreates and `down` removes them just the same. Both sides are
+# compared as physical paths (`pwd -P`), because the label keeps whatever spelling the shell had.
+# $(1) project, $(2) compose file, $(3) the target that tears the project down.
+define assert_own_stack
+	@own="$$(cd '$(CURDIR)/$(dir $(2))' && pwd -P)" || { \
+			echo "cannot resolve $(dir $(2)); refusing to continue" >&2; \
+			exit 2; \
+		}; \
+	dirs="$$(docker ps -a --filter label=com.docker.compose.project=$(1) \
+		--format '{{.Label "com.docker.compose.project.working_dir"}}')" || { \
+			echo "cannot inspect the $(1) Compose project; refusing to continue" >&2; \
+			exit 2; \
+		}; \
+	printf '%s\n' "$$dirs" | sort -u | { \
+		other=""; \
+		while IFS= read -r d; do \
+			[ -n "$$d" ] || continue; \
+			real="$$(cd "$$d" 2>/dev/null && pwd -P)" || real="$$d"; \
+			[ "$$real" = "$$own" ] || other="$$d"; \
+		done; \
+		test -z "$$other" || { \
+			echo "the $(1) Compose project has containers from another working directory ($$other, not $$own); run 'make $(3)' in that worktree first, or remove those containers if that directory is gone" >&2; \
+			exit 2; \
+		}; \
+	}
+endef
 
 define assert_no_geo_stack
 	@running="$$(docker ps --filter label=com.docker.compose.project=cerbix-geo -q)" || { \
@@ -204,6 +239,26 @@ race-both:
 lint:
 	golangci-lint run ./...
 
+## fmt-check: fail listing every git-tracked .go file gofmt would change
+##
+## `gofmt -l .` from the root also walks .cache/go-mod (GOMODCACHE lives there), so it reports
+## third-party files nobody here formats and buries the one that matters. This checks exactly the
+## files the repository tracks.
+fmt-check:
+	@git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { \
+			echo "fmt-check needs a git checkout: it checks the git-tracked .go files" >&2; \
+			exit 2; \
+		}; \
+	files="$$(git ls-files -z -- '*.go' | xargs -0 gofmt -l)" || { \
+			echo "gofmt failed on a tracked .go file" >&2; \
+			exit 2; \
+		}; \
+	test -z "$$files" || { \
+			echo "gofmt would change these tracked files (run gofmt -w on them):" >&2; \
+			printf '%s\n' "$$files" >&2; \
+			exit 1; \
+		}
+
 ## docs-check: fail when a LIVING document cites a file or Test* name the tree does not have
 ##
 ## The drift is silent and was found by hand once: `docs/status.md` cited two test names that had
@@ -271,6 +326,7 @@ geo-compose-check:
 # The base profiles share one image, so single/distributed build aliases are
 # intentionally equivalent and benefit from the same Docker cache.
 dev-build: dev-compose-check
+	$(call assert_own_stack,cerbix,$(DEV_COMPOSE_FILE),dev-down)
 	$(DEV_DC) --profile single build cerbix
 
 dev-build-single: dev-build
@@ -278,12 +334,14 @@ dev-build-single: dev-build
 dev-build-distributed: dev-build
 
 geo-build: geo-compose-check
+	$(call assert_own_stack,cerbix-geo,$(GEO_COMPOSE_FILE),geo-down)
 	$(GEO_DC) build api
 
 # Default dev topology: full single-process browser-test dependencies.
 dev-up: dev-up-single
 
 dev-up-single: dev-compose-check
+	$(call assert_own_stack,cerbix,$(DEV_COMPOSE_FILE),dev-down)
 	$(call assert_no_geo_stack)
 	$(call assert_no_distributed_roles)
 	@$(MAKE) --no-print-directory dev-build
@@ -294,6 +352,7 @@ dev-up-single: dev-compose-check
 	@$(MAKE) --no-print-directory dev-ready-single
 
 dev-up-distributed: dev-compose-check
+	$(call assert_own_stack,cerbix,$(DEV_COMPOSE_FILE),dev-down)
 	$(call assert_no_geo_stack)
 	$(call assert_no_single_role)
 	@$(MAKE) --no-print-directory dev-build
@@ -306,6 +365,7 @@ dev-up-distributed: dev-compose-check
 # Geo central and the two remote transports use their own Compose project and
 # volumes. Fixed ports/networks make it mutually exclusive with the base stack.
 geo-up: geo-compose-check
+	$(call assert_own_stack,cerbix-geo,$(GEO_COMPOSE_FILE),geo-down)
 	$(call assert_no_base_stack)
 	@$(MAKE) --no-print-directory geo-build
 	$(GEO_DC) --profile geo1 --profile geo2 stop scheduler api worker-core worker-geo1 worker-geo2
@@ -325,6 +385,7 @@ geo-up-all: geo-up
 dev-ready: dev-ready-single
 
 dev-ready-single: dev-compose-check
+	$(call assert_own_stack,cerbix,$(DEV_COMPOSE_FILE),dev-down)
 	$(call assert_no_geo_stack)
 	$(call assert_no_distributed_roles)
 	$(call wait_ready,cerbix,cerbix)
@@ -338,6 +399,7 @@ dev-ready-single: dev-compose-check
 	$(DEV_DC) exec -T postgres psql -U cerbix -d cerbix -v ON_ERROR_STOP=1 -q < e2e/seed/e2e-phone-reset.sql
 
 dev-ready-distributed: dev-compose-check
+	$(call assert_own_stack,cerbix,$(DEV_COMPOSE_FILE),dev-down)
 	$(call assert_no_geo_stack)
 	$(call assert_no_single_role)
 	$(call wait_ready,cerbix,api)
@@ -345,6 +407,7 @@ dev-ready-distributed: dev-compose-check
 	$(call wait_ready,cerbix,worker)
 
 geo-ready: geo-compose-check
+	$(call assert_own_stack,cerbix-geo,$(GEO_COMPOSE_FILE),geo-down)
 	$(call assert_no_base_stack)
 	$(call wait_ready,cerbix-geo-central,api)
 	$(call wait_ready,cerbix-geo-central,scheduler)
@@ -383,7 +446,9 @@ mac-smoke:
 # Teardown is intentionally narrow and non-destructive: only services declared
 # by the fixed manifests, with no orphan or named-volume removal.
 dev-down: dev-compose-check
+	$(call assert_own_stack,cerbix,$(DEV_COMPOSE_FILE),dev-down)
 	$(DEV_DC) --profile single --profile distributed --profile sso --profile mail --profile phone down --timeout 30
 
 geo-down: geo-compose-check
+	$(call assert_own_stack,cerbix-geo,$(GEO_COMPOSE_FILE),geo-down)
 	$(GEO_DC) --profile geo1 --profile geo2 down --timeout 30

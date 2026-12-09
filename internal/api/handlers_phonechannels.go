@@ -223,10 +223,6 @@ func (h *Handler) createPhoneChannel(w http.ResponseWriter, r *http.Request, pro
 		writePhoneChannelError(w, domain.ErrPhoneRecipientFixed)
 		return
 	}
-	if body.FallbackChannelID != nil && strings.TrimSpace(*body.FallbackChannelID) == "" {
-		writePhoneChannelError(w, domain.ErrPhoneFallbackNotFound) // only null (or no field) names none
-		return
-	}
 	if !textWithin(w, domain.TextFieldName, ch.Name, alerttext.NameMax) { // FR-044, counted trimmed as stored
 		return
 	}
@@ -234,8 +230,13 @@ func (h *Handler) createPhoneChannel(w http.ResponseWriter, r *http.Request, pro
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if ch.Recipient == domain.PhoneRecipientUser && strings.TrimSpace(ch.RecipientUserID) == "" {
+	if ch.Recipient == domain.PhoneRecipientUser && ch.RecipientUserID == "" {
 		writePhoneChannelError(w, domain.ErrPhoneRecipientNotEligible)
+		return
+	}
+	// Every value sent is an id, judged as sent (the one rule): white space alone, or an id with white
+	// space at an end, is malformed (iter-0232 round 6), as "" is the field left out (emptyIDsOmitted).
+	if !h.optionalIDs(w, &ch.RecipientUserID, body.FallbackChannelID) {
 		return
 	}
 	if !phoneChannelAuthority(p, proj).mayHold(p, ch.Recipient, ch.RecipientUserID) {
@@ -281,18 +282,17 @@ func (h *Handler) updatePhoneChannel(w http.ResponseWriter, r *http.Request, ch 
 		writeError(w, http.StatusBadRequest, "name, enabled, recipient_user_id, number or fallback_channel_id is required")
 		return
 	}
-	if body.RecipientUserID != nil && strings.TrimSpace(*body.RecipientUserID) == "" {
-		writePhoneChannelError(w, domain.ErrPhoneRecipientNotEligible)
+	if !h.optionalIDs(w, body.RecipientUserID) {
 		return
 	}
 	patch := store.PhoneChannelPatch{Name: body.Name, Enabled: body.Enabled, RecipientUserID: body.RecipientUserID}
 	if body.FallbackChannelID.Present {
 		// FR-041c §6.3: who may edit the phone channel (D28, authorize below) may set its fallback; null
-		// clears it, and an empty string names no channel (as an empty recipient_user_id does not).
+		// clears it, "" is the field left out (emptyIDsOmitted), and any other value is an id judged as
+		// sent — white space is malformed (iter-0232 round 6).
 		fallback := ""
 		if id := body.FallbackChannelID.ID; id != nil {
-			if strings.TrimSpace(*id) == "" {
-				writePhoneChannelError(w, domain.ErrPhoneFallbackNotFound)
+			if !h.requiredIDs(w, id) {
 				return
 			}
 			fallback = *id

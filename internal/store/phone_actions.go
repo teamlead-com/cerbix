@@ -264,7 +264,7 @@ func closeIncidentAckCodesLockingTx(ctx context.Context, tx pgx.Tx, inc domain.I
 // line names the incident only: never a code, a number or a route key.
 func closeIncidentAckCodesDeferrableTx(ctx context.Context, tx pgx.Tx, log *slog.Logger, inc domain.Incident,
 	at *time.Time) error {
-	sp, err := tx.Begin(ctx)
+	sp, err := beginUnder(ctx, tx)
 	if err != nil {
 		return fmt.Errorf("store: begin ACK code savepoint: %w", err)
 	}

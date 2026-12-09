@@ -29,13 +29,18 @@ const (
 	MonitorAuditDelete MonitorAuditAction = "monitor.delete"
 )
 
-// CreateMonitorByPrincipal is the only exported create door. The actor is in the signature, so a
-// handler that forgets it does not compile — guard 1 is the compiler here.
-func (s *Store) CreateMonitorByPrincipal(ctx context.Context, m domain.Monitor, actor AuditActor) (domain.Monitor, error) {
+// CreateMonitorWithLinksByPrincipal is the exported create door: the monitor, its dependency parents
+// and its notification-channel links (MonitorLinks) and one monitor.create audit record, in ONE
+// transaction (iter-0232 round 4, item 7). A refused parent or channel creates nothing and audits
+// nothing; the links write no audit record of their own, as POST /monitors/{id}/notifications writes
+// none. The actor is in the signature, so a handler that forgets it does not compile — guard 1 is the
+// compiler here. It is the store's one door for a single monitor's create (iter-0232 round 5): a
+// create with no links passes MonitorLinks{}.
+func (s *Store) CreateMonitorWithLinksByPrincipal(ctx context.Context, m domain.Monitor, links MonitorLinks, actor AuditActor) (domain.Monitor, error) {
 	if err := actor.valid(); err != nil {
 		return domain.Monitor{}, err
 	}
-	return s.createMonitor(ctx, m, func(ctx context.Context, tx pgx.Tx, created domain.Monitor, _ bool) error {
+	return s.createMonitor(ctx, m, links, func(ctx context.Context, tx pgx.Tx, created domain.Monitor, _ bool) error {
 		return insertProjectAudit(ctx, tx, created.ProjectID, actor, string(MonitorAuditCreate), MonitorCreateTarget(actor, created))
 	})
 }
@@ -43,8 +48,10 @@ func (s *Store) CreateMonitorByPrincipal(ctx context.Context, m domain.Monitor, 
 // UpdateMonitorByPrincipal is the only exported update door.
 //
 // configSubmitted is whether the request carried a `config`; without one the stored config and its
-// references are left exactly as they are (sec-hardening-3 S20).
-func (s *Store) UpdateMonitorByPrincipal(ctx context.Context, m domain.Monitor, actor AuditActor, configSubmitted bool) (domain.Monitor, error) {
+// references are left exactly as they are (sec-hardening-3 S20). dependsOn, when not nil, replaces the
+// monitor's dependency parents in the same transaction, after the file-ownership check; nil leaves
+// them as they are.
+func (s *Store) UpdateMonitorByPrincipal(ctx context.Context, m domain.Monitor, actor AuditActor, configSubmitted bool, dependsOn *[]string) (domain.Monitor, error) {
 	if err := actor.valid(); err != nil {
 		return domain.Monitor{}, err
 	}
@@ -52,7 +59,7 @@ func (s *Store) UpdateMonitorByPrincipal(ctx context.Context, m domain.Monitor, 
 	// facts, not what the caller claimed.
 	return s.updateMonitor(ctx, m, func(ctx context.Context, tx pgx.Tx, updated domain.Monitor, prevEnabled bool) error {
 		return insertProjectAudit(ctx, tx, updated.ProjectID, actor, string(MonitorAuditUpdate), MonitorUpdateTarget(actor, updated, prevEnabled))
-	}, configSubmitted)
+	}, configSubmitted, dependsOn)
 }
 
 // DeleteMonitorByPrincipal is the only exported delete door. It takes an ID and nothing else: the
@@ -71,7 +78,7 @@ func (s *Store) DeleteMonitorByPrincipal(ctx context.Context, id string, actor A
 
 // deleteMonitorByPrincipalOnce is one attempt of DeleteMonitorByPrincipal: its whole transaction.
 func (s *Store) deleteMonitorByPrincipalOnce(ctx context.Context, id string, actor AuditActor) error {
-	return s.deleteMonitor(ctx, id, func(ctx context.Context, tx pgx.Tx, locked domain.Monitor, _ bool) error {
+	return s.deleteMonitor(ctx, id, actor, func(ctx context.Context, tx pgx.Tx, locked domain.Monitor, _ bool) error {
 		return insertProjectAudit(ctx, tx, locked.ProjectID, actor, string(MonitorAuditDelete), MonitorDeleteTarget(actor, locked))
 	})
 }

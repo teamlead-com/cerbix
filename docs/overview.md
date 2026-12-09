@@ -139,7 +139,7 @@ flowchart LR
 | `cli` | Cobra-owned command tree, structured help, application exit mapping, role wiring, and graceful shutdown; the existing config package remains separate and Viper is not used. |
 | `config` | Strict YAML, `Validate()`, single snapshot. |
 | `httpsrv` | The listener(s): `/healthz` `/readyz` `/metrics` in front of the application handler, or `/readyz` `/metrics` on a second `ops_listen` server; the server's time bounds (D-0279). |
-| `api` | REST handlers (orgs/projects/monitors/incidents/sla/status-pages/settings…), SSE, secret redaction, SPA serving; global-admin surface `/api/v1/admin/*` (users, outbox dead-letter). |
+| `api` | REST handlers (orgs/projects/monitors/incidents/sla/status-pages/settings…), SSE, secret redaction, SPA serving; global-admin surface `/api/v1/admin/*` (users, outbox dead-letter). The router checks every path id and UUID query parameter right after authentication, before rights (one form of a UUID, `idCheckedMux`), and an `{orgID}` the caller may reach for existence (`orgCheckedMux`); a handler checks its body ids before it changes anything; a list answers `[]`, never `null` (D-0297). |
 | `auth` | OIDC login (live-reconfigurable, atomic provider), local login + TOTP, sessions, JIT provisioning (human vs machine users, D-0276), the listed-machine-client bearer path, the three local-login limiters, middleware. |
 | `authz` | Roles and `Can(user, action, scope)`; tenant isolation. |
 | `store` | pgx + goose migrations; repositories; encryption of secret fields. |
@@ -148,7 +148,7 @@ flowchart LR
 | `scheduler` | Leader (advisory lock, two connections and an epoch fence — see the leadership paragraph below), min-heap `next_run`, job publishing; rollup, retention, renotify, burn-eval, SLA reports; the gate ledger's partition maintenance under its own session lock (FR-024); the daily purge of change groups by whole identity (FR-025). **The tick RESERVES before it publishes** (FR-032 phase F): the expected-run window and its minted job identity are committed BEFORE the job reaches a transport, and a third statement records what the transport did. A job is never published for a window the ledger has not already recorded, so an instant is either recorded or the schedule never passed it — the ordering that makes a fabricated "no run happened here" unreachable. A reserve that fails publishes nothing and moves nothing. |
 | `worker` | Goroutine pool, probe execution with `context.WithTimeout`. |
 | `prober` | `Prober` registry by monitor type + conditions engine; SSRF guard. The PostgreSQL probe applies `sslmode` itself and builds its connection from the monitor alone, never from the `PG*` environment (D-0280). |
-| `ingest` | The CHECK-RESULT consumer — heartbeats, status flip (atomic), auto-incidents, transitions into the outbox. The package name is historical: cerbix ingests its OWN probe results and no external telemetry, which is why the product is not an observability backend. |
+| `ingest` | The CHECK-RESULT consumer — heartbeats, status flip (atomic), auto-incidents, transitions into the outbox. The package name is historical: cerbix ingests its OWN probe results and no external telemetry, which is why the product is not an observability backend. A flip records the auto-incident work it owes in its own transaction (`monitors.incident_due_seq` / `incident_due_at`, migration 00127). Every origin of a transition reconciles at once through `ReconcileOutcome` — scheduled results (`Consumer.handle`), push (`PushRecorder.Record`), the dead-man pass and a canary shortage (the scheduler's `checkStalePush` and `reportCanaryShortage`); the scheduler's leader repairs, every 30 s, what a stop or a failure left owed for two minutes (`Reconciler.RepairDue`), claiming up to 100 debts `SKIP LOCKED`, one attempt each, each due again two minutes later. Every open and resolve is fenced: judged under the monitor's row lock in the transaction that writes the incident and clears the debt, it acts only on the monitor's current transition and publishes nothing otherwise (`OpenAutoIncidentOfTransition`, `ResolveAutoIncidentOfTransition`; D-0297). |
 | `sla` | SLI/SLO/error-budget/burn-rate for a MONITOR (pure computations). |
 | `reliability` | Reliability of a **service** (FR-021): a piecewise reducer over breakpoints producing duration-weighted facts on two conserved axes. Pure — no I/O, no clock. |
 | `incidents`↔`api`/`store` | Incidents, timeline updates, postmortems, external-key correlation (Alertmanager). |
@@ -160,7 +160,7 @@ flowchart LR
 | `incidentfanout` | The deliverer of an `incident_event`: the incident webhooks, then the status-page subscribers; only the webhooks' error fails the event (moved out of `cli`, D-0289). |
 | `settings` | Instance settings (branding/auth-policy/alerting/monitor-defaults/mail) — atomic snapshot, resolver DB→config→defaults. |
 | `secret` | AES-256-GCM keyring (encrypt/decrypt, rotation). |
-| `mailer` | SMTP sending (live, resolves settings per-send). |
+| `mailer` | SMTP sending (live, resolves settings per-send). A mail the server answered 250 to is sent whatever QUIT does; a failure up to the writing of the message's end is `ErrNotAccepted` (certainly not taken), one while its answer was awaited is unmarked (maybe delivered); a cancelled context closes the connection at once (D-0297). |
 | `events` | In-process broker for SSE realtime. |
 | `totp` | RFC 6238 (2FA). |
 | `metrics`/`logging`/`buildinfo` | Prometheus (`cerbix_*`), slog JSON, build info. |
@@ -286,7 +286,9 @@ cannot pay for is not sent while the acknowledgement it confirms is still made. 
 instance's pair and one pair for every project on the instance's provider (each 1 to 1,000,000,000 or
 none); a changed limit is judged anew in its save. The leader mails the project's admins (or, for the
 instance's quota, the global admins) at 80 % and at 100 % or the first refusal, once a month per scope
-and kind, and exports `cerbix_phone_instance_quota_used{kind}`. **Fallback:** a phone channel may name
+and kind, from a loop of its own beside the tick so a hung mail server holds no other step (a leader that stops
+before the server took a claimed warning for anyone gives it back to the next one, one that stops after finishes
+it, and a mail the server may have taken is never sent again; D-0297), and exports `cerbix_phone_instance_quota_used{kind}`. **Fallback:** a phone channel may name
 an enabled non-phone channel of its project as its fallback. Every alert the phone did not take —
 telephony off, a provider that cannot call, the storm guard, the quota, quiet hours, a provider refusal
 or an unconfirmed outcome — goes there as **one message per event and fallback channel**: at most ten
@@ -988,8 +990,11 @@ with a password-protected target inside each region.
     result until TTL. This way a pull region is tested by the same agent of the same region (otherwise — historically a 502,
     since there is no RPC subscriber in a pull region).
 
-  No live worker/agent in the region → **502 "no worker/agent responded in region …"** (strict, no
+  No live worker/agent in the region → **502 "the test was not answered: no worker/agent responded in region …"** (strict, no
   fallback to core — otherwise an internal geo target would yield a false DOWN; the UI highlights a non-live region in advance).
+  Since iter-0232 (D-0297) every 502 names its cause — not answered, `credential test rejected: …`, `probe_error: …`, or
+  `the test could not be dispatched to region "…"; the result is unknown` for the server's own failure, whose error is logged
+  as `test_connection_failed` and never answered.
   Push/composite are not testable.
 - **The "region without a worker" alert.** Since affinity is strict, the death of a region's worker would otherwise silently
   leave its monitors unchecked. Every 30s the scheduler leader compares regions that have enabled monitors

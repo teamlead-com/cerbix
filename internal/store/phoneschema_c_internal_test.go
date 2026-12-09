@@ -623,7 +623,7 @@ func TestPhoneAlertsCMigrationDownRefusesQuotaLimits(t *testing.T) {
 		t.Helper()
 		ts := twilioTS(false, tsAuthToken)
 		set(&ts)
-		if err := ps.SaveTelephonySettings(ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+		if err := ps.SaveTelephonySettings(ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureActor); err != nil {
 			t.Fatalf("instance save: %v", err)
 		}
 	}
@@ -727,7 +727,7 @@ func TestPhoneAlertsCMigrationDownDropsProjectRouteKeys(t *testing.T) {
 	defer cleanup()
 	ps := probeStoreOn(t, ctx, db)
 	defer ps.Close()
-	if err := ps.SaveTelephonySettings(ctx, twilioTS(false, tsAuthToken), domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := ps.SaveTelephonySettings(ctx, twilioTS(false, tsAuthToken), domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureActor); err != nil {
 		t.Fatalf("instance save: %v", err)
 	}
 	instanceKey, err := instanceRouteKeyTx(ctx, ps.pool)

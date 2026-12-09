@@ -89,7 +89,7 @@ func (h *Handler) getAuthPolicy(w http.ResponseWriter, r *http.Request) {
 	if !h.requireGlobalAdmin(w, r) || !h.settingsReady(w) {
 		return
 	}
-	writeJSON(w, http.StatusOK, h.settings.AuthPolicy())
+	writeJSON(w, http.StatusOK, authPolicyOut(h.settings.AuthPolicy()))
 }
 
 func (h *Handler) putAuthPolicy(w http.ResponseWriter, r *http.Request) {
@@ -110,7 +110,7 @@ func (h *Handler) putAuthPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.logEvent(r, "settings_saved", "group", "auth_policy")
-	writeJSON(w, http.StatusOK, h.settings.AuthPolicy())
+	writeJSON(w, http.StatusOK, authPolicyOut(h.settings.AuthPolicy()))
 }
 
 // ── Alerting (global-admin) ───────────────────────────────────────────────

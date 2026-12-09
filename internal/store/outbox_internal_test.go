@@ -23,11 +23,9 @@ func outboxTestStore(t *testing.T) (*Store, context.Context) {
 	if err := Migrate(ctx, dsn); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	st, err := Open(ctx, dsn)
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	t.Cleanup(st.Close)
+	// A store of its own application name: the phone tests' lock-wait probes, which wait on locks the
+	// code under test holds, count only this store's backends (lockWaitersInStore).
+	st := openOwnedStore(t, ctx, dsn)
 	if err := testdb.TruncateAll(ctx, st.pool); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
@@ -49,8 +47,14 @@ func (s *Store) countOutbox(ctx context.Context, t *testing.T, topic, status str
 // the expected pending incident_event rows.
 func TestIncidentEnqueuesOutboxInTx(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	inc := openManualFixture(t, st, ctx, domain.Incident{
 		ProjectID: proj.ID, Title: "down", Status: domain.IncidentInvestigating,
@@ -67,7 +71,7 @@ func TestIncidentEnqueuesOutboxInTx(t *testing.T) {
 			"them and bypass the ordering the fence exists for", got)
 	}
 
-	if _, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+	if _, err := st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 		IncidentID: inc.ID, Status: domain.IncidentResolved, Body: "fixed", Author: "author",
 	}); err != nil {
 		t.Fatalf("add update: %v", err)
@@ -81,8 +85,14 @@ func TestIncidentEnqueuesOutboxInTx(t *testing.T) {
 // monitor_transition exactly on a real change, in the same transaction.
 func TestStatusTransitionEnqueuesOnlyOnChange(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "api", Type: domain.MonitorHTTP, Target: "https://x",
@@ -130,7 +140,9 @@ func TestClaimBackoffDeliverDead(t *testing.T) {
 		}
 	}
 	// The lease pushed next_attempt_at into the future, so an immediate re-claim is empty.
-	if again, _ := st.ClaimDueOutbox(ctx, 10); len(again) != 0 {
+	if again, err := st.ClaimDueOutbox(ctx, 10); err != nil {
+		t.Fatalf("ClaimDueOutbox: %v", err)
+	} else if len(again) != 0 {
 		t.Fatalf("re-claim returned %d, want 0 (leased)", len(again))
 	}
 
@@ -194,14 +206,20 @@ func TestPurgeDeliveredOutbox(t *testing.T) {
 // `incidents_service_open_auto_idx` and refuse the NEXT outage its own incident.
 func TestAWriteThatRacedAResolveIsRefusedWithoutATrace(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	inc := openManualFixture(t, st, ctx, domain.Incident{
 		ProjectID: proj.ID, Title: "down", Status: domain.IncidentInvestigating,
 		Impact: domain.ImpactMajor, Source: domain.SourceManual,
 	})
-	if _, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+	if _, err := st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 		IncidentID: inc.ID, Status: domain.IncidentResolved, Body: "fixed", Author: "first",
 	}); err != nil {
 		t.Fatalf("resolve: %v", err)
@@ -211,7 +229,7 @@ func TestAWriteThatRacedAResolveIsRefusedWithoutATrace(t *testing.T) {
 	timeline := incidentUpdateCount(t, st, ctx, inc.ID)
 
 	// The loser of the race: it read `investigating` before the resolve committed.
-	_, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+	_, err = st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 		IncidentID: inc.ID, Status: domain.IncidentInvestigating, Body: "still looking", Author: "second",
 	})
 	if !errors.Is(err, ErrIncidentTerminal) {
@@ -239,7 +257,7 @@ func TestAWriteThatRacedAResolveIsRefusedWithoutATrace(t *testing.T) {
 	}
 
 	// And a write to an incident that never existed is a different answer, not the same one.
-	if _, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+	if _, err := st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 		IncidentID: "00000000-0000-0000-0000-000000000000",
 		Status:     domain.IncidentInvestigating, Body: "ghost", Author: "second",
 	}); !errors.Is(err, ErrNotFound) {
@@ -276,14 +294,20 @@ func incidentUpdateCount(t *testing.T, st *Store, ctx context.Context, id string
 // un-diagnosed the outage.
 func TestAnIncidentCannotWalkBackwardsThroughItsLifecycle(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	inc := openManualFixture(t, st, ctx, domain.Incident{
 		ProjectID: proj.ID, Title: "down", Status: domain.IncidentInvestigating,
 		Impact: domain.ImpactMajor, Source: domain.SourceManual,
 	})
 	post := func(status domain.IncidentStatus, body string) error {
-		_, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+		_, err := st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 			IncidentID: inc.ID, Status: status, Body: body, Author: "author",
 		})
 		return err
@@ -329,8 +353,14 @@ func TestAnIncidentCannotWalkBackwardsThroughItsLifecycle(t *testing.T) {
 // the incident in a different transaction.
 func TestAPlainCommentTakesTheStatusItLandsOnNotTheOneItRead(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	inc := openManualFixture(t, st, ctx, domain.Incident{
 		ProjectID: proj.ID, Title: "down", Status: domain.IncidentInvestigating,
 		Impact: domain.ImpactMajor, Source: domain.SourceManual,
@@ -340,13 +370,13 @@ func TestAPlainCommentTakesTheStatusItLandsOnNotTheOneItRead(t *testing.T) {
 	// handler would have sent that value back.
 	seen := domain.IncidentInvestigating
 	// Somebody else moves the incident on, and commits.
-	if _, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+	if _, err := st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 		IncidentID: inc.ID, Status: domain.IncidentIdentified, Body: "cause found", Author: "other",
 	}); err != nil {
 		t.Fatalf("concurrent transition: %v", err)
 	}
 	// Now the comment lands, carrying no status.
-	created, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+	created, err := st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 		IncidentID: inc.ID, Body: "adding a note", Author: "commenter",
 	})
 	if err != nil {
@@ -375,8 +405,14 @@ func TestAPlainCommentTakesTheStatusItLandsOnNotTheOneItRead(t *testing.T) {
 // the lock is the first clock reading this writer is entitled to.
 func TestAWaitingWriterStampsItsUpdateAfterTheWait(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	inc := openManualFixture(t, st, ctx, domain.Incident{
 		ProjectID: proj.ID, Title: "down", Status: domain.IncidentInvestigating,
 		Impact: domain.ImpactMajor, Source: domain.SourceManual,
@@ -396,7 +432,7 @@ func TestAWaitingWriterStampsItsUpdateAfterTheWait(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+		_, err := st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 			IncidentID: inc.ID, Status: domain.IncidentIdentified, Body: "cause found", Author: "waiter",
 		})
 		done <- err
@@ -405,7 +441,7 @@ func TestAWaitingWriterStampsItsUpdateAfterTheWait(t *testing.T) {
 	// WAIT FOR THE WAIT, rather than sleeping and hoping. A sleep proves nothing about whether the
 	// goroutine has even begun its transaction: under load it can reach the lock after the release
 	// below, and then a `now()` mutant passes because there was no wait to be early about.
-	waitForLockWait(t, st, ctx)
+	waitForLockWait(t, st, ctx, backendPID(t, ctx, hold))
 	// A moment of separation so the assertion is about the clock and not about scheduling noise.
 	time.Sleep(200 * time.Millisecond)
 	var released time.Time
@@ -455,8 +491,14 @@ func TestAWaitingWriterStampsItsUpdateAfterTheWait(t *testing.T) {
 // NOT NULL`. The operator records a past outage and it appears nowhere.
 func TestAnIncidentCreatedResolvedIsStampedAndStaysVisible(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	inc := openManualFixture(t, st, ctx, domain.Incident{
 		ProjectID: proj.ID, Title: "yesterday's outage", Status: domain.IncidentResolved,
@@ -482,8 +524,14 @@ func TestAnIncidentCreatedResolvedIsStampedAndStaysVisible(t *testing.T) {
 // queued behind an update stamps the incident's modification time BEFORE the update it waited for.
 func TestAWaitingAcknowledgementStampsAfterItsWait(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	inc := openManualFixture(t, st, ctx, domain.Incident{
 		ProjectID: proj.ID, Title: "down", Status: domain.IncidentInvestigating,
 		Impact: domain.ImpactMajor, Source: domain.SourceManual,
@@ -503,7 +551,7 @@ func TestAWaitingAcknowledgementStampsAfterItsWait(t *testing.T) {
 		_, err := st.AcknowledgeIncidentByPrincipal(ctx, inc.ID, "u1", AuditActor{ViaToken: true, Label: "token:test"})
 		done <- err
 	}()
-	waitForLockWait(t, st, ctx)
+	waitForLockWait(t, st, ctx, backendPID(t, ctx, hold))
 	time.Sleep(200 * time.Millisecond)
 	var released time.Time
 	if err := st.pool.QueryRow(ctx, `SELECT statement_timestamp()`).Scan(&released); err != nil {
@@ -532,13 +580,19 @@ func TestAWaitingAcknowledgementStampsAfterItsWait(t *testing.T) {
 // order. This does.
 func TestAnIncidentsEventsAreClaimedInOrder(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	inc := openManualFixture(t, st, ctx, domain.Incident{
 		ProjectID: proj.ID, Title: "down", Status: domain.IncidentInvestigating,
 		Impact: domain.ImpactMajor, Source: domain.SourceManual,
 	})
-	if _, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+	if _, err := st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 		IncidentID: inc.ID, Status: domain.IncidentResolved, Body: "fixed", Author: "author",
 	}); err != nil {
 		t.Fatalf("resolve: %v", err)
@@ -614,13 +668,19 @@ func TestAnIncidentsEventsAreClaimedInOrder(t *testing.T) {
 // settled — never for a backoff and never for a dead row.
 func TestADeadPredecessorHoldsTheIncidentStream(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	inc := openManualFixture(t, st, ctx, domain.Incident{
 		ProjectID: proj.ID, Title: "down", Status: domain.IncidentInvestigating,
 		Impact: domain.ImpactMajor, Source: domain.SourceManual,
 	})
-	if _, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+	if _, err := st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 		IncidentID: inc.ID, Status: domain.IncidentResolved, Body: "fixed", Author: "author",
 	}); err != nil {
 		t.Fatalf("resolve: %v", err)
@@ -664,8 +724,14 @@ func TestADeadPredecessorHoldsTheIncidentStream(t *testing.T) {
 // batch was delivered in the reverse of the order it was owed in.
 func TestAClaimIsOrderedByWhenTheEventWasDueNotByItsNewLease(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	// Two unrelated events so the causal predicate does not order them for us: the OLDER one has
 	// already been attempted, which is exactly what earns it the longer next lease.
@@ -715,8 +781,14 @@ func TestAClaimIsOrderedByWhenTheEventWasDueNotByItsNewLease(t *testing.T) {
 // when they were written, which is the only order they have.
 func TestLegacyRowsWithoutASequenceAreStillClaimedOneAtATime(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	// Exactly what an old producer writes: no `seq` in the payload at all.
 	for _, ev := range []string{domain.EventIncidentOpened, domain.EventIncidentResolved} {
@@ -766,15 +838,21 @@ func TestLegacyRowsWithoutASequenceAreStillClaimedOneAtATime(t *testing.T) {
 // comes to ship without a sequence.
 func TestEveryLifecycleEventCarriesAUniqueMonotonicSequence(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	inc := openManualFixture(t, st, ctx, domain.Incident{
 		ProjectID: proj.ID, Title: "down", Status: domain.IncidentInvestigating,
 		Impact: domain.ImpactMajor, Source: domain.SourceManual,
 	})
 	for _, st2 := range []domain.IncidentStatus{domain.IncidentIdentified, domain.IncidentMonitoring, domain.IncidentResolved} {
-		if _, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+		if _, err := st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 			IncidentID: inc.ID, Status: st2, Body: string(st2), Author: "author",
 		}); err != nil {
 			t.Fatalf("update to %s: %v", st2, err)
@@ -821,8 +899,14 @@ func TestEveryLifecycleEventCarriesAUniqueMonotonicSequence(t *testing.T) {
 // or a dropped `nextIncidentEventSeqTx` there would ship a stream a receiver cannot order.
 func TestServiceAutoIncidentPathsCarryTheSameSequence(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	svc, err := st.CreateService(ctx, domain.Service{ProjectID: proj.ID, Slug: "checkout", Name: "Checkout"})
 	if err != nil {
 		t.Fatalf("service: %v", err)

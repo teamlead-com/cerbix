@@ -52,6 +52,7 @@
 // or unmounts this form, and the answer in flight then wrote into a form that no longer showed it.
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api } from "@/api/client";
+import { refused } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import {
   CODE_SEND_FAILED as SEND_FAILED,
@@ -230,7 +231,7 @@ async function loadRecipients() {
   try {
     const res = await api.GET("/api/v1/projects/{projectID}/phone-recipients", { params: { path: { projectID: pid } } });
     if (!alive || pid !== props.projectId) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       recipientsError.value = phoneErrorMessage(res.error, RECIPIENTS_FAILED);
       return;
     }
@@ -276,7 +277,7 @@ function refetchMe() {
 }
 
 /** A refusal that says phone alerts are off: every surface re-reads /me (Task 1's rule). */
-async function refused(err: unknown, fallback: string): Promise<string> {
+async function refusalOf(err: unknown, fallback: string): Promise<string> {
   const reason = phoneErrorReason(err);
   // 3l: a refused fallback. The server's sentence starts lower-case and carries no lead; a channel
   // deleted meanwhile (`fallback_not_found`) also means the view's list is stale.
@@ -314,8 +315,8 @@ async function create() {
     params: { path: { projectID: props.projectId } },
     body: body as CreateBody,
   });
-  if (res.error || !res.data) {
-    error.value = await refused(res.error, CREATE_FAILED);
+  if (refused(res) || !res.data) {
+    error.value = await refusalOf(res.error, CREATE_FAILED);
     return;
   }
   typed.value = "";
@@ -343,8 +344,8 @@ async function save() {
   // that was switched off since would be refused (400 `fallback_disabled`) and fail the whole Save.
   if (canHold.value && fallbackId.value !== storedFallback) body.fallback_channel_id = fallbackId.value === "" ? null : fallbackId.value;
   const res = await api.PATCH("/api/v1/notification-channels/{channelID}", { params: { path: { channelID: ch.id } }, body });
-  if (res.error || !res.data) {
-    error.value = await refused(res.error, SAVE_FAILED);
+  if (refused(res) || !res.data) {
+    error.value = await refusalOf(res.error, SAVE_FAILED);
     return;
   }
   typed.value = "";
@@ -383,7 +384,7 @@ async function sendCode(via: CodeVia) {
       via === "voice"
         ? await api.POST("/api/v1/notification-channels/{channelID}/verify/send", { params, body: { via } })
         : await api.POST("/api/v1/notification-channels/{channelID}/verify/send", { params });
-    if (res.error || !res.response.ok) {
+    if (refused(res)) {
       const reason = phoneErrorReason(res.error);
       // telephony off, or a call refused while /me said one could be made: re-read /me.
       if (reason === "telephony_disabled" || reason === "voice_unsupported_by_provider") {
@@ -423,7 +424,7 @@ async function verify() {
       params: { path: { channelID: id } },
       body: { code: code.value.trim() },
     });
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       const reason = phoneErrorReason(res.error);
       const answer = codeAnswer(reason, sentVia.value);
       if (answer) {
@@ -455,7 +456,7 @@ async function enable() {
   enableError.value = "";
   try {
     const res = await api.PATCH("/api/v1/notification-channels/{channelID}", { params: { path: { channelID: id } }, body: { enabled: true } });
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       if (phoneErrorReason(res.error) === "telephony_disabled") refetchMe();
       enableError.value = phoneErrorMessage(res.error, ENABLE_FAILED);
       return;

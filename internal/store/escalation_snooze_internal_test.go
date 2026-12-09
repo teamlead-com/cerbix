@@ -102,7 +102,7 @@ func newMonitorSnoozeRig(t *testing.T, l snoozeLadder) *snoozeRig {
 		t.Fatalf("monitor: %v", err)
 	}
 	exec(t, st, ctx, `UPDATE monitors SET status = 'down' WHERE id = $1`, mon.ID)
-	inc, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+	inc, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 		ProjectID: proj.ID, MonitorID: mon.ID, Title: "down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, "auto opened", "system")

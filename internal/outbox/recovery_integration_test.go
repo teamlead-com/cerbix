@@ -109,11 +109,11 @@ func newRecoveryRigAt(t *testing.T, threshold int) *recoveryRig {
 	}
 	actor := store.AuditActor{ViaToken: true, Label: "token:rt-test"}
 	// The production create door; the fixture sets the threshold explicitly (§4.5: nothing defaults).
-	mon, err := st.CreateMonitorByPrincipal(ctx, domain.Monitor{
+	mon, err := st.CreateMonitorWithLinksByPrincipal(ctx, domain.Monitor{
 		ProjectID: proj.ID, Name: "rt-api", Type: domain.MonitorTCP, Target: "10.0.0.1:80",
 		IntervalSeconds: 60, TimeoutSeconds: 5, FailureThreshold: 2, RecoveryThreshold: threshold,
 		Enabled: true, AutoIncident: true,
-	}, actor)
+	}, store.MonitorLinks{}, actor)
 	if err != nil {
 		t.Fatalf("create monitor: %v", err)
 	}
@@ -152,7 +152,7 @@ func (r *recoveryRig) check(up bool) store.ResultOutcome {
 		r.t.Fatalf("result not applied: %+v", o)
 	}
 	if o.Applied && o.Prev != o.Cur {
-		r.rc.Reconcile(r.ctx, hb, o.Prev, o.Cur, o.Suppressed, o.Recovery)
+		r.rc.ReconcileOutcome(r.ctx, hb, o)
 	}
 	return o
 }
@@ -340,7 +340,7 @@ func TestRecoveryThroughIngestAndOutbox(t *testing.T) {
 	r.confirmRun(firstOK2)
 	edited := r.monitor()
 	edited.RecoveryThreshold = 5
-	if _, err := r.st.UpdateMonitorByPrincipal(r.ctx, edited, r.actor, false); err != nil {
+	if _, err := r.st.UpdateMonitorByPrincipal(r.ctx, edited, r.actor, false, nil); err != nil {
 		t.Fatalf("raise the threshold before delivery: %v", err)
 	}
 	if m := r.monitor(); m.RecoveryThreshold != 5 {

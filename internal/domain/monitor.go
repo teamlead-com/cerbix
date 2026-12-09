@@ -742,6 +742,10 @@ const (
 	ProbeErrorUnknownKeyID       = "unknown_key_id"
 	ProbeErrorDecryptAuthFailed  = "decrypt_auth_failed"
 	ProbeErrorUnsupportedVersion = "unsupported_version"
+	// ProbeErrorUnknown is the reason a probe error is recorded with when the executor sent one
+	// outside this vocabulary (iter-0232 round 5): the diagnostic is kept, and the results consumer
+	// names the reason sent in one WARN probe_error_reason_unknown. No executor sends it.
+	ProbeErrorUnknown = "unknown"
 )
 
 // ProbeError is a bounded wire-safe execution diagnostic. It intentionally omits key ids,
@@ -785,7 +789,8 @@ type RunClaim struct {
 
 func ValidProbeErrorReason(reason string) bool {
 	switch reason {
-	case ProbeErrorNoDispatchKey, ProbeErrorUnknownKeyID, ProbeErrorDecryptAuthFailed, ProbeErrorUnsupportedVersion:
+	case ProbeErrorNoDispatchKey, ProbeErrorUnknownKeyID, ProbeErrorDecryptAuthFailed, ProbeErrorUnsupportedVersion,
+		ProbeErrorUnknown:
 		return true
 	default:
 		return false

@@ -2,10 +2,11 @@
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { api } from "@/api/client";
+import { refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
 import { useSession } from "@/stores/session";
-import { useWorkspace } from "@/stores/workspace";
+import { useWorkspace, workspaceFailure } from "@/stores/workspace";
 import { IMPACT_ORDER, STATUS_ORDER, impactBadge, statusBadge } from "@/lib/incident";
 import { BODY_MAX, TITLE_MAX, checkBound } from "@/lib/textBounds";
 
@@ -78,10 +79,18 @@ async function loadMonitors() {
   form.monitorId = "";
   monitors.value = [];
   if (!form.projectId) return;
-  const res = await api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: form.projectId } } });
+  // iter-0232 round 3 (rule 3): a refused read — with or without a body, a 2xx without one, a rejection
+  // — is said in the form's error line, never an empty choice; a JSON null list is an empty list.
+  const res = await api.GET("/api/v1/projects/{projectID}/monitors", { params: { path: { projectID: form.projectId } } }).catch(() => null);
   if (seq !== monitorsSeq) return;
+  if (res === null || unread(res)) {
+    error.value = MONITORS_UNREAD;
+    return;
+  }
+  if (error.value === MONITORS_UNREAD) error.value = "";
   monitors.value = res.data ?? [];
 }
+const MONITORS_UNREAD = "Could not load the project's monitors.";
 
 async function submit() {
   if (!canSubmit.value) return;
@@ -96,7 +105,7 @@ async function submit() {
       body,
     });
     if (!isCurrent(scope)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       error.value = (res.error as { error?: string })?.error || "Could not open the incident.";
       return;
     }
@@ -109,7 +118,14 @@ async function submit() {
 }
 
 onMounted(async () => {
-  await ws.init();
+  // iter-0232 round 4, item 13: a failed workspace read is said in the form's error line — it was an
+  // unhandled rejection, and the form offered no project as if there were none.
+  try {
+    await ws.init();
+  } catch (e) {
+    error.value = workspaceFailure(e);
+    return;
+  }
   form.projectId = ws.projectId || ws.projects[0]?.id || "";
   await loadMonitors();
 });

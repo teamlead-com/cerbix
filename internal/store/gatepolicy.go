@@ -264,6 +264,7 @@ func (s *Store) PutGatePolicy(
 		before, beforeClauses = &d, current.Clauses
 	}
 	if !found {
+		// lock-order: one service row, the policy's.
 		if err := tx.QueryRow(ctx, `
 			INSERT INTO service_gate_policies
 			    (service_id, project_id, window_name, window_mode, schema_version, clauses, budget_consumed_percent,

@@ -360,7 +360,7 @@ func TestTheSettlingDecidesByTheHoldingEventsStateNotTheRead(t *testing.T) {
 					t.Fatalf("E1: %+v; want dead", w)
 				}
 			case "replayed":
-				if _, err := r.p.st.ReplayDeadOutbox(r.ctx(), p.e1); err != nil {
+				if _, err := r.p.st.ReplayDeadOutbox(r.ctx(), p.e1, fixtureAuditActor); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -384,7 +384,7 @@ func TestTheSettlingDecidesByTheHoldingEventsStateNotTheRead(t *testing.T) {
 			}
 			r.rx.inOrder(t, 1, 2)
 			if c == "dead" {
-				if _, err := r.p.st.ReplayDeadOutbox(r.ctx(), p.e2); err != nil {
+				if _, err := r.p.st.ReplayDeadOutbox(r.ctx(), p.e2, fixtureAuditActor); err != nil {
 					t.Fatal(err)
 				}
 			}

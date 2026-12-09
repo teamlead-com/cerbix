@@ -14,14 +14,20 @@ import (
 // deleted, so the owner's subscriber list survives a temporary hide).
 func TestSubscribersOfAPageMadeInternalReceiveNoIncidentMail(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	for _, from := range []domain.Visibility{domain.VisibilityPublic, domain.VisibilityUnlisted} {
 		page, err := st.CreateStatusPage(ctx, domain.StatusPage{
 			OrgID: org.ID, ProjectID: proj.ID, Slug: "page-" + string(from), Title: "P", Visibility: from,
 			UnlistedToken: map[bool]string{true: "tok-" + string(from)}[from == domain.VisibilityUnlisted],
-		})
+		}, storeFixtureActor)
 		if err != nil {
 			t.Fatalf("%s page: %v", from, err)
 		}
@@ -38,7 +44,7 @@ func TestSubscribersOfAPageMadeInternalReceiveNoIncidentMail(t *testing.T) {
 		}
 
 		page.Visibility, page.UnlistedToken = domain.VisibilityInternal, ""
-		if _, err := st.UpdateStatusPage(ctx, page); err != nil {
+		if _, err := st.UpdateStatusPage(ctx, page, storeFixtureActor); err != nil {
 			t.Fatalf("make internal: %v", err)
 		}
 		if fannedOut(ctx, t, st, proj.ID, email) {
@@ -49,7 +55,7 @@ func TestSubscribersOfAPageMadeInternalReceiveNoIncidentMail(t *testing.T) {
 		if from == domain.VisibilityUnlisted {
 			page.UnlistedToken = "tok-again"
 		}
-		if _, err := st.UpdateStatusPage(ctx, page); err != nil {
+		if _, err := st.UpdateStatusPage(ctx, page, storeFixtureActor); err != nil {
 			t.Fatalf("make %s again: %v", from, err)
 		}
 		if !fannedOut(ctx, t, st, proj.ID, email) {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
@@ -96,8 +97,7 @@ func (a *Authenticator) LoginHandler(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:    time.Now().Add(authFlowTTL),
 	}
 	if err := a.store.CreateAuthFlow(r.Context(), flow); err != nil {
-		a.logger.Error("auth_flow_create_failed", "error", err.Error())
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		a.storeFailedText(w, "auth_flow_create", err)
 		return
 	}
 	url := rt.oauth.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier), oidc.Nonce(nonce))
@@ -114,6 +114,16 @@ func (a *Authenticator) CallbackHandler(w http.ResponseWriter, r *http.Request) 
 	}
 	ctx := r.Context()
 	q := r.URL.Query()
+	// A value PostgreSQL's text cannot hold — a NUL character, bytes that are not UTF-8 — is the
+	// request's, refused with the API's sentence before the pending sign-in is looked up or spent, and
+	// before the provider's error is echoed (iter-0232 round 5): the state went to the database, which
+	// refused it, and the callback answered 500 with an ERROR.
+	for _, name := range []string{"error", "state", "code"} {
+		if domain.UnstorableText(q.Get(name)) {
+			http.Error(w, domain.UnstorableTextSentence, http.StatusBadRequest)
+			return
+		}
+	}
 	if e := q.Get("error"); e != "" {
 		http.Error(w, "oidc error: "+e, http.StatusBadRequest)
 		return
@@ -130,8 +140,7 @@ func (a *Authenticator) CallbackHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err != nil {
-		a.logger.Error("auth_flow_take_failed", "error", err.Error())
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		a.storeFailedText(w, "auth_flow_take", err)
 		return
 	}
 
@@ -204,8 +213,7 @@ func (a *Authenticator) CallbackHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err != nil {
-		a.logger.Error("user_provision_failed", "error", err.Error())
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		a.storeFailedText(w, "user_provision", err)
 		return
 	}
 	if flip.Flipped {
@@ -218,15 +226,20 @@ func (a *Authenticator) CallbackHandler(w http.ResponseWriter, r *http.Request) 
 	// matching a bootstrap address can't self-escalate to global admin.
 	if claims.Email != "" && claims.EmailVerified && rt.bootstrapAdmin[claims.Email] && !user.IsGlobalAdmin {
 		if err := a.store.SetGlobalAdmin(ctx, user.ID, true); err != nil {
-			a.logger.Error("bootstrap_admin_failed", "user_id", user.ID, "error", err.Error())
+			// The sign-in goes on without the grant; the person's next sign-in tries it again.
+			a.logStoreError("bootstrap_admin", err, "user_id", user.ID)
 		} else {
 			a.logger.Info("bootstrap_admin_granted", "user_id", user.ID)
 		}
 	}
 
 	if err := a.issueSession(ctx, w, user.ID); err != nil {
-		a.logger.Error("session_create_failed", "error", err.Error())
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		// The person was deleted while signing in (iter-0232 round 6, item 10): no one to sign in.
+		if errors.Is(err, store.ErrNotFound) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		a.storeFailedText(w, "session_create", err)
 		return
 	}
 	a.logger.Info("login_success", "user_id", user.ID)
@@ -239,10 +252,21 @@ func (a *Authenticator) CallbackHandler(w http.ResponseWriter, r *http.Request) 
 // The SPA now navigates itself, with window.location.assign — which executes `javascript:` where
 // a 302 Location never did — so the destination is checked HERE, whatever its source (the config
 // file, or a row saved before setOIDCSettings checked it): domain.PostLogoutURLAllowed or "/".
+//
+// A delete PostgreSQL chose as a deadlock's victim left the session standing (iter-0232 round 8):
+// that is the general rule's 503 with Retry-After: 1, and the cookie is kept, so the person is not
+// told they signed out while their session still works. Any other store error keeps the sign-out's
+// 200 with the cookie cleared.
 func (a *Authenticator) LogoutHandler(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(a.sessionCfg.CookieName); err == nil && c.Value != "" {
 		if err := a.store.DeleteSession(r.Context(), c.Value); err != nil {
-			a.logger.Error("session_delete_failed", "error", err.Error())
+			if sc, ok := StoreConflictOf(err); ok && sc.Status == http.StatusServiceUnavailable {
+				sc.Log(a.logger, "session_delete")
+				sc.SetHeaders(w.Header())
+				writeJSONError(w, sc.Status, sc.Sentence)
+				return
+			}
+			a.logStoreError("session_delete", err)
 		}
 	}
 	a.clearSessionCookie(w)
@@ -261,9 +285,11 @@ func (a *Authenticator) LogoutHandler(w http.ResponseWriter, r *http.Request) {
 
 // sanitizeRedirect only permits local, non-protocol-relative paths. A backslash is refused because
 // a browser reads `/\host` as `//host`, and a control character because the value ends up in a
-// Location header (FR-041a D21: the return path now carries operator-supplied links).
+// Location header (FR-041a D21: the return path now carries operator-supplied links). Bytes that are
+// not UTF-8 are refused as a control character is: the flow is stored with the path, and
+// PostgreSQL's text cannot hold them (iter-0232 round 5).
 func sanitizeRedirect(target string) string {
-	if !strings.HasPrefix(target, "/") || strings.HasPrefix(target, "//") {
+	if !strings.HasPrefix(target, "/") || strings.HasPrefix(target, "//") || !utf8.ValidString(target) {
 		return "/"
 	}
 	for _, r := range target {

@@ -22,6 +22,7 @@ import (
 
 	"github.com/teamlead-com/cerbix/internal/dispatch"
 	"github.com/teamlead-com/cerbix/internal/store"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // latencyProxy forwards TCP to a database and delays every chunk the server sends by a fixed
@@ -128,9 +129,28 @@ func (p *latencyProxy) serve(client net.Conn) {
 	}
 }
 
-// fenceTestKey is a scheduler lock key no other test uses.
+// fenceTestKey is a scheduler lock key no other test and no product holder uses: a fresh key per
+// call in the tests' own namespace (testdb.LockKey). The former 0x4649_3439… lay inside the file
+// providers' range (top byte 0x46) and drew its low bits from the clock (iter-0232 item 30).
 func fenceTestKey() int64 {
-	return 0x4649_3439_0000_0000 | (time.Now().UnixNano() & 0xFFFF_FFFF)
+	return testdb.LockKey()
+}
+
+// iter-0232 item 30: the key this package's leadership tests elect on is in the tests' namespace,
+// so it is neither the scheduler's own key nor any file provider's: the providers' range (top byte
+// 0x46) is proven disjoint from the tests' namespace in internal/fileprovider/runtime, the cerbix
+// slots in internal/store. The former fenceTestKey drew 0x4649_3439_xxxx_xxxx, inside the providers'
+// range. Pure: no database.
+func TestTheFenceTestKeyIsOutsideEveryProductionRange(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		k := fenceTestKey()
+		if !testdb.IsLockKey(k) {
+			t.Fatalf("fenceTestKey() = %#x is outside the tests' namespace %#x (top byte %#x)", k, testdb.LockKeyNamespace, k>>56)
+		}
+		if k == advisoryLockKey {
+			t.Fatalf("fenceTestKey() = %#x is the scheduler's own key", k)
+		}
+	}
 }
 
 func dbEvents(t *testing.T, logs *lockedBuffer, name string) int {

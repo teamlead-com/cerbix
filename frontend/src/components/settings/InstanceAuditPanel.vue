@@ -20,6 +20,7 @@ import { computed, onMounted, ref } from "vue";
 import AuditRows from "@/components/settings/AuditRows.vue";
 import { AUDIT_ACTION_LABELS, DESTRUCTIVE_AUDIT_ACTIONS } from "@/lib/auditActions";
 import { api } from "@/api/client";
+import { unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 
 type AuditEntry = components["schemas"]["AuditEntry"];
@@ -48,7 +49,7 @@ async function load() {
     const r = await api.GET("/api/v1/admin/audit", { params: { query: { limit: limit.value } } });
     if (seq !== readSeq) return;
     // Round 2 (P2-3): a 2xx answer without a body is no trail either.
-    if (r.error !== undefined || r.response?.ok === false || r.data === undefined) {
+    if (unread(r)) {
       failed();
       return;
     }

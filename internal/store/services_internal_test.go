@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -69,7 +70,7 @@ func TestEveryRevisionGetsAMatchingEpoch(t *testing.T) {
 	rev, epoch, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.synthetic, f.redis},
 		SLI:      []string{f.http, f.synthetic},
-	}, 0, DeclarationOptions{CreatedBy: "seymur@teamlead.com"})
+	}, 0, DeclarationOptions{CreatedBy: "seymur@teamlead.com"}, fixtureActor)
 	if err != nil {
 		t.Fatalf("put declaration: %v", err)
 	}
@@ -93,7 +94,7 @@ func TestEveryRevisionGetsAMatchingEpoch(t *testing.T) {
 	rev2, epoch2, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.synthetic, f.redis},
 		SLI:      []string{f.http},
-	}, 1, DeclarationOptions{CreatedBy: "seymur@teamlead.com"})
+	}, 1, DeclarationOptions{CreatedBy: "seymur@teamlead.com"}, fixtureActor)
 	if err != nil {
 		t.Fatalf("second declaration: %v", err)
 	}
@@ -121,7 +122,7 @@ func TestEffectiveAtIsCeiledToTheNextBoundary(t *testing.T) {
 
 	rev, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "op"})
+	}, 0, DeclarationOptions{CreatedBy: "op"}, fixtureActor)
 	if err != nil {
 		t.Fatalf("put: %v", err)
 	}
@@ -136,105 +137,159 @@ func TestEffectiveAtIsCeiledToTheNextBoundary(t *testing.T) {
 	}
 }
 
+// dbClockBracket is the database clock read before a group of writes whose boundary the product
+// ceils from the database clock (statement_timestamp(), in PutServiceDeclaration and
+// BumpEpochsForMonitor). A test whose case needs those writes on ONE boundary reads it before the
+// first write and asks oneBoundary after the last: the clock read before and after them ceils to one
+// boundary exactly when every instant between did, so the product had to put every write on it.
+// Whether the writes shared a boundary is then known from the database's clock, not from the
+// product's answer — a skip on the product's answer let a code that never put two writes on one
+// boundary pass as a host that was slow (iter-0232 round 7).
+type dbClockBracket struct{ before time.Time }
+
+func bracketDBClock(t *testing.T, st *Store, ctx context.Context) dbClockBracket {
+	t.Helper()
+	return dbClockBracket{before: readDBClock(t, st, ctx)}
+}
+
+func readDBClock(t *testing.T, st *Store, ctx context.Context) time.Time {
+	t.Helper()
+	var now time.Time
+	if err := st.pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+		t.Fatalf("read the database clock: %v", err)
+	}
+	return now
+}
+
+// oneBoundary is "" when the writes since the bracket was read all fell on one boundary of the
+// database clock, or the host's miss: the database clock crossed a boundary while they ran.
+func (b dbClockBracket) oneBoundary(t *testing.T, st *Store, ctx context.Context) string {
+	t.Helper()
+	after := readDBClock(t, st, ctx)
+	if lo, hi := domain.CeilToBucket(b.before), domain.CeilToBucket(after); !lo.Equal(hi) {
+		return fmt.Sprintf("the database clock went from %s to %s while the writes ran, across a boundary",
+			b.before.UTC().Format(time.RFC3339Nano), after.UTC().Format(time.RFC3339Nano))
+	}
+	return ""
+}
+
 // Two writes inside the same minute target the same next boundary. Immutable rows plus a
 // half-open interval leave no order between them, so the later write displaces the earlier
-// one — which is retained for audit, governs nothing, and frees the boundary.
+// one — which is retained for audit, governs nothing, and frees the boundary. Two writes the
+// database clock put in two minutes are no case of this test: that attempt runs again.
 func TestSameBoundaryWritesLeaveExactlyOneWinner(t *testing.T) {
-	st, ctx := declStore(t)
-	f := seedDeclaration(t, st, ctx)
+	untilTheHostKeepsUp(t, func(int) string {
+		st, ctx := declStore(t)
+		f := seedDeclaration(t, st, ctx)
 
-	first, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
-		Monitors: []string{f.http, f.synthetic}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "op"})
-	if err != nil {
-		t.Fatalf("first: %v", err)
-	}
-	second, secondEpoch, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
-		Monitors: []string{f.http, f.synthetic}, SLI: []string{f.http, f.synthetic},
-	}, 1, DeclarationOptions{CreatedBy: "op"})
-	if err != nil {
-		t.Fatalf("second: %v", err)
-	}
-	if !second.EffectiveAt.Equal(first.EffectiveAt) {
-		t.Skip("the two writes landed in different minutes; this test needs them to share a boundary")
-	}
+		clock := bracketDBClock(t, st, ctx)
+		first, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
+			Monitors: []string{f.http, f.synthetic}, SLI: []string{f.http},
+		}, 0, DeclarationOptions{CreatedBy: "op"}, fixtureActor)
+		if err != nil {
+			t.Fatalf("first: %v", err)
+		}
+		second, secondEpoch, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
+			Monitors: []string{f.http, f.synthetic}, SLI: []string{f.http, f.synthetic},
+		}, 1, DeclarationOptions{CreatedBy: "op"}, fixtureActor)
+		if err != nil {
+			t.Fatalf("second: %v", err)
+		}
+		if miss := clock.oneBoundary(t, st, ctx); miss != "" {
+			return miss
+		}
+		if !second.EffectiveAt.Equal(first.EffectiveAt) {
+			t.Fatalf("two writes inside one minute of the database clock took the boundaries %s and %s, want one",
+				first.EffectiveAt.UTC().Format(time.RFC3339), second.EffectiveAt.UTC().Format(time.RFC3339))
+		}
 
-	var state string
-	if err := st.pool.QueryRow(ctx,
-		`SELECT state FROM service_definition_revisions WHERE id=$1`, first.ID).Scan(&state); err != nil {
-		t.Fatalf("read first: %v", err)
-	}
-	if state != string(domain.RevisionSuperseded) {
-		t.Errorf("the displaced revision is %q, want %q — it must be retained, not deleted", state, domain.RevisionSuperseded)
-	}
+		var state string
+		if err := st.pool.QueryRow(ctx,
+			`SELECT state FROM service_definition_revisions WHERE id=$1`, first.ID).Scan(&state); err != nil {
+			t.Fatalf("read first: %v", err)
+		}
+		if state != string(domain.RevisionSuperseded) {
+			t.Errorf("the displaced revision is %q, want %q — it must be retained, not deleted", state, domain.RevisionSuperseded)
+		}
 
-	var effective int
-	if err := st.pool.QueryRow(ctx,
-		`SELECT count(*) FROM service_definition_revisions
-		  WHERE service_id=$1 AND effective_at=$2 AND state='effective'`,
-		f.serviceID, first.EffectiveAt).Scan(&effective); err != nil {
-		t.Fatalf("count effective: %v", err)
-	}
-	if effective != 1 {
-		t.Errorf("%d effective revisions on one boundary; a fact would resolve to more than one", effective)
-	}
+		var effective int
+		if err := st.pool.QueryRow(ctx,
+			`SELECT count(*) FROM service_definition_revisions
+			  WHERE service_id=$1 AND effective_at=$2 AND state='effective'`,
+			f.serviceID, first.EffectiveAt).Scan(&effective); err != nil {
+			t.Fatalf("count effective: %v", err)
+		}
+		if effective != 1 {
+			t.Errorf("%d effective revisions on one boundary; a fact would resolve to more than one", effective)
+		}
 
-	// The epoch axis resolves the same way, and the surviving epoch points at the surviving
-	// revision.
-	if secondEpoch.RevisionID != second.ID {
-		t.Error("the winning epoch does not resolve to the winning revision")
-	}
-	if err := st.pool.QueryRow(ctx,
-		`SELECT count(*) FROM service_evaluation_epochs
-		  WHERE service_id=$1 AND effective_at=$2 AND state='effective'`,
-		f.serviceID, first.EffectiveAt).Scan(&effective); err != nil {
-		t.Fatalf("count effective epochs: %v", err)
-	}
-	if effective != 1 {
-		t.Errorf("%d effective epochs on one boundary", effective)
-	}
+		// The epoch axis resolves the same way, and the surviving epoch points at the surviving
+		// revision.
+		if secondEpoch.RevisionID != second.ID {
+			t.Error("the winning epoch does not resolve to the winning revision")
+		}
+		if err := st.pool.QueryRow(ctx,
+			`SELECT count(*) FROM service_evaluation_epochs
+			  WHERE service_id=$1 AND effective_at=$2 AND state='effective'`,
+			f.serviceID, first.EffectiveAt).Scan(&effective); err != nil {
+			t.Fatalf("count effective epochs: %v", err)
+		}
+		if effective != 1 {
+			t.Errorf("%d effective epochs on one boundary", effective)
+		}
+		return ""
+	})
 }
 
 // A row that never took effect governs no bucket, so work scoped to it has no target.
-// Leaving such a job behind is how a watermark stalls on something nobody can finish.
+// Leaving such a job behind is how a watermark stalls on something nobody can finish. Two writes
+// the database clock put in two minutes are no case of this test: that attempt runs again.
 func TestSupersededRevisionCancelsItsRanges(t *testing.T) {
-	st, ctx := declStore(t)
-	f := seedDeclaration(t, st, ctx)
+	untilTheHostKeepsUp(t, func(int) string {
+		st, ctx := declStore(t)
+		f := seedDeclaration(t, st, ctx)
 
-	first, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
-		Monitors: []string{f.http}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "op"})
-	if err != nil {
-		t.Fatalf("first: %v", err)
-	}
-	// The range carries the ORIGIN that asked for it. That is what makes it this revision's
-	// work rather than everyone's: supersession displaces the origin's own queue and leaves
-	// unrelated admin/maintenance/backfill work alone (see
-	// TestASameBoundaryDeclarationDoesNotDiscardUnrelatedWork).
-	var rangeID string
-	if err := st.pool.QueryRow(ctx,
-		`INSERT INTO service_repair_ranges (service_id, project_id, range_start, range_end, reason, origin_id)
-		 VALUES ($1,$2,$3,$4,'declaration',$5) RETURNING id`,
-		f.serviceID, f.projectID, first.EffectiveAt, first.EffectiveAt.Add(time.Hour), first.ID).Scan(&rangeID); err != nil {
-		t.Fatalf("range: %v", err)
-	}
+		clock := bracketDBClock(t, st, ctx)
+		first, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
+			Monitors: []string{f.http}, SLI: []string{f.http},
+		}, 0, DeclarationOptions{CreatedBy: "op"}, fixtureActor)
+		if err != nil {
+			t.Fatalf("first: %v", err)
+		}
+		// The range carries the ORIGIN that asked for it. That is what makes it this revision's
+		// work rather than everyone's: supersession displaces the origin's own queue and leaves
+		// unrelated admin/maintenance/backfill work alone (see
+		// TestASameBoundaryDeclarationDoesNotDiscardUnrelatedWork).
+		var rangeID string
+		if err := st.pool.QueryRow(ctx,
+			`INSERT INTO service_repair_ranges (service_id, project_id, range_start, range_end, reason, origin_id)
+			 VALUES ($1,$2,$3,$4,'declaration',$5) RETURNING id`,
+			f.serviceID, f.projectID, first.EffectiveAt, first.EffectiveAt.Add(time.Hour), first.ID).Scan(&rangeID); err != nil {
+			t.Fatalf("range: %v", err)
+		}
 
-	second, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
-		Monitors: []string{f.http, f.synthetic}, SLI: []string{f.http},
-	}, 1, DeclarationOptions{CreatedBy: "op"})
-	if err != nil {
-		t.Fatalf("second: %v", err)
-	}
-	if !second.EffectiveAt.Equal(first.EffectiveAt) {
-		t.Skip("the two writes landed in different minutes")
-	}
-	var state string
-	if err := st.pool.QueryRow(ctx, `SELECT state FROM service_repair_ranges WHERE id=$1`, rangeID).Scan(&state); err != nil {
-		t.Fatalf("read range: %v", err)
-	}
-	if state != "superseded" {
-		t.Errorf("range state = %q, want superseded — a job outlived the row that asked for it", state)
-	}
+		second, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
+			Monitors: []string{f.http, f.synthetic}, SLI: []string{f.http},
+		}, 1, DeclarationOptions{CreatedBy: "op"}, fixtureActor)
+		if err != nil {
+			t.Fatalf("second: %v", err)
+		}
+		if miss := clock.oneBoundary(t, st, ctx); miss != "" {
+			return miss
+		}
+		if !second.EffectiveAt.Equal(first.EffectiveAt) {
+			t.Fatalf("two writes inside one minute of the database clock took the boundaries %s and %s, want one",
+				first.EffectiveAt.UTC().Format(time.RFC3339), second.EffectiveAt.UTC().Format(time.RFC3339))
+		}
+		var state string
+		if err := st.pool.QueryRow(ctx, `SELECT state FROM service_repair_ranges WHERE id=$1`, rangeID).Scan(&state); err != nil {
+			t.Fatalf("read range: %v", err)
+		}
+		if state != "superseded" {
+			t.Errorf("range state = %q, want superseded — a job outlived the row that asked for it", state)
+		}
+		return ""
+	})
 }
 
 // Two operators editing an SLI have made two different statements about what availability
@@ -245,12 +300,12 @@ func TestStaleRevisionIsRejected(t *testing.T) {
 
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "first"}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "first"}, fixtureActor); err != nil {
 		t.Fatalf("first: %v", err)
 	}
 	_, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.redis}, SLI: []string{f.redis},
-	}, 0, DeclarationOptions{CreatedBy: "second"})
+	}, 0, DeclarationOptions{CreatedBy: "second"}, fixtureActor)
 	if !errors.Is(err, ErrRevisionConflict) {
 		t.Fatalf("a write against a stale revision returned %v, want ErrRevisionConflict", err)
 	}
@@ -263,7 +318,7 @@ func TestSLIMustBeWithinTheOperationalContext(t *testing.T) {
 
 	_, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: []string{f.http, f.redis},
-	}, 0, DeclarationOptions{CreatedBy: "op"})
+	}, 0, DeclarationOptions{CreatedBy: "op"}, fixtureActor)
 	if !errors.Is(err, ErrSLINotInContext) {
 		t.Fatalf("got %v, want ErrSLINotInContext", err)
 	}
@@ -277,13 +332,13 @@ func TestAddingToContextDoesNotChangeTheSLI(t *testing.T) {
 
 	_, epoch1, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "op"})
+	}, 0, DeclarationOptions{CreatedBy: "op"}, fixtureActor)
 	if err != nil {
 		t.Fatalf("first: %v", err)
 	}
 	_, epoch2, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: []string{f.http},
-	}, 1, DeclarationOptions{CreatedBy: "op"})
+	}, 1, DeclarationOptions{CreatedBy: "op"}, fixtureActor)
 	if err != nil {
 		t.Fatalf("second: %v", err)
 	}
@@ -322,7 +377,7 @@ func TestMemberRefsTrackTheDeclaration(t *testing.T) {
 
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "op"}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 		t.Fatalf("first: %v", err)
 	}
 	// The in-force SLI names checkout-http, so deleting it must fail at commit.
@@ -337,7 +392,7 @@ func TestMemberRefsTrackTheDeclaration(t *testing.T) {
 	// Drop redis from the declaration; the reference goes with it and the delete is free.
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: []string{f.http},
-	}, 1, DeclarationOptions{CreatedBy: "op"}); err != nil {
+	}, 1, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 		t.Fatalf("second: %v", err)
 	}
 	if _, err := st.pool.Exec(ctx, `DELETE FROM monitors WHERE id=$1`, f.redis); err != nil {
@@ -354,7 +409,7 @@ func TestEmptySLIIsValidAndStillGetsAnEpoch(t *testing.T) {
 
 	rev, epoch, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: nil,
-	}, 0, DeclarationOptions{CreatedBy: "op"})
+	}, 0, DeclarationOptions{CreatedBy: "op"}, fixtureActor)
 	if err != nil {
 		t.Fatalf("an empty sli[] was rejected: %v", err)
 	}
@@ -379,11 +434,14 @@ func TestEpochSnapshotCarriesNoSecretMaterial(t *testing.T) {
 		Config: map[string]string{"password": "hunter2"},
 	})
 	if err != nil {
-		t.Skipf("redis monitor with an inline credential is not accepted here: %v", err)
+		// The store accepts an inline credential on a redis monitor (it is how legacy monitors carry
+		// one, FR-020); a refusal here is the store's, and a skip would let this guarantee go
+		// untested on the code that refuses (iter-0232 round 7).
+		t.Fatalf("create a redis monitor with an inline credential: %v", err)
 	}
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{redisMon.ID}, SLI: []string{redisMon.ID},
-	}, 0, DeclarationOptions{CreatedBy: "op"}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	var snapshot string
@@ -422,7 +480,7 @@ func TestOnlyTheFirstRevisionMayBeRetroactive(t *testing.T) {
 
 	rev1, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: time.Now().UTC().Add(-90 * time.Minute)})
+	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: time.Now().UTC().Add(-90 * time.Minute)}, fixtureActor)
 	if err != nil {
 		t.Fatalf("first adoption: %v", err)
 	}
@@ -436,7 +494,7 @@ func TestOnlyTheFirstRevisionMayBeRetroactive(t *testing.T) {
 
 	_, _, err = st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: []string{f.http},
-	}, 1, DeclarationOptions{CreatedBy: "op", BackfillFrom: time.Now().UTC().Add(-30 * time.Minute)})
+	}, 1, DeclarationOptions{CreatedBy: "op", BackfillFrom: time.Now().UTC().Add(-30 * time.Minute)}, fixtureActor)
 	if !errors.Is(err, ErrRetroactiveNotFirstRevision) {
 		t.Fatalf("a later retroactive revision returned %v, want ErrRetroactiveNotFirstRevision", err)
 	}

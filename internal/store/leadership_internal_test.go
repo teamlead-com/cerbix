@@ -6,6 +6,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // TestLeaderSessionFencing proves FR-017 §17 fencing as FR-049 builds it: the advisory lock is held
@@ -30,7 +32,7 @@ func TestLeaderSessionFencing(t *testing.T) {
 	}
 	defer st.Close()
 
-	key := 0x6365726269781999 + time.Now().UnixNano()%0xffff // test-only keys
+	key := testdb.LockKey()
 
 	// The store closes with a defer here, so every release below is a defer too: a t.Cleanup would
 	// run after the Close it has to unblock.
@@ -40,7 +42,9 @@ func TestLeaderSessionFencing(t *testing.T) {
 	}
 	defer s1.Release()
 	// Second candidate is excluded while s1 holds the lock.
-	if s, ok2, _ := st.TryBecomeLongLivedLeader(ctx, key, LeaderHolderFileProvider); ok2 {
+	if s, ok2, err := st.TryBecomeLongLivedLeader(ctx, key, LeaderHolderFileProvider); err != nil {
+		t.Fatalf("TryBecomeLongLivedLeader: %v", err)
+	} else if ok2 {
 		s.Release()
 		t.Fatal("two leaders held the lock simultaneously")
 	}
@@ -62,7 +66,9 @@ func TestLeaderSessionFencing(t *testing.T) {
 	// (a) Failover: a new candidate acquires the freed lock and its epoch.
 	var s2 *LeaderSession
 	for i := 0; i < 100 && s2 == nil; i++ {
-		if s, ok2, _ := st.TryBecomeLongLivedLeader(ctx, key, LeaderHolderFileProvider); ok2 {
+		if s, ok2, err := st.TryBecomeLongLivedLeader(ctx, key, LeaderHolderFileProvider); err != nil {
+			t.Fatalf("TryBecomeLongLivedLeader: %v", err)
+		} else if ok2 {
 			s2 = s
 			break
 		}
@@ -87,5 +93,42 @@ func TestLeaderSessionFencing(t *testing.T) {
 	// The successor's fenced write commits.
 	if err := s2.RecordBundleAttemptByPath(ctx, "fencing", "none.yaml", "error", "x"); err != nil {
 		t.Fatalf("the successor's fenced write: %v", err)
+	}
+}
+
+// iter-0232 item 30: a test's advisory-lock key can never be a product key. The product's fixed
+// keys are the cerbix slots, all under 0x6365726269780000 (top byte 0x63); testdb.LockKey hands out
+// keys under testdb.LockKeyNamespace (top byte 0x54), so no key a test draws — nor key+i for the
+// families the tests use — is one of them. The file providers' range is proven disjoint from the
+// tests' in internal/fileprovider/runtime (TestTheTestLockKeysAreOutsideTheProviderRange).
+func TestTheTestLockKeysAreOutsideEveryCerbixSlot(t *testing.T) {
+	slots := map[string]int64{
+		"scheduler leadership": SchedulerLeaderLockKey, "migrations": MigrateLockKey,
+		"gate maintenance": GateMaintenanceLockKey, "audit retention": AuditRetentionMaintenanceLockKey,
+		"outbox replay": outboxReplayLockKey,
+	}
+	for name, k := range slots {
+		if k>>16 != SchedulerLeaderLockKey>>16 {
+			t.Errorf("%s key %#x is not under the cerbix namespace %#x", name, k, SchedulerLeaderLockKey>>16<<16)
+		}
+		if testdb.IsLockKey(k) {
+			t.Errorf("%s key %#x lies in the tests' namespace %#x", name, k, testdb.LockKeyNamespace)
+		}
+	}
+	if SchedulerLeaderLockKey>>56 == testdb.LockKeyNamespace>>56 {
+		t.Fatalf("the cerbix namespace and the tests' share their top byte %#x", SchedulerLeaderLockKey>>56)
+	}
+	seen := map[int64]bool{}
+	for i := 0; i < 1000; i++ {
+		k := testdb.LockKey()
+		for _, family := range []int64{k, k + 1, k + 0xFFFF} {
+			if !testdb.IsLockKey(family) || family>>16 == SchedulerLeaderLockKey>>16 {
+				t.Fatalf("test key %#x (from %#x) is outside the tests' namespace or inside the cerbix one", family, k)
+			}
+		}
+		if seen[k] {
+			t.Fatalf("testdb.LockKey handed out %#x twice in %d calls", k, i+1)
+		}
+		seen[k] = true
 	}
 }

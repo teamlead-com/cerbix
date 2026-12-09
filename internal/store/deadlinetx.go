@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // deadlineTx makes a transaction obey a caller-side deadline the way D-0159 demands:
@@ -93,28 +95,37 @@ func (d *deadlineTx) ensureBounds(ctx context.Context) error {
 // statement. Called after any savepoint completes, because its SET LOCALs leaked here.
 func (d *deadlineTx) invalidateBounds() { d.lastBoundMS = 0 }
 
+// Every answer of the envelope passes through cutByOwnDeadline with the statement's context: a
+// statement the client net cut at the socket while WRITING is then the deadline it is (iter-0232
+// round 2, defect 23).
+
 func (d *deadlineTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	if err := d.ensureBounds(ctx); err != nil {
-		return pgconn.CommandTag{}, err
+		return pgconn.CommandTag{}, cutByOwnDeadline(ctx, err)
 	}
 	recordDeadlineTxStatement()
-	return d.Tx.Exec(ctx, sql, args...)
+	tag, err := d.Tx.Exec(ctx, sql, args...)
+	return tag, cutByOwnDeadline(ctx, err)
 }
 
 func (d *deadlineTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
 	if err := d.ensureBounds(ctx); err != nil {
-		return nil, err
+		return nil, cutByOwnDeadline(ctx, err)
 	}
 	recordDeadlineTxStatement()
-	return d.Tx.Query(ctx, sql, args...)
+	rows, err := d.Tx.Query(ctx, sql, args...)
+	if rows != nil {
+		rows = cutRows{Rows: rows, ctx: ctx}
+	}
+	return rows, cutByOwnDeadline(ctx, err)
 }
 
 func (d *deadlineTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	if err := d.ensureBounds(ctx); err != nil {
-		return errRow{err}
+		return errRow{cutByOwnDeadline(ctx, err)}
 	}
 	recordDeadlineTxStatement()
-	return d.Tx.QueryRow(ctx, sql, args...)
+	return cutRow{row: d.Tx.QueryRow(ctx, sql, args...), ctx: ctx}
 }
 
 // Begin opens a savepoint whose statements obey the same deadline. When the child finishes —
@@ -122,7 +133,7 @@ func (d *deadlineTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.
 // SET LOCALs either leaked into the parent (RELEASE) or were reverted (ROLLBACK) and either
 // way the parent no longer knows what the session holds.
 func (d *deadlineTx) Begin(ctx context.Context) (pgx.Tx, error) {
-	child, err := d.Tx.Begin(ctx)
+	child, err := beginUnder(ctx, d.Tx)
 	if err != nil {
 		return nil, err
 	}
@@ -136,14 +147,14 @@ func (d *deadlineTx) Begin(ctx context.Context) (pgx.Tx, error) {
 func (d *deadlineTx) Commit(ctx context.Context) error {
 	if d.parent == nil {
 		if err := d.ensureBounds(ctx); err != nil {
-			return err
+			return cutByOwnDeadline(ctx, err)
 		}
 	}
 	err := d.Tx.Commit(ctx)
 	if d.parent != nil {
 		d.parent.invalidateBounds()
 	}
-	return err
+	return cutByOwnDeadline(ctx, err)
 }
 
 func (d *deadlineTx) Rollback(ctx context.Context) error {
@@ -151,8 +162,93 @@ func (d *deadlineTx) Rollback(ctx context.Context) error {
 	if d.parent != nil {
 		d.parent.invalidateBounds()
 	}
-	return err
+	return cutByOwnDeadline(ctx, err)
 }
+
+// cutByOwnDeadline answers err as the deadline it is when the statement's own context deadline cut
+// it at the socket (iter-0232 round 2, defect 23).
+//
+// pgx enforces a context deadline by setting a deadline on the connection when the context ends. A
+// READ cut that way it answers as context.DeadlineExceeded; a WRITE it answers with the socket's own
+// error — `write failed: write tcp …: i/o timeout` — which carries os.ErrDeadlineExceeded and no
+// context error, so a slice whose write its deadline cut was logged and counted as a failure, and a
+// repair batch cut that way failed its range. Such an error becomes an *ownDeadlineCut, which is
+// also context.DeadlineExceeded — ONLY when ctx's deadline has passed: then that deadline is what
+// set the socket's. A socket deadline while ctx's lives was set by something else (a released
+// session closing its sockets sets one of now), and a broken or closed connection is no deadline at
+// all: those stay as they are, failures.
+func cutByOwnDeadline(ctx context.Context, err error) error {
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, os.ErrDeadlineExceeded) {
+		return err
+	}
+	if dl, ok := ctx.Deadline(); !ok || time.Now().Before(dl) {
+		return err
+	}
+	return &ownDeadlineCut{err: err}
+}
+
+// beginUnder, beginTxUnder and acquireUnder are the ONE way the store starts a transaction or takes
+// a connection under a context whose deadline the store set itself (iter-0232 round 3, P2-7): the
+// start's error passes through cutByOwnDeadline with that context, so a BEGIN whose write the
+// deadline cut at the socket is the deadline it is, as every statement after it already was.
+// TestEveryStartUnderAnOwnDeadlineIsCut (owndeadlinestart_guard_test.go) refuses a raw Begin,
+// BeginTx, Acquire, BeginFunc or BeginTxFunc under such a context anywhere else in the package.
+//
+// pgxpool's Acquire never answers its context's deadline with a socket error today — a connection
+// is built on the pool's own context, and a failed health ping is retried, not answered — so
+// acquireUnder changes no answer now; it keeps the rule one rule, whatever a later pgx does.
+func beginUnder(ctx context.Context, db interface {
+	Begin(context.Context) (pgx.Tx, error)
+}) (pgx.Tx, error) {
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return nil, cutByOwnDeadline(ctx, err)
+	}
+	return tx, nil
+}
+
+func beginTxUnder(ctx context.Context, db interface {
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+}, opts pgx.TxOptions) (pgx.Tx, error) {
+	tx, err := db.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, cutByOwnDeadline(ctx, err)
+	}
+	return tx, nil
+}
+
+func acquireUnder(ctx context.Context, pool *pgxpool.Pool) (*pgxpool.Conn, error) {
+	c, err := pool.Acquire(ctx)
+	if err != nil {
+		return nil, cutByOwnDeadline(ctx, err)
+	}
+	return c, nil
+}
+
+// ownDeadlineCut is a statement its own context deadline cut at the socket: the socket's error, and
+// context.DeadlineExceeded beside it in the chain.
+type ownDeadlineCut struct{ err error }
+
+func (e *ownDeadlineCut) Error() string {
+	return e.err.Error() + " (the statement's deadline had passed)"
+}
+
+func (e *ownDeadlineCut) Unwrap() []error { return []error{e.err, context.DeadlineExceeded} }
+
+// cutRow and cutRows carry cutByOwnDeadline to where a query's error surfaces: Scan, and Err.
+type cutRow struct {
+	row pgx.Row
+	ctx context.Context
+}
+
+func (r cutRow) Scan(dest ...any) error { return cutByOwnDeadline(r.ctx, r.row.Scan(dest...)) }
+
+type cutRows struct {
+	pgx.Rows
+	ctx context.Context
+}
+
+func (r cutRows) Err() error { return cutByOwnDeadline(r.ctx, r.Rows.Err()) }
 
 // persistPhase returns an envelope over the SAME transaction for the persistence phase: the
 // reserve drops to zero, so the time the work phases were forbidden to touch is now spendable

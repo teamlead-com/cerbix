@@ -47,7 +47,7 @@ func auditedHTTPMonitor(projID string) domain.Monitor {
 func TestAMonitorWriteLeavesOneAuditRowInItsTransaction(t *testing.T) {
 	st, ctx, orgID, projID := auditIncidentFixture(t)
 
-	created, err := st.CreateMonitorByPrincipal(ctx, auditedHTTPMonitor(projID), tokenActor)
+	created, err := st.CreateMonitorWithLinksByPrincipal(ctx, auditedHTTPMonitor(projID), MonitorLinks{}, tokenActor)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -67,7 +67,7 @@ func TestAMonitorWriteLeavesOneAuditRowInItsTransaction(t *testing.T) {
 	// Pause it: the update names the flip, taken from the row it locked, not from the caller's claim.
 	paused := created
 	paused.Enabled = false
-	if _, err := st.UpdateMonitorByPrincipal(ctx, paused, tokenActor, true); err != nil {
+	if _, err := st.UpdateMonitorByPrincipal(ctx, paused, tokenActor, true, nil); err != nil {
 		t.Fatalf("update: %v", err)
 	}
 	rows = monitorAuditRows(t, st, ctx, orgID)
@@ -80,7 +80,7 @@ func TestAMonitorWriteLeavesOneAuditRowInItsTransaction(t *testing.T) {
 	// An update that does not touch `enabled` names no flip.
 	renamed := paused
 	renamed.Name = "audited-http-renamed"
-	if _, err := st.UpdateMonitorByPrincipal(ctx, renamed, tokenActor, true); err != nil {
+	if _, err := st.UpdateMonitorByPrincipal(ctx, renamed, tokenActor, true, nil); err != nil {
 		t.Fatalf("update 2: %v", err)
 	}
 	rows = monitorAuditRows(t, st, ctx, orgID)
@@ -110,7 +110,7 @@ func TestAMonitorAuditTargetNamesTheDocumentAndNotItsContents(t *testing.T) {
 	st, ctx, orgID, projID := auditIncidentFixture(t)
 
 	// A credentialed type: the inline password must not reach the trail.
-	if _, err := st.CreateMonitorByPrincipal(ctx, auditedHTTPMonitor(projID), tokenActor); err != nil {
+	if _, err := st.CreateMonitorWithLinksByPrincipal(ctx, auditedHTTPMonitor(projID), MonitorLinks{}, tokenActor); err != nil {
 		t.Fatalf("create http: %v", err)
 	}
 	// A canary whose document acknowledges no cleanup, with distinctive values in every position a
@@ -123,7 +123,7 @@ func TestAMonitorAuditTargetNamesTheDocumentAndNotItsContents(t *testing.T) {
 			`"submit":{"kind":"http_json","method":"POST","url":"https://leak-url.example/upload","body":{"tenant":"leak-body"}},` +
 			`"cleanup":{"kind":"none","acknowledged":true}}`},
 	}
-	createdCanary, err := st.CreateMonitorByPrincipal(ctx, canary, tokenActor)
+	createdCanary, err := st.CreateMonitorWithLinksByPrincipal(ctx, canary, MonitorLinks{}, tokenActor)
 	if err != nil {
 		t.Fatalf("create canary: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestAMonitorAuditTargetNamesTheDocumentAndNotItsContents(t *testing.T) {
 		t.Fatalf("the acknowledged cleanup is not in the trail: %q", rows[1].Target)
 	}
 	// The clause follows the DOCUMENT: an update that keeps it keeps the clause.
-	if _, err := st.UpdateMonitorByPrincipal(ctx, createdCanary, tokenActor, true); err != nil {
+	if _, err := st.UpdateMonitorByPrincipal(ctx, createdCanary, tokenActor, true, nil); err != nil {
 		t.Fatalf("update canary: %v", err)
 	}
 	rows = monitorAuditRows(t, st, ctx, orgID)
@@ -161,7 +161,7 @@ func TestAMonitorAuditTargetNamesTheDocumentAndNotItsContents(t *testing.T) {
 func TestAZeroValuedActorRefusesAMonitorWriteBeforeAnyStatement(t *testing.T) {
 	st, ctx, orgID, projID := auditIncidentFixture(t)
 	for _, actor := range []AuditActor{{}, {Label: "somebody"}} {
-		if _, err := st.CreateMonitorByPrincipal(ctx, auditedHTTPMonitor(projID), actor); err == nil {
+		if _, err := st.CreateMonitorWithLinksByPrincipal(ctx, auditedHTTPMonitor(projID), MonitorLinks{}, actor); err == nil {
 			t.Fatalf("actor %+v was accepted", actor)
 		}
 	}
@@ -180,7 +180,7 @@ func TestAZeroValuedActorRefusesAMonitorWriteBeforeAnyStatement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UpdateMonitorByPrincipal(ctx, seeded, AuditActor{}, true); err == nil {
+	if _, err := st.UpdateMonitorByPrincipal(ctx, seeded, AuditActor{}, true, nil); err == nil {
 		t.Fatal("update accepted a zero-valued actor")
 	}
 	if err := st.DeleteMonitorByPrincipal(ctx, seeded.ID, AuditActor{}); err == nil {
@@ -248,8 +248,14 @@ monitors: {}
 // then a stale read, so a region changed after the caller last looked is named as it IS at delete time.
 func TestTheDeleteAuditNamesTheLockedRowNotTheCallersCopy(t *testing.T) {
 	st, ctx, orgA, projA := auditIncidentFixture(t)
-	orgB, _ := st.CreateOrganization(ctx, "other", "Other")
-	projB, _ := st.CreateProject(ctx, orgB.ID, "other-api", "Other API")
+	orgB, err := st.CreateOrganization(ctx, "other", "Other")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	projB, err := st.CreateProject(ctx, orgB.ID, "other-api", "Other API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	a := auditedHTTPMonitor(projA)
 	a.Name = "monitor-a"
@@ -309,7 +315,7 @@ func TestTheUpdateAuditNamesTheStoredSlug(t *testing.T) {
 	edit := created
 	edit.Slug = "" // the caller does not repeat the slug
 	edit.Name = "renamed"
-	if _, err := st.UpdateMonitorByPrincipal(ctx, edit, tokenActor, true); err != nil {
+	if _, err := st.UpdateMonitorByPrincipal(ctx, edit, tokenActor, true, nil); err != nil {
 		t.Fatalf("update: %v", err)
 	}
 	rows := monitorAuditRows(t, st, ctx, orgID)

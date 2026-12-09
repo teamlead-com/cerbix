@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -34,9 +35,15 @@ func (s *Store) scanWebhook(row pgx.Row) (domain.Webhook, error) {
 
 // CreateWebhook inserts a webhook subscription (validated in domain). The signing
 // secret is encrypted at rest when a cipher is configured.
-func (s *Store) CreateWebhook(ctx context.Context, h domain.Webhook) (domain.Webhook, error) {
+//
+// Its `webhook.create` audit row is written in its transaction, naming the actor (iter-0232 round 7,
+// step 13).
+func (s *Store) CreateWebhook(ctx context.Context, h domain.Webhook, actor AuditActor) (domain.Webhook, error) {
 	if err := h.Validate(); err != nil {
 		return domain.Webhook{}, fmt.Errorf("store: invalid webhook: %w", err)
+	}
+	if err := actor.valid(); err != nil {
+		return domain.Webhook{}, err
 	}
 	var projID *string
 	if h.ProjectID != "" {
@@ -50,13 +57,30 @@ func (s *Store) CreateWebhook(ctx context.Context, h domain.Webhook) (domain.Web
 	// organization and the project in one statement.
 	var created domain.Webhook
 	err = s.insertUnderOrgTx(ctx, h.OrgID, "", func(tx pgx.Tx) error {
+		if h.ProjectID != "" {
+			if err := keyShareProjectOfOrgTx(ctx, tx, h.OrgID, h.ProjectID); err != nil {
+				return err
+			}
+		}
+		if err := keyShareActorTx(ctx, tx, actor); err != nil {
+			return err
+		}
 		var err error
 		created, err = s.scanWebhook(tx.QueryRow(ctx,
 			`INSERT INTO webhooks (org_id, project_id, url, secret, enabled, created_by)
 			 VALUES ($1,$2,$3,$4,$5,$6) RETURNING `+webhookColumns,
 			h.OrgID, projID, h.URL, encSecret, h.Enabled, h.CreatedBy))
-		return err
+		if err != nil {
+			return err
+		}
+		return insertAuditTx(ctx, tx, created.OrgID, actor, "webhook.create", created.AuditTarget())
 	})
+	if errors.Is(err, ErrProjectNotInOrganization) {
+		return domain.Webhook{}, err
+	}
+	if isOrgFKViolation(err, "webhooks") {
+		return domain.Webhook{}, ErrNotFound
+	}
 	if err != nil {
 		return domain.Webhook{}, fmt.Errorf("store: create webhook: %w", err)
 	}
@@ -120,28 +144,64 @@ func (s *Store) collectWebhooks(rows pgx.Rows) ([]domain.Webhook, error) {
 	return out, nil
 }
 
-// DeleteWebhook removes a webhook subscription.
-func (s *Store) DeleteWebhook(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM webhooks WHERE id = $1`, id)
-	if err != nil {
-		return fmt.Errorf("store: delete webhook: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+// DeleteWebhook removes a webhook subscription, or answers ErrNotFound. Its `webhook.delete` audit row
+// is written in its transaction, naming the actor and the webhook as it was deleted (iter-0232 round
+// 7, step 13).
+func (s *Store) DeleteWebhook(ctx context.Context, id string, actor AuditActor) error {
+	return s.webhookActTx(ctx, id, actor, "webhook.delete", "delete webhook", func(tx pgx.Tx) (domain.Webhook, string, error) {
+		h, err := s.scanWebhook(tx.QueryRow(ctx, `DELETE FROM webhooks WHERE id = $1 RETURNING `+webhookColumns, id))
+		return h, h.AuditTarget(), err
+	})
 }
 
 // SetWebhookEnabled pauses or resumes deliveries for a webhook. Disabled is
 // not deleted: the secret and config survive; delivery listing filters on
-// the flag already.
-func (s *Store) SetWebhookEnabled(ctx context.Context, id string, enabled bool) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE webhooks SET enabled = $2 WHERE id = $1`, id, enabled)
-	if err != nil {
-		return fmt.Errorf("store: set webhook enabled: %w", err)
+// the flag already. Its `webhook.toggle` audit row is written in its transaction, naming the actor
+// (iter-0232 round 7, step 13).
+func (s *Store) SetWebhookEnabled(ctx context.Context, id string, enabled bool, actor AuditActor) error {
+	return s.webhookActTx(ctx, id, actor, "webhook.toggle", "set webhook enabled", func(tx pgx.Tx) (domain.Webhook, string, error) {
+		h, err := s.scanWebhook(tx.QueryRow(ctx,
+			`UPDATE webhooks SET enabled = $2 WHERE id = $1 RETURNING `+webhookColumns, id, enabled))
+		return h, h.ToggleAuditTarget(enabled), err
+	})
+}
+
+// webhookActTx runs one write of a webhook row and its audit row in one transaction: the webhook's
+// organization (read unlocked: a webhook never changes its organization), then the actor, then the row
+// (lock_order.go). A webhook that does not exist is ErrNotFound.
+func (s *Store) webhookActTx(ctx context.Context, id string, actor AuditActor, action, what string,
+	write func(tx pgx.Tx) (domain.Webhook, string, error)) error {
+	if err := actor.valid(); err != nil {
+		return err
 	}
-	if tag.RowsAffected() == 0 {
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var orgID string
+		if pgUUIDText(id) {
+			err := tx.QueryRow(ctx, `SELECT org_id::text FROM webhooks WHERE id = $1`, id).Scan(&orgID)
+			if err != nil && !noRows(err) {
+				return fmt.Errorf("read the webhook's organization: %w", err)
+			}
+		}
+		if err := keyShareOrgTx(ctx, tx, orgID); err != nil {
+			return err
+		}
+		if err := keyShareActorTx(ctx, tx, actor); err != nil {
+			return err
+		}
+		h, target, err := write(tx)
+		if noRows(err) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		return insertAuditTx(ctx, tx, h.OrgID, actor, action, target)
+	})
+	if errors.Is(err, ErrNotFound) {
 		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("store: %s: %w", what, err)
 	}
 	return nil
 }

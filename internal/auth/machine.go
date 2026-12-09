@@ -150,6 +150,9 @@ func (a *Authenticator) principalFromJWT(ctx context.Context, raw string) (authz
 		return authz.Principal{}, false, err
 	}
 	principal, err := a.loadPrincipal(ctx, user.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return authz.Principal{}, false, nil // deleted after the upsert (iter-0232 round 7): 401
+	}
 	if err != nil {
 		return authz.Principal{}, false, err
 	}
@@ -157,6 +160,9 @@ func (a *Authenticator) principalFromJWT(ctx context.Context, raw string) (authz
 	// the row to human (and granted it) between the upsert and loadPrincipal's two reads. Machine
 	// → human is irreversible, so `machine` read now proves the memberships were a machine's.
 	again, err := a.store.GetUser(ctx, user.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return authz.Principal{}, false, nil // deleted while the principal was read (iter-0232 round 7): 401
+	}
 	if err != nil {
 		return authz.Principal{}, false, err
 	}

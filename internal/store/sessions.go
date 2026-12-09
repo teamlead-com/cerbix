@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Session is a server-side session. The raw token is never stored; only its
@@ -35,6 +38,12 @@ func (s *Store) CreateSession(ctx context.Context, userID, token string, expires
 		HashToken(token), userID, expiresAt).
 		Scan(&sess.ID, &sess.UserID, &sess.CreatedAt, &sess.ExpiresAt)
 	if err != nil {
+		// The person was deleted while they signed in (iter-0232 round 6, item 10): DeleteUser held
+		// their row, and the session's foreign key met it gone (23503). There is no one to sign in.
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == "sessions_user_id_fkey" {
+			return Session{}, fmt.Errorf("store: create session: the user was deleted: %w", ErrNotFound)
+		}
 		return Session{}, fmt.Errorf("store: create session: %w", err)
 	}
 	return sess, nil

@@ -146,7 +146,7 @@ func applyServiceAlertingTx(
 	switch {
 	case before.OwnsPaging && !next.OwnsPaging:
 		if _, err := closeServiceEpisodesTx(ctx, tx, asOf, serviceID, projectID, slug,
-			episodeCloseFilter{}, domain.CloseOwnershipDisabled); err != nil {
+			episodeCloseFilter{}, domain.CloseOwnershipDisabled, nil); err != nil {
 			return false, err
 		}
 	case pagingStatesChanged(before, next):
@@ -164,7 +164,7 @@ func applyServiceAlertingTx(
 		}
 		if err == nil && !next.Pages(domain.ServiceAlertState(announced)) {
 			if _, err := closeServiceEpisodesTx(ctx, tx, asOf, serviceID, projectID, slug,
-				episodeCloseFilter{signal: domain.ServiceSignalHealth}, domain.ClosePolicyChanged); err != nil {
+				episodeCloseFilter{signal: domain.ServiceSignalHealth}, domain.ClosePolicyChanged, nil); err != nil {
 				return false, err
 			}
 		}

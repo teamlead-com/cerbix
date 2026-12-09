@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/teamlead-com/cerbix/internal/store"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // TestProviderLeadershipFailover proves §12 anti-split-brain for a provider's advisory lock:
@@ -30,7 +31,10 @@ func TestProviderLeadershipFailover(t *testing.T) {
 	}
 	defer st.Close()
 
-	key := leaderKeyFor("failover-probe")
+	// A key of this run alone, outside every product range (testdb.LockKey): a fixed one —
+	// leaderKeyFor("failover-probe") — made two processes running this package against one
+	// database take each other's lock (iter-0232 item 30).
+	key := testdb.LockKey()
 
 	// Candidate A wins. The store closes with a defer, so A's release is a defer too, once-only so
 	// that the test can still release A early: a stop while A is held would otherwise keep its
@@ -90,13 +94,14 @@ func TestTwoLiveReplicasSingleLeaderAndFailover(t *testing.T) {
 
 	dir := t.TempDir() // empty: no bundles to apply, leadership is the only concern
 	const name = "two-live-replica-probe"
+	key := testdb.LockKey() // both replicas elect on it; it is this run's alone (iter-0232 item 30)
 
 	// Two independent replicas: each its own context (so we can kill one) and status registry.
 	newReplica := func() (*Provider, *StatusRegistry) {
 		reg := NewStatusRegistry()
 		p := testProvider(dir, NewStoreApplier(st))
 		p.name = name
-		p.leaderKey = leaderKeyFor(name)
+		p.leaderKey = key
 		p.leaderCheckEvery = 80 * time.Millisecond
 		p.pollEvery = 40 * time.Millisecond
 		p.resync = 30 * time.Second

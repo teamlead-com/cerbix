@@ -278,16 +278,8 @@ func parseChangeHorizon(s string) (time.Duration, string, bool) {
 
 // ── path parameters, principal, bounds ───────────────────────────────────────────────────────
 
-// incidentIDParam follows serviceIDParam's convention: transport owns the format, so a malformed
-// id is 400 here and the store never sees a value PostgreSQL would refuse with a cast error.
-func incidentIDParam(w http.ResponseWriter, r *http.Request) (string, bool) {
-	id := r.PathValue("incidentID")
-	if !serviceUUIDPattern.MatchString(id) {
-		writeError(w, http.StatusBadRequest, "incidentID must be a UUID")
-		return "", false
-	}
-	return id, true
-}
+// The incident's id in the path is held to the one rule for an id before the handler runs
+// (idCheckedMux), so the store never sees a value PostgreSQL would refuse with a cast error.
 
 // changeAdmit takes the §5a bounds for this request — the record pool (permits and both rate
 // buckets) when `record` is true, the read pool (permits only) otherwise — and writes the 429
@@ -413,10 +405,7 @@ func (h *Handler) recordChange(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	if h.change == nil {
 		// The clock bounds below are the limiter's; without WithChange there is nothing to bound
 		// the record with, and the route answers as changeAdmit would.
@@ -456,8 +445,16 @@ func (h *Handler) recordChange(w http.ResponseWriter, r *http.Request) {
 		MaxPast:    h.change.limits.MaxPast,
 		MaxFuture:  h.change.limits.MaxFuture,
 	}
-	if req.DecisionID != nil {
-		id := domain.NormalizeChangeText(*req.DecisionID)
+	// An optional id, judged by the one rule as sent, before any normalization (iter-0232 round 6,
+	// the owner's word on round 5's default 15): "" is the field left out; white space alone, or a
+	// UUID with white space at its ends, is not UUID text — the rule's malformed id. A UUID that is no
+	// decision of this service (not a UUIDv7, or none recorded) stays `decision_unknown` below.
+	if req.DecisionID != nil && *req.DecisionID != "" {
+		id := *req.DecisionID
+		if sentence := h.idRefusal(&id); sentence != "" {
+			h.changeRecordReject(w, changeErrBodyInvalid, sentence)
+			return
+		}
 		in.DecisionID = &id
 	}
 	if req.OccurredAt == nil {
@@ -546,10 +543,7 @@ func (h *Handler) listChanges(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	q := r.URL.Query()
 	fromS, toS := q.Get("from"), q.Get("to")
 	if fromS == "" || toS == "" {
@@ -639,10 +633,7 @@ func (h *Handler) compareChange(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	q := r.URL.Query()
 	source := domain.NormalizeChangeText(q.Get("source"))
 	if err := domain.ValidateChangeSource(source); err != nil {
@@ -686,10 +677,7 @@ func (h *Handler) listIncidentChanges(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	incidentID, ok := incidentIDParam(w, r)
-	if !ok {
-		return
-	}
+	incidentID := r.PathValue("incidentID")
 	release, ok := h.changeAdmit(w, r, false)
 	if !ok {
 		return

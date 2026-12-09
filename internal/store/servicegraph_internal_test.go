@@ -155,7 +155,10 @@ func TestServiceGraphValidation(t *testing.T) {
 		t.Errorf("self dependency error = %v, want ErrServiceGraphForeign", err)
 	}
 	// foreign project
-	org2, _ := st.CreateOrganization(ctx, "other", "Other")
+	org2, err := st.CreateOrganization(ctx, "other", "Other")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
 	proj2, err := st.CreateProject(ctx, org2.ID, "other", "Other")
 	if err != nil {
 		t.Fatalf("project2: %v", err)
@@ -284,7 +287,7 @@ func TestEdgeWriteCreatesNoRevisionNoEpoch(t *testing.T) {
 	f := seedDeclaration(t, st, ctx)
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "t"}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "t"}, fixtureActor); err != nil {
 		t.Fatalf("declaration: %v", err)
 	}
 	other, err := st.CreateService(ctx, domain.Service{ProjectID: f.projectID, Slug: "upstream", Name: "upstream"})
@@ -319,7 +322,10 @@ func TestEdgeWriteCreatesNoRevisionNoEpoch(t *testing.T) {
 func TestServiceGraphTenancyBySchema(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
 	f := seedGraph(t, st, ctx, 1)
-	org2, _ := st.CreateOrganization(ctx, "other", "Other")
+	org2, err := st.CreateOrganization(ctx, "other", "Other")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
 	proj2, err := st.CreateProject(ctx, org2.ID, "other", "Other")
 	if err != nil {
 		t.Fatalf("project2: %v", err)
@@ -350,7 +356,7 @@ func TestDeleteServicePinnedByFileEdge(t *testing.T) {
 	}
 
 	// UI-owned dependent: the target deletes fine (edges cascade).
-	if err := st.DeleteService(ctx, f.projectID, f.svc["s1"]); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, f.svc["s1"], fixtureActor); err != nil {
 		t.Fatalf("unpinned delete: %v", err)
 	}
 	var edges int
@@ -375,7 +381,7 @@ func TestDeleteServicePinnedByFileEdge(t *testing.T) {
 		f.svc["s0"], f.projectID); err != nil {
 		t.Fatalf("manage: %v", err)
 	}
-	err = st.DeleteService(ctx, f.projectID, tgt.ID)
+	err = st.DeleteService(ctx, f.projectID, tgt.ID, fixtureActor)
 	var pinned ErrServicePinnedByFile
 	if !errors.As(err, &pinned) {
 		t.Fatalf("pinned delete error = %v, want ErrServicePinnedByFile", err)
@@ -391,7 +397,7 @@ func TestDeleteServicePinnedByFileEdge(t *testing.T) {
 		`UPDATE managed_services SET orphaned_at = now() WHERE service_id = $1`, f.svc["s0"]); err != nil {
 		t.Fatalf("orphan: %v", err)
 	}
-	err = st.DeleteService(ctx, f.projectID, tgt.ID)
+	err = st.DeleteService(ctx, f.projectID, tgt.ID, fixtureActor)
 	if !errors.As(err, &pinned) {
 		t.Fatalf("orphaned-dependent delete error = %v, want ErrServicePinnedByFile — an orphan is still file-owned desired state", err)
 	}
@@ -562,7 +568,10 @@ func TestReplaceServiceDependenciesRefusesFileOwned(t *testing.T) {
 func TestCreateServiceWithDependenciesIsAtomic(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
 	f := seedGraph(t, st, ctx, 1)
-	org2, _ := st.CreateOrganization(ctx, "other", "Other")
+	org2, err := st.CreateOrganization(ctx, "other", "Other")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
 	proj2, err := st.CreateProject(ctx, org2.ID, "other", "Other")
 	if err != nil {
 		t.Fatalf("project2: %v", err)
@@ -680,7 +689,7 @@ func TestServiceGraphEdgeCarriesOwnership(t *testing.T) {
 		t.Fatalf("file-owned dependent = %+v, want managed_by file:shop.yaml", v.DependedOnBy)
 	}
 	// The pin the chip predicts is real: deleting s0 is refused, naming that provider.
-	err = st.DeleteService(ctx, f.projectID, f.svc["s0"])
+	err = st.DeleteService(ctx, f.projectID, f.svc["s0"], fixtureActor)
 	var pinned ErrServicePinnedByFile
 	if !errors.As(err, &pinned) || pinned.Provider != "file:shop.yaml" {
 		t.Fatalf("delete of the pinned target = %v, want the 409 the chip predicts", err)

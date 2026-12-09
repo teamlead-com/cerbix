@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { api } from "@/api/client";
+import { refusalText, refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import { useSession } from "@/stores/session";
 import { useWorkspace } from "@/stores/workspace";
@@ -68,7 +69,7 @@ async function load() {
     // iter-0230 (D-0295) E: a refusal is any error answer, one with an empty body included; only a 403
     // is about rights — any other is said as a rejected read is. Round 2 (P2-3): so is a 2xx answer
     // without a body, which is no list.
-    if (res.error !== undefined || res.response?.ok === false || res.data === undefined) {
+    if (unread(res)) {
       error.value = res.response?.status === 403 ? "You need global-admin rights to view users." : "Could not load users.";
       users.value = [];
       return;
@@ -90,12 +91,15 @@ async function toggleAdmin(u: AdminUser) {
       params: { path: { userID: u.id! } },
       body: { is_global_admin: !u.is_global_admin },
     });
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       actionError.value = (res.error as { error?: string })?.error || "Could not change the global-admin flag.";
       return;
     }
     const idx = users.value.findIndex((x) => x.id === u.id);
     if (idx >= 0) users.value[idx].is_global_admin = res.data.is_global_admin;
+  } catch {
+    // iter-0232 round 3, item 8: a rejected request is said, never left as an unhandled rejection.
+    actionError.value = "Could not change the global-admin flag.";
   } finally {
     busyId.value = "";
   }
@@ -108,11 +112,14 @@ async function removeUser(u: AdminUser) {
     const res = await api.DELETE("/api/v1/admin/users/{userID}", {
       params: { path: { userID: u.id! } },
     });
-    if (res.error) {
-      actionError.value = (res.error as { error?: string })?.error || "Could not delete the user.";
+    // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too — the user stays listed.
+    if (refused(res)) {
+      actionError.value = refusalText(res, "Could not delete the user.");
     } else {
       users.value = users.value.filter((x) => x.id !== u.id);
     }
+  } catch {
+    actionError.value = "Could not delete the user.";
   } finally {
     busyId.value = "";
     confirmDeleteId.value = "";
@@ -171,11 +178,16 @@ async function submitAdd() {
   const failedPicks: { org_id: string; role: Role }[] = [];
   try {
     for (const p of picks.value) {
-      const res = await api.POST("/api/v1/organizations/{orgID}/members", {
-        params: { path: { orgID: p.org_id } },
-        body: { user_id: u.id, role: p.role },
-      });
-      if (res.error || !res.data) failedPicks.push(p);
+      try {
+        const res = await api.POST("/api/v1/organizations/{orgID}/members", {
+          params: { path: { orgID: p.org_id } },
+          body: { user_id: u.id, role: p.role },
+        });
+        if (refused(res) || !res.data) failedPicks.push(p);
+      } catch {
+        // A rejected request is that pick's failure (iter-0232 round 3, item 8).
+        failedPicks.push(p);
+      }
     }
     await load(); // refresh membership chips (partial success included)
     if (failedPicks.length) {

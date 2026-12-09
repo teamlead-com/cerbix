@@ -42,6 +42,15 @@ func (h *Handler) alertmanagerWebhook(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &payload) {
 		return
 	}
+	// Every text of the batch is held to what PostgreSQL's text can hold before the first alert is
+	// acted on (iter-0232 round 4): a NUL or bytes that are not UTF-8 in any alert — its status, its
+	// fingerprint, a label's or an annotation's key or value — is 400 for the whole batch, which then
+	// writes nothing. Checked one by one instead, the alerts before it were opened and committed and
+	// the answer still said the batch was refused.
+	if alertmanagerBatchUnstorable(payload) {
+		writeError(w, http.StatusBadRequest, unstorableTextSentence)
+		return
+	}
 
 	var opened, resolved, ignored int
 	for _, a := range payload.Alerts {
@@ -61,6 +70,10 @@ func (h *Handler) alertmanagerWebhook(w http.ResponseWriter, r *http.Request) {
 		case "resolved":
 			did, err := h.resolveExternalIncident(r, proj.ID, key, legacy, p.UserID, auditActor(p))
 			if err != nil {
+				// The project, and its incidents with it, deleted after projectAccess (iter-0232 round 7).
+				if targetGone(w, err) {
+					return
+				}
 				h.serverError(w, "alertmanager_resolve", err)
 				return
 			}
@@ -72,6 +85,9 @@ func (h *Handler) alertmanagerWebhook(w http.ResponseWriter, r *http.Request) {
 		case "firing", "":
 			did, err := h.openExternalIncident(r, proj.ID, key, legacy, a, p.UserID, auditActor(p))
 			if err != nil {
+				if targetGone(w, err) { // the project deleted after projectAccess (iter-0232 round 7)
+					return
+				}
 				h.serverError(w, "alertmanager_open", err)
 				return
 			}
@@ -85,6 +101,24 @@ func (h *Handler) alertmanagerWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"opened": opened, "resolved": resolved, "ignored": ignored})
+}
+
+// alertmanagerBatchUnstorable reports a batch with a text PostgreSQL's text cannot hold anywhere in
+// it (unstorableText).
+func alertmanagerBatchUnstorable(payload alertmanagerPayload) bool {
+	for _, a := range payload.Alerts {
+		if unstorableText(a.Status) || unstorableText(a.Fingerprint) {
+			return true
+		}
+		for _, m := range []map[string]string{a.Labels, a.Annotations} {
+			for k, v := range m {
+				if unstorableText(k) || unstorableText(v) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // openExternalIncident opens an incident for a firing alert unless one is already

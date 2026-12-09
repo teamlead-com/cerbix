@@ -159,7 +159,11 @@ func (h *Handler) incidentHistoryAuthed(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	req, ok := parseHistoryRequest(w, r, time.Now())
+	now, ok := h.pageNow(w, r)
+	if !ok {
+		return
+	}
+	req, ok := parseHistoryRequest(w, r, now)
 	if !ok {
 		return
 	}
@@ -174,7 +178,11 @@ func (h *Handler) incidentHistoryPublic(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	req, ok := parseHistoryRequest(w, r, time.Now())
+	now, ok := h.pageNow(w, r)
+	if !ok {
+		return
+	}
+	req, ok := parseHistoryRequest(w, r, now)
 	if !ok {
 		return
 	}

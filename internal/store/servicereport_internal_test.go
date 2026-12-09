@@ -298,7 +298,7 @@ func TestReportSegmentsRevisionsAndEpochsDifferently(t *testing.T) {
 	// A second REVISION (drop redis from monitors — sli unchanged) and its epoch.
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: []string{f.http},
-	}, 1, DeclarationOptions{CreatedBy: "op"}); err != nil {
+	}, 1, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 		t.Fatalf("revision 2: %v", err)
 	}
 	var epoch2, revision2 string
@@ -640,7 +640,7 @@ func TestReportWithoutSLIHasNoSLO(t *testing.T) {
 	f := seedDeclaration(t, st, ctx)
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: nil,
-	}, 0, DeclarationOptions{CreatedBy: "op"}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 		t.Fatalf("empty-sli declaration: %v", err)
 	}
 	rep, err := st.ServiceReliabilityReport(ctx, f.projectID, f.serviceID, testWindow(30))
@@ -680,7 +680,7 @@ func TestReportDiagnosticMonitorChangesNoNumber(t *testing.T) {
 	// redis joins monitors[] only; the SLI is untouched.
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: []string{f.http},
-	}, 1, DeclarationOptions{CreatedBy: "op"}); err != nil {
+	}, 1, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 		t.Fatalf("diagnostic declaration: %v", err)
 	}
 	var hashAfter string
@@ -913,7 +913,7 @@ func TestServiceHealthNowIncludesBreakpointsAtAsOf(t *testing.T) {
 	if _, err := st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: mStart, EndsAt: mStart.Add(30 * time.Minute), Reason: "boundary",
-	}, "", 90*24*time.Hour); err != nil {
+	}, "", 90*24*time.Hour, fixtureActor); err != nil {
 		t.Fatalf("window: %v", err)
 	}
 	beat(t, st, ctx, f.http, time.Now().UTC().Truncate(time.Microsecond), true) // fresh going into the boundary
@@ -940,7 +940,7 @@ func TestServiceHealthNowSurvivesSubMicrosecondDeadlines(t *testing.T) {
 			MissingData: domain.MissingBad,
 			Freshness:   domain.FreshnessPolicy{ActiveMultiplier: 3, ActiveFloor: 90*time.Second + 500*time.Nanosecond},
 		},
-	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: time.Now().UTC().Add(-2 * time.Hour)}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: time.Now().UTC().Add(-2 * time.Hour)}, fixtureActor); err != nil {
 		t.Fatalf("declare: %v", err)
 	}
 	rf := reportFixture{declFixture: f}
@@ -1150,7 +1150,7 @@ func TestSeriesExistenceAndDataShareOneSnapshot(t *testing.T) {
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // read-only
 
-	if err := st.DeleteService(ctx, f.projectID, f.serviceID); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, f.serviceID, fixtureActor); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 

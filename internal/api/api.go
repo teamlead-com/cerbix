@@ -27,28 +27,28 @@ type Store interface {
 	ListOrganizationsForUser(ctx context.Context, userID string) ([]domain.Organization, error)
 	CreateOrganization(ctx context.Context, slug, name string) (domain.Organization, error)
 	GetOrganization(ctx context.Context, id string) (domain.Organization, error)
-	DeleteOrganization(ctx context.Context, orgID string) error
+	DeleteOrganization(ctx context.Context, orgID string, actor store.AuditActor) error
 	ListProjectsByOrg(ctx context.Context, orgID string) ([]domain.Project, error)
 	CreateProject(ctx context.Context, orgID, slug, name string) (domain.Project, error)
 	GetProject(ctx context.Context, id string) (domain.Project, error)
 	SetProjectDefaultIncidentImpact(ctx context.Context, projectID string, impact domain.IncidentImpact, actor store.AuditActor) (domain.Project, error)
-	DeleteProject(ctx context.Context, orgID, projectID string) error
-	CreateMembership(ctx context.Context, m domain.Membership) (domain.Membership, error)
+	DeleteProject(ctx context.Context, orgID, projectID string, actor store.AuditActor) error
+	CreateMembership(ctx context.Context, m domain.Membership, actor store.AuditActor) (domain.Membership, error)
 	ListOrgMembers(ctx context.Context, orgID string) ([]domain.Member, error)
 	GetMembership(ctx context.Context, id string) (domain.Membership, error)
-	UpdateMembershipRole(ctx context.Context, id string, role domain.Role) (domain.Membership, error)
-	DeleteMembership(ctx context.Context, id string) error
+	UpdateMembershipRole(ctx context.Context, id string, role domain.Role, actor store.AuditActor) (domain.Membership, error)
+	DeleteMembership(ctx context.Context, id string, actor store.AuditActor) (domain.Membership, error)
 	ListProjectMembers(ctx context.Context, projectID string) ([]domain.Member, error)
 	ListProjectInheritedMembers(ctx context.Context, projectID string) ([]domain.InheritedMember, error)
-	CreateProjectMembership(ctx context.Context, projectID, userID string, role domain.Role) (domain.Membership, error)
-	UpdateProjectMembershipRole(ctx context.Context, projectID, id string, role domain.Role) (domain.Membership, error)
-	DeleteProjectMembership(ctx context.Context, projectID, id string) (domain.Membership, error)
+	CreateProjectMembership(ctx context.Context, projectID, userID string, role domain.Role, actor store.AuditActor) (domain.Membership, error)
+	UpdateProjectMembershipRole(ctx context.Context, projectID, id string, role domain.Role, actor store.AuditActor) (domain.Membership, error)
+	DeleteProjectMembership(ctx context.Context, projectID, id string, actor store.AuditActor) (domain.Membership, error)
 	CountOrgAdmins(ctx context.Context, orgID string) (int, error)
 	GetUser(ctx context.Context, id string) (domain.User, error)
 	GetUserByEmail(ctx context.Context, email string) (domain.User, error)
 	ListAllUsers(ctx context.Context, q string) ([]domain.AdminUser, error)
-	SetGlobalAdmin(ctx context.Context, id string, admin bool) error
-	DeleteUser(ctx context.Context, id string) error
+	SetGlobalAdminByPrincipal(ctx context.Context, id string, admin bool, actor store.AuditActor) error
+	DeleteUser(ctx context.Context, id string, actor store.AuditActor) error
 	CountGlobalAdmins(ctx context.Context) (int, error)
 	ListMonitorsByProject(ctx context.Context, projectID string) ([]domain.Monitor, error)
 	// ListMonitorsByProjectForWriter is the same list for a principal already authorized to
@@ -58,15 +58,17 @@ type Store interface {
 	GetMonitorForWriter(ctx context.Context, id string) (domain.Monitor, error)
 	ListRegions(ctx context.Context) ([]string, error)
 	// FR-026 §10 (D-0233): the three monitor writers take the principal. There is no unaudited form.
-	CreateMonitorByPrincipal(ctx context.Context, m domain.Monitor, actor store.AuditActor) (domain.Monitor, error)
-	UpdateMonitorByPrincipal(ctx context.Context, m domain.Monitor, actor store.AuditActor, configSubmitted bool) (domain.Monitor, error)
+	// The create writes the monitor, its dependency parents and its channel links in one
+	// transaction (iter-0232 round 4, item 7).
+	CreateMonitorWithLinksByPrincipal(ctx context.Context, m domain.Monitor, links store.MonitorLinks, actor store.AuditActor) (domain.Monitor, error)
+	CreateMonitorSetByPrincipal(ctx context.Context, members []store.MonitorDraft, composite store.MonitorDraft, actor store.AuditActor) (domain.Monitor, []domain.Monitor, error)
+	UpdateMonitorByPrincipal(ctx context.Context, m domain.Monitor, actor store.AuditActor, configSubmitted bool, dependsOn *[]string) (domain.Monitor, error)
 	GetMonitor(ctx context.Context, id string) (domain.Monitor, error)
 	GetMonitorByPushToken(ctx context.Context, token string) (domain.Monitor, time.Time, error)
 	DeleteMonitorByPrincipal(ctx context.Context, id string, actor store.AuditActor) error
 	MonitorProvenance(ctx context.Context, monitorID string) (store.FileManagement, bool, error)
 	MonitorProvenanceBatch(ctx context.Context, monitorIDs []string) (map[string]store.FileManagement, error)
 	FileProviderDiagnostics(ctx context.Context, orgID string) ([]store.FileProviderDiagnostic, error)
-	ReplaceMonitorDependencies(ctx context.Context, monitorID, projectID string, parents []string) error
 	ListRecentHeartbeats(ctx context.Context, monitorID string, limit int) ([]domain.Heartbeat, error)
 	// FR-032 §13a. One page of a monitor's due windows plus the two facts that bound what the
 	// answer means. The project predicate is in the query's own SQL and not only in the handler
@@ -88,9 +90,9 @@ type Store interface {
 	// VerifiedUserPhoneNumber opens the ciphertext, and only for a verified number (P1).
 	// FR-041c §6.1: a code-issuing write takes the code's quota charge (nil: none), reserved before the
 	// code is stored and its Month set; a spent quota is a *domain.PhoneQuotaExceededError.
-	SetUserPhone(ctx context.Context, userID, number string, charge ...*domain.PhoneQuotaCharge) (domain.UserPhone, string, error)
-	VerifyUserPhone(ctx context.Context, userID, code string) (domain.UserPhone, error)
-	DeleteUserPhone(ctx context.Context, userID string) error
+	SetUserPhone(ctx context.Context, userID, number string, actor store.AuditActor, charge ...*domain.PhoneQuotaCharge) (domain.UserPhone, string, error)
+	VerifyUserPhone(ctx context.Context, userID, code string, actor store.AuditActor) (domain.UserPhone, error)
+	DeleteUserPhone(ctx context.Context, userID string, actor store.AuditActor) error
 	SetUserPhonePreferences(ctx context.Context, userID string, prefs domain.UserPhonePreferences) (domain.UserPhone, error)
 	GetUserPhone(ctx context.Context, userID string) (*domain.UserPhone, error)
 	VerifiedUserPhoneNumber(ctx context.Context, userID string) (string, error)
@@ -127,10 +129,10 @@ type Store interface {
 	ProjectSLAReportEnabled(ctx context.Context, projectID string) (bool, error)
 	GetOIDCSettings(ctx context.Context) (domain.OIDCSettings, error)
 	UpsertOIDCSettings(ctx context.Context, s domain.OIDCSettings) error
-	CreateMaintenanceWindowChecked(ctx context.Context, mw domain.MaintenanceWindow, previewID string, rawRetention time.Duration) (domain.MaintenanceWindow, error)
+	CreateMaintenanceWindowChecked(ctx context.Context, mw domain.MaintenanceWindow, previewID string, rawRetention time.Duration, actor store.AuditActor) (domain.MaintenanceWindow, error)
 	PreviewMutationOf(ctx context.Context, projectID, monitorID, targetID string, mutation store.MaintenanceMutation, from, to time.Time, rawRetention time.Duration, createdBy string) (store.MaintenancePreview, error)
-	ArchiveMaintenanceWindow(ctx context.Context, projectID, id string) error
-	AnnulMaintenanceWindow(ctx context.Context, projectID, id, previewID string, rawRetention time.Duration) error
+	ArchiveMaintenanceWindow(ctx context.Context, projectID, id string, actor store.AuditActor) error
+	AnnulMaintenanceWindow(ctx context.Context, projectID, id, previewID string, rawRetention time.Duration, actor store.AuditActor) error
 	ListMaintenanceWindowsByProject(ctx context.Context, projectID string) ([]domain.MaintenanceWindow, error)
 	GetMaintenanceWindow(ctx context.Context, id string) (domain.MaintenanceWindow, error)
 	// FR-026 D3: two doors, and the API may only ever call the PRINCIPAL one. A forgotten actor is
@@ -165,10 +167,10 @@ type Store interface {
 	RecordAgentCapabilities(ctx context.Context, region, agentID string, credentialEnvelope int, credentialReady bool, workflowKinds []string, ledger int) error
 	RecordHistoricalResults(ctx context.Context, hbs []domain.Heartbeat) (inserted, skipped int, err error)
 	MonitorRegions(ctx context.Context, ids []string) (map[string]string, error)
-	CreateAgentToken(ctx context.Context, name, region, hash string) (domain.AgentToken, error)
+	CreateAgentToken(ctx context.Context, name, region, hash string, actor store.AuditActor) (domain.AgentToken, error)
 	ResolveAgentTokenRegion(ctx context.Context, hash string) (region string, ok bool, err error)
 	ListAgentTokens(ctx context.Context) ([]domain.AgentToken, error)
-	RevokeAgentToken(ctx context.Context, id string) error
+	RevokeAgentToken(ctx context.Context, id string, actor store.AuditActor) (bool, error)
 	CreateOnCallSchedule(ctx context.Context, sc domain.OnCallSchedule) (domain.OnCallSchedule, error)
 	GetOnCallSchedule(ctx context.Context, id string) (domain.OnCallSchedule, error)
 	ListOnCallSchedules(ctx context.Context, projectID string) ([]domain.OnCallSchedule, error)
@@ -232,21 +234,21 @@ type Store interface {
 	ListIncidentUpdates(ctx context.Context, incidentID string) ([]domain.IncidentUpdate, error)
 	UpsertPostmortemByPrincipal(ctx context.Context, incidentID, body, author string, actor store.AuditActor) (domain.Postmortem, error)
 	GetPostmortem(ctx context.Context, incidentID string) (domain.Postmortem, error)
-	CreateStatusPage(ctx context.Context, sp domain.StatusPage) (domain.StatusPage, error)
-	UpdateStatusPage(ctx context.Context, sp domain.StatusPage) (domain.StatusPage, error)
-	DeleteStatusPage(ctx context.Context, id string) error
+	CreateStatusPage(ctx context.Context, sp domain.StatusPage, actor store.AuditActor) (domain.StatusPage, error)
+	UpdateStatusPage(ctx context.Context, sp domain.StatusPage, actor store.AuditActor) (domain.StatusPage, error)
+	DeleteStatusPage(ctx context.Context, id string, actor store.AuditActor) error
 	GetStatusPage(ctx context.Context, id string) (domain.StatusPage, error)
 	GetStatusPageBySlug(ctx context.Context, slug string) (domain.StatusPage, error)
 	ListStatusPagesByOrg(ctx context.Context, orgID string) ([]domain.StatusPage, error)
-	CreateComponent(ctx context.Context, c domain.Component) (domain.Component, error)
+	CreateComponent(ctx context.Context, c domain.Component, actor store.AuditActor) (domain.Component, error)
 	ListComponentsByPage(ctx context.Context, pageID string) ([]domain.Component, error)
 	// StatusPageProjectIDs is the ONE owner of "which projects does this page report" (D-0180).
 	// The render, the feed and the subscriber fan-out all derive from it, in both directions.
 	StatusPageProjectIDs(ctx context.Context, pageID string) ([]string, error)
 	GetComponent(ctx context.Context, id string) (domain.Component, error)
-	DeleteComponent(ctx context.Context, id string) error
+	DeleteComponent(ctx context.Context, id string, actor store.AuditActor) error
 	// FR-021 §15.0/§15.5 — the status-page service projection and the composite lifecycle.
-	UpdateComponent(ctx context.Context, orgID string, c domain.Component) (domain.Component, error)
+	UpdateComponent(ctx context.Context, orgID string, c domain.Component, actor store.AuditActor) (domain.Component, error)
 	// ONE page-scoped snapshot over (project, service) pairs, plus three set-wise monitor reads:
 	// an org-level page spans projects, so a per-project batch was never one snapshot ([314] P1-3).
 	ServicePageProjections(ctx context.Context, refs []store.ServiceRef, withHistory bool) (map[string]store.ServicePageProjection, error)
@@ -261,20 +263,21 @@ type Store interface {
 	ListOpenIncidentsByProject(ctx context.Context, projectID string) ([]domain.Incident, error)
 	// The page's incident/maintenance context, batched across ALL its projects: an org page spans
 	// projects, and a per-project loop made the unauthenticated render O(projects) ([318] P1-1).
+	DatabaseNow(ctx context.Context) (time.Time, error)
 	IncidentsForPage(ctx context.Context, projectIDs []string, since, until time.Time, recentLimit int) (store.PageIncidents, error)
 	IncidentHistory(ctx context.Context, projectIDs []string, since, until, monthStart, monthEnd time.Time, after *store.HistoryCursor, limit int) (store.IncidentHistoryPage, error)
 	MaintenanceForPage(ctx context.Context, projectIDs []string, now time.Time) ([]domain.MaintenanceWindow, error)
 	IncidentTimelines(ctx context.Context, incidentIDs []string) (map[string][]domain.IncidentUpdate, error)
 	PostmortemsForIncidents(ctx context.Context, incidentIDs []string) (map[string]domain.Postmortem, error)
-	CreateApiToken(ctx context.Context, t domain.ApiToken, hash string) (domain.ApiToken, error)
+	CreateApiToken(ctx context.Context, t domain.ApiToken, hash string, actor store.AuditActor) (domain.ApiToken, error)
 	ListApiTokensByOrg(ctx context.Context, orgID string) ([]domain.ApiToken, error)
 	GetApiToken(ctx context.Context, id string) (domain.ApiToken, error)
-	DeleteApiToken(ctx context.Context, id string) error
-	CreateWebhook(ctx context.Context, h domain.Webhook) (domain.Webhook, error)
+	DeleteApiToken(ctx context.Context, id string, actor store.AuditActor) error
+	CreateWebhook(ctx context.Context, h domain.Webhook, actor store.AuditActor) (domain.Webhook, error)
 	GetWebhook(ctx context.Context, id string) (domain.Webhook, error)
-	SetWebhookEnabled(ctx context.Context, id string, enabled bool) error
+	SetWebhookEnabled(ctx context.Context, id string, enabled bool, actor store.AuditActor) error
 	ListWebhooksByOrg(ctx context.Context, orgID string) ([]domain.Webhook, error)
-	DeleteWebhook(ctx context.Context, id string) error
+	DeleteWebhook(ctx context.Context, id string, actor store.AuditActor) error
 	CreateNotificationChannel(ctx context.Context, ch domain.NotificationChannel) (domain.NotificationChannel, error)
 	GetNotificationChannel(ctx context.Context, id string) (domain.NotificationChannel, error)
 	UpdateNotificationChannel(ctx context.Context, ch domain.NotificationChannel) (domain.NotificationChannel, error)
@@ -285,21 +288,20 @@ type Store interface {
 	UnlinkMonitorChannel(ctx context.Context, monitorID, channelID string) error
 	ListMonitorChannels(ctx context.Context, monitorID string) ([]domain.NotificationChannel, error)
 	ListDeadOutbox(ctx context.Context, limit int) ([]domain.OutboxEventView, error)
-	ReplayDeadOutbox(ctx context.Context, id string) (int, error)
-	ReplayAllDeadOutbox(ctx context.Context) (int, error)
+	ReplayDeadOutbox(ctx context.Context, id string, actor store.AuditActor) (int, error)
+	ReplayAllDeadOutbox(ctx context.Context, actor store.AuditActor) (int, error)
 	Search(ctx context.Context, q string, limit int, scope store.SearchScope) ([]domain.SearchHit, error)
 	CreateSubscriber(ctx context.Context, sub domain.Subscriber) (domain.Subscriber, error)
 	ListSubscribersByPage(ctx context.Context, pageID string) ([]domain.Subscriber, error)
-	DeleteSubscriber(ctx context.Context, pageID, id string) error
+	DeleteSubscriber(ctx context.Context, pageID, id string, actor store.AuditActor) error
 	ConfirmSubscriber(ctx context.Context, token string) (domain.Subscriber, error)
 	DeleteSubscriberByToken(ctx context.Context, token string) error
 	EnqueueOutbox(ctx context.Context, topic string, payload []byte) error
-	RecordAudit(ctx context.Context, e domain.AuditEntry) error
 	// Project-scoped SLO objective (iter-0155). REPORTING ONLY — the schema refuses burn alerting
 	// on this scope, so neither method takes a burn argument.
 	GetProjectSLATarget(ctx context.Context, projectID, window string) (domain.SLATarget, error)
-	UpsertProjectSLATarget(ctx context.Context, projectID, window string, objective float64) (domain.SLATarget, error)
-	DeleteProjectSLATarget(ctx context.Context, projectID, window string) error
+	UpsertProjectSLATarget(ctx context.Context, projectID, window string, objective float64, actor store.AuditActor) (domain.SLATarget, error)
+	DeleteProjectSLATarget(ctx context.Context, projectID, window string, actor store.AuditActor) error
 	ListAuditByOrg(ctx context.Context, orgID string, limit int) ([]domain.AuditEntry, error)
 	// ListGlobalAudit reads the INSTANCE-level entries (org_id IS NULL) — a global admin's own
 	// history, which no org listing may widen into.
@@ -311,8 +313,8 @@ type Store interface {
 	ListServiceSummaries(ctx context.Context, projectID string) ([]store.ServiceSummary, error)
 	CreateService(ctx context.Context, svc domain.Service) (domain.Service, error)
 	ServiceDetail(ctx context.Context, projectID, serviceID string) (store.ServiceDetail, error)
-	PutServiceDeclaration(ctx context.Context, projectID, serviceID string, decl domain.ServiceDeclaration, expectedRevision int64, opts store.DeclarationOptions) (domain.DefinitionRevision, domain.EvaluationEpoch, error)
-	DeleteService(ctx context.Context, projectID, serviceID string) error
+	PutServiceDeclaration(ctx context.Context, projectID, serviceID string, decl domain.ServiceDeclaration, expectedRevision int64, opts store.DeclarationOptions, actor store.AuditActor) (domain.DefinitionRevision, domain.EvaluationEpoch, error)
+	DeleteService(ctx context.Context, projectID, serviceID string, actor store.AuditActor) error
 	// Service reliability reporting (FR-021 phase 2, iter-0141).
 	ServiceReliabilityReport(ctx context.Context, projectID, serviceID string, window sla.Window) (domain.ServiceWindowReport, error)
 	ServiceHealthNow(ctx context.Context, projectID, serviceID string) (domain.ServiceHealthNow, error)
@@ -334,7 +336,7 @@ type Store interface {
 	// The same question from the MONITOR's side: which of its own alerts a service is delivering
 	// instead, and who. Read through the delivery gate's own lookup, never re-derived.
 	MonitorDelegation(ctx context.Context, monitorID, projectID string) (store.MonitorDelegation, error)
-	UpdateServiceAlertPolicy(ctx context.Context, projectID, serviceID string, patch store.ServiceAlertPolicyPatch, actor store.AlertActor) (domain.ServiceAlertPolicy, error)
+	UpdateServiceAlertPolicy(ctx context.Context, projectID, serviceID string, patch store.ServiceAlertPolicyPatch, actor store.AuditActor) (domain.ServiceAlertPolicy, error)
 	SetServiceBurnAlerting(ctx context.Context, projectID, serviceID, window string, enabled bool, rules []domain.BurnRule, actor store.AlertActor) error
 	// Service impact graph + correlation reads (FR-021 phase 3, iter-0147).
 	GetServiceDependencies(ctx context.Context, projectID, serviceID string) (store.ServiceGraphView, error)
@@ -438,9 +440,12 @@ type PushRecorder interface {
 
 // Handler holds API dependencies.
 type Handler struct {
-	store       Store
-	logger      *slog.Logger
-	renderCache *statusPageCache
+	store  Store
+	logger *slog.Logger
+	// wellFormedID says which text names an entity: what PostgreSQL's uuid takes, unless the store
+	// says otherwise (idSyntax). The one rule for an id (requestvalues.go) asks it.
+	wellFormedID func(string) bool
+	renderCache  *statusPageCache
 	// historySlots bounds the uncached public incident-history renders in flight (iter-0203
 	// review R1-6): a cursor is any valid position, so cache keys are free to mint and the cache
 	// bounds memory, not work. One slot per render, independent of the key.
@@ -516,9 +521,13 @@ func New(store Store, logger *slog.Logger, minPasswordLen int) *Handler {
 	if minPasswordLen < 1 {
 		minPasswordLen = 8
 	}
-	return &Handler{store: store, logger: logger, minPasswordLen: minPasswordLen,
+	h := &Handler{store: store, logger: logger, minPasswordLen: minPasswordLen,
 		renderCache: newStatusPageCache(), historySlots: make(chan struct{}, historyRenderSlots),
-		inboundLimits: newInboundLimiter(time.Now)}
+		inboundLimits: newInboundLimiter(time.Now), wellFormedID: uuidIDText}
+	if syntax, ok := store.(idSyntax); ok {
+		h.wellFormedID = syntax.WellFormedID
+	}
+	return h
 }
 
 // effectiveMinPasswordLen resolves the live policy value, falling back to the
@@ -719,7 +728,10 @@ func (h *Handler) APIRouter() http.Handler {
 // Router registers all API routes (patterns carry the full /api/v1 prefix so the
 // handler can be mounted directly behind auth middleware).
 func (h *Handler) Router() *http.ServeMux {
-	mux := http.NewServeMux()
+	routes := http.NewServeMux()
+	// Every path id is checked before its handler runs (idCheckedMux): one rule for a malformed id.
+	// Then an organization the path names is checked to exist (orgCheckedMux).
+	mux := orgCheckedMux{idCheckedMux{routes, h}, h}
 	mux.HandleFunc("GET /api/v1/me", h.me)
 	mux.HandleFunc("GET /api/v1/version", h.version)
 	mux.HandleFunc("POST /api/v1/me/password", h.changePassword)
@@ -752,6 +764,7 @@ func (h *Handler) Router() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/regions", h.listRegions)
 	mux.HandleFunc("GET /api/v1/projects/{projectID}/monitors", h.listMonitors)
 	mux.HandleFunc("POST /api/v1/projects/{projectID}/monitors", h.createMonitor)
+	mux.HandleFunc("POST /api/v1/projects/{projectID}/monitor-sets", h.createMonitorSet)
 	mux.HandleFunc("POST /api/v1/projects/{projectID}/monitors/test", h.testMonitor)
 	mux.HandleFunc("GET /api/v1/monitors/{monitorID}", h.getMonitor)
 	mux.HandleFunc("PATCH /api/v1/monitors/{monitorID}", h.updateMonitor)
@@ -942,7 +955,7 @@ func (h *Handler) Router() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/admin/outbox/dead", h.listDeadOutbox)
 	mux.HandleFunc("POST /api/v1/admin/outbox/dead/replay-all", h.replayAllDeadOutbox)
 	mux.HandleFunc("POST /api/v1/admin/outbox/dead/{eventID}/replay", h.replayDeadOutbox)
-	return mux
+	return routes
 }
 
 // PublicRouter registers the unauthenticated status-page rendering endpoint. It

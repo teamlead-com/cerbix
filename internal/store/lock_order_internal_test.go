@@ -90,7 +90,7 @@ func newLockOrderTenant(t *testing.T, st *Store, ctx context.Context, projectID 
 		t.Fatal(err)
 	}
 	user := phoneUser(t, st, ctx, "lock-order@example.com")
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: user, OrgID: orgID, Role: domain.RoleOrgAdmin}); err != nil {
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: user, OrgID: orgID, Role: domain.RoleOrgAdmin}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	return lockOrderTenant{org: orgID, project: projectID, user: user,
@@ -210,9 +210,9 @@ func runLockOrderCasesOn(t *testing.T, storeFor func(t *testing.T) *Store, cases
 				// whenever PostgreSQL picked the deletion as its victim. These tests prove there is no
 				// cycle at all. A writer that is itself a retrying door is called through its one-pass
 				// body too; the attempt count below catches one that is not.
-				deletion := func(ctx context.Context) error { return st.deleteOrganizationOnce(ctx, r.org) }
+				deletion := func(ctx context.Context) error { return st.deleteOrganizationOnce(ctx, r.org, fixtureActor) }
 				if del == byProjectDeletion {
-					deletion = func(ctx context.Context) error { return st.deleteProjectOnce(ctx, r.org, r.project) }
+					deletion = func(ctx context.Context) error { return st.deleteProjectOnce(ctx, r.org, r.project, fixtureActor) }
 				}
 				attempts := countAttempts(t, st)
 				werr, derr := forceDeletionRace(t, st, ctx, hold, deletion, r.writer)
@@ -305,12 +305,12 @@ func TestAuditedWritersDoNotDeadlockWithDeletions(t *testing.T) {
 				return err
 			})
 		}},
-		{"CreateMonitorByPrincipal", org, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
+		{"CreateMonitorWithLinksByPrincipal", org, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
 			lt := newLockOrderTenant(t, st, ctx, "")
 			return lt.rig(func(ctx context.Context) error {
-				_, err := st.CreateMonitorByPrincipal(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: lt.project,
+				_, err := st.CreateMonitorWithLinksByPrincipal(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: lt.project,
 					Name: "web", Type: domain.MonitorHTTP, Target: "https://web.example.com/", IntervalSeconds: 60,
-					Region: domain.DefaultRegion, Enabled: true}, lt.actor)
+					Region: domain.DefaultRegion, Enabled: true}, MonitorLinks{}, lt.actor)
 				return err
 			})
 		}},
@@ -319,7 +319,7 @@ func TestAuditedWritersDoNotDeadlockWithDeletions(t *testing.T) {
 			m := newLockOrderMonitor(t, st, ctx, lt.project, "web")
 			m.Name = "web renamed"
 			return lt.rig(func(ctx context.Context) error {
-				_, err := st.UpdateMonitorByPrincipal(ctx, m, lt.actor, false)
+				_, err := st.UpdateMonitorByPrincipal(ctx, m, lt.actor, false, nil)
 				return err
 			})
 		}},
@@ -543,7 +543,7 @@ func TestServiceAndMaintenanceWritersDoNotDeadlockWithDeletions(t *testing.T) {
 			lt := newLockOrderTenant(t, st, ctx, f.projectID)
 			owns := true
 			return lt.rig(func(ctx context.Context) error {
-				_, err := st.UpdateServiceAlertPolicy(ctx, f.projectID, f.serviceID, ServiceAlertPolicyPatch{OwnsPaging: &owns}, lt.alert)
+				_, err := st.UpdateServiceAlertPolicy(ctx, f.projectID, f.serviceID, ServiceAlertPolicyPatch{OwnsPaging: &owns}, lt.actor)
 				return err
 			})
 		}},
@@ -610,14 +610,14 @@ func TestServiceAndMaintenanceWritersDoNotDeadlockWithDeletions(t *testing.T) {
 		{"DeleteService", org, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
 			lt := newLockOrderTenant(t, st, ctx, "")
 			svc := newLockOrderService(t, st, ctx, lt.project, "api")
-			return lt.rig(func(ctx context.Context) error { return st.deleteServiceOnce(ctx, lt.project, svc.ID) })
+			return lt.rig(func(ctx context.Context) error { return st.deleteServiceOnce(ctx, lt.project, svc.ID, lt.actor) })
 		}},
 		{"PutServiceDeclaration", org, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
 			f := seedDeclaration(t, st, ctx)
 			lt := newLockOrderTenant(t, st, ctx, f.projectID)
 			return lt.rig(func(ctx context.Context) error {
 				_, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
-					Monitors: []string{f.http, f.redis}, SLI: []string{f.http}}, 0, DeclarationOptions{CreatedBy: "op"})
+					Monitors: []string{f.http, f.redis}, SLI: []string{f.http}}, 0, DeclarationOptions{CreatedBy: "op"}, fixtureActor)
 				return err
 			})
 		}},
@@ -631,7 +631,7 @@ func TestServiceAndMaintenanceWritersDoNotDeadlockWithDeletions(t *testing.T) {
 			}
 			return lt.rig(func(ctx context.Context) error {
 				_, err := st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{ProjectID: f.projectID, MonitorID: f.http,
-					StartsAt: base, EndsAt: base.Add(5 * time.Minute), Reason: "last night"}, p.ID, rawRetention)
+					StartsAt: base, EndsAt: base.Add(5 * time.Minute), Reason: "last night"}, p.ID, rawRetention, fixtureActor)
 				return err
 			})
 		}},
@@ -644,7 +644,9 @@ func TestServiceAndMaintenanceWritersDoNotDeadlockWithDeletions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			return lt.rig(func(ctx context.Context) error { return st.ArchiveMaintenanceWindow(ctx, lt.project, w.ID) })
+			return lt.rig(func(ctx context.Context) error {
+				return st.ArchiveMaintenanceWindow(ctx, lt.project, w.ID, fixtureActor)
+			})
 		}},
 		// A window over unsealed time: the window, then the generation's upsert.
 		{"AnnulMaintenanceWindow/unsealed", proj, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
@@ -656,7 +658,7 @@ func TestServiceAndMaintenanceWritersDoNotDeadlockWithDeletions(t *testing.T) {
 				t.Fatal(err)
 			}
 			return lt.rig(func(ctx context.Context) error {
-				return st.AnnulMaintenanceWindow(ctx, lt.project, w.ID, "", rawRetention)
+				return st.AnnulMaintenanceWindow(ctx, lt.project, w.ID, "", rawRetention, fixtureActor)
 			})
 		}},
 		// A window over sealed time: the window, the preview, then the audit row.
@@ -673,7 +675,7 @@ func TestServiceAndMaintenanceWritersDoNotDeadlockWithDeletions(t *testing.T) {
 				t.Fatal(err)
 			}
 			return lt.rig(func(ctx context.Context) error {
-				return st.AnnulMaintenanceWindow(ctx, f.projectID, w.ID, p.ID, rawRetention)
+				return st.AnnulMaintenanceWindow(ctx, f.projectID, w.ID, p.ID, rawRetention, fixtureActor)
 			})
 		}},
 		// The repair of sealed buckets under a window applied after they sealed: the bucket rows, then
@@ -704,7 +706,7 @@ func newLockOrderPage(t *testing.T, st *Store, ctx context.Context, lt lockOrder
 	if projectScoped {
 		sp = domain.StatusPage{OrgID: lt.org, ProjectID: lt.project, Slug: "lo-project", Title: "Project", Visibility: domain.VisibilityPublic}
 	}
-	page, err := st.CreateStatusPage(ctx, sp)
+	page, err := st.CreateStatusPage(ctx, sp, fixtureActor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -721,17 +723,22 @@ func TestMonitorCanaryAndComponentWritersDoNotDeadlockWithDeletions(t *testing.T
 		return r
 	}
 	runLockOrderCases(t, []lockOrderCase{
-		// The monitor's dependency rows are deleted, then the inserts key-share the monitor.
-		{"ReplaceMonitorDependencies", both, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
+		// The dependency write inside an update (iter-0232 round 3, P1-3): the graph's advisory lock,
+		// the tenant, the monitor FOR UPDATE, then the monitor's dependency rows deleted and the parents
+		// key-shared. (The standalone dependency write had no product caller and was removed in
+		// iter-0232 round 5.)
+		{"UpdateMonitorByPrincipal/depends_on", both, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
 			lt := newLockOrderTenant(t, st, ctx, "")
 			m := newLockOrderMonitor(t, st, ctx, lt.project, "web")
 			x := newLockOrderMonitor(t, st, ctx, lt.project, "db")
 			y := newLockOrderMonitor(t, st, ctx, lt.project, "cache")
-			if err := st.ReplaceMonitorDependencies(ctx, m.ID, lt.project, []string{x.ID}); err != nil {
+			if err := st.ReplaceMonitorDependenciesForTest(ctx, m.ID, lt.project, []string{x.ID}); err != nil {
 				t.Fatal(err)
 			}
+			parents := []string{y.ID}
 			return onMonitor(lt.rig(func(ctx context.Context) error {
-				return st.ReplaceMonitorDependencies(ctx, m.ID, lt.project, []string{y.ID})
+				_, err := st.UpdateMonitorByPrincipal(ctx, m, lt.actor, false, &parents)
+				return err
 			}), m.ID)
 		}},
 		// The sweep deletes the monitor's own expired slot, then the insert key-shares the monitor.
@@ -759,16 +766,16 @@ func TestMonitorCanaryAndComponentWritersDoNotDeadlockWithDeletions(t *testing.T
 			}), m.ID)
 		}},
 		// The secret row is key-shared, then the monitor's insert key-shares the project.
-		{"CreateMonitorByPrincipal/secret", proj, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
+		{"CreateMonitorWithLinksByPrincipal/secret", proj, func(t *testing.T, st *Store, ctx context.Context) lockOrderRig {
 			withSecrets(t, st)
 			lt := newLockOrderTenant(t, st, ctx, "")
 			if _, err := st.CreateProjectSecret(ctx, lt.secret, lt.project, "app-db", "s3cret"); err != nil {
 				t.Fatal(err)
 			}
 			return lt.rig(func(ctx context.Context) error {
-				_, err := st.CreateMonitorByPrincipal(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: lt.project, Name: "db",
+				_, err := st.CreateMonitorWithLinksByPrincipal(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: lt.project, Name: "db",
 					Type: domain.MonitorPostgres, Target: "db:5432", IntervalSeconds: 60, TimeoutSeconds: 5, Enabled: true,
-					Config: map[string]string{"username": "cerbix", "database": "app", "password_ref": "app-db"}}, lt.actor)
+					Config: map[string]string{"username": "cerbix", "database": "app", "password_ref": "app-db"}}, MonitorLinks{}, lt.actor)
 				return err
 			})
 		}},
@@ -783,7 +790,7 @@ func TestMonitorCanaryAndComponentWritersDoNotDeadlockWithDeletions(t *testing.T
 			m := createRefMonitor(t, st, ctx, lt.project, "db", "app-db", true)
 			m.Config = map[string]string{"username": "cerbix", "database": "app", "password_ref": "app-db", "sslmode": "require"}
 			r := lt.rig(func(ctx context.Context) error {
-				_, err := st.UpdateMonitorByPrincipal(ctx, m, lt.actor, true)
+				_, err := st.UpdateMonitorByPrincipal(ctx, m, lt.actor, true, nil)
 				return err
 			})
 			r.holds = map[string]lockOrderHold{byProjectDeletion: holdMonitor(m.ID)}
@@ -796,7 +803,7 @@ func TestMonitorCanaryAndComponentWritersDoNotDeadlockWithDeletions(t *testing.T
 			m := newLockOrderMonitor(t, st, ctx, lt.project, "web")
 			page := newLockOrderPage(t, st, ctx, lt, false)
 			r := lt.rig(func(ctx context.Context) error {
-				_, err := st.CreateComponent(ctx, domain.Component{StatusPageID: page.ID, Name: "Web", MonitorID: m.ID})
+				_, err := st.CreateComponent(ctx, domain.Component{StatusPageID: page.ID, Name: "Web", MonitorID: m.ID}, fixtureActor)
 				return err
 			})
 			r.holds = map[string]lockOrderHold{byOrgDeletion: holdProject(lt.project)}
@@ -809,7 +816,7 @@ func TestMonitorCanaryAndComponentWritersDoNotDeadlockWithDeletions(t *testing.T
 			m := newLockOrderMonitor(t, st, ctx, lt.project, "web")
 			page := newLockOrderPage(t, st, ctx, lt, true)
 			return lt.rig(func(ctx context.Context) error {
-				_, err := st.CreateComponent(ctx, domain.Component{StatusPageID: page.ID, Name: "Web", MonitorID: m.ID})
+				_, err := st.CreateComponent(ctx, domain.Component{StatusPageID: page.ID, Name: "Web", MonitorID: m.ID}, fixtureActor)
 				return err
 			})
 		}},
@@ -820,7 +827,7 @@ func TestMonitorCanaryAndComponentWritersDoNotDeadlockWithDeletions(t *testing.T
 			lt := newLockOrderTenant(t, st, ctx, "")
 			m := newLockOrderMonitor(t, st, ctx, lt.project, "web")
 			page := newLockOrderPage(t, st, ctx, lt, true)
-			c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: page.ID, Name: "Web"})
+			c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: page.ID, Name: "Web"}, fixtureActor)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -878,11 +885,11 @@ func TestEvaluatorSignInAndFileApplyDoNotDeadlockWithDeletions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := st.CreateMembership(ctx, domain.Membership{UserID: machine.ID, OrgID: lt.org, Role: domain.RoleOrgAdmin}); err != nil {
+			if _, err := st.CreateMembership(ctx, domain.Membership{UserID: machine.ID, OrgID: lt.org, Role: domain.RoleOrgAdmin}, fixtureActor); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := st.CreateMembership(ctx, domain.Membership{UserID: machine.ID, OrgID: lt.org, ProjectID: lt.project,
-				Role: domain.RoleProjectAdmin}); err != nil {
+				Role: domain.RoleProjectAdmin}, fixtureActor); err != nil {
 				t.Fatal(err)
 			}
 			return lt.rig(func(ctx context.Context) error {
@@ -903,7 +910,7 @@ func TestEvaluatorSignInAndFileApplyDoNotDeadlockWithDeletions(t *testing.T) {
 			dp := mustDecodeStore(t, "format: 1\norganization: acme\nproject: payments\nmonitors:\n  api:\n    name: Payments API\n"+
 				"    type: http\n    target: https://payments.internal/health\n    interval: 30s\n    timeout: 5s\n")
 			return lt.rig(func(ctx context.Context) error {
-				_, err := st.ApplyFileManagedBundle(ctx, "platform", dp, "acme-payments.yaml", 0, 0, true)
+				_, err := st.ApplyFileManagedBundleForTest(ctx, "platform", dp, "acme-payments.yaml", 0, 0, true)
 				return err
 			})
 		}},
@@ -933,7 +940,7 @@ func TestUserDeletionDoesNotDeadlockWithDeletions(t *testing.T) {
 				u, lt.project).Scan(&membership); err != nil {
 				t.Fatal(err)
 			}
-			r := lt.rig(func(ctx context.Context) error { return st.deleteUserOnce(ctx, u) })
+			r := lt.rig(func(ctx context.Context) error { return st.deleteUserOnce(ctx, u, fixtureActor) })
 			hold := holdRow("memberships", membership)
 			r.holds = map[string]lockOrderHold{byOrgDeletion: hold, byProjectDeletion: hold}
 			return r
@@ -974,7 +981,7 @@ func TestOnCallAndServiceDeletionDoNotDeadlockWithDeletions(t *testing.T) {
 			lt := newLockOrderTenant(t, st, ctx, "")
 			svc := newLockOrderService(t, st, ctx, lt.project, "api")
 			page := newLockOrderPage(t, st, ctx, lt, true)
-			c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: page.ID, Name: "API", ServiceID: svc.ID})
+			c, err := st.CreateComponent(ctx, domain.Component{StatusPageID: page.ID, Name: "API", ServiceID: svc.ID}, fixtureActor)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -990,7 +997,7 @@ func TestOnCallAndServiceDeletionDoNotDeadlockWithDeletions(t *testing.T) {
 			if err := st.pool.QueryRow(ctx, `SELECT COALESCE(service_id::text, '') FROM components WHERE id = $1`, c.ID).Scan(&dormant); err != nil || dormant != svc.ID {
 				t.Fatalf("the fixture's binding is not dormant (%q): %v", dormant, err)
 			}
-			r := lt.rig(func(ctx context.Context) error { return st.deleteServiceOnce(ctx, lt.project, svc.ID) })
+			r := lt.rig(func(ctx context.Context) error { return st.deleteServiceOnce(ctx, lt.project, svc.ID, lt.actor) })
 			r.holds = map[string]lockOrderHold{byProjectDeletion: holdRow("status_pages", page.ID)}
 			return r
 		}},

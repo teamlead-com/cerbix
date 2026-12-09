@@ -41,7 +41,7 @@ func newPhoneChannelWorld(t *testing.T) phoneChannelWorld {
 		t.Fatal(err)
 	}
 	admin := phoneUser(t, st, ctx, "admin@example.com")
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: admin, OrgID: org.ID, Role: domain.RoleOrgAdmin}); err != nil {
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: admin, OrgID: org.ID, Role: domain.RoleOrgAdmin}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	w := phoneChannelWorld{st: st, ctx: ctx, c: c, org: org.ID, project: proj.ID, admin: admin,
@@ -80,7 +80,7 @@ func (w phoneChannelWorld) twilioFrom(t *testing.T, from string) {
 func (w phoneChannelWorld) member(t *testing.T, email string, role domain.Role) string {
 	t.Helper()
 	uid := phoneUser(t, w.st, w.ctx, email)
-	if _, err := w.st.CreateProjectMembership(w.ctx, w.project, uid, role); err != nil {
+	if _, err := w.st.CreateProjectMembership(w.ctx, w.project, uid, role, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	return uid
@@ -89,7 +89,7 @@ func (w phoneChannelWorld) member(t *testing.T, email string, role domain.Role) 
 func (w phoneChannelWorld) verifiedPhone(t *testing.T, userID, number string) {
 	t.Helper()
 	code := mustSetPhone(t, w.st, w.ctx, userID, number)
-	if _, err := w.st.VerifyUserPhone(w.ctx, userID, code); err != nil {
+	if _, err := w.st.VerifyUserPhone(w.ctx, userID, code, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -300,7 +300,7 @@ func TestPhoneChannelRecipientEligibility(t *testing.T) {
 	w := newPhoneChannelWorld(t)
 	viewer := w.member(t, "viewer@example.com", domain.RoleViewer)
 	orgEditor := phoneUser(t, w.st, w.ctx, "org-editor@example.com")
-	if _, err := w.st.CreateMembership(w.ctx, domain.Membership{UserID: orgEditor, OrgID: w.org, Role: domain.RoleEditor}); err != nil {
+	if _, err := w.st.CreateMembership(w.ctx, domain.Membership{UserID: orgEditor, OrgID: w.org, Role: domain.RoleEditor}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	globalAdmin, err := w.st.CreateLocalUser(w.ctx, "ga@example.com", "GA", "x", true)
@@ -313,7 +313,7 @@ func TestPhoneChannelRecipientEligibility(t *testing.T) {
 		RETURNING id::text`).Scan(&machine); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.st.CreateProjectMembership(w.ctx, w.project, machine, domain.RoleEditor); err != nil {
+	if _, err := w.st.CreateProjectMembership(w.ctx, w.project, machine, domain.RoleEditor, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 
@@ -444,7 +444,7 @@ func TestPhoneChannelDeliverableReasons(t *testing.T) {
 	if _, err := w.st.pool.Exec(w.ctx, `DELETE FROM memberships WHERE user_id = $1`, dave); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.st.DeleteUser(w.ctx, carol); err != nil {
+	if err := w.st.DeleteUser(w.ctx, carol, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	slack, err := w.st.CreateNotificationChannel(w.ctx, domain.NotificationChannel{ProjectID: w.project, Type: domain.ChannelSlack,
@@ -515,7 +515,7 @@ func TestDeleteUserDisablesTheirPhoneChannels(t *testing.T) {
 	mine := w.userChannel(t, domain.ChannelSMS, alice)
 	other := w.userChannel(t, domain.ChannelVoice, w.admin)
 
-	if err := w.st.DeleteUser(w.ctx, alice); err != nil {
+	if err := w.st.DeleteUser(w.ctx, alice, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	got := w.get(t, mine.ID)
@@ -526,7 +526,7 @@ func TestDeleteUserDisablesTheirPhoneChannels(t *testing.T) {
 	if o := w.get(t, other.ID); !o.Enabled || o.DisabledReason != "" {
 		t.Fatalf("another user's channel changed: %+v", o)
 	}
-	if err := w.st.DeleteUser(w.ctx, alice); !errors.Is(err, ErrNotFound) {
+	if err := w.st.DeleteUser(w.ctx, alice, fixtureActor); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("second delete: %v, want ErrNotFound", err)
 	}
 	// An update must give the channel a recipient again; a pause and a delete need none.
@@ -628,8 +628,12 @@ func TestPhoneChannelVerificationCodes(t *testing.T) {
 	if _, _, err := w.st.SendChannelVerificationCode(w.ctx, "00000000-0000-0000-0000-000000000001", w.admin); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("send to no channel: %v", err)
 	}
-	w.st.SendChannelVerificationCode(w.ctx, ch.ID, w.admin) //nolint:errcheck // 111111
-	w.st.SendChannelVerificationCode(w.ctx, ch.ID, w.admin) //nolint:errcheck // 222222 supersedes it
+	if _, _, err := w.st.SendChannelVerificationCode(w.ctx, ch.ID, w.admin); err != nil {
+		t.Fatalf("SendChannelVerificationCode: %v", err)
+	} //nolint:errcheck // 111111
+	if _, _, err := w.st.SendChannelVerificationCode(w.ctx, ch.ID, w.admin); err != nil {
+		t.Fatalf("SendChannelVerificationCode: %v", err)
+	} //nolint:errcheck // 222222 supersedes it
 	// A superseded code is judged against the newer one: incorrect, and the attempt is counted.
 	if _, err := w.st.VerifyChannelNumber(w.ctx, ch.ID, "111111", w.actor); !errors.Is(err, domain.ErrPhoneCodeIncorrect) {
 		t.Fatalf("superseded code: %v, want ErrPhoneCodeIncorrect", err)
@@ -663,7 +667,7 @@ func TestListPhoneRecipients(t *testing.T) {
 		RETURNING id::text`).Scan(&machine); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.st.CreateProjectMembership(w.ctx, w.project, machine, domain.RoleEditor); err != nil {
+	if _, err := w.st.CreateProjectMembership(w.ctx, w.project, machine, domain.RoleEditor, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	ga, err := w.st.CreateLocalUser(w.ctx, "ga@example.com", "GA", "x", true)
@@ -822,7 +826,7 @@ func TestDeleteUserSerializesWithPhoneChannelWrites(t *testing.T) {
 			_, err := w.patch(edit.ID, PhoneChannelPatch{Name: ptr("renamed")})
 			return err
 		})
-		run("delete user", func() error { return w.st.DeleteUser(w.ctx, u) })
+		run("delete user", func() error { return w.st.DeleteUser(w.ctx, u, fixtureActor) })
 		close(start)
 		wg.Wait()
 		close(results)
@@ -899,17 +903,16 @@ func TestGenericChannelWritersRefusePhoneChannels(t *testing.T) {
 	}
 }
 
-// waitForPhoneLockWait polls until a backend of this database other than the excluded ones is waiting on
-// a lock that matches cond (an SQL condition over pg_locks aliased l), or fails after ten seconds.
-func waitForPhoneLockWait(t *testing.T, w phoneChannelWorld, label, cond string, args ...any) {
+// waitForPhoneLockWait polls until a backend of this database waits behind blockerPID (directly or
+// behind another waiter, lockChainSQL) on a lock that matches cond (an SQL condition over the waiter's
+// pg_stat_activity row `a` and its ungranted lock `l`, arguments from $2), or fails after
+// lockWaitWithin.
+func waitForPhoneLockWait(t *testing.T, w phoneChannelWorld, label string, blockerPID int, cond string, args ...any) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(lockWaitWithin)
 	for {
-		var n int
-		if err := w.st.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_locks l
-			  JOIN pg_stat_activity a ON a.pid = l.pid
-			 WHERE NOT l.granted AND a.datname = current_database() AND l.pid <> pg_backend_pid() AND `+cond,
-			args...).Scan(&n); err != nil {
+		n, err := lockWaitersBehind(w.ctx, w.st, blockerPID, cond, args...)
+		if err != nil {
 			t.Fatalf("%s: read pg_locks: %v", label, err)
 		}
 		if n > 0 {
@@ -929,80 +932,109 @@ func waitForPhoneLockWait(t *testing.T, w phoneChannelWorld, label, cond string,
 // while W2's eligibility check waited for U — a deadlock (40P01, a 500). Now DeleteUser cannot get
 // C without waiting, so it lets go of U and starts again, W2 finishes, and the deletion disables C.
 func TestDeleteUserDoesNotDeadlockWithAQueuedEditOfARetargetedChannel(t *testing.T) {
-	w := newPhoneChannelWorld(t)
-	u := w.member(t, "target@example.com", domain.RoleEditor)
-	c := w.userChannel(t, domain.ChannelSMS, w.admin)
+	untilTheHostKeepsUp(t, func(int) string {
+		w := newPhoneChannelWorld(t)
+		u := w.member(t, "target@example.com", domain.RoleEditor)
+		c := w.userChannel(t, domain.ChannelSMS, w.admin)
 
-	// W1: the retarget's locks and write, as UpdatePhoneChannel takes them (row, then KEY SHARE on
-	// the user), without its advisory subject lock so W2 queues on the row itself.
-	w1, err := w.st.pool.Begin(w.ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w1.Rollback(w.ctx) //nolint:errcheck // committed below
-	if _, err := w1.Exec(w.ctx, `SELECT 1 FROM notification_channels WHERE id = $1 FOR NO KEY UPDATE`, c.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := recipientEligibleTx(w.ctx, w1, w.project, u); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w1.Exec(w.ctx, `UPDATE notification_channels SET recipient_user_id = $2 WHERE id = $1`, c.ID, u); err != nil {
-		t.Fatal(err)
-	}
+		// W1: the retarget's locks and write, as UpdatePhoneChannel takes them (row, then KEY SHARE on
+		// the user), without its advisory subject lock so W2 queues on the row itself.
+		w1, err := w.st.pool.Begin(w.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w1.Rollback(w.ctx) //nolint:errcheck // committed below
+		w1pid := backendPID(t, w.ctx, w1)
+		if _, err := w1.Exec(w.ctx, `SELECT 1 FROM notification_channels WHERE id = $1 FOR NO KEY UPDATE`, c.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := recipientEligibleTx(w.ctx, w1, w.project, u); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w1.Exec(w.ctx, `UPDATE notification_channels SET recipient_user_id = $2 WHERE id = $1`, c.ID, u); err != nil {
+			t.Fatal(err)
+		}
 
-	// W2: an edit of C, through the real lock helper (subject, then row): it queues on C's row.
-	w2, err := w.st.pool.Begin(w.ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w2.Rollback(w.ctx) //nolint:errcheck // committed below
-	var w2pid int
-	if err := w2.QueryRow(w.ctx, `SELECT pg_backend_pid()`).Scan(&w2pid); err != nil {
-		t.Fatal(err)
-	}
-	w2Locked := make(chan error, 1)
-	go func() {
-		_, _, err := w.st.lockPhoneChannelTx(w.ctx, w2, c.ID)
-		w2Locked <- err
-	}()
-	waitForPhoneLockWait(t, w, "W2 queued on C", `l.pid = $1`, w2pid)
+		// W2: an edit of C, through the real lock helper (subject, then row): it queues on C's row.
+		w2, err := w.st.pool.Begin(w.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w2.Rollback(w.ctx) //nolint:errcheck // committed below
+		var w2pid int
+		if err := w2.QueryRow(w.ctx, `SELECT pg_backend_pid()`).Scan(&w2pid); err != nil {
+			t.Fatal(err)
+		}
+		w2Locked := make(chan error, 1)
+		go func() {
+			_, _, err := w.st.lockPhoneChannelTx(w.ctx, w2, c.ID)
+			w2Locked <- err
+		}()
+		waitForPhoneLockWait(t, w, "W2 queued on C", w1pid, `a.pid = $2`, w2pid)
 
-	// DeleteUser(U): its first pass does not see C; it waits for U behind W1. DeleteUser itself, for its
-	// NOWAIT restart (55P03), but not a run of its deadlock retry: that would hide the cycle.
-	attempts := countAttempts(t, w.st)
-	deleted := make(chan error, 1)
-	go func() { deleted <- w.st.DeleteUser(w.ctx, u) }()
-	waitForPhoneLockWait(t, w, "DeleteUser waiting for U", `l.pid <> $1`, w2pid)
+		// DeleteUser(U): its first pass does not see C; it waits for U behind W1. DeleteUser itself, for its
+		// NOWAIT restart (55P03), but not a run of its deadlock retry: that would hide the cycle.
+		attempts := countAttempts(t, w.st)
+		deleted := make(chan error, 1)
+		go func() { deleted <- w.st.DeleteUser(w.ctx, u, fixtureActor) }()
+		waitForPhoneLockWait(t, w, "DeleteUser waiting for U", w1pid, `a.pid <> $2`, w2pid)
 
-	if err := w1.Commit(w.ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-w2Locked; err != nil {
-		t.Fatalf("W2 lock: %v", err)
-	}
-	// W2 holds C. DeleteUser holds U and next needs C: wait until it is waiting on W2.
-	var w2xid string
-	if err := w2.QueryRow(w.ctx, `SELECT backend_xid::text FROM pg_stat_activity WHERE pid = pg_backend_pid()`).Scan(&w2xid); err != nil {
-		t.Fatal(err)
-	}
-	waitForPhoneLockWait(t, w, "DeleteUser waiting for C", `l.locktype = 'transactionid' AND l.transactionid::text = $1`, w2xid)
+		if err := w1.Commit(w.ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-w2Locked; err != nil {
+			t.Fatalf("W2 lock: %v", err)
+		}
+		// W2 holds C. DeleteUser holds U and next needs C: wait until it is waiting on W2.
+		var w2xid string
+		if err := w2.QueryRow(w.ctx, `SELECT backend_xid::text FROM pg_stat_activity WHERE pid = pg_backend_pid()`).Scan(&w2xid); err != nil {
+			t.Fatal(err)
+		}
+		// Under load DeleteUser can take C first: W1's commit leaves C a new row version, which DeleteUser's
+		// NOWAIT can lock before W2, woken from its wait on the old one, gets to it. The deletion then
+		// finishes with no wait at all — correct (W2's edit is refused later as recipient_not_eligible), but
+		// not the interleaving this test is about: a host's miss, run again (iter-0232).
+		deadline := time.Now().Add(lockWaitWithin)
+		for {
+			n, err := lockWaitersBehind(w.ctx, w.st, w2pid, `l.locktype = 'transactionid' AND l.transactionid::text = $2`, w2xid)
+			if err != nil {
+				t.Fatalf("DeleteUser waiting for C: read pg_locks: %v", err)
+			}
+			if n > 0 {
+				break
+			}
+			select {
+			case err := <-deleted:
+				if err != nil {
+					t.Fatalf("DeleteUser, done before W2 could hold C: %v", err)
+				}
+				return "DeleteUser took C before W2 did and finished without waiting on W2"
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("DeleteUser waiting for C: nobody started waiting, and DeleteUser did not finish")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 
-	// W2's eligibility check takes KEY SHARE on U, then the edit commits.
-	if err := recipientEligibleTx(w.ctx, w2, w.project, u); err != nil {
-		t.Fatalf("W2 eligibility: %v", err)
-	}
-	if _, err := w2.Exec(w.ctx, `UPDATE notification_channels SET name = 'renamed' WHERE id = $1`, c.ID); err != nil {
-		t.Fatalf("W2 edit: %v", err)
-	}
-	if err := w2.Commit(w.ctx); err != nil {
-		t.Fatalf("W2 commit: %v", err)
-	}
-	if err := <-deleted; err != nil {
-		t.Fatalf("DeleteUser: %v", err)
-	}
-	assertNoDeadlockRetry(t, attempts)
-	got := w.get(t, c.ID)
-	if got.Name != "renamed" || got.Enabled || got.RecipientUserID != "" || got.DisabledReason != domain.DeliverableRecipientDeleted {
-		t.Fatalf("channel after the deletion = %+v; want the edit kept, disabled, recipient_deleted", got)
-	}
+		// W2's eligibility check takes KEY SHARE on U, then the edit commits.
+		if err := recipientEligibleTx(w.ctx, w2, w.project, u); err != nil {
+			t.Fatalf("W2 eligibility: %v", err)
+		}
+		if _, err := w2.Exec(w.ctx, `UPDATE notification_channels SET name = 'renamed' WHERE id = $1`, c.ID); err != nil {
+			t.Fatalf("W2 edit: %v", err)
+		}
+		if err := w2.Commit(w.ctx); err != nil {
+			t.Fatalf("W2 commit: %v", err)
+		}
+		if err := <-deleted; err != nil {
+			t.Fatalf("DeleteUser: %v", err)
+		}
+		assertNoDeadlockRetry(t, attempts)
+		got := w.get(t, c.ID)
+		if got.Name != "renamed" || got.Enabled || got.RecipientUserID != "" || got.DisabledReason != domain.DeliverableRecipientDeleted {
+			t.Fatalf("channel after the deletion = %+v; want the edit kept, disabled, recipient_deleted", got)
+		}
+		return ""
+	})
 }

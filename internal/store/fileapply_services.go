@@ -45,9 +45,12 @@ type ServiceApplyCounts struct {
 //
 // The caller must already hold the project's `service_membership` advisory lock: it is the
 // outermost lock of §15.4, and this path both reads the affected set and writes declarations.
+// slugToID is the caller's: the project's monitors by slug as its lock pass read them, plus the ones
+// it created; the existing ones the services name are held already (lock_order.go, "Rows of
+// monitors").
 func (s *Store) applyBundleServicesTx(
 	ctx context.Context, tx pgx.Tx, providerID, orgID, projID, sourcePath string,
-	desired *fileprovider.DesiredProject, generation int64, dbNow time.Time,
+	desired *fileprovider.DesiredProject, generation int64, dbNow time.Time, slugToID map[string]string,
 ) (ServiceApplyCounts, error) {
 	var counts ServiceApplyCounts
 
@@ -60,11 +63,6 @@ func (s *Store) applyBundleServicesTx(
 	// is written — a slug this provider does not manage yet as a new value, a managed one against its
 	// stored description. keepDescription holds the stored descriptions rule 2 keeps.
 	keepDescription, err := checkBundleServiceDescriptions(ctx, tx, desired, owned)
-	if err != nil {
-		return counts, err
-	}
-
-	slugToID, err := monitorIDsBySlug(ctx, tx, projID)
 	if err != nil {
 		return counts, err
 	}
@@ -82,8 +80,9 @@ func (s *Store) applyBundleServicesTx(
 	// key-shares each service whose SLI it is (the ingest mark's foreign key). Taking a service
 	// FOR UPDATE below and only then its monitors — in putServiceDeclarationTx, or for the next slug —
 	// closed that cycle on any database: no deletion is needed. Unknown slugs are skipped here; the
-	// loop reports them exactly as before. Monitors phase 1 created or rewrote are this
-	// transaction's own rows, and a transaction's locks never conflict with each other.
+	// loop reports them exactly as before. The caller's pass holds every existing one already; the
+	// rest are rows phase 1 created, this transaction's own, and a transaction's locks never conflict
+	// with each other.
 	if err := keyShareDeclaredMonitorsTx(ctx, tx, projID, slugs, desired.Services, slugToID); err != nil {
 		return counts, err
 	}
@@ -377,6 +376,43 @@ func keyShareDeclaredMonitorsTx(
 	return nil
 }
 
+// lockBundleServicesTx is the file apply's one pass of "Rows of services" (lock_order.go): FOR UPDATE
+// every service of the project whose slug the bundle declares, FOR NO KEY UPDATE every service whose
+// SLI names one of writes — the monitors phase 1 writes, each of which opens an epoch of those
+// services (BumpEpochsForMonitor) — all in ascending id order.
+func lockBundleServicesTx(ctx context.Context, tx pgx.Tx, projID string, desired *fileprovider.DesiredProject, writes []string) error {
+	slugs := make([]string, 0, len(desired.Services))
+	for slug := range desired.Services {
+		slugs = append(slugs, slug)
+	}
+	locks := serviceLocks{}
+	if len(slugs) > 0 {
+		rows, err := tx.Query(ctx, `SELECT id::text FROM services WHERE project_id = $1 AND slug = ANY($2)`, projID, slugs)
+		if err != nil {
+			return fmt.Errorf("store: read the bundle's services: %w", err)
+		}
+		ids, err := collectIDs(rows)
+		if err != nil {
+			return err
+		}
+		locks.add(serviceUpdate, ids...)
+	}
+	if len(writes) > 0 {
+		rows, err := tx.Query(ctx, `SELECT DISTINCT service_id::text FROM service_member_refs
+			 WHERE project_id = $1 AND role = 'sli' AND monitor_id = ANY($2::text[]::uuid[])`, projID, writes)
+		if err != nil {
+			return fmt.Errorf("store: read the services of the bundle's monitors: %w", err)
+		}
+		ids, err := collectIDs(rows)
+		if err != nil {
+			return err
+		}
+		locks.add(serviceNoKeyUpdate, ids...)
+	}
+	_, err := lockServiceRowsTx(ctx, tx, projID, locks)
+	return err
+}
+
 func lookupServiceBySlug(ctx context.Context, tx pgx.Tx, projID, slug string) (string, error) {
 	var id string
 	err := tx.QueryRow(ctx,
@@ -403,6 +439,9 @@ func (s *Store) insertServiceTx(ctx context.Context, tx pgx.Tx, projID string, s
 	}
 	var id string
 	if err := tx.QueryRow(ctx,
+		// lock-order: the new service's own row, and the policy and the rotation its owner names, FOR KEY
+		// SHARE through the foreign keys after the apply's passes of monitors and services (lock_order.go,
+		// "Rows of escalation policies and on-call rotations").
 		`INSERT INTO services (project_id, slug, name, description, escalation_policy_id, oncall_schedule_id)
 		 VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
 		projID, svc.Slug, svc.Name, svc.Description, escalation, oncall).Scan(&id); err != nil {
@@ -418,6 +457,10 @@ func updateServiceRowTx(ctx context.Context, tx pgx.Tx, projID, id string, svc f
 	}
 	// The slug is the identity this row was found by and is never rewritten here.
 	if _, err := tx.Exec(ctx,
+		// lock-order: one service row, which the apply's pass (lockBundleServicesTx) holds FOR UPDATE, and the
+		// policy and the rotation its owner names, FOR KEY SHARE through the foreign keys after that pass — as
+		// is the apply's second write of the row (its paging), which checks those keys again (lock_order.go,
+		// "Rows of escalation policies and on-call rotations").
 		`UPDATE services
 		    SET name = $2, description = $3,
 		        escalation_policy_id = $4, oncall_schedule_id = $5, updated_at = now()
@@ -483,6 +526,8 @@ func currentServiceRevision(ctx context.Context, tx pgx.Tx, serviceID string) (i
 
 func upsertManagedService(ctx context.Context, tx pgx.Tx, providerID, orgID, projID, serviceID, sourceUID, hash, sourcePath string, generation int64) error {
 	if _, err := tx.Exec(ctx,
+		// lock-order: one service row, which the apply's pass of "Rows of services" (lockBundleServicesTx) holds
+		// FOR UPDATE, or one it created.
 		`INSERT INTO managed_services
 		   (service_id, provider_id, org_id, project_id, source_uid, spec_hash, source_path, generation, applied_at, orphaned_at)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8, now(), NULL)

@@ -75,6 +75,9 @@ func (h *Handler) addProjectMember(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	if !h.optionalIDs(w, &body.UserID) {
+		return
+	}
 	role := domain.Role(body.Role)
 	if !role.ValidForScope(domain.ScopeProject) {
 		writeError(w, http.StatusBadRequest, "role must be one of project_admin, editor, viewer")
@@ -97,7 +100,7 @@ func (h *Handler) addProjectMember(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "email or user_id is required")
 		return
 	}
-	created, err := h.store.CreateProjectMembership(r.Context(), proj.ID, userID, role)
+	created, err := h.store.CreateProjectMembership(r.Context(), proj.ID, userID, role, h.requestActor(r))
 	switch {
 	case errors.Is(err, store.ErrConflict):
 		writeError(w, http.StatusConflict, "already a member of this project")
@@ -112,7 +115,6 @@ func (h *Handler) addProjectMember(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "add_project_member", err)
 		return
 	}
-	h.audit(r, proj.OrgID, "member.add", memberAuditTarget(created))
 	h.logEvent(r, "member_added", "org_id", proj.OrgID, "project_id", proj.ID, "target_user_id", created.UserID, "role", string(created.Role))
 	writeJSON(w, http.StatusCreated, created)
 }
@@ -133,7 +135,7 @@ func (h *Handler) updateProjectMember(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "role must be one of project_admin, editor, viewer")
 		return
 	}
-	updated, err := h.store.UpdateProjectMembershipRole(r.Context(), proj.ID, r.PathValue("membershipID"), role)
+	updated, err := h.store.UpdateProjectMembershipRole(r.Context(), proj.ID, r.PathValue("membershipID"), role, h.requestActor(r))
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
@@ -142,7 +144,6 @@ func (h *Handler) updateProjectMember(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "update_project_member", err)
 		return
 	}
-	h.audit(r, proj.OrgID, "member.role_change", memberAuditTarget(updated))
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -151,7 +152,7 @@ func (h *Handler) removeProjectMember(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	gone, err := h.store.DeleteProjectMembership(r.Context(), proj.ID, r.PathValue("membershipID"))
+	_, err := h.store.DeleteProjectMembership(r.Context(), proj.ID, r.PathValue("membershipID"), h.requestActor(r))
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
@@ -160,21 +161,5 @@ func (h *Handler) removeProjectMember(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "remove_project_member", err)
 		return
 	}
-	h.audit(r, proj.OrgID, "member.remove", memberRemoveAuditTarget(gone))
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// memberAuditTarget is the audit target of an add or role change, the same on the org and the
-// project paths: "<role> · user <id>", plus " · project <id>" for a project-scoped membership.
-func memberAuditTarget(m domain.Membership) string {
-	return string(m.Role) + " · " + memberRemoveAuditTarget(m)
-}
-
-// memberRemoveAuditTarget is the audit target of a removal: "user <id>[ · project <id>]".
-func memberRemoveAuditTarget(m domain.Membership) string {
-	t := "user " + m.UserID
-	if m.ProjectID != "" {
-		t += " · project " + m.ProjectID
-	}
-	return t
 }

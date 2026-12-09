@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -105,7 +104,7 @@ func (h *Handler) listStatusPages(w http.ResponseWriter, r *http.Request) {
 	for i := range pages {
 		pages[i] = statusPageFor(p, pages[i])
 	}
-	writeJSON(w, http.StatusOK, pages)
+	writeJSON(w, http.StatusOK, emptyIfNil(pages))
 }
 
 // createStatusPage creates a status page for an org (org admin). An unlisted page
@@ -123,6 +122,9 @@ func (h *Handler) createStatusPage(w http.ResponseWriter, r *http.Request) {
 	}
 	var body createStatusPageRequest
 	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if !h.optionalIDs(w, &body.ProjectID) {
 		return
 	}
 	if body.Visibility == "" {
@@ -148,7 +150,7 @@ func (h *Handler) createStatusPage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	created, err := h.store.CreateStatusPage(r.Context(), sp)
+	created, err := h.store.CreateStatusPage(r.Context(), sp, h.requestActor(r))
 	if statusPageCreateRefused(err) {
 		writeError(w, http.StatusBadRequest, "could not create status page")
 		return
@@ -157,7 +159,6 @@ func (h *Handler) createStatusPage(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "create_status_page", err)
 		return
 	}
-	h.audit(r, created.OrgID, "statuspage.create", statusPageCreateAuditTarget(created))
 	writeJSON(w, http.StatusCreated, statusPageFor(p, created))
 }
 
@@ -169,6 +170,11 @@ func (h *Handler) createStatusPage(w http.ResponseWriter, r *http.Request) {
 // door does not tell whether another organization's project exists. Every other error is the
 // server's (500).
 func statusPageCreateRefused(err error) bool {
+	// The audit row's actor, deleted while the page was created (iter-0232 round 7, step 13): not the
+	// request's refusal — serverError answers it 401.
+	if store.ActingUserGone(err) {
+		return false
+	}
 	if errors.Is(err, store.ErrStatusPageProjectNotFound) {
 		return true
 	}
@@ -184,46 +190,6 @@ func statusPageCreateRefused(err error) bool {
 		return true
 	}
 	return false
-}
-
-// statusPageAuditTarget names a page in an audit row: "page <slug> · id <id>" — the slug a person
-// knows it by, and the id, because a deleted page's slug can be taken again (defect B, iter-0229).
-// Built from these two fields only, so the unlisted page's secret token can never reach an audit
-// row through it.
-func statusPageAuditTarget(sp domain.StatusPage) string {
-	return "page " + sp.Slug + " · id " + sp.ID
-}
-
-// statusPageCreateAuditTarget is a new page's target: its name, its visibility and, for a page of
-// one project, the project's id.
-func statusPageCreateAuditTarget(sp domain.StatusPage) string {
-	t := statusPageAuditTarget(sp) + " · visibility " + string(sp.Visibility)
-	if sp.ProjectID != "" {
-		t += " · project " + sp.ProjectID
-	}
-	return t
-}
-
-// statusPageUpdateAuditTarget is an edit's target: the page and what the edit changed — "title"
-// (its text is not repeated: the page shows it), "visibility <old> → <new>", or "nothing". The token
-// an edit to unlisted mints is implied by the visibility and never named.
-func statusPageUpdateAuditTarget(before, after domain.StatusPage) string {
-	var changed []string
-	if after.Title != before.Title {
-		changed = append(changed, "title")
-	}
-	if after.Visibility != before.Visibility {
-		changed = append(changed, "visibility "+string(before.Visibility)+" → "+string(after.Visibility))
-	}
-	return statusPageAuditTarget(after) + " · changed: " + changedList(changed)
-}
-
-// changedList joins the names of changed fields, or says "nothing".
-func changedList(changed []string) string {
-	if len(changed) == 0 {
-		return "nothing"
-	}
-	return strings.Join(changed, ", ")
 }
 
 // getStatusPage returns a status page's configuration (status_page:read).
@@ -244,7 +210,6 @@ func (h *Handler) updateStatusPage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	before := sp
 	var body updateStatusPageRequest
 	if !decodeJSON(w, r, &body) {
 		return
@@ -269,7 +234,7 @@ func (h *Handler) updateStatusPage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	updated, err := h.store.UpdateStatusPage(r.Context(), sp)
+	updated, err := h.store.UpdateStatusPage(r.Context(), sp, h.requestActor(r))
 	if errors.Is(err, store.ErrNotFound) {
 		// Deleted after statusPageAccess read it (defect G, iter-0229).
 		writeError(w, http.StatusNotFound, "not found")
@@ -279,7 +244,6 @@ func (h *Handler) updateStatusPage(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "update_status_page", err)
 		return
 	}
-	h.audit(r, updated.OrgID, "statuspage.update", statusPageUpdateAuditTarget(before, updated))
 	p, _ := h.principal(r)
 	writeJSON(w, http.StatusOK, statusPageFor(p, updated))
 }
@@ -290,7 +254,7 @@ func (h *Handler) deleteStatusPage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := h.store.DeleteStatusPage(r.Context(), sp.ID); err != nil {
+	if err := h.store.DeleteStatusPage(r.Context(), sp.ID, h.requestActor(r)); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			// Deleted after statusPageAccess read it (defect G, iter-0229).
 			writeError(w, http.StatusNotFound, "not found")
@@ -299,7 +263,6 @@ func (h *Handler) deleteStatusPage(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "delete_status_page", err)
 		return
 	}
-	h.audit(r, sp.OrgID, "statuspage.delete", statusPageAuditTarget(sp))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -314,7 +277,7 @@ func (h *Handler) listComponents(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "list_components", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, comps)
+	writeJSON(w, http.StatusOK, emptyIfNil(comps))
 }
 
 // createComponent adds a component to a page (org admin). A monitor-backed
@@ -328,7 +291,7 @@ func (h *Handler) createComponent(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	if !bindingIDsWellFormed(w, body.MonitorID, body.ServiceID) || !positionWithin(w, body.Position) {
+	if !h.optionalIDs(w, &body.MonitorID, &body.ServiceID) || !positionWithin(w, body.Position) {
 		return
 	}
 	c := domain.Component{
@@ -353,7 +316,7 @@ func (h *Handler) createComponent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	created, err := h.store.CreateComponent(r.Context(), c)
+	created, err := h.store.CreateComponent(r.Context(), c, h.requestActor(r))
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		// The page existed during authorization but disappeared before the transactional create.
@@ -370,8 +333,9 @@ func (h *Handler) createComponent(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, store.ErrComponentConversionTarget):
 		// A binding outside the page's project, or a dormant pair that cannot share one
 		// `source_project`. The store names the reason; repeating it here is what an operator can
-		// act on, and the alternative was the deferred trigger's constraint text.
-		writeError(w, http.StatusBadRequest, err.Error())
+		// act on, and the alternative was the deferred trigger's constraint text — without the store's
+		// prefix (iter-0232 item 19).
+		writeError(w, http.StatusBadRequest, refusalText(err, store.ErrComponentConversionTarget))
 		return
 	case err != nil:
 		// Anything left is infrastructure, and a 400 would tell the caller their request was wrong
@@ -379,13 +343,7 @@ func (h *Handler) createComponent(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "create_component", err)
 		return
 	}
-	h.audit(r, sp.OrgID, "statuspage.component.create", componentAuditTarget(sp, created))
 	writeJSON(w, http.StatusCreated, created)
-}
-
-// componentAuditTarget names a component in an audit row: "page <slug> · component <id> · <name>".
-func componentAuditTarget(sp domain.StatusPage, c domain.Component) string {
-	return "page " + sp.Slug + " · component " + c.ID + " · " + c.Name
 }
 
 // deleteComponent removes a component (org admin on its page's org).
@@ -418,7 +376,7 @@ func (h *Handler) deleteComponent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
-	if err := h.store.DeleteComponent(r.Context(), c.ID); err != nil {
+	if err := h.store.DeleteComponent(r.Context(), c.ID, h.requestActor(r)); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			// Deleted, or its page deleted, after it was read (defect G, iter-0229).
 			writeError(w, http.StatusNotFound, "not found")
@@ -427,7 +385,6 @@ func (h *Handler) deleteComponent(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "delete_component", err)
 		return
 	}
-	h.audit(r, sp.OrgID, "statuspage.component.delete", componentAuditTarget(sp, c))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -643,6 +600,9 @@ func (h *Handler) enrichIncidents(w http.ResponseWriter, r *http.Request, incs [
 	for _, in := range incs {
 		affected := componentIndex.affectedComponentIDs(in)
 		updates := timelines[in.ID]
+		if updates == nil {
+			updates = []domain.IncidentUpdate{} // an incident with no update: [], never null (iter-0232 round 4)
+		}
 		var pm *domain.Postmortem
 		if got, ok := postmortems[in.ID]; ok {
 			pm = &got
@@ -710,6 +670,19 @@ func writeBufferedResponse(w http.ResponseWriter, packed []byte, hit bool) {
 	_, _ = w.Write(body)
 }
 
+// pageNow is the instant a status page's reads end at: the DATABASE's clock, which wrote every
+// `resolved_at` the reads compare with (iter-0232 round 6 item 15). With this process's clock the
+// page lost an incident resolved within the lag between the two clocks: resolved, so not active,
+// and after the window's end, so not past. On a failed read it has written the 500.
+func (h *Handler) pageNow(w http.ResponseWriter, r *http.Request) (time.Time, bool) {
+	now, err := h.store.DatabaseNow(r.Context())
+	if err != nil {
+		h.serverError(w, "database_now", err)
+		return time.Time{}, false
+	}
+	return now, true
+}
+
 // writeStatusPageRender assembles and writes a page's public view: each
 // component's derived status and 90-day uptime, the worst-of summary, and the
 // unresolved incidents across the projects the components draw from.
@@ -719,7 +692,10 @@ func (h *Handler) writeStatusPageRender(w http.ResponseWriter, r *http.Request, 
 	if !ok {
 		return
 	}
-	now := time.Now()
+	now, ok := h.pageNow(w, r)
+	if !ok {
+		return
+	}
 	win90, _ := sla.WindowByName("90d")
 	resolved, err := h.resolveComponents(ctx, comps, true)
 	if err != nil {
@@ -859,7 +835,7 @@ func (h *Handler) listSubscribers(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "list_subscribers", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, subs)
+	writeJSON(w, http.StatusOK, emptyIfNil(subs))
 }
 
 // deleteSubscriber removes a subscriber from a page (org admin).
@@ -868,7 +844,7 @@ func (h *Handler) deleteSubscriber(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := h.store.DeleteSubscriber(r.Context(), sp.ID, r.PathValue("subscriberID")); err != nil {
+	if err := h.store.DeleteSubscriber(r.Context(), sp.ID, r.PathValue("subscriberID"), h.requestActor(r)); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not found")
 			return
@@ -876,6 +852,5 @@ func (h *Handler) deleteSubscriber(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "delete_subscriber", err)
 		return
 	}
-	h.audit(r, sp.OrgID, "subscriber.remove", "page "+sp.Slug)
 	w.WriteHeader(http.StatusNoContent)
 }

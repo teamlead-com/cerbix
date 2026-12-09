@@ -378,7 +378,7 @@ const MARK = "inline-flex items-center gap-[6px] text-[12.5px] font-medium text-
       {{ listError }}
     </p>
 
-    <!-- A refusal or the transport's own words, verbatim, with the way back. -->
+    <!-- A refusal, or the network failure's fixed sentence, with the way back. -->
     <div v-else-if="status === 'error'" class="p-4">
       <div :class="ERR_BOX" role="alert">
         <span aria-hidden="true">⚠</span>

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -244,5 +245,28 @@ func TestLocalRoutesRegistered(t *testing.T) {
 	mux.ServeHTTP(rec, jsonPost("/auth/local/login", strings.NewReader(`{}`)))
 	if rec.Code == http.StatusNotFound {
 		t.Fatal("/auth/local/login should be registered when local is enabled")
+	}
+}
+
+// iter-0232 round 6, item 10: the person is deleted between the credentials' read and the session's
+// insert, whose foreign key then meets them gone — the store answers ErrNotFound
+// (internal/store, TestDoorsRacingAPersonsDeletionAnswerTheirRefusal/CreateSession). There is no one
+// to sign in: the answer an unknown account gets, 401, and no session — never a 500.
+func TestLocalLoginOfAPersonDeletedMeanwhileIs401(t *testing.T) {
+	fs := newFakeStore()
+	a := localAuthenticator(t, fs, "", "")
+	hash, _ := HashPassword("pw12345678")
+	if _, err := fs.CreateLocalUser(context.Background(), "leaving@x", "Leaving", hash, false); err != nil {
+		t.Fatalf("seed local user: %v", err)
+	}
+	fs.sessionErr = fmt.Errorf("store: create session: the user was deleted: %w", store.ErrNotFound)
+	rec := httptest.NewRecorder()
+	a.LocalLoginHandler(rec, jsonPost("/auth/local/login",
+		strings.NewReader(`{"username":"leaving@x","password":"pw12345678"}`)))
+	if rec.Code != http.StatusUnauthorized || strings.TrimSpace(rec.Body.String()) != `{"error":"unauthorized"}` {
+		t.Fatalf("login of a person deleted meanwhile = %d %s, want 401 {\"error\":\"unauthorized\"}", rec.Code, rec.Body.String())
+	}
+	if hasCookie(rec, "cerbix_session") {
+		t.Fatal("a session cookie was set for a person deleted meanwhile")
 	}
 }

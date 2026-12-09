@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
 import { api } from "@/api/client";
+import { refusalText, refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import { TOKEN_NAME_MAX, checkBound, checkRegion } from "@/lib/textBounds";
 import { utcDayLabel } from "@/lib/wallclock";
@@ -34,7 +35,7 @@ async function load() {
     // iter-0230 (D-0295) E: a refusal is any error answer, one with an empty body included; only a 403
     // is about rights — any other is said as a rejected read is. Round 2 (P2-3): so is a 2xx answer
     // without a body, which is no list.
-    if (res.error !== undefined || res.response?.ok === false || res.data === undefined) {
+    if (unread(res)) {
       error.value = res.response?.status === 403 ? "You need global-admin rights to manage agent tokens." : "Could not load agent tokens.";
       tokens.value = [];
       return;
@@ -56,7 +57,7 @@ async function issue() {
     const res = await api.POST("/api/v1/agent-tokens", {
       body: { name: form.name.trim(), region: form.region.trim() },
     });
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       actionError.value = (res.error as { error?: string })?.error || "Could not issue the token.";
       return;
     }
@@ -64,16 +65,25 @@ async function issue() {
     form.name = "";
     form.region = "";
     await load();
+  } catch {
+    // iter-0232 round 3, item 8: a rejected request is said, never left as an unhandled rejection.
+    actionError.value = "Could not issue the token.";
   } finally {
     creating.value = false;
   }
 }
 
+// iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too, and a rejected request is said.
 async function revoke(t: AgentToken) {
   actionError.value = "";
-  const res = await api.DELETE("/api/v1/agent-tokens/{tokenID}", { params: { path: { tokenID: t.id! } } });
-  if (res.error) {
-    actionError.value = (res.error as { error?: string })?.error || "Could not revoke the token.";
+  try {
+    const res = await api.DELETE("/api/v1/agent-tokens/{tokenID}", { params: { path: { tokenID: t.id! } } });
+    if (refused(res)) {
+      actionError.value = refusalText(res, "Could not revoke the token.");
+      return;
+    }
+  } catch {
+    actionError.value = "Could not revoke the token.";
     return;
   }
   await load(); // revoked rows stay listed, dimmed

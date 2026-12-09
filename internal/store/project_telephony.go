@@ -201,6 +201,7 @@ func (s *Store) ProjectTelephonyInbound(ctx context.Context, projectID string) (
 // an unknown or malformed id.
 func lockProjectForTelephonyTx(ctx context.Context, tx pgx.Tx, projectID string) (string, error) {
 	var one int
+	// lock-order: one row, the organization of one project.
 	err := tx.QueryRow(ctx, `SELECT 1 FROM organizations o JOIN projects p ON p.org_id = o.id
 		 WHERE p.id = $1 FOR KEY SHARE OF o`, projectID).Scan(&one)
 	if noRows(err) || isInvalidTextRepresentation(err) {

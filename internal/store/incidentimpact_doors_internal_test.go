@@ -23,7 +23,7 @@ func incidentCount(t *testing.T, st *Store, ctx context.Context, projectID strin
 
 func openMonitorIncident(t *testing.T, st *Store, ctx context.Context, projectID, monitorID string) (domain.Incident, error) {
 	t.Helper()
-	return st.CreateIncidentBySystem(ctx, domain.Incident{
+	return st.OpenAutoIncidentForTest(ctx, domain.Incident{
 		ProjectID: projectID, MonitorID: monitorID, Title: "api is down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, "Automatically opened", "system")
@@ -108,7 +108,7 @@ func TestTheSystemDoorTakesOnlyAMonitorAutoIncidentWithNoImpact(t *testing.T) {
 		"a supplied impact": withImpact, "no monitor": noMonitor,
 		"a service anchor": serviceAnchor, "a manual source": manualSource,
 	} {
-		if _, err := st.CreateIncidentBySystem(ctx, inc, "opened", "system"); !errors.Is(err, ErrWrongIncidentDoor) {
+		if _, err := st.OpenAutoIncidentOfTransition(ctx, inc, "opened", "system", 1); !errors.Is(err, ErrWrongIncidentDoor) {
 			t.Errorf("%s: err = %v, want ErrWrongIncidentDoor", name, err)
 		}
 	}

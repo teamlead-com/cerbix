@@ -24,6 +24,7 @@ import (
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
 	"github.com/teamlead-com/cerbix/internal/telephony"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // fbHooks is a webhook endpoint by path: every body it received, and the status it answers (200 unless
@@ -87,14 +88,14 @@ func (p *phoneDB) person(name, number string, typ domain.ChannelType) (userID, c
 	if err != nil {
 		p.t.Fatal(err)
 	}
-	if _, err := p.st.CreateProjectMembership(p.ctx, p.project, u.ID, domain.RoleEditor); err != nil {
+	if _, err := p.st.CreateProjectMembership(p.ctx, p.project, u.ID, domain.RoleEditor, fixtureAuditActor); err != nil {
 		p.t.Fatal(err)
 	}
-	_, code, err := p.st.SetUserPhone(p.ctx, u.ID, number)
+	_, code, err := p.st.SetUserPhone(p.ctx, u.ID, number, fixtureAuditActor)
 	if err != nil {
 		p.t.Fatal(err)
 	}
-	if _, err := p.st.VerifyUserPhone(p.ctx, u.ID, code); err != nil {
+	if _, err := p.st.VerifyUserPhone(p.ctx, u.ID, code, fixtureAuditActor); err != nil {
 		p.t.Fatal(err)
 	}
 	ch, err := p.st.CreatePhoneChannel(p.ctx, domain.NotificationChannel{ProjectID: p.project, Type: typ, Name: name,
@@ -380,7 +381,7 @@ func TestPhoneFallbackOnPostgresNotHanded(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := p.st.CreateProjectMembership(p.ctx, p.project, u.ID, domain.RoleEditor); err != nil {
+		if _, err := p.st.CreateProjectMembership(p.ctx, p.project, u.ID, domain.RoleEditor, fixtureAuditActor); err != nil {
 			t.Fatal(err)
 		}
 		ch, err := p.st.CreatePhoneChannel(p.ctx, domain.NotificationChannel{ProjectID: p.project, Type: domain.ChannelSMS,
@@ -548,15 +549,15 @@ func TestPhoneFallbackOnPostgresNeverReachesTheTimeline(t *testing.T) {
 	fallback := r.webhookChannel("team", r.hookURL+"/fallback")
 	r.setFallback(ada.sms, fallback)
 	if _, err := r.st.CreateWebhook(r.ctx, domain.Webhook{OrgID: r.org, ProjectID: r.project, URL: r.hookURL + "/project",
-		Secret: "whs-" + strings.Repeat("x", 8), Enabled: true}); err != nil {
+		Secret: "whs-" + strings.Repeat("x", 8), Enabled: true}, fixtureAuditActor); err != nil {
 		t.Fatalf("project webhook: %v", err)
 	}
 	if _, err := r.st.CreateStatusPage(r.ctx, domain.StatusPage{OrgID: r.org, ProjectID: r.project, Slug: "status",
-		Title: "Status", Visibility: domain.VisibilityPublic}); err != nil {
+		Title: "Status", Visibility: domain.VisibilityPublic}, fixtureAuditActor); err != nil {
 		t.Fatalf("status page: %v", err)
 	}
 	m := r.monitor("payments-api", true, 3)
-	inc, err := r.st.CreateIncidentBySystem(r.ctx, domain.Incident{ProjectID: r.project, MonitorID: m.ID,
+	inc, err := testdb.OpenAutoIncident(r.ctx, r.conn, r.st, domain.Incident{ProjectID: r.project, MonitorID: m.ID,
 		Title: "payments-api is down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "payments-api is down", "system")
 	if err != nil {
 		t.Fatalf("open incident: %v", err)

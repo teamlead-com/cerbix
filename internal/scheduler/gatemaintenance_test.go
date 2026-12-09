@@ -256,19 +256,17 @@ func TestGatePassLifecycleEqualsSubCadenceTimeout(t *testing.T) {
 	}
 }
 
-// The three "cerbix" + slot advisory keys are pairwise distinct. The scheduler's key is
-// unexported here, the migration key is unexported in store (asserted against the gate key
-// there, see store's TestGateAdvisoryKeysPairwiseDistinct); its literal value is repeated here on
-// purpose so this package proves the pairs it can see: (scheduler, gate) and (scheduler, migrate).
+// The three "cerbix" + slot advisory keys are pairwise distinct: the scheduler's (advisoryLockKey,
+// which is store.SchedulerLeaderLockKey), the gate maintenance key and the migration key, each
+// named by its constant (iter-0232 item 30: this test repeated the migration key's value).
 func TestGateAdvisoryKeysDistinctFromSchedulerLeadership(t *testing.T) {
-	const migrateLockKeyLiteral int64 = 0x6365726269780002 // internal/store/migrate.go migrateLockKey
 	if advisoryLockKey == store.GateMaintenanceLockKey {
 		t.Fatalf("scheduler leadership and gate maintenance share advisory key %#x", advisoryLockKey)
 	}
-	if advisoryLockKey == migrateLockKeyLiteral {
+	if advisoryLockKey == store.MigrateLockKey {
 		t.Fatalf("scheduler leadership and migrations share advisory key %#x", advisoryLockKey)
 	}
-	if store.GateMaintenanceLockKey == migrateLockKeyLiteral {
+	if store.GateMaintenanceLockKey == store.MigrateLockKey {
 		t.Fatalf("gate maintenance and migrations share advisory key %#x", store.GateMaintenanceLockKey)
 	}
 	if store.GateMaintenanceLockKey != 0x6365726269780003 {

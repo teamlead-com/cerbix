@@ -33,9 +33,15 @@ func scanStatusPage(row pgx.Row) (domain.StatusPage, error) {
 var ErrStatusPageProjectNotFound = errors.New("store: status page project not found in its organization")
 
 // CreateStatusPage inserts a status page (validated in domain).
-func (s *Store) CreateStatusPage(ctx context.Context, sp domain.StatusPage) (domain.StatusPage, error) {
+//
+// Its `statuspage.create` audit row is written in its transaction, naming the actor (iter-0232 round
+// 7, step 13).
+func (s *Store) CreateStatusPage(ctx context.Context, sp domain.StatusPage, actor AuditActor) (domain.StatusPage, error) {
 	if err := sp.Validate(); err != nil {
 		return domain.StatusPage{}, fmt.Errorf("store: invalid status page: %w", err)
+	}
+	if err := actor.valid(); err != nil {
+		return domain.StatusPage{}, err
 	}
 	var projID *string
 	if sp.ProjectID != "" {
@@ -58,6 +64,9 @@ func (s *Store) CreateStatusPage(ctx context.Context, sp domain.StatusPage) (dom
 	// organizations; the statement does not rely on that.
 	var created domain.StatusPage
 	err := s.insertUnderOrgTx(ctx, sp.OrgID, "", func(tx pgx.Tx) error {
+		if err := keyShareActorTx(ctx, tx, actor); err != nil {
+			return err
+		}
 		var err error
 		created, err = scanStatusPage(tx.QueryRow(ctx,
 			`INSERT INTO status_pages (org_id, project_id, slug, title, visibility, unlisted_token)
@@ -70,7 +79,10 @@ func (s *Store) CreateStatusPage(ctx context.Context, sp domain.StatusPage) (dom
 			// A project that does not exist and one of another organization: one answer.
 			return ErrStatusPageProjectNotFound
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return insertAuditTx(ctx, tx, created.OrgID, actor, "statuspage.create", StatusPageCreateAuditTarget(created))
 	})
 	if err != nil {
 		return domain.StatusPage{}, fmt.Errorf("store: create status page: %w", err)
@@ -81,16 +93,44 @@ func (s *Store) CreateStatusPage(ctx context.Context, sp domain.StatusPage) (dom
 // UpdateStatusPage updates a page's title, visibility, and unlisted token
 // (title/visibility set by the caller; slug and org are immutable). Returns the
 // refreshed row or ErrNotFound.
-func (s *Store) UpdateStatusPage(ctx context.Context, sp domain.StatusPage) (domain.StatusPage, error) {
+//
+// Its `statuspage.update` audit row is written in its transaction, naming the actor and what the edit
+// changed against the row as this transaction found it (iter-0232 round 7, step 13). The page's tenant
+// first, then the actor, then the page (lock_order.go): the audit row's foreign key asks for the
+// organization, which a deletion of the organization holds before it cascades into the page.
+func (s *Store) UpdateStatusPage(ctx context.Context, sp domain.StatusPage, actor AuditActor) (domain.StatusPage, error) {
 	if err := sp.Validate(); err != nil {
 		return domain.StatusPage{}, fmt.Errorf("store: invalid status page: %w", err)
 	}
-	row := s.pool.QueryRow(ctx,
-		`UPDATE status_pages SET title = $2, visibility = $3, unlisted_token = $4, updated_at = now()
-		 WHERE id = $1 RETURNING `+statusPageColumns,
-		sp.ID, sp.Title, sp.Visibility, sp.UnlistedToken)
-	updated, err := scanStatusPage(row)
-	if noRows(err) {
+	if err := actor.valid(); err != nil {
+		return domain.StatusPage{}, err
+	}
+	var updated domain.StatusPage
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := keyShareComponentTenantTx(ctx, tx, sp.ID, "", "", ""); err != nil {
+			return err
+		}
+		if err := keyShareActorTx(ctx, tx, actor); err != nil {
+			return err
+		}
+		before, err := scanStatusPage(tx.QueryRow(ctx,
+			`SELECT `+statusPageColumns+` FROM status_pages WHERE id = $1 FOR UPDATE`, sp.ID))
+		if noRows(err) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		updated, err = scanStatusPage(tx.QueryRow(ctx,
+			`UPDATE status_pages SET title = $2, visibility = $3, unlisted_token = $4, updated_at = now()
+			 WHERE id = $1 RETURNING `+statusPageColumns,
+			sp.ID, sp.Title, sp.Visibility, sp.UnlistedToken))
+		if err != nil {
+			return err
+		}
+		return insertAuditTx(ctx, tx, updated.OrgID, actor, "statuspage.update", StatusPageUpdateAuditTarget(before, updated))
+	})
+	if errors.Is(err, ErrNotFound) {
 		return domain.StatusPage{}, ErrNotFound
 	}
 	if err != nil {
@@ -106,7 +146,13 @@ func (s *Store) UpdateStatusPage(ctx context.Context, sp domain.StatusPage) (dom
 // sourced from (and its own, for a project's page). Deleting such a project deletes those components
 // before it bumps this page, so a deletion of the page that held the page and then cascaded into the
 // components closed a cycle with it.
-func (s *Store) DeleteStatusPage(ctx context.Context, id string) error {
+//
+// Its `statuspage.delete` audit row is written in its transaction, naming the actor (iter-0232 round
+// 7, step 13).
+func (s *Store) DeleteStatusPage(ctx context.Context, id string, actor AuditActor) error {
+	if err := actor.valid(); err != nil {
+		return err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: begin delete status page: %w", err)
@@ -115,12 +161,20 @@ func (s *Store) DeleteStatusPage(ctx context.Context, id string) error {
 	if err := keyShareStatusPageDeletionTenantTx(ctx, tx, id); err != nil {
 		return err
 	}
-	tag, err := tx.Exec(ctx, `DELETE FROM status_pages WHERE id = $1`, id)
+	if err := keyShareActorTx(ctx, tx, actor); err != nil {
+		return err
+	}
+	var gone domain.StatusPage
+	err = tx.QueryRow(ctx, `DELETE FROM status_pages WHERE id = $1 RETURNING id, org_id, slug`, id).
+		Scan(&gone.ID, &gone.OrgID, &gone.Slug)
+	if noRows(err) {
+		return ErrNotFound
+	}
 	if err != nil {
 		return fmt.Errorf("store: delete status page: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+	if err := insertAuditTx(ctx, tx, gone.OrgID, actor, "statuspage.delete", StatusPageAuditTarget(gone)); err != nil {
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("store: commit delete status page: %w", err)
@@ -207,10 +261,25 @@ var ErrComponentBindingNotFound = errors.New("store: component binding not found
 // conversion preview compares against (§15.0). The org and the binding project are derived
 // SERVER-side from the page and the binding, never taken from the caller, so a component cannot
 // be planted in another tenant by a crafted request.
-func (s *Store) CreateComponent(ctx context.Context, c domain.Component) (domain.Component, error) {
+//
+// A deadlock victim (40P01) is run again from Begin, at most deadlockAttempts times in all
+// (deadlock_retry.go), as ConfirmComponentConversion is; one attempt is one whole transaction and its
+// inputs are the caller's (iter-0232 round 6, item 9).
+//
+// Its `statuspage.component.create` audit row is written in its transaction, naming the actor
+// (iter-0232 round 7, step 13).
+func (s *Store) CreateComponent(ctx context.Context, c domain.Component, actor AuditActor) (domain.Component, error) {
 	if err := c.Validate(); err != nil {
 		return domain.Component{}, fmt.Errorf("store: invalid component: %w", err)
 	}
+	if err := actor.valid(); err != nil {
+		return domain.Component{}, err
+	}
+	return retryOnDeadlockValue(ctx, s, func() (domain.Component, error) { return s.createComponentOnce(ctx, c, actor) })
+}
+
+// createComponentOnce is one attempt of CreateComponent: its whole transaction.
+func (s *Store) createComponentOnce(ctx context.Context, c domain.Component, actor AuditActor) (domain.Component, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return domain.Component{}, fmt.Errorf("store: begin create component: %w", err)
@@ -223,15 +292,28 @@ func (s *Store) CreateComponent(ctx context.Context, c domain.Component) (domain
 	if err := keyShareComponentTenantTx(ctx, tx, c.StatusPageID, c.MonitorID, c.ServiceID, ""); err != nil {
 		return domain.Component{}, err
 	}
+	// Then the bindings themselves, FOR KEY SHARE, before the page (lock_order.go, "Bindings of a
+	// component and a successor"): a monitor's deletion holds the monitor and then locks every page
+	// that shows it, a service's deletion holds the service and then every page that keeps a dormant
+	// binding to it. Met only at the insert's foreign key, with the page held, the binding closed a
+	// cycle with such a deletion (40P01), or was deleted after the check below had seen it (23503) —
+	// both answered 500. Held here, a deletion waits for this create, and a create that comes after a
+	// deletion finds no binding and is refused as one that does not exist.
+	if err := keyShareComponentBindingsTx(ctx, tx, c.StatusPageID, c.MonitorID, c.ServiceID); err != nil {
+		return domain.Component{}, err
+	}
+	if err := keyShareActorTx(ctx, tx, actor); err != nil {
+		return domain.Component{}, err
+	}
 
 	// The page row is locked first: the ceiling check is otherwise a check-then-act, and two
 	// concurrent creates could both pass it.
-	var orgID string
+	var orgID, pageSlug string
 	var pageProject *string
 	var ceiling int
 	err = tx.QueryRow(ctx,
-		`SELECT org_id, project_id, component_ceiling FROM status_pages WHERE id = $1 FOR UPDATE`,
-		c.StatusPageID).Scan(&orgID, &pageProject, &ceiling)
+		`SELECT org_id, project_id, component_ceiling, slug FROM status_pages WHERE id = $1 FOR UPDATE`,
+		c.StatusPageID).Scan(&orgID, &pageProject, &ceiling, &pageSlug)
 	if noRows(err) {
 		return domain.Component{}, ErrNotFound
 	}
@@ -272,6 +354,7 @@ func (s *Store) CreateComponent(ctx context.Context, c domain.Component) (domain
 		return domain.Component{}, err
 	}
 	row := tx.QueryRow(ctx,
+		// lock-order: one service row, the binding, key-shared before the page (keyShareComponentBindingsTx).
 		`INSERT INTO components (status_page_id, org_id, source_project, source, name, description,
 		                         group_name, position, monitor_id, service_id, manual_status)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING `+componentColumns,
@@ -281,10 +364,46 @@ func (s *Store) CreateComponent(ctx context.Context, c domain.Component) (domain
 	if err != nil {
 		return domain.Component{}, fmt.Errorf("store: create component: %w", err)
 	}
+	if err := insertAuditTx(ctx, tx, orgID, actor, "statuspage.component.create", ComponentAuditTarget(pageSlug, created)); err != nil {
+		return domain.Component{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return domain.Component{}, fmt.Errorf("store: commit create component: %w", err)
 	}
 	return created, nil
+}
+
+// keyShareComponentBindingsTx takes the monitor, then the service, a component write binds FOR KEY
+// SHARE, each only when it is a row of the page's organization: a binding of another organization, a
+// malformed id or one that does not exist locks nothing, and the writer's own lookup refuses it
+// exactly as before. The page's organization is read unlocked (a page's organization never changes);
+// a page that does not exist locks nothing either, and the page lock that follows answers for it.
+func keyShareComponentBindingsTx(ctx context.Context, tx pgx.Tx, pageID, monitorID, serviceID string) error {
+	if !pgUUIDText(pageID) || (!pgUUIDText(monitorID) && !pgUUIDText(serviceID)) {
+		return nil
+	}
+	var orgID string
+	err := tx.QueryRow(ctx, `SELECT org_id::text FROM status_pages WHERE id = $1`, pageID).Scan(&orgID)
+	if noRows(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("store: read the status page's organization: %w", err)
+	}
+	for _, b := range []struct{ table, id string }{{"monitors", monitorID}, {"services", serviceID}} {
+		if !pgUUIDText(b.id) {
+			continue
+		}
+		var one int
+		// lock-order: one row of t, the monitor or the service the id names (its primary key); the
+		// join to projects only scopes it to the page's organization and locks nothing (FOR KEY SHARE OF t).
+		err := tx.QueryRow(ctx, `SELECT 1 FROM `+b.table+` t JOIN projects p ON p.id = t.project_id
+			 WHERE t.id = $1 AND p.org_id = $2 FOR KEY SHARE OF t`, b.id, orgID).Scan(&one)
+		if err != nil && !noRows(err) {
+			return fmt.Errorf("store: key-share the component's %s: %w", b.table, err)
+		}
+	}
+	return nil
 }
 
 // bindingLookupError separates "this binding is not available to you" from "the database did not
@@ -383,7 +502,13 @@ func (s *Store) GetComponent(ctx context.Context, id string) (domain.Component, 
 // DeleteComponent removes a component and advances its page's structural generation, so a
 // conversion preview taken while this line still existed cannot be confirmed against the page
 // it no longer describes (§15.0, invariant 70).
-func (s *Store) DeleteComponent(ctx context.Context, id string) error {
+//
+// Its `statuspage.component.delete` audit row is written in its transaction, naming the actor and the
+// component as it was deleted (iter-0232 round 7, step 13).
+func (s *Store) DeleteComponent(ctx context.Context, id string, actor AuditActor) error {
+	if err := actor.valid(); err != nil {
+		return err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: begin delete component: %w", err)
@@ -406,15 +531,27 @@ func (s *Store) DeleteComponent(ctx context.Context, id string) error {
 	if err := keyShareComponentTenantTx(ctx, tx, pageID, "", "", id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM status_pages WHERE id = $1 FOR UPDATE`, pageID); err != nil {
+	if err := keyShareActorTx(ctx, tx, actor); err != nil {
+		return err
+	}
+	var orgID, pageSlug string
+	err = tx.QueryRow(ctx, `SELECT org_id, slug FROM status_pages WHERE id = $1 FOR UPDATE`, pageID).Scan(&orgID, &pageSlug)
+	if noRows(err) {
+		return ErrNotFound
+	}
+	if err != nil {
 		return fmt.Errorf("store: lock component page: %w", err)
 	}
-	tag, err := tx.Exec(ctx, `DELETE FROM components WHERE id = $1`, id)
+	var gone domain.Component
+	err = tx.QueryRow(ctx, `DELETE FROM components WHERE id = $1 RETURNING id, name`, id).Scan(&gone.ID, &gone.Name)
+	if noRows(err) {
+		return ErrNotFound
+	}
 	if err != nil {
 		return fmt.Errorf("store: delete component: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+	if err := insertAuditTx(ctx, tx, orgID, actor, "statuspage.component.delete", ComponentAuditTarget(pageSlug, gone)); err != nil {
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("store: commit delete component: %w", err)

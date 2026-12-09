@@ -32,10 +32,14 @@ func TestPullJobsClaimLeaseAckReclaimAndTTL(t *testing.T) {
 		}
 	}
 	// A second claim returns nothing while the lease is live (not re-delivered).
-	if again, _ := st.ClaimPullJobs(ctx, "geo3", 10, 30, nil); len(again) != 0 {
+	if again, err := st.ClaimPullJobs(ctx, "geo3", 10, 30, nil); err != nil {
+		t.Fatalf("ClaimPullJobs: %v", err)
+	} else if len(again) != 0 {
 		t.Fatalf("re-claim under live lease returned %d, want 0", len(again))
 	}
-	if core, _ := st.ClaimPullJobs(ctx, "core", 10, 30, nil); len(core) != 1 {
+	if core, err := st.ClaimPullJobs(ctx, "core", 10, 30, nil); err != nil {
+		t.Fatalf("ClaimPullJobs: %v", err)
+	} else if len(core) != 1 {
 		t.Fatalf("core claim = %d, want 1 (region isolation)", len(core))
 	}
 
@@ -73,7 +77,9 @@ func TestPullJobsClaimLeaseAckReclaimAndTTL(t *testing.T) {
 	if _, err := st.pool.Exec(ctx, `UPDATE pull_jobs SET expires_at = now() - interval '1 minute' WHERE region='geo3'`); err != nil {
 		t.Fatalf("expire: %v", err)
 	}
-	if exp, _ := st.ClaimPullJobs(ctx, "geo3", 10, 30, nil); len(exp) != 0 {
+	if exp, err := st.ClaimPullJobs(ctx, "geo3", 10, 30, nil); err != nil {
+		t.Fatalf("ClaimPullJobs: %v", err)
+	} else if len(exp) != 0 {
 		t.Fatalf("expired job claimed = %d, want 0", len(exp))
 	}
 	if n, err := st.PurgeExpiredPullJobs(ctx); err != nil || n != 2 {
@@ -104,7 +110,9 @@ func TestPullQueueStats(t *testing.T) {
 	if _, err := st.pool.Exec(ctx, `UPDATE pull_jobs SET expires_at = now() - interval '1 minute'`); err != nil {
 		t.Fatalf("expire: %v", err)
 	}
-	if stats, _ := st.PullQueueStats(ctx); len(stats) != 0 {
+	if stats, err := st.PullQueueStats(ctx); err != nil {
+		t.Fatalf("PullQueueStats: %v", err)
+	} else if len(stats) != 0 {
 		t.Fatalf("expired jobs counted: %#v", stats)
 	}
 }
@@ -134,7 +142,9 @@ func TestCredentialReadyAgentRegionIsExistential(t *testing.T) {
 	if err := st.RecordAgentCapabilities(ctx, "secure", "v2-degraded", 1, false, nil, 0); err != nil {
 		t.Fatal(err)
 	}
-	if ready, _ := st.LiveCredentialReadyAgentRegions(ctx, time.Minute, 1); ready["secure"] {
+	if ready, err := st.LiveCredentialReadyAgentRegions(ctx, time.Minute, 1); err != nil {
+		t.Fatalf("LiveCredentialReadyAgentRegions: %v", err)
+	} else if ready["secure"] {
 		t.Fatalf("degraded v2 agent reported ready: %#v", ready)
 	}
 	if err := st.RecordAgentCapabilities(ctx, "secure", "v2-ready", 1, true, nil, 0); err != nil {
@@ -161,7 +171,9 @@ func TestAgentHeartbeatLiveRegions(t *testing.T) {
 	if _, err := st.pool.Exec(ctx, `UPDATE agent_heartbeats SET seen_at = now() - interval '10 minutes'`); err != nil {
 		t.Fatalf("age: %v", err)
 	}
-	if live, _ := st.LiveAgentRegions(ctx, time.Minute); live["geo3"] {
+	if live, err := st.LiveAgentRegions(ctx, time.Minute); err != nil {
+		t.Fatalf("LiveAgentRegions: %v", err)
+	} else if live["geo3"] {
 		t.Fatalf("stale heartbeat still live: %#v", live)
 	}
 
@@ -179,7 +191,9 @@ func TestAgentHeartbeatLiveRegions(t *testing.T) {
 	if n, err := st.PurgeStaleAgentHeartbeats(ctx, time.Hour); err != nil || n != 1 {
 		t.Fatalf("purge stale = %d err=%v (want 1)", n, err)
 	}
-	if live, _ := st.LiveAgentRegions(ctx, time.Minute); !live["geo3"] {
+	if live, err := st.LiveAgentRegions(ctx, time.Minute); err != nil {
+		t.Fatalf("LiveAgentRegions: %v", err)
+	} else if !live["geo3"] {
 		t.Fatalf("live agent must survive the purge: %#v", live)
 	}
 }
@@ -365,7 +379,9 @@ func TestAClaimTakesOnlyTheCapabilitiesItDeclared(t *testing.T) {
 	}
 
 	// The wrong version is not a substitute for the right one.
-	if skewed, _ := st.ClaimPullJobs(ctx, "geo9", 10, 30, []string{"async_transaction_v1@2"}); len(skewed) != 0 {
+	if skewed, err := st.ClaimPullJobs(ctx, "geo9", 10, 30, []string{"async_transaction_v1@2"}); err != nil {
+		t.Fatalf("ClaimPullJobs: %v", err)
+	} else if len(skewed) != 0 {
 		t.Fatalf("a v2 agent claimed %d job(s) that require v1", len(skewed))
 	}
 

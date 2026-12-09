@@ -635,8 +635,9 @@ var phoneQuotaChargeLimitsRead func(ctx context.Context)
 // counter's `warned` and committed BEFORE any mail is sent, so two leaders (a leadership change, two
 // processes) never both claim one; the caller sends it outside any transaction and only then claims the
 // next (T6 review), so a crash or a hung mail server loses at most the warning in hand — that month's
-// mail of it, never a second copy. A counter of a project that no longer exists is not warned (the
-// purge takes it).
+// mail of it, never a second copy. A leader that STOPS before anyone received the warning gives the
+// claim back (ReleasePhoneQuotaWarning), and the next leader sends it (iter-0232 round 2). A counter of
+// a project that no longer exists is not warned (the purge takes it).
 //
 // Recipients: a project's quota — the members who hold the project-admin role on that project, people
 // with an address (not organisation or global admins); the instance's — the global admins.
@@ -714,10 +715,6 @@ func (s *Store) ClaimPhoneQuotaWarning(ctx context.Context) (domain.PhoneQuotaWa
 		if !ok {
 			continue // another leader claimed it, or the limit changed since the read
 		}
-		// The claim stands even when the recipients cannot be read: its mail is lost, never sent twice.
-		if w.Recipients, err = s.phoneQuotaWarningRecipients(ctx, w); err != nil {
-			return domain.PhoneQuotaWarning{}, false, err
-		}
 		return w, true, nil
 	}
 	return domain.PhoneQuotaWarning{}, false, nil
@@ -731,6 +728,12 @@ func (s *Store) ClaimPhoneQuotaWarning(ctx context.Context) (domain.PhoneQuotaWa
 // judged again under that limit and claimed only when due — so two leaders never both claim one, and a
 // pass that read the counter under an old limit claims nothing the new one does not make due. false
 // when nothing is due any more.
+//
+// The recipients are read in the claim's transaction, so a claim always comes with them: one whose
+// recipients cannot be read is not claimed. A claim is committed only while ctx is live, and the
+// commit itself runs on a context the caller's stop does not cut (bounded by phoneQuotaClaimCommitBound):
+// the caller always knows whether it holds the claim — a commit cut halfway would leave a claim nobody
+// knows of, and so nobody sends or gives back.
 func (s *Store) claimPhoneQuotaWarning(ctx context.Context, w domain.PhoneQuotaWarning) (domain.PhoneQuotaWarning, bool, error) {
 	scopeID, projectID := domain.PhoneQuotaInstanceScopeID, ""
 	if w.Scope == domain.PhoneQuotaScopeProject {
@@ -772,14 +775,54 @@ func (s *Store) claimPhoneQuotaWarning(ctx context.Context, w domain.PhoneQuotaW
 		w.Scope, scopeID, w.Month, w.Kind, level); err != nil {
 		return w, false, fmt.Errorf("store: claim phone quota warning: %w", err)
 	}
+	recipients, err := phoneQuotaWarningRecipients(ctx, tx, w)
+	if err != nil {
+		return w, false, err
+	}
 	if phoneQuotaClaimBeforeCommit != nil {
 		phoneQuotaClaimBeforeCommit(ctx)
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return w, false, fmt.Errorf("store: commit phone quota warning claim: %w", err)
 	}
-	w.Level, w.Used, w.Limit = level, used, int64(*limit)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), phoneQuotaClaimCommitBound)
+	defer cancel()
+	if err := tx.Commit(cctx); err != nil {
+		return w, false, fmt.Errorf("store: commit phone quota warning claim: %w", err)
+	}
+	w.Level, w.Used, w.Limit, w.Recipients = level, used, int64(*limit), recipients
+	w.Prior = 0
+	if warned != nil {
+		w.Prior = int(*warned)
+	}
 	return w, true, nil
+}
+
+// phoneQuotaClaimCommitBound bounds the commit of a warning's claim, which a stop does not cut.
+const phoneQuotaClaimCommitBound = 5 * time.Second
+
+// ReleasePhoneQuotaWarning gives back the claim of w, a warning ClaimPhoneQuotaWarning returned that
+// nobody received — its leader stopped before the first recipient accepted the mail — so the next
+// leader's pass claims and sends it again (iter-0232 round 2, defect 13). The counter's `warned`
+// returns to w.Prior only while it still holds w's level: a limit saved since judged the counter
+// anew (rejudgePhoneQuotaTx), or a later claim raised it, and that verdict stands. Reports whether it
+// gave the claim back.
+func (s *Store) ReleasePhoneQuotaWarning(ctx context.Context, w domain.PhoneQuotaWarning) (bool, error) {
+	scopeID := domain.PhoneQuotaInstanceScopeID
+	if w.Scope == domain.PhoneQuotaScopeProject {
+		scopeID = w.ProjectID
+	}
+	var prior *int
+	if w.Prior > 0 {
+		prior = &w.Prior
+	}
+	tag, err := s.pool.Exec(ctx, `UPDATE phone_quota_usage SET warned = $5
+		 WHERE scope_kind = $1 AND scope_id = $2 AND month = $3 AND kind = $4 AND warned = $6`,
+		w.Scope, scopeID, w.Month, w.Kind, prior, w.Level)
+	if err != nil {
+		return false, fmt.Errorf("store: give back phone quota warning claim: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // phoneQuotaRejudged names the counters a changed limit applies to (§6.1 "Who sets them", §6.5).
@@ -876,18 +919,19 @@ func rejudgePhoneQuotaTx(ctx context.Context, tx pgx.Tx, which phoneQuotaRejudge
 }
 
 // phoneQuotaWarningRecipients is who a warning goes to (§6.1): a project's project admins, or the
-// global admins — people (never a machine user) with an address, each once, in address order.
-func (s *Store) phoneQuotaWarningRecipients(ctx context.Context, w domain.PhoneQuotaWarning) ([]string, error) {
+// global admins — people (never a machine user) with an address, each once, in address order. It is
+// read in the claim's transaction.
+func phoneQuotaWarningRecipients(ctx context.Context, tx pgx.Tx, w domain.PhoneQuotaWarning) ([]string, error) {
 	var (
 		rows pgx.Rows
 		err  error
 	)
 	if w.Scope == domain.PhoneQuotaScopeProject {
-		rows, err = s.pool.Query(ctx, `SELECT DISTINCT u.email FROM memberships m JOIN users u ON u.id = m.user_id
+		rows, err = tx.Query(ctx, `SELECT DISTINCT u.email FROM memberships m JOIN users u ON u.id = m.user_id
 			 WHERE m.project_id = $1 AND m.role = $2 AND u.kind = $3 AND u.email <> ''`,
 			w.ProjectID, string(domain.RoleProjectAdmin), domain.UserKindHuman)
 	} else {
-		rows, err = s.pool.Query(ctx, `SELECT DISTINCT email FROM users WHERE is_global_admin AND kind = $1 AND email <> ''`,
+		rows, err = tx.Query(ctx, `SELECT DISTINCT email FROM users WHERE is_global_admin AND kind = $1 AND email <> ''`,
 			domain.UserKindHuman)
 	}
 	if err != nil {

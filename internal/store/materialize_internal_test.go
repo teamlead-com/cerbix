@@ -125,8 +125,14 @@ func TestMaterializerCurrentStateAndTenantIntegrity(t *testing.T) {
 	st.WithCredentialKeyrings(dispatch.CredentialKeyrings{Regions: map[string]*dispatch.CredentialKeyring{"core": ring}})
 	_, projectA := secretsFixture(t, st, ctx, "materialize-a", "app")
 	_, projectB := secretsFixture(t, st, ctx, "materialize-b", "app")
-	secretA, _ := st.CreateProjectSecret(ctx, testSecretActor, projectA, "db-password", "value-a")
-	secretB, _ := st.CreateProjectSecret(ctx, testSecretActor, projectB, "db-password", "value-b")
+	secretA, err := st.CreateProjectSecret(ctx, testSecretActor, projectA, "db-password", "value-a")
+	if err != nil {
+		t.Fatalf("CreateProjectSecret: %v", err)
+	}
+	secretB, err := st.CreateProjectSecret(ctx, testSecretActor, projectB, "db-password", "value-b")
+	if err != nil {
+		t.Fatalf("CreateProjectSecret: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, postgresRefMonitor(projectA, "db", "db-password"))
 	if err != nil {
 		t.Fatal(err)
@@ -384,8 +390,14 @@ func TestCarrierComesFromTheAuthoritativeRegion(t *testing.T) {
 // matters — a retry, a duplicate delivery, a slow region.
 func TestEveryMaterializedJobCarriesItsOwnIdentity(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	var ids []string
 	for _, name := range []string{"a", "b"} {
 		m, err := st.CreateMonitor(ctx, domain.Monitor{
@@ -456,8 +468,14 @@ func TestEveryMaterializedJobCarriesItsOwnIdentity(t *testing.T) {
 // the stamp and not of the ledger.
 func TestACredentialedSchemaWithNoCredentialCrossesTheCarrierStamp(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "promql-no-auth", Type: domain.MonitorPromQL,
@@ -519,8 +537,14 @@ func TestACredentialedSchemaWithNoCredentialCrossesTheCarrierStamp(t *testing.T)
 // `Job.ProtocolVersion` again.
 func TestTheMaterializerReportsTheCarrierItStamped(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "plain-http", Type: domain.MonitorHTTP, Target: "https://x",

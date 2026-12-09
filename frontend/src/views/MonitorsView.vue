@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { api } from "@/api/client";
+import { unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
 import StatusPill from "@/components/StatusPill.vue";
@@ -47,6 +48,13 @@ async function load() {
       params: { path: { projectID: req.project } },
     });
     if (!isCurrent(req)) return;
+    // iter-0232 round 3 (rule 3): a refusal with or without a body, or a 2xx without one, is no list —
+    // never "No monitors yet."; a JSON null list is an empty list.
+    if (unread(res)) {
+      monitors.value = [];
+      error.value = "Could not load monitors.";
+      return;
+    }
     monitors.value = res.data ?? [];
   } catch {
     if (gen === generation) error.value = "Could not load monitors.";
@@ -237,7 +245,7 @@ watch(() => [ws.orgId, ws.projectId], tenantChanged);
             <tr v-if="!shown.length && monitors.length && !loading">
               <td colspan="5" class="px-4 py-10 text-center text-[13px] text-ink-3">No monitors match the selected tags.</td>
             </tr>
-            <tr v-if="!monitors.length && !loading">
+            <tr v-if="!monitors.length && !loading && !error">
               <td colspan="5" class="px-4 py-10 text-center text-[13px] text-ink-3">
                 No monitors yet.
                 <RouterLink v-if="canCreate" :to="{ name: 'monitor-new' }" class="text-accent hover:underline">Add the first one.</RouterLink>

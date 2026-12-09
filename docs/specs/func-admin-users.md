@@ -40,7 +40,7 @@ Settings → **Administration** → Users (see `func-settings-members` for the I
 ### Audit
 
 Global actions must be auditable: migration `00047` relaxes `audit_logs.org_id` to
-nullable; `RecordAudit` maps an empty org to NULL. New actions: `user.global_admin`
+nullable; the store's audit insert (`insertAuditTx` since iter-0232 round 7) maps an empty org to NULL. New actions: `user.global_admin`
 (target: user id + new value) and `user.delete` — recorded with `org_id = NULL`.
 (Viewing global audit entries in the UI is out of scope for this iteration.)
 

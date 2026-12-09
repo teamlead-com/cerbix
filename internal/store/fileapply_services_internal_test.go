@@ -39,7 +39,7 @@ func applyServiceBundle(t *testing.T, st *Store, ctx context.Context, yaml strin
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	res, err := st.ApplyFileManagedBundle(ctx, "payments-bundle", dp, "/bundles/payments.yaml", time.Hour, 100, true)
+	res, err := st.ApplyFileManagedBundleForTest(ctx, "payments-bundle", dp, "/bundles/payments.yaml", time.Hour, 100, true)
 	if err != nil {
 		t.Fatalf("apply: %v", err)
 	}
@@ -55,7 +55,7 @@ func applyServiceBundleStep(t *testing.T, st *Store, yaml string) func(ctx conte
 		t.Fatalf("decode: %v", err)
 	}
 	return func(ctx context.Context) error {
-		_, err := st.ApplyFileManagedBundle(ctx, "payments-bundle", dp, "/bundles/payments.yaml", time.Hour, 100, true)
+		_, err := st.ApplyFileManagedBundleForTest(ctx, "payments-bundle", dp, "/bundles/payments.yaml", time.Hour, 100, true)
 		return err
 	}
 }
@@ -66,7 +66,7 @@ func applyServiceBundleErr(t *testing.T, st *Store, ctx context.Context, yaml st
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	_, err = st.ApplyFileManagedBundle(ctx, "payments-bundle", dp, "/bundles/payments.yaml", time.Hour, 100, true)
+	_, err = st.ApplyFileManagedBundleForTest(ctx, "payments-bundle", dp, "/bundles/payments.yaml", time.Hour, 100, true)
 	if err == nil {
 		t.Fatal("apply succeeded, want a rejection")
 	}
@@ -333,7 +333,7 @@ func TestUIDeclarationOnAFileOwnedServiceIsRefused(t *testing.T) {
 
 	_, _, err := st.PutServiceDeclaration(ctx, projID, svcID, domain.ServiceDeclaration{
 		Monitors: []string{monID}, SLI: []string{monID},
-	}, 1, DeclarationOptions{CreatedBy: "operator"})
+	}, 1, DeclarationOptions{CreatedBy: "operator"}, fixtureActor)
 	if !errors.Is(err, ErrServiceManagedByFile) {
 		t.Fatalf("got %v, want ErrServiceManagedByFile", err)
 	}
@@ -362,13 +362,13 @@ func TestDeletingAFileOwnedServiceIsRefusedEvenWhenOrphaned(t *testing.T) {
 		`SELECT id FROM services WHERE project_id=$1 AND slug='checkout'`, projID).Scan(&svcID); err != nil {
 		t.Fatalf("service row: %v", err)
 	}
-	if err := st.DeleteService(ctx, projID, svcID); !errors.Is(err, ErrServiceManagedByFile) {
+	if err := st.DeleteService(ctx, projID, svcID, fixtureActor); !errors.Is(err, ErrServiceManagedByFile) {
 		t.Fatalf("got %v, want ErrServiceManagedByFile", err)
 	}
 
 	withoutServices := strings.Split(svcBundle, "services:")[0] + "services: {}\n"
 	applyServiceBundle(t, st, ctx, withoutServices)
-	if err := st.DeleteService(ctx, projID, svcID); !errors.Is(err, ErrServiceManagedByFile) {
+	if err := st.DeleteService(ctx, projID, svcID, fixtureActor); !errors.Is(err, ErrServiceManagedByFile) {
 		t.Fatalf("orphaned: got %v, want ErrServiceManagedByFile — orphaning is not a release", err)
 	}
 	var rows int
@@ -389,10 +389,10 @@ func TestDeletingAUIOwnedServiceSucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if err := st.DeleteService(ctx, projID, svc.ID); err != nil {
+	if err := st.DeleteService(ctx, projID, svc.ID, fixtureActor); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	if err := st.DeleteService(ctx, projID, svc.ID); !errors.Is(err, ErrNotFound) {
+	if err := st.DeleteService(ctx, projID, svc.ID, fixtureActor); !errors.Is(err, ErrNotFound) {
 		t.Errorf("second delete = %v, want ErrNotFound", err)
 	}
 }
@@ -1041,7 +1041,7 @@ func TestTheUIPatchOfAFileManagedMappingIsRefused(t *testing.T) {
 	id := mappingServiceID(t, st, ctx, projID)
 	before := impactColumnOf(t, st, ctx, id)
 	m := domain.ImpactMapping{Degraded: domain.ImpactNone, Down: domain.ImpactNone, Unknown: domain.ImpactNone}
-	_, err := st.UpdateServiceAlertPolicy(ctx, projID, id, ServiceAlertPolicyPatch{ImpactByState: &m}, AlertActor{})
+	_, err := st.UpdateServiceAlertPolicy(ctx, projID, id, ServiceAlertPolicyPatch{ImpactByState: &m}, fixtureActor)
 	if !errors.Is(err, ErrServiceManagedByFile) {
 		t.Fatalf("got %v, want ErrServiceManagedByFile", err)
 	}

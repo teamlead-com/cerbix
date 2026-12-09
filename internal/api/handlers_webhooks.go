@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
-	"strconv"
 
 	"github.com/teamlead-com/cerbix/internal/authz"
 	"github.com/teamlead-com/cerbix/internal/domain"
@@ -39,7 +38,7 @@ func (h *Handler) listWebhooks(w http.ResponseWriter, r *http.Request) {
 		hooks[i].Secret = ""
 		hooks[i].CreatedByEmail = emails[hooks[i].CreatedBy]
 	}
-	writeJSON(w, http.StatusOK, hooks)
+	writeJSON(w, http.StatusOK, emptyIfNil(hooks))
 }
 
 // createWebhook registers a webhook (org admin). A signing secret is generated
@@ -61,7 +60,7 @@ func (h *Handler) createWebhook(w http.ResponseWriter, r *http.Request) {
 		ProjectID string `json:"project_id"`
 		Enabled   *bool  `json:"enabled"`
 	}
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || !h.optionalIDs(w, &body.ProjectID) {
 		return
 	}
 	if body.ProjectID != "" {
@@ -95,12 +94,19 @@ func (h *Handler) createWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	created, err := h.store.CreateWebhook(r.Context(), hook)
+	created, err := h.store.CreateWebhook(r.Context(), hook, h.requestActor(r))
+	if errors.Is(err, store.ErrProjectNotInOrganization) { // deleted since the check above (round 7, step 9)
+		writeError(w, http.StatusBadRequest, "project is not in this organization")
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) { // the organization: a global admin names any
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	if err != nil {
 		h.serverError(w, "create_webhook", err)
 		return
 	}
-	h.audit(r, orgID, "webhook.create", webhookAuditTarget(created)) // iter-0230 D
 	// The secret is included here (creation only) so the subscriber can verify signatures.
 	writeJSON(w, http.StatusCreated, created)
 }
@@ -136,11 +142,13 @@ func (h *Handler) updateWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "enabled is required")
 		return
 	}
-	if err := h.store.SetWebhookEnabled(r.Context(), hook.ID, *body.Enabled); err != nil {
+	if err := h.store.SetWebhookEnabled(r.Context(), hook.ID, *body.Enabled, h.requestActor(r)); err != nil {
+		if targetGone(w, err) { // deleted after the access check (iter-0232 round 7)
+			return
+		}
 		h.serverError(w, "set_webhook_enabled", err)
 		return
 	}
-	h.audit(r, hook.OrgID, "webhook.toggle", webhookAuditTarget(hook)+" → enabled="+strconv.FormatBool(*body.Enabled))
 	h.logEvent(r, "webhook_toggled", "webhook_id", hook.ID, "enabled", *body.Enabled, "org_id", hook.OrgID)
 	hook.Enabled = *body.Enabled
 	hook.Secret = ""
@@ -167,11 +175,13 @@ func (h *Handler) deleteWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
-	if err := h.store.DeleteWebhook(r.Context(), hook.ID); err != nil {
+	if err := h.store.DeleteWebhook(r.Context(), hook.ID, h.requestActor(r)); err != nil {
+		if targetGone(w, err) { // deleted after the access check (iter-0232 round 7)
+			return
+		}
 		h.serverError(w, "delete_webhook", err)
 		return
 	}
-	h.audit(r, hook.OrgID, "webhook.delete", webhookAuditTarget(hook)) // iter-0230 D
 	w.WriteHeader(http.StatusNoContent)
 }
 

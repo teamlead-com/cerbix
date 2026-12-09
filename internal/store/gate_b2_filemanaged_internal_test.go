@@ -79,7 +79,7 @@ func TestGatePolicyOnAFileManagedServiceIsWritableWhilePagingIsNot(t *testing.T)
 	if err := st.pool.QueryRow(ctx, `SELECT alert_config_generation FROM services WHERE id = $1`, svcID).Scan(&genBefore); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UpdateServiceAlertPolicy(ctx, projID, svcID, FullServiceAlertPolicyPatch(pagingPolicy(domain.ServiceAlertDegraded)), AlertActor{}); !errors.Is(err, ErrServiceManagedByFile) {
+	if _, err := st.UpdateServiceAlertPolicy(ctx, projID, svcID, FullServiceAlertPolicyPatch(pagingPolicy(domain.ServiceAlertDegraded)), fixtureActor); !errors.Is(err, ErrServiceManagedByFile) {
 		t.Fatalf("paging PATCH on a file-managed service = %v, want ErrServiceManagedByFile", err)
 	}
 	if err := st.SetServiceBurnAlerting(ctx, projID, svcID, gateWindow, false, oneBurnRuleSet(), AlertActor{}); !errors.Is(err, ErrServiceManagedByFile) {

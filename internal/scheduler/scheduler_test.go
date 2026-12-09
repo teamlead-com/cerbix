@@ -26,6 +26,7 @@ type fakeStore struct {
 	// instance's counters the gauge reads.
 	quotaWarnings          [][]domain.PhoneQuotaWarning
 	quotaClaims            int
+	quotaReleased          []domain.PhoneQuotaWarning
 	quotaHanded            int // warnings the claims handed out
 	quotaPurges            int32
 	quotaSMS, quotaMinutes int64
@@ -289,7 +290,7 @@ func (f *fakeStore) RecordDeadmanResult(_ context.Context, monitorID string, _ i
 		default:
 		}
 	}
-	return store.ResultOutcome{Applied: true, Prev: domain.StatusUp, Cur: domain.StatusDown}, nil
+	return store.ResultOutcome{Applied: true, Prev: domain.StatusUp, Cur: domain.StatusDown, Seq: 1}, nil
 }
 
 // fakeLeaderSession stands in for the long-lived leader session (FR-049). Its RunServiceSlice
@@ -705,6 +706,15 @@ func (f *fakeStore) ClaimPhoneQuotaWarning(context.Context) (domain.PhoneQuotaWa
 	f.quotaWarnings[0] = f.quotaWarnings[0][1:]
 	f.quotaHanded++
 	return out, true, nil
+}
+func (f *fakeStore) ClaimDueIncidentReconciles(context.Context, time.Time, int) ([]store.IncidentDue, error) {
+	return nil, nil
+}
+func (f *fakeStore) ReleasePhoneQuotaWarning(_ context.Context, w domain.PhoneQuotaWarning) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.quotaReleased = append(f.quotaReleased, w)
+	return true, nil
 }
 func (f *fakeStore) PurgeOrphanPhoneQuotaUsage(context.Context) (int, error) {
 	atomic.AddInt32(&f.quotaPurges, 1)

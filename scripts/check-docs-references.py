@@ -74,6 +74,7 @@ ALLOWED = {
     'schema.sql': 'generic filename in prose',
     '2026-08-01-implementation-review-v1.md': 'an illustration of the docs/checks naming rule, not a file',
     '2026-08-01-security-review-v1.md':       'an illustration of the docs/checks naming rule, not a file',
+    'AcknowledgeIncidentBySystem': 'a door FR-026 D3 says must NOT exist — its example of what the second guard catches',
 }
 
 PATH_RE = re.compile(r'`([A-Za-z0-9_./{},\-]+\.(?:go|ts|vue|sql|ya?ml|md|json|sh|html))`')
@@ -91,7 +92,9 @@ TEST_RE = re.compile(r'`(Test[A-Za-z0-9_]{4,})`')
 BARE_TEST_RE = re.compile(r'(?<![`\w])(Test[A-Z][A-Za-z0-9_]{3,})(?![`\w])')
 # A sentence that marks its subject as removed. Naming a test that is gone, and SAYING it is gone,
 # is a note about history; the guard exists for the reader sent after something they cannot find.
-HISTORICAL_RE = re.compile(r'\b(former|superseded|used to be|no longer|replaced by)\b', re.I)
+# `formerly` is listed on its own: `\bformer\b` does not match inside it, and "Formerly X" says what
+# "the former X" says (iter-0231 found a comment refused for exactly that spelling).
+HISTORICAL_RE = re.compile(r'\b(former|formerly|superseded|used to be|no longer|replaced by)\b', re.I)
 # Clause boundaries. The historical rule has to be read in the CLAUSE the name stands in and not
 # over the whole line: applied line-wide, one unrelated "former" anywhere in a comment forgave every
 # bare citation beside it — a marker governing a name it has nothing to do with (reviewer P2 on the
@@ -306,6 +309,57 @@ def check_go_comment_citations():
                     if name in ALLOWED or name in declared_test_names():
                         continue
                     bad.append((path, num, 'test', name))
+    return bad
+
+
+# iter-0232 round 5 item 20 (open defect 7): a STORE DOOR named in a living document must exist. Four
+# specs went on naming `CreateIncidentBySystem` and `AddIncidentUpdateBySystem` after round 4 removed
+# both — a reader of the spec was sent after a door that is not there, to learn a contract another
+# door now keeps. The name of a door is its suffix: `…BySystem` and `…ByPrincipal` (the two halves of
+# FR-026 D3), `…OfTransition` (the reconciler's), `…Tx` (one that runs on its caller's transaction).
+# Any identifier with one of them, backticked or bare, must be declared in the product's Go source — a
+# function, a method, an interface method, a type, a variable or a constant. A sentence that marks the
+# name as gone excuses it, as for every other citation (`excused`).
+STORE_DOOR_RE = re.compile(r'(?<![\w.])([A-Za-z][A-Za-z0-9]*(?:BySystem|ByPrincipal|OfTransition|Tx))\b')
+
+_DECLARED_GO_NAMES = None
+
+
+def declared_go_names():
+    """Every name the product's Go source declares: `func Name`, `func (r T) Name`, a top-level
+    `type`/`var`/`const Name`, and a line that begins with `Name(` (an interface method). Test files
+    are not read: their fixtures declare doors inside strings — the incident-door guards plant
+    `CreateIncidentBySystem` that way — and a fixture's door is not a door of the tree."""
+    global _DECLARED_GO_NAMES
+    if _DECLARED_GO_NAMES is None:
+        names = set()
+        decl = re.compile(r'^(?:func\s+(?:\([^)]*\)\s*)?|(?:type|var|const)\s+|\t+(?=[A-Za-z_][A-Za-z0-9_]*\())'
+                          r'([A-Za-z_][A-Za-z0-9_]*)\b', re.M)
+        for pat in ('internal/**/*.go', 'cmd/**/*.go'):
+            for f in glob.glob(pat, recursive=True):
+                if f.endswith('_test.go'):
+                    continue
+                names |= set(decl.findall(read(f, errors='ignore')))
+        _DECLARED_GO_NAMES = names
+    return _DECLARED_GO_NAMES
+
+
+def check_store_door_names(paths=None, declared=None):
+    """A `…BySystem`, `…ByPrincipal`, `…OfTransition` or `…Tx` name in a living document must be
+    declared in the Go tree (iter-0232 round 5 item 20)."""
+    bad = []
+    declared = declared_go_names() if declared is None else declared
+    for doc in (LIVING if paths is None else paths):
+        if not os.path.exists(doc):
+            continue
+        for n, line in enumerate(read(doc).splitlines(), 1):
+            for m in STORE_DOOR_RE.finditer(line):
+                name = m.group(1)
+                if name in declared or name in ALLOWED or name.startswith('Test'):
+                    continue  # a `Test…` name is a test, held by the test-name rule
+                if excused(line, m.end()):
+                    continue
+                bad.append((doc, n, 'door', name))
     return bad
 
 
@@ -2191,6 +2245,7 @@ def main():
     bad += check_partial_claims()
     bad += check_line_citations()
     bad += check_go_comment_citations()
+    bad += check_store_door_names()
     if not bad:
         print('docs references: OK — every path and Test* name in the living documents resolves, '
               'and every acceptance map is complete (FR-021 invariants compared as a SET against '
@@ -2213,7 +2268,9 @@ def main():
               'through an asserted label map, not by count alone; and no document announces a '
               '`PARTIAL` residual its own discharge map does not have; and every file.go:NNN '
               'citation lands on a line that exists and is not bare whitespace or a '
-              'closing delimiter — the signature drift leaves when the code it named moved)')
+              'closing delimiter — the signature drift leaves when the code it named moved; and every '
+              'store door a living document names — …BySystem, …ByPrincipal, …OfTransition, …Tx — is '
+              'declared in the Go tree)')
         return 0
     print(f'docs references: {len(bad)} unresolved citation(s) in living documents\n')
     for doc, n, kind, tok in bad:

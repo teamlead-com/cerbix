@@ -5,6 +5,7 @@
 // project through the organization is shown read-only. The organization Members tab is separate.
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { api } from "@/api/client";
+import { refused } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import { relTime } from "@/lib/incident";
 import { useSession } from "@/stores/session";
@@ -127,7 +128,7 @@ async function load() {
     });
     if (!isCurrent(req)) return;
     // iter-0230 (D-0295) E: only a 403 is about rights — any other refusal is said as a rejected read is.
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       error.value = res.response?.status === 403 ? "You need project-admin rights to manage this project's members." : "Could not load the project's members.";
       members.value = [];
       inherited.value = [];
@@ -143,37 +144,54 @@ async function load() {
   }
 }
 
+// iter-0232 (D-0297) item 9: a role change or a removal is refused by any error answer — one with an
+// empty body included, which the client answers with no `error` — and a rejected request is said in the
+// action line too. `load()` never clears that line, so the re-read after a failed role change keeps it.
+
 async function changeRole(m: Member, role: ProjectRole) {
   if (role === m.role) return;
   actionError.value = "";
   const req = beginRequest();
-  const res = await api.PATCH("/api/v1/projects/{projectID}/members/{membershipID}", {
-    params: { path: { projectID: req.pid, membershipID: m.id! } },
-    body: { role },
-  });
-  if (!isCurrent(req)) return;
-  if (res.error || !res.data) {
+  try {
+    const res = await api.PATCH("/api/v1/projects/{projectID}/members/{membershipID}", {
+      params: { path: { projectID: req.pid, membershipID: m.id! } },
+      body: { role },
+    });
+    if (!isCurrent(req)) return;
+    if (!refused(res) && res.data) {
+      if (isSelf(m)) {
+        emit("self-changed");
+        return;
+      }
+      const idx = members.value.findIndex((x) => x.id === m.id);
+      if (idx >= 0) members.value[idx].role = res.data.role;
+      return;
+    }
     actionError.value = apiError(res.error, "Could not change the role.");
-    await load(); // revert the <select> to server truth
-    return;
+  } catch {
+    if (!isCurrent(req)) return;
+    actionError.value = "Could not change the role.";
   }
-  if (isSelf(m)) {
-    emit("self-changed");
-    return;
-  }
-  const idx = members.value.findIndex((x) => x.id === m.id);
-  if (idx >= 0) members.value[idx].role = res.data.role;
+  await load(); // revert the <select> to server truth
 }
 
 async function removeMember(m: Member) {
   actionError.value = "";
   const req = beginRequest();
-  const res = await api.DELETE("/api/v1/projects/{projectID}/members/{membershipID}", {
-    params: { path: { projectID: req.pid, membershipID: m.id! } },
-  });
+  let res;
+  try {
+    res = await api.DELETE("/api/v1/projects/{projectID}/members/{membershipID}", {
+      params: { path: { projectID: req.pid, membershipID: m.id! } },
+    });
+  } catch {
+    if (!isCurrent(req)) return;
+    confirmRemoveId.value = "";
+    actionError.value = "Could not remove the member.";
+    return;
+  }
   if (!isCurrent(req)) return;
   confirmRemoveId.value = "";
-  if (res.error) {
+  if (refused(res)) {
     actionError.value = apiError(res.error, "Could not remove the member.");
     return;
   }
@@ -201,7 +219,7 @@ async function sendInvite() {
       body: { email: invite.email.trim(), role: invite.role },
     });
     if (!isCurrent(req)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       inviteError.value = apiError(res.error, "Could not add the member.");
       return;
     }

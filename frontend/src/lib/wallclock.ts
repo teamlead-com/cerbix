@@ -28,8 +28,20 @@ const ABSENT = "—";
 
 type Parts = Record<string, string>;
 
+// One formatter per zone and shape, built once and kept. Building an `Intl.DateTimeFormat` costs
+// about twenty times what formatting with it does, and a list of instants or a strip that ticks
+// every second built up to four per rendering (iter-0232 round 5, open defect 11). A formatter holds the
+// zone and the shape, never an offset: `formatToParts` below still resolves the offset at each
+// instant, so a kept formatter is as right across a DST change as a new one.
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
 function partsAt(d: Date, zone: string | undefined, opts: Intl.DateTimeFormatOptions): Parts {
-  const f = new Intl.DateTimeFormat("en-GB", { ...opts, timeZone: zone, hourCycle: "h23" });
+  const key = `${zone ?? ""}|${JSON.stringify(opts)}`;
+  let f = formatters.get(key);
+  if (!f) {
+    f = new Intl.DateTimeFormat("en-GB", { ...opts, timeZone: zone, hourCycle: "h23" });
+    formatters.set(key, f);
+  }
   const out: Parts = {};
   for (const p of f.formatToParts(d)) out[p.type] = p.value;
   return out;

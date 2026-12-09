@@ -44,11 +44,11 @@ func TestAnArchivedFutureWindowNeverTakesEffect(t *testing.T) {
 	w, err := st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: starts, EndsAt: ends, Reason: "cancelled before it began",
-	}, "", monthRetention)
+	}, "", monthRetention, fixtureActor)
 	if err != nil {
 		t.Fatalf("create future window: %v", err)
 	}
-	if err := st.ArchiveMaintenanceWindow(ctx, f.projectID, w.ID); err != nil {
+	if err := st.ArchiveMaintenanceWindow(ctx, f.projectID, w.ID, fixtureActor); err != nil {
 		t.Fatalf("archive: %v", err)
 	}
 
@@ -102,7 +102,7 @@ func TestLegacySuppressionStopsAtTheCancelInstant(t *testing.T) {
 	w, err := st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: starts, EndsAt: ends, Reason: "cut short",
-	}, "", monthRetention)
+	}, "", monthRetention, fixtureActor)
 	if err != nil {
 		t.Fatalf("create active window: %v", err)
 	}
@@ -110,7 +110,7 @@ func TestLegacySuppressionStopsAtTheCancelInstant(t *testing.T) {
 	// One DOWN heartbeat while the window genuinely governed…
 	plantBeat(t, st, ctx, f.http, time.Now().UTC().Add(-30*time.Minute), false)
 
-	if err := st.ArchiveMaintenanceWindow(ctx, f.projectID, w.ID); err != nil {
+	if err := st.ArchiveMaintenanceWindow(ctx, f.projectID, w.ID, fixtureActor); err != nil {
 		t.Fatalf("archive active window: %v", err)
 	}
 
@@ -149,14 +149,14 @@ func TestMaintenanceMutationsCoalesceAndCarryTheirOrigin(t *testing.T) {
 	w1, err := st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: base, EndsAt: base.Add(20 * time.Minute), Reason: "first",
-	}, "", monthRetention)
+	}, "", monthRetention, fixtureActor)
 	if err != nil {
 		t.Fatalf("first window: %v", err)
 	}
 	w2, err := st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: base.Add(10 * time.Minute), EndsAt: base.Add(40 * time.Minute), Reason: "second",
-	}, "", monthRetention)
+	}, "", monthRetention, fixtureActor)
 	if err != nil {
 		t.Fatalf("second window: %v", err)
 	}
@@ -213,7 +213,7 @@ func TestMaintenanceMutationsCoalesceAndCarryTheirOrigin(t *testing.T) {
 	w3, err := st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: base.Add(2 * time.Hour), EndsAt: base.Add(3 * time.Hour), Reason: "third",
-	}, "", monthRetention)
+	}, "", monthRetention, fixtureActor)
 	if err != nil {
 		t.Fatalf("third window: %v", err)
 	}
@@ -351,11 +351,11 @@ func TestListExposesTheArchiveState(t *testing.T) {
 	w, err := st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: starts, EndsAt: starts.Add(time.Hour), Reason: "to archive",
-	}, "", monthRetention)
+	}, "", monthRetention, fixtureActor)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if err := st.ArchiveMaintenanceWindow(ctx, f.projectID, w.ID); err != nil {
+	if err := st.ArchiveMaintenanceWindow(ctx, f.projectID, w.ID, fixtureActor); err != nil {
 		t.Fatalf("archive: %v", err)
 	}
 
@@ -442,6 +442,7 @@ func TestServiceOwnerWritesCannotDeadlockWithRoutingDeletes(t *testing.T) {
 		t.Fatalf("begin barrier: %v", err)
 	}
 	defer barrier.Rollback(ctx) //nolint:errcheck // released below
+	barrierPID := backendPID(t, ctx, barrier)
 	if _, err := barrier.Exec(ctx,
 		`SELECT 1 FROM escalation_policies WHERE id = $1 FOR UPDATE`, policyID); err != nil {
 		t.Fatalf("hold policy: %v", err)
@@ -465,13 +466,10 @@ func TestServiceOwnerWritesCannotDeadlockWithRoutingDeletes(t *testing.T) {
 
 	// Both provably AT their waits before the barrier lifts.
 	waited := false
-	for i := 0; i < 400; i++ {
-		var waiting int
-		if err := st.pool.QueryRow(ctx,
-			`SELECT count(*) FROM pg_stat_activity
-			  WHERE wait_event_type = 'Lock'
-			    AND (query LIKE 'SELECT 1 FROM escalation_policies%' OR query LIKE 'DELETE FROM escalation_policies%')`).
-			Scan(&waiting); err != nil {
+	for deadline := time.Now().Add(lockWaitWithin); time.Now().Before(deadline); {
+		waiting, err := lockWaitersBehind(ctx, st, barrierPID,
+			`(a.query LIKE 'SELECT 1 FROM escalation_policies%' OR a.query LIKE 'DELETE FROM escalation_policies%')`)
+		if err != nil {
 			t.Fatalf("watch waiters: %v", err)
 		}
 		if waiting >= 2 {
@@ -519,6 +517,7 @@ func TestServiceOwnerVersusScheduleDeleteCannotDeadlock(t *testing.T) {
 		t.Fatalf("begin barrier: %v", err)
 	}
 	defer barrier.Rollback(ctx) //nolint:errcheck // released below
+	barrierPID := backendPID(t, ctx, barrier)
 	if _, err := barrier.Exec(ctx,
 		`SELECT 1 FROM oncall_schedules WHERE id = $1 FOR UPDATE`, scheduleID); err != nil {
 		t.Fatalf("hold schedule: %v", err)
@@ -542,13 +541,10 @@ func TestServiceOwnerVersusScheduleDeleteCannotDeadlock(t *testing.T) {
 	}()
 
 	waited := false
-	for i := 0; i < 400; i++ {
-		var waiting int
-		if err := st.pool.QueryRow(ctx,
-			`SELECT count(*) FROM pg_stat_activity
-			  WHERE wait_event_type = 'Lock'
-			    AND (query LIKE 'SELECT 1 FROM oncall_schedules%' OR query LIKE 'DELETE FROM oncall_schedules%')`).
-			Scan(&waiting); err != nil {
+	for deadline := time.Now().Add(lockWaitWithin); time.Now().Before(deadline); {
+		waiting, err := lockWaitersBehind(ctx, st, barrierPID,
+			`(a.query LIKE 'SELECT 1 FROM oncall_schedules%' OR a.query LIKE 'DELETE FROM oncall_schedules%')`)
+		if err != nil {
 			t.Fatalf("watch waiters: %v", err)
 		}
 		if waiting >= 2 {
@@ -718,7 +714,7 @@ func TestServiceActsAreAudited(t *testing.T) {
 	before := auditCount("service.declaration_put")
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: []string{f.http},
-	}, current, DeclarationOptions{CreatedBy: "op@example"}); err != nil {
+	}, current, DeclarationOptions{CreatedBy: "op@example"}, fixtureActor); err != nil {
 		t.Fatalf("declare: %v", err)
 	}
 	if got := auditCount("service.declaration_put"); got != before+1 {
@@ -730,11 +726,11 @@ func TestServiceActsAreAudited(t *testing.T) {
 	w, err := st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: starts, EndsAt: starts.Add(time.Hour), Reason: "audited",
-	}, "", monthRetention)
+	}, "", monthRetention, fixtureActor)
 	if err != nil {
 		t.Fatalf("create window: %v", err)
 	}
-	if err := st.ArchiveMaintenanceWindow(ctx, f.projectID, w.ID); err != nil {
+	if err := st.ArchiveMaintenanceWindow(ctx, f.projectID, w.ID, fixtureActor); err != nil {
 		t.Fatalf("archive: %v", err)
 	}
 	if got := auditCount("maintenance.window_archived"); got != 1 {
@@ -746,7 +742,7 @@ func TestServiceActsAreAudited(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create service: %v", err)
 	}
-	if err := st.DeleteService(ctx, f.projectID, svc.ID); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, svc.ID, fixtureActor); err != nil {
 		t.Fatalf("delete service: %v", err)
 	}
 	if got := auditCount("service.deleted"); got != 1 {
@@ -770,7 +766,7 @@ func TestArchiveFencesAnInFlightRepairBatch(t *testing.T) {
 	w, err := st.CreateMaintenanceWindowChecked(ctx, domain.MaintenanceWindow{
 		ProjectID: f.projectID, MonitorID: f.http,
 		StartsAt: starts, EndsAt: ends, Reason: "to be cut mid-batch",
-	}, "", monthRetention)
+	}, "", monthRetention, fixtureActor)
 	if err != nil {
 		t.Fatalf("create window: %v", err)
 	}
@@ -826,10 +822,10 @@ func TestArchiveFencesAnInFlightRepairBatch(t *testing.T) {
 	go func() {
 		done <- runWithinBudget(t, st, ctx, st.pool, claimed, time.Now().Add(15*time.Second), standaloneLifecycle)
 	}()
-	waitForQueryLockWait(t, ctx, st, "INSERT INTO service_reliability_buckets")
+	waitForQueryLockWait(t, ctx, st, backendPID(t, ctx, blocker), "INSERT INTO service_reliability_buckets")
 
 	// The archive lands while the batch holds F's OLD (still-excluded) span reading.
-	if err := st.ArchiveMaintenanceWindow(ctx, f.projectID, w.ID); err != nil {
+	if err := st.ArchiveMaintenanceWindow(ctx, f.projectID, w.ID, fixtureActor); err != nil {
 		t.Fatalf("archive: %v", err)
 	}
 	if err := blocker.Rollback(ctx); err != nil {
@@ -1254,7 +1250,7 @@ func TestAdoptionReconcilesConcurrentUpdatesAtTheFence(t *testing.T) {
 	}
 	adoptDone := make(chan error, 1)
 	go func() { adoptDone <- st.adoptDefaultServiceFactMonth(ctx, name, future) }()
-	waitForQueryLockWait(t, ctx, st, "LOCK TABLE service_reliability_buckets")
+	waitForQueryLockWait(t, ctx, st, backendPID(t, ctx, holder), "LOCK TABLE service_reliability_buckets")
 	if _, err := holder.Exec(ctx,
 		`UPDATE service_reliability_buckets_default
 		    SET good_us = 60000000, unknown_us = 0, computed_at = now()
@@ -1513,7 +1509,7 @@ func TestServiceDeletionCascadesThroughStaging(t *testing.T) {
 
 	// Deleting the service is ONE transaction that removes its facts EVERYWHERE — the
 	// staging included, via the cascade the lifecycle installed.
-	if err := st.DeleteService(ctx, f.projectID, f.serviceID); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, f.serviceID, fixtureActor); err != nil {
 		t.Fatalf("delete service: %v", err)
 	}
 	var inStaging int
@@ -1562,7 +1558,7 @@ func TestOrphanedStagingRowsAreSweptOnResume(t *testing.T) {
 	// The OLD interrupted pass: bare staging, no lifecycle — then the service dies. The
 	// parent cascade cannot reach the staging, so a ghost row remains.
 	stageMonthCopy(t, st, ctx, name, future)
-	if err := st.DeleteService(ctx, f.projectID, f.serviceID); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, f.serviceID, fixtureActor); err != nil {
 		t.Fatalf("delete service: %v", err)
 	}
 	var ghosts int
@@ -2306,6 +2302,7 @@ func TestOversizeGateIsRecheckedUnderTheParentLock(t *testing.T) {
 		t.Fatalf("begin lock holder: %v", err)
 	}
 	defer lockTx.Rollback(ctx) //nolint:errcheck // committed below
+	parentHolder := backendPID(t, ctx, lockTx)
 	if _, err := lockTx.Exec(ctx,
 		`LOCK TABLE ONLY service_reliability_buckets IN ACCESS EXCLUSIVE MODE`); err != nil {
 		t.Fatalf("hold parent lock: %v", err)
@@ -2320,22 +2317,7 @@ func TestOversizeGateIsRecheckedUnderTheParentLock(t *testing.T) {
 
 	// Wait for the fence to queue behind the held lock — that is AFTER its unlocked
 	// preflight counted 3 <= 4 and passed.
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		var waiters int
-		if err := st.pool.QueryRow(ctx, `
-			SELECT count(*) FROM pg_locks
-			 WHERE relation = 'service_reliability_buckets'::regclass AND NOT granted`).Scan(&waiters); err != nil {
-			t.Fatalf("poll waiters: %v", err)
-		}
-		if waiters > 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the fence never queued behind the held parent lock")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForLockWaitersBehind(t, ctx, st, parentHolder, 1, `l.relation = 'service_reliability_buckets'::regclass`)
 
 	// The writer the preflight could not see: two more rows, committed while the fence
 	// waits, taking the month past the gate (5 > 4).

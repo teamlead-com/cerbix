@@ -45,14 +45,15 @@ func newDeleteLockWorld(t *testing.T) deleteLockWorld {
 	return w
 }
 
-// waitForLockWaiter waits until a backend of this database other than this one waits on a lock.
+// waitForLockWaiter waits until a backend of the world's own store waits on a lock another of its
+// backends holds (lockWaitersInStore): the holder is the code under test, stopped by a step hook, or
+// a transaction of the test on the same store.
 func (w deleteLockWorld) waitForLockWaiter(t *testing.T, label string) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(lockWaitWithin)
 	for {
-		var n int
-		if err := w.st.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-			 WHERE NOT l.granted AND a.datname = current_database() AND l.pid <> pg_backend_pid()`).Scan(&n); err != nil {
+		n, err := lockWaitersInStore(w.ctx, w.st, "true")
+		if err != nil {
 			t.Fatalf("%s: read pg_locks: %v", label, err)
 		}
 		if n > 0 {

@@ -287,7 +287,8 @@ func TestGateDecisionErrorMapping(t *testing.T) {
 }
 
 // NOT_CONFIGURED is a 200 with that state, its reason and NO action key at all (D4, D7,
-// invariant 2) — asserted on the raw JSON, and counted as action="none".
+// invariant 2) — asserted on the raw JSON, and counted as action="none". Its evaluated_windows is []
+// (iter-0232 round 6: the field is always present).
 func TestGateDecisionNotConfiguredHasNoActionKey(t *testing.T) {
 	fs := seededStore()
 	seedGateService(fs, "p1", gateSvcID)
@@ -297,7 +298,11 @@ func TestGateDecisionNotConfiguredHasNoActionKey(t *testing.T) {
 	m := &gateFakeMetrics{}
 	h := newGateHandler(fs, gateLimits(), m)
 	body := wantStatus(t, do(h, gateViewer, http.MethodPost, gateP(gateSvcID), "{}"), http.StatusOK, "")
-	wantKeys(t, body, "schema_version", "decision_id", "evaluated_at", "service_id", "service_slug", "service_name", "state", "reasons")
+	wantKeys(t, body, "schema_version", "decision_id", "evaluated_at", "service_id", "service_slug", "service_name", "state", "reasons",
+		"evaluated_windows")
+	if !strings.Contains(string(body), `"evaluated_windows":[]`) {
+		t.Fatalf("evaluated_windows of a NOT_CONFIGURED decision is not []: %s", body)
+	}
 	if !strings.Contains(string(body), `"state":"NOT_CONFIGURED"`) || !strings.Contains(string(body), `"code":"not_configured"`) {
 		t.Fatalf("body = %s", body)
 	}
@@ -428,12 +433,12 @@ func TestGateRoutesRefuseMalformedIDsBeforeTheStore(t *testing.T) {
 	seedGateService(fs, "p1", gateSvcID)
 	h := newGateHandler(fs, gateLimits(), &gateFakeMetrics{})
 	for _, rt := range gateRoutes("not-a-uuid", gateOvID) {
-		wantStatus(t, do(h, o1Admin, rt.method, rt.path, rt.body), http.StatusBadRequest, "serviceID must be a UUID")
+		wantStatus(t, do(h, o1Admin, rt.method, rt.path, rt.body), http.StatusBadRequest, "an id in the request is not a UUID")
 	}
 	for _, rt := range gateRoutes(gateSvcID, "not-a-uuid")[7:] {
-		wantStatus(t, do(h, o1Admin, rt.method, rt.path, rt.body), http.StatusBadRequest, "overrideID must be a UUID")
+		wantStatus(t, do(h, o1Admin, rt.method, rt.path, rt.body), http.StatusBadRequest, "an id in the request is not a UUID")
 	}
-	wantStatus(t, do(h, o1Admin, http.MethodGet, "/api/v1/projects/p1/gate/decisions/not-a-uuid", ""), http.StatusBadRequest, "decisionID must be a UUID")
+	wantStatus(t, do(h, o1Admin, http.MethodGet, "/api/v1/projects/p1/gate/decisions/not-a-uuid", ""), http.StatusBadRequest, "an id in the request is not a UUID")
 	if calls := fs.gateCalls(); len(calls) != 0 {
 		t.Fatalf("a malformed id reached the store: %v", calls)
 	}
@@ -774,7 +779,7 @@ func TestGateDecisionListValidation(t *testing.T) {
 		"?from=" + from + "&to=" + to + "&limit=201":                                   "limit_invalid",
 		"?from=" + from + "&to=" + to + "&cursor=!!!":                                  "cursor_invalid",
 		"?from=" + from + "&to=" + to + "&cursor=" + store.GateCursor{}.Encode() + "x": "cursor_invalid",
-		"?from=" + from + "&to=" + to + "&service_id=checkout":                         "service_id must be a UUID",
+		"?from=" + from + "&to=" + to + "&service_id=checkout":                         "an id in the request is not a UUID",
 		// `state`: every occurrence must be one of the five, case-sensitively, and the refusal
 		// names the offending value — the first bad one, however many good ones surround it.
 		"?from=" + from + "&to=" + to + "&state=bogus":                       `state_invalid: "bogus"`,

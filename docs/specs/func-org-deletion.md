@@ -124,8 +124,9 @@ func (s *Store) DeleteOrganization(ctx context.Context, orgID string) error
 - Adding `DeleteOrganization` to the `Store` interface in `internal/api/api.go` breaks
   `fakeStore` in `internal/api/api_test.go` (intentional — implement the stub). The
   scheduler/outbox fakes are unaffected.
-- The `org.delete` audit is recorded by the handler (`h.audit` with an empty orgID ⇒ NULL)
-  *after* a successful delete, matching the existing best-effort audit pattern.
+- The `org.delete` audit row (org_id NULL, so it survives the cascade) is written by the store in the
+  delete's own transaction, naming the actor (iter-0232 round 7; the handler wrote it after the delete
+  before).
 
 ## 9. Frontend
 

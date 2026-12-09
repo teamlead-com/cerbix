@@ -409,7 +409,10 @@ func TestGatePolicyCASBeforeNoOpAndStaleWriteChangesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, _ := st.GetGatePolicy(ctx, f.projectID, f.serviceID)
+	before, err := st.GetGatePolicy(ctx, f.projectID, f.serviceID)
+	if err != nil {
+		t.Fatalf("GetGatePolicy: %v", err)
+	}
 	audits := gateAuditCount(t, st, ctx)
 
 	// Identical to what is stored, but expected 1: conflict.
@@ -630,7 +633,9 @@ func TestGateOverrideRevokeIsByIdAndOnlyActive(t *testing.T) {
 	if err := st.RevokeGateOverride(ctx, f.projectID, f.serviceID, a, gateActorToken); !errors.Is(err, ErrGateOverrideNotActive) {
 		t.Errorf("revoke of the expired A = %v, want ErrGateOverrideNotActive", err)
 	}
-	if got, _ := st.GetGateOverride(ctx, f.projectID, f.serviceID, b); got.Status != domain.GateOverrideActive {
+	if got, err := st.GetGateOverride(ctx, f.projectID, f.serviceID, b); err != nil {
+		t.Fatalf("GetGateOverride: %v", err)
+	} else if got.Status != domain.GateOverrideActive {
 		t.Errorf("B was touched: %+v", got)
 	}
 	// Foreign and unknown ids: not found.

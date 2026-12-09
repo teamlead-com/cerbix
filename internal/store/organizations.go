@@ -54,17 +54,48 @@ func (s *Store) GetOrganization(ctx context.Context, id string) (domain.Organiza
 //
 // A deadlock victim (40P01) is run again from Begin, at most deadlockAttempts times in all
 // (deadlock_retry.go): the whole transaction is one unit, so a re-run sees the tree as it is then.
-func (s *Store) DeleteOrganization(ctx context.Context, orgID string) error {
-	return s.retryOnDeadlock(ctx, func() error { return s.deleteOrganizationOnce(ctx, orgID) })
+//
+// Its `org.delete` audit row is written in its transaction, naming the actor (iter-0232 round 7, step
+// 13). The row is instance-level (org_id NULL), so it survives the cascade that removes the
+// organization's own audit rows, and it names the organization by slug and name as well as by orgID
+// as the caller spelled it: once the organization is gone, its id alone names nothing.
+func (s *Store) DeleteOrganization(ctx context.Context, orgID string, actor AuditActor) error {
+	if err := actor.valid(); err != nil {
+		return err
+	}
+	return s.retryOnDeadlock(ctx, func() error { return s.deleteOrganizationOnce(ctx, orgID, actor) })
 }
 
+// deleteOrganizationLockSQL and deleteOrganizationProjectsLockSQL are DeleteOrganization's first locks,
+// before its cascade: the organization's row, then its projects' in id order — the statements a writer
+// holding them FOR KEY SHARE makes it wait at. The first reads the slug and the name its audit row names
+// the organization by (iter-0232 round 7, step 13).
+const (
+	deleteOrganizationLockSQL         = `SELECT slug, name FROM organizations WHERE id = $1 FOR UPDATE`
+	deleteOrganizationProjectsLockSQL = `SELECT 1 FROM projects WHERE org_id = $1 ORDER BY id FOR UPDATE`
+)
+
 // deleteOrganizationOnce is one attempt of DeleteOrganization: its whole transaction.
-func (s *Store) deleteOrganizationOnce(ctx context.Context, orgID string) error {
+//
+// The organization's row FOR UPDATE first — the lock its DELETE takes — then its projects, monitors
+// and services, and only then the actor (keyShareActorTx): DeleteUser takes the person's organizations
+// and projects FOR KEY SHARE before the person, so an organization's deletion that held the actor first
+// and then waited for the organization or a project closed a cycle with the actor's own deletion.
+func (s *Store) deleteOrganizationOnce(ctx context.Context, orgID string, actor AuditActor) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: delete organization: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	var slug, name string
+	err = tx.QueryRow(ctx, deleteOrganizationLockSQL, orgID).Scan(&slug, &name)
+	if noRows(err) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("store: delete organization: lock the organization: %w", err)
+	}
 
 	var one int
 	err = tx.QueryRow(ctx,
@@ -78,12 +109,38 @@ func (s *Store) deleteOrganizationOnce(ctx context.Context, orgID string) error 
 		return fmt.Errorf("store: delete organization: ownership check: %w", err)
 	}
 
+	// The organization (locked above), its projects, and then every monitor and every service of them, FOR UPDATE,
+	// each in ONE pass in id order (lock_order.go, "Rows of services"), before the cascade, which takes
+	// them in the order of its own scans and triggers: a check result holds its monitor and key-shares
+	// the monitor's services in id order without the tenant, and against the cascade's order it held a
+	// lower service while the deletion held a higher one (40P01; iter-0232 round 7).
+	if pgUUIDText(orgID) {
+		if _, err := tx.Exec(ctx, deleteOrganizationProjectsLockSQL, orgID); err != nil {
+			return fmt.Errorf("store: delete organization: lock the projects: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM monitors WHERE project_id IN (SELECT id FROM projects WHERE org_id = $1)
+			 ORDER BY id FOR UPDATE`, orgID); err != nil {
+			return fmt.Errorf("store: delete organization: lock its monitors: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM services WHERE project_id IN (SELECT id FROM projects WHERE org_id = $1)
+			 ORDER BY id FOR UPDATE`, orgID); err != nil {
+			return fmt.Errorf("store: delete organization: lock its services: %w", err)
+		}
+	}
+	// The actor after the whole tenant (keyShareActorTx): DeleteUser takes the person's organizations
+	// and projects FOR KEY SHARE before the person.
+	if err := keyShareActorTx(ctx, tx, actor); err != nil {
+		return err
+	}
 	tag, err := tx.Exec(ctx, `DELETE FROM organizations WHERE id = $1`, orgID)
 	if err != nil {
 		return fmt.Errorf("store: delete organization: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
+	}
+	if err := insertAuditTx(ctx, tx, "", actor, "org.delete", OrgDeleteAuditTarget(slug, name, orgID)); err != nil {
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("store: delete organization: commit: %w", err)

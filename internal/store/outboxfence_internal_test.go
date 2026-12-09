@@ -97,7 +97,7 @@ func TestFencedClaimLifecycle(t *testing.T) {
 		`UPDATE outbox_events SET status = 'dead', attempts = 10 WHERE id = $1`, id); err != nil {
 		t.Fatalf("park dead: %v", err)
 	}
-	if _, err := st.ReplayDeadOutbox(ctx, id); err != nil {
+	if _, err := st.ReplayDeadOutbox(ctx, id, fixtureActor); err != nil {
 		t.Fatalf("replay: %v", err)
 	}
 	if _, status, _, _ = outboxRow(t, st, domain.TopicIncidentCorrelation); status != "pending_fenced" {
@@ -107,7 +107,7 @@ func TestFencedClaimLifecycle(t *testing.T) {
 		`UPDATE outbox_events SET status = 'dead' WHERE id = $1`, id); err != nil {
 		t.Fatalf("park dead again: %v", err)
 	}
-	if _, err := st.ReplayAllDeadOutbox(ctx); err != nil {
+	if _, err := st.ReplayAllDeadOutbox(ctx, fixtureActor); err != nil {
 		t.Fatalf("replay all: %v", err)
 	}
 	if _, status, _, _ = outboxRow(t, st, domain.TopicIncidentCorrelation); status != "pending_fenced" {
@@ -157,7 +157,7 @@ func TestLegacyTopicLifecycleUnchanged(t *testing.T) {
 		`UPDATE outbox_events SET status = 'dead', attempts = 10 WHERE id = $1`, id); err != nil {
 		t.Fatalf("park: %v", err)
 	}
-	if _, err := st.ReplayDeadOutbox(ctx, id); err != nil {
+	if _, err := st.ReplayDeadOutbox(ctx, id, fixtureActor); err != nil {
 		t.Fatalf("replay: %v", err)
 	}
 	if _, status, _, _ = outboxRow(t, st, domain.TopicSubscriberConfirm); status != "pending" {

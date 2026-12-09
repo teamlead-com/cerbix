@@ -18,12 +18,14 @@ type blockedBackend struct {
 	query     string
 }
 
-// blockedBackends lists the backends of the current database waiting on a Lock right now.
-func blockedBackends(t *testing.T, st *Store, ctx context.Context) []blockedBackend {
+// blockedBackends lists the backends of the current database waiting on a Lock right now behind
+// blockerPID — the test's own holder — directly or behind another waiter (lockChainSQL). A waiter
+// behind any other backend (another test's, another package's) is not one of them.
+func blockedBackends(t *testing.T, st *Store, ctx context.Context, blockerPID int) []blockedBackend {
 	t.Helper()
-	rows, err := st.pool.Query(ctx, `
-		SELECT pid, wait_event, query FROM pg_stat_activity
-		 WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()`)
+	rows, err := st.pool.Query(ctx, lockChainSQL+`
+		SELECT a.pid, a.wait_event, a.query FROM pg_stat_activity a JOIN chain c ON c.pid = a.pid
+		 WHERE a.wait_event_type = 'Lock'`, blockerPID)
 	if err != nil {
 		t.Fatalf("pg_stat_activity: %v", err)
 	}
@@ -36,21 +38,24 @@ func blockedBackends(t *testing.T, st *Store, ctx context.Context) []blockedBack
 		}
 		out = append(out, b)
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("pg_stat_activity: %v", err)
+	}
 	return out
 }
 
-// waitForBlockedBackends polls until `want` backends of this database wait on a Lock, or fails
-// after ten seconds. It returns them.
-func waitForBlockedBackends(t *testing.T, st *Store, ctx context.Context, want int) []blockedBackend {
+// waitForBlockedBackends polls until `want` backends of this database wait on a Lock behind
+// blockerPID (blockedBackends), or fails after lockWaitWithin. It returns them.
+func waitForBlockedBackends(t *testing.T, st *Store, ctx context.Context, blockerPID, want int) []blockedBackend {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(lockWaitWithin)
 	for {
-		got := blockedBackends(t, st, ctx)
+		got := blockedBackends(t, st, ctx, blockerPID)
 		if len(got) >= want {
 			return got
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("after 10 s only %d backend(s) wait on a lock, want %d: %+v", len(got), want, got)
+			t.Fatalf("after %s only %d backend(s) wait on a lock behind backend %d, want %d: %+v", lockWaitWithin, len(got), blockerPID, want, got)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

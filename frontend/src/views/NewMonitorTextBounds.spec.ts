@@ -55,7 +55,9 @@ async function mountForm(setup: Setup = {}) {
     return { data: [] };
   });
   let n = 0;
-  apiMock.POST.mockImplementation(async () => ({ data: { id: `new-${++n}` } }));
+  apiMock.POST.mockImplementation(async (path: string) =>
+    path === "/api/v1/projects/{projectID}/monitor-sets" ? { data: { composite: { id: `new-${++n}` }, members: [] } } : { data: { id: `new-${++n}` } },
+  );
   apiMock.PATCH.mockImplementation(async () => ({ data: { id: setup.editMonitor?.id } }));
   apiMock.DELETE.mockResolvedValue({});
   const w = mount(NewMonitorView, { global: { stubs: { RouterLink: { template: "<a><slot /></a>" } } } });
@@ -80,6 +82,14 @@ async function submit(w: W) {
 }
 const createBodies = () =>
   apiMock.POST.mock.calls.filter((c) => c[0] === "/api/v1/projects/{projectID}/monitors").map((c) => c[1].body as Record<string, unknown>);
+// A multi-region set is one request (iter-0232 round 5): its members and its composite, as one list.
+const setBodies = () =>
+  apiMock.POST.mock.calls
+    .filter((c) => c[0] === "/api/v1/projects/{projectID}/monitor-sets")
+    .flatMap((c) => {
+      const b = c[1].body as { members: Record<string, unknown>[]; composite: Record<string, unknown> };
+      return [...b.members, b.composite];
+    });
 
 const EDIT = {
   id: "m-old",
@@ -194,13 +204,15 @@ describe("monitor name bound (multi-region wizard)", () => {
     expect(submitButton(w).attributes("disabled")).toBeDefined();
     await submit(w);
     expect(createBodies()).toHaveLength(0);
+    expect(setBodies()).toHaveLength(0);
   });
 
   it("creates the set when the longest created name is exactly 120 code points", async () => {
     const w = await wizard(EMOJI.repeat(108));
     expect(boundError(w).exists()).toBe(false);
     await submit(w);
-    const names = createBodies().map((b) => b.name);
+    expect(createBodies()).toHaveLength(0);
+    const names = setBodies().map((b) => b.name);
     expect(names).toContain(`${EMOJI.repeat(108)} @ eu-west-1`);
     expect(names).toContain(EMOJI.repeat(108));
   });

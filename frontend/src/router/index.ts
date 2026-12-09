@@ -1,5 +1,13 @@
-import { createRouter, createWebHistory, type RouteRecordRaw } from "vue-router";
+import {
+  createRouter,
+  createWebHistory,
+  isNavigationFailure,
+  NavigationFailureType,
+  type RouteLocationNormalized,
+  type RouteRecordRaw,
+} from "vue-router";
 
+import { readSessionUntilKnown, sessionReadSettled, stopSessionRead } from "@/router/sessionRead";
 import { useSession } from "@/stores/session";
 
 const routes: RouteRecordRaw[] = [
@@ -174,20 +182,33 @@ export const router = createRouter({
   routes,
 });
 
+// The navigation that started last (its `to`, which vue-router hands to every guard and to afterEach
+// and onError as the same object). Only its end settles the session wait: an older navigation that
+// ends after it — cancelled, or let go when its wait stopped — says nothing about the newest one.
+let latest: RouteLocationNormalized | null = null;
+
 // Resolve the session once, then gate routes.
 router.beforeEach(async (to) => {
+  latest = to;
   const session = useSession();
-  if (!session.loaded) {
-    try {
-      await session.fetchMe();
-    } catch {
-      /* treated as unauthenticated */
-    }
-  }
   if (to.meta.public) {
+    // iter-0232 round 3, item 6: a public route never shows the "server is unavailable" card, and a
+    // protected navigation it replaces no longer waits — the reads made for it stop.
+    stopSessionRead();
+    if (!session.loaded) {
+      // A public page does not wait for the session: one read, and a failed one leaves the visitor
+      // not signed in as far as this page is concerned.
+      try {
+        await session.fetchMe();
+      } catch {
+        /* treated as not signed in */
+      }
+    }
     // Public routes are open to anyone; only the login page bounces authed users.
     return session.isAuthed && to.name === "login" ? { name: "dashboard" } : true;
   }
+  // A wait stopped before the session was known belongs to a navigation already replaced.
+  if (!session.loaded && !(await readSessionUntilKnown(session))) return false;
   if (!session.isAuthed) {
     return { name: "login", query: { redirect: to.fullPath } };
   }
@@ -196,4 +217,18 @@ router.beforeEach(async (to) => {
     return { name: "dashboard" };
   }
   return true;
+});
+
+// iter-0232 round 2, item 6: the "server is unavailable" card goes once the navigation that waited for
+// the session has ended — on the page it opened, or on the login page after a 401. Round 3, item 6:
+// the newest navigation's end, whatever it was, and a duplicate navigation (one that stays on the page
+// shown, replacing any wait without running a guard) settle it; so does an error such as a route chunk
+// that fails to load, which ends a navigation without afterEach.
+router.afterEach((to, _from, failure) => {
+  if (to === latest || isNavigationFailure(failure, NavigationFailureType.duplicated)) sessionReadSettled();
+});
+router.onError((error, to) => {
+  if (to === latest) sessionReadSettled();
+  // A listener replaces vue-router's own report of the error: keep it.
+  console.error(error);
 });

@@ -7,11 +7,16 @@ import (
 )
 
 // CreatePasswordResetToken stores a single-use password-reset token hash for a
-// user with the given expiry. Only the hash is persisted.
+// user with the given expiry. Only the hash is persisted. ErrNotFound when the user does not exist —
+// deleted after the caller read their credential, met at the token's foreign key on its user
+// (iter-0232 round 7).
 func (s *Store) CreatePasswordResetToken(ctx context.Context, userID, tokenHash string, expiresAt time.Time) error {
 	_, err := s.pool.Exec(ctx,
 		`INSERT INTO password_reset_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3)`,
 		userID, tokenHash, expiresAt)
+	if isFKViolationOn(err, "password_reset_tokens_user_id_fkey") {
+		return ErrNotFound
+	}
 	if err != nil {
 		return fmt.Errorf("store: create password reset token: %w", err)
 	}

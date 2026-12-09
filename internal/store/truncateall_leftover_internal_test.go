@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -48,6 +49,12 @@ func backendsNamed(t *testing.T, st *Store, ctx context.Context, name string) in
 	return n
 }
 
+// uniqueBackendName is base with this process's pid and the clock: backendsNamed counts the whole
+// server, and another process running the same test names its leftover the same way.
+func uniqueBackendName(base string) string {
+	return fmt.Sprintf("%s_%d_%d", base, os.Getpid(), time.Now().UnixNano())
+}
+
 // staleEnough waits until a leftover has been in its state for longer than TruncateAll's threshold.
 func staleEnough() { time.Sleep(testdb.StaleAfter + 300*time.Millisecond) }
 
@@ -55,7 +62,7 @@ func staleEnough() { time.Sleep(testdb.StaleAfter + 300*time.Millisecond) }
 // on it until its context ended.
 func TestTruncateAllEndsAnIdleLeftoverHoldingALock(t *testing.T) {
 	st, ctx := declStore(t)
-	const name = "cerbix_test_leftover_idle"
+	name := uniqueBackendName("cerbix_test_leftover_idle")
 	leftover := leftoverBackend(t, ctx, os.Getenv("CERBIX_TEST_DATABASE_DSN"), name)
 	if _, err := leftover.Exec(ctx, `BEGIN`); err != nil {
 		t.Fatal(err)
@@ -83,8 +90,9 @@ func TestTruncateAllEndsAnIdleLeftoverHoldingALock(t *testing.T) {
 // needs: a deadlock, and TruncateAll answered 40P01 (the shape iter-0227 saw).
 func TestTruncateAllSurvivesADeadlockWithALeftover(t *testing.T) {
 	st, ctx := declStore(t)
-	const name = "cerbix_test_leftover_deadlock"
+	name := uniqueBackendName("cerbix_test_leftover_deadlock")
 	leftover := leftoverBackend(t, ctx, os.Getenv("CERBIX_TEST_DATABASE_DSN"), name)
+	leftoverPID := backendPID(t, ctx, leftover) // before BEGIN: a statement in its transaction would make it fresh again
 	if _, err := leftover.Exec(ctx, `BEGIN`); err != nil {
 		t.Fatal(err)
 	}
@@ -100,9 +108,8 @@ func TestTruncateAllSurvivesADeadlockWithALeftover(t *testing.T) {
 	// Wait for the TRUNCATE to queue behind the leftover's lock on users, then make the leftover
 	// queue behind the TRUNCATE's lock on instance_settings.
 	waitFor(t, 10*time.Second, "the TRUNCATE to wait on the leftover", func() bool {
-		var n int
-		if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
-			 WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'TRUNCATE%'`).Scan(&n); err != nil {
+		n, err := lockWaitersBehind(ctx, st, leftoverPID, `a.query LIKE 'TRUNCATE%'`)
+		if err != nil {
 			t.Errorf("poll: %v", err)
 			return true
 		}
@@ -141,7 +148,7 @@ func TestTruncateAllLeavesOtherDatabasesAndItsOwnProcessAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	u.Path = "/postgres"
-	const elsewhere = "cerbix_test_other_database"
+	elsewhere := uniqueBackendName("cerbix_test_other_database")
 	other := leftoverBackend(t, ctx, u.String(), elsewhere)
 	if _, err := other.Exec(ctx, `BEGIN`); err != nil {
 		t.Fatal(err)
@@ -162,7 +169,7 @@ func TestTruncateAllLeavesOtherDatabasesAndItsOwnProcessAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	tx := beginForTest(t, st2.pool, ctx)
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(918273)`); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, testdb.LockKey()); err != nil {
 		t.Fatal(err)
 	}
 	staleEnough()

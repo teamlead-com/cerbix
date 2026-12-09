@@ -24,6 +24,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import { api } from "@/api/client";
+import { refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import {
   ASSIGNMENTS,
@@ -132,9 +133,12 @@ function abortAll() {
 /**
  * ONE request under the context generation captured by the caller: aborted with the context,
  * raced against a deadline, and reported as `stale` — never applied — when the context moved on
- * while it was in flight. Reads and writes go through the same door.
+ * while it was in flight. Its answer is judged by `read` (a read) or `request` (a write).
  */
-async function request<T>(gen: number, run: (signal: AbortSignal) => Promise<Res<T>>): Promise<Outcome<T>> {
+async function send<T>(
+  gen: number,
+  run: (signal: AbortSignal) => Promise<Res<T>>,
+): Promise<{ kind: "answered"; res: Res<T> } | { kind: "stale" } | { kind: "failed"; failure: GateFailure }> {
   const controller = new AbortController();
   inflight.add(controller);
   let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -147,11 +151,7 @@ async function request<T>(gen: number, run: (signal: AbortSignal) => Promise<Res
     });
     const res = (await Promise.race([run(controller.signal), timeout])) as Res<T>;
     if (gen !== generation) return { kind: "stale" };
-    const status = res.response?.status;
-    if (res.error !== undefined || (typeof status === "number" && status >= 400)) {
-      return { kind: "failed", failure: failureOf(res) };
-    }
-    return { kind: "ok", data: res.data };
+    return { kind: "answered", res };
   } catch (e) {
     if (gen !== generation) return { kind: "stale" };
     return { kind: "failed", failure: transportFailureOf(e) };
@@ -159,6 +159,32 @@ async function request<T>(gen: number, run: (signal: AbortSignal) => Promise<Res
     if (deadline) clearTimeout(deadline);
     inflight.delete(controller);
   }
+}
+
+/** A 2xx without a body, as a failure: no status, no code — the caller's fallback sentence says it. */
+const NO_BODY: GateFailure = { status: 0, code: "", retryAfter: null };
+
+/**
+ * A read: refused — with or without a body — or a 2xx without a body is a failure (iter-0232 round 4,
+ * item 14: the door judged reads by `refused()` alone, so a body-less 2xx was "no policy", "no
+ * decision recorded yet" or "no active override").
+ */
+async function read<T>(gen: number, run: (signal: AbortSignal) => Promise<Res<T>>): Promise<Outcome<T>> {
+  const out = await send(gen, run);
+  if (out.kind !== "answered") return out;
+  const res = out.res;
+  if (refused(res)) return { kind: "failed", failure: failureOf(res) };
+  if (unread(res)) return { kind: "failed", failure: NO_BODY };
+  return { kind: "ok", data: res.data };
+}
+
+/** A write: refused — with or without a body — is a failure; a 204 without a body is its success. */
+async function request<T>(gen: number, run: (signal: AbortSignal) => Promise<Res<T>>): Promise<Outcome<T>> {
+  const out = await send(gen, run);
+  if (out.kind !== "answered") return out;
+  const res = out.res;
+  if (refused(res)) return { kind: "failed", failure: failureOf(res) };
+  return { kind: "ok", data: res.data };
 }
 
 const path = computed(() => ({ projectID: props.projectId, serviceID: props.serviceId }));
@@ -175,7 +201,7 @@ const policyUnavailable = ref("");
 async function loadPolicy(gen: number) {
   policyStatus.value = "loading";
   policyUnavailable.value = "";
-  const out = await request<GatePolicy>(gen, (signal) =>
+  const out = await read<GatePolicy>(gen, (signal) =>
     api.GET("/api/v1/projects/{projectID}/services/{serviceID}/gate/policy", {
       params: { path: path.value },
       signal,
@@ -216,7 +242,7 @@ async function loadLatest(gen: number) {
   latestStatus.value = "loading";
   latestError.value = "";
   const { from, to } = ledgerRange(now.value);
-  const page = await request<GateDecisionList>(gen, (signal) =>
+  const page = await read<GateDecisionList>(gen, (signal) =>
     api.GET("/api/v1/projects/{projectID}/gate/decisions", {
       params: { path: { projectID: props.projectId }, query: { from, to, service_id: props.serviceId, limit: 1 } },
       signal,
@@ -240,7 +266,7 @@ async function loadLatest(gen: number) {
   }
   // The listing is a projection; the card renders the EVIDENCE, so the full immutable record is
   // read by id — still the ledger, still a read.
-  const full = await request<GateDecision>(gen, (signal) =>
+  const full = await read<GateDecision>(gen, (signal) =>
     api.GET("/api/v1/projects/{projectID}/gate/decisions/{decisionID}", {
       params: { path: { projectID: props.projectId, decisionID: head.decision_id } },
       signal,
@@ -272,7 +298,7 @@ const overrideReadError = ref("");
 async function loadOverride(gen: number) {
   overrideStatus.value = "loading";
   overrideReadError.value = "";
-  const out = await request<GateOverride>(gen, (signal) =>
+  const out = await read<GateOverride>(gen, (signal) =>
     api.GET("/api/v1/projects/{projectID}/services/{serviceID}/gate/override", {
       params: { path: path.value },
       signal,

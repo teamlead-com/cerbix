@@ -44,7 +44,7 @@ func TestTelephonyInboundMailFallbackAloneIsNoPublicURL(t *testing.T) {
 	if err := st.UpsertMail(ctx, domain.MailSettings{Configured: true, PublicBaseURL: "https://mail.example"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SaveTelephonySettings(ctx, twilioTS(true, tsAuthToken), domain.TelephonySaveOptions{}); err != nil {
+	if err := st.SaveTelephonySettings(ctx, twilioTS(true, tsAuthToken), domain.TelephonySaveOptions{}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	in, err := st.TelephonyInbound(ctx)
@@ -71,7 +71,7 @@ func TestTelephonyInboundAllFourStates(t *testing.T) {
 		{"active", withBase(twilioTS(true, tsAuthToken), base), domain.TelephonyInboundActive, true},
 	}
 	for _, c := range cases {
-		if err := st.SaveTelephonySettings(ctx, c.ts, domain.TelephonySaveOptions{}); err != nil {
+		if err := st.SaveTelephonySettings(ctx, c.ts, domain.TelephonySaveOptions{}, fixtureActor); err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
 		in, err := st.TelephonyInbound(ctx)
@@ -100,7 +100,7 @@ func TestTelephonyInboundAllFourStates(t *testing.T) {
 
 func TestFirstSaveCreatesTheRouteKey(t *testing.T) {
 	st, ctx, _ := telephonyStore(t)
-	if err := st.SaveTelephonySettings(ctx, twilioTS(true, tsAuthToken), domain.TelephonySaveOptions{}); err != nil {
+	if err := st.SaveTelephonySettings(ctx, twilioTS(true, tsAuthToken), domain.TelephonySaveOptions{}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	key, err := instanceRouteKeyTx(ctx, st.pool)
@@ -109,7 +109,7 @@ func TestFirstSaveCreatesTheRouteKey(t *testing.T) {
 	}
 	next := twilioTS(true, tsAuthToken+"-2")
 	for _, ts := range []domain.TelephonySettings{next, genericTS(true, nil), twilioTS(false, "")} {
-		if err := st.SaveTelephonySettings(ctx, ts, domain.TelephonySaveOptions{}); err != nil {
+		if err := st.SaveTelephonySettings(ctx, ts, domain.TelephonySaveOptions{}, fixtureActor); err != nil {
 			t.Fatal(err)
 		}
 		if got, _ := instanceRouteKeyTx(ctx, st.pool); got != key {
@@ -142,7 +142,7 @@ func TestRegenerateTelephonyRoutesIsAtomicWithItsAudit(t *testing.T) {
 	if n := countRegenAudit(t, st); n != 0 || countRoutes(t, st) != 0 {
 		t.Fatalf("a refusal wrote %d audit rows, %d routes", n, countRoutes(t, st))
 	}
-	if err := st.SaveTelephonySettings(ctx, withBase(twilioTS(true, tsAuthToken), "https://cerbix.example"), domain.TelephonySaveOptions{}); err != nil {
+	if err := st.SaveTelephonySettings(ctx, withBase(twilioTS(true, tsAuthToken), "https://cerbix.example"), domain.TelephonySaveOptions{}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	old, _ := instanceRouteKeyTx(ctx, st.pool)
@@ -151,28 +151,18 @@ func TestRegenerateTelephonyRoutesIsAtomicWithItsAudit(t *testing.T) {
 	if _, err := st.RegenerateTelephonyRoutes(ctx, AuditActor{Label: "x"}); err == nil {
 		t.Fatal("an unattributed regenerate was accepted")
 	}
-	// An audit insert that fails rolls the key back.
-	for _, q := range []string{
-		`CREATE FUNCTION t13_refuse_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'audit refused'; END $$`,
-		`CREATE TRIGGER t13_refuse BEFORE INSERT ON audit_logs FOR EACH ROW WHEN (NEW.action = 'telephony.routes.regenerate') EXECUTE FUNCTION t13_refuse_audit()`,
-	} {
-		if _, err := st.pool.Exec(ctx, q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Cleanup(func() {
-		_, _ = st.pool.Exec(ctx, `DROP TRIGGER IF EXISTS t13_refuse ON audit_logs`)
-		_, _ = st.pool.Exec(ctx, `DROP FUNCTION IF EXISTS t13_refuse_audit()`)
-	})
+	// An audit insert that fails rolls the key back. The trigger is this test's own and refuses the
+	// rows of the action under test alone (testtrigger_internal_test.go): the action is instance-wide
+	// and carries no organization, and nothing else writes it.
+	dropRefusal := plantTrigger(t, st, ctx, "test_refuse_regen_audit", "BEFORE INSERT", "audit_logs",
+		"NEW.action = 'telephony.routes.regenerate'", "RAISE EXCEPTION 'audit refused'")
 	if _, err := st.RegenerateTelephonyRoutes(ctx, regenActor); err == nil {
 		t.Fatal("a failed audit insert did not fail the regenerate")
 	}
 	if key, _ := instanceRouteKeyTx(ctx, st.pool); key != old {
 		t.Fatalf("key rotated without its audit row: %q -> %q", old, key)
 	}
-	if _, err := st.pool.Exec(ctx, `DROP TRIGGER t13_refuse ON audit_logs`); err != nil {
-		t.Fatal(err)
-	}
+	dropRefusal()
 
 	in, err := st.RegenerateTelephonyRoutes(ctx, regenActor)
 	if err != nil {
@@ -205,7 +195,7 @@ func TestRegenerateTelephonyRoutes(t *testing.T) {
 		twilioTS(true, tsAuthToken), withBase(genericTS(true, nil), base), withBase(twilioTS(false, tsAuthToken), base),
 		withBase(twilioTS(true, tsAuthToken), base),
 	} {
-		if err := st.SaveTelephonySettings(ctx, ts, domain.TelephonySaveOptions{}); err != nil {
+		if err := st.SaveTelephonySettings(ctx, ts, domain.TelephonySaveOptions{}, fixtureActor); err != nil {
 			t.Fatal(err)
 		}
 		old, _ := instanceRouteKeyTx(ctx, st.pool)
@@ -238,7 +228,7 @@ func TestRegenerateTelephonyRoutes(t *testing.T) {
 
 func TestTelephonyRouteByKeyIsExact(t *testing.T) {
 	st, ctx, _ := telephonyStore(t)
-	if err := st.SaveTelephonySettings(ctx, twilioTS(true, tsAuthToken), domain.TelephonySaveOptions{}); err != nil {
+	if err := st.SaveTelephonySettings(ctx, twilioTS(true, tsAuthToken), domain.TelephonySaveOptions{}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	key, _ := instanceRouteKeyTx(ctx, st.pool)

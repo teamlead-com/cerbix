@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/teamlead-com/cerbix/internal/auth"
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/store"
 )
@@ -162,7 +163,14 @@ func (h *Handler) setOIDCSettings(w http.ResponseWriter, r *http.Request) {
 		MachineClients:  settings.MachineClients,
 	}
 	if err := h.oidc.SyncOIDC(r.Context()); err != nil {
+		// The identity provider's own answer (discovery refused, unreachable) is the diagnostic
+		// reload_error is documented to be. The settings read back failing is the server's: logged,
+		// reported with a sentence of its own (iter-0232 item 19).
 		view.ReloadError = err.Error()
+		if errors.Is(err, auth.ErrOIDCSettingsUnreadable) {
+			h.logger.Warn("oidc_reload_settings_unreadable", "error", err.Error())
+			view.ReloadError = "the saved settings could not be read back; single sign-on was not reloaded"
+		}
 	}
 	view.Active = h.oidc.OIDCActive()
 	writeJSON(w, http.StatusOK, view)

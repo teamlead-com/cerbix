@@ -324,26 +324,52 @@ func TestNoReadRouteServesWhatTheAllowListOmitsOrAnotherTenantOwns(t *testing.T)
 	}
 }
 
-// FR-041a review P2-9: a malformed id in the channel and incident routes is an unknown id — 404, never
-// the 500 PostgreSQL's invalid-uuid error (22P02) used to become. On PostgreSQL, because a fake store
-// has no such error.
-func TestMalformedChannelAndIncidentIDsAnswer404(t *testing.T) {
+// The one rule for an id (iter-0232 round 2, D-0297), through the whole composition — session, CSRF,
+// body limit, router — on PostgreSQL: an id that is not UUID text is 400 `an id in the request is not
+// a UUID`, one with a NUL character or bytes that are not UTF-8 is 400 with the NUL sentence, and a
+// well-formed id that names nothing stays 404 — for the global admin and for an organization's admin
+// whose membership the id is checked before. FR-041a's review P2-9 had pinned 404 for a malformed
+// channel id; iter-0232 item 23 made the incident routes 400 and left the channels, which this round
+// joined. The sweep (internal/api TestRequestValuesAreNeverServerErrors) holds every other route.
+func TestMalformedIDsAnswer400AndUnknownIDs404(t *testing.T) {
 	w := newWorld(t)
-	as := withCookie(w.adminSess)
-	for _, c := range []struct {
-		method, path string
+	const (
+		malformed = `{"error":"an id in the request is not a UUID"}`
+		nul       = `{"error":"a text value contains a NUL character or is not valid UTF-8"}`
+		notFound  = `{"error":"not found"}`
+		absent    = "00000000-0000-4000-8000-0000000000ee"
+	)
+	routes := []struct {
+		method, path string // %s is the id
 		body         any
 	}{
-		{http.MethodPost, "/api/v1/notification-channels/not-a-uuid/verify/send", nil},
-		{http.MethodPost, "/api/v1/notification-channels/not-a-uuid/verify", map[string]string{"code": "123456"}},
-		{http.MethodGet, "/api/v1/notification-channels/not-a-uuid/phone-deliveries", nil},
-		{http.MethodPatch, "/api/v1/notification-channels/not-a-uuid", map[string]string{"name": "x"}},
-		{http.MethodDelete, "/api/v1/notification-channels/not-a-uuid", nil},
-		{http.MethodGet, "/api/v1/incidents/not-a-uuid/phone-activity", nil},
-		{http.MethodGet, "/api/v1/incidents/not-a-uuid", nil},
-	} {
-		if rec := w.send(c.method, c.path, c.body, as); rec.Code != http.StatusNotFound {
-			t.Errorf("%s %s = %d, want 404 (%s)", c.method, c.path, rec.Code, rec.Body.String())
+		{http.MethodPost, "/api/v1/notification-channels/%s/verify/send", nil},
+		{http.MethodPost, "/api/v1/notification-channels/%s/verify", map[string]string{"code": "123456"}},
+		{http.MethodGet, "/api/v1/notification-channels/%s/phone-deliveries", nil},
+		{http.MethodPatch, "/api/v1/notification-channels/%s", map[string]string{"name": "x"}},
+		{http.MethodDelete, "/api/v1/notification-channels/%s", nil},
+		{http.MethodGet, "/api/v1/incidents/%s/phone-activity", nil},
+		{http.MethodGet, "/api/v1/incidents/%s", nil},
+		{http.MethodGet, "/api/v1/organizations/%s", nil},
+	}
+	for _, who := range []struct {
+		name string
+		opt  reqOpt
+	}{{"global admin", withCookie(w.adminSess)}, {"org admin", withCookie(w.orgAdminSess)}} {
+		for _, rt := range routes {
+			for _, c := range []struct{ id, want string }{
+				{"not-a-uuid", malformed}, {"0000", malformed}, {"a%00b", nul}, {"%FF%FE", nul},
+			} {
+				path := strings.Replace(rt.path, "%s", c.id, 1)
+				rec := w.send(rt.method, path, rt.body, who.opt)
+				if rec.Code != http.StatusBadRequest || strings.TrimSpace(rec.Body.String()) != c.want {
+					t.Errorf("%s: %s %s = %d %s, want 400 %s", who.name, rt.method, path, rec.Code, strings.TrimSpace(rec.Body.String()), c.want)
+				}
+			}
+			path := strings.Replace(rt.path, "%s", absent, 1)
+			if rec := w.send(rt.method, path, rt.body, who.opt); rec.Code != http.StatusNotFound || strings.TrimSpace(rec.Body.String()) != notFound {
+				t.Errorf("%s: %s %s = %d %s, want 404 %s", who.name, rt.method, path, rec.Code, strings.TrimSpace(rec.Body.String()), notFound)
+			}
 		}
 	}
 }

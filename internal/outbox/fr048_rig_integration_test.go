@@ -170,7 +170,7 @@ func newFR048Rig(t *testing.T) *fr048Rig {
 		incident: "00000000-0000-0000-0000-0000000f0481"}
 	r.logger = slog.New(slog.NewJSONHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	page, err := p.st.CreateStatusPage(p.ctx, domain.StatusPage{OrgID: proj.OrgID, ProjectID: p.project, Slug: "fr048",
-		Title: "Status", Visibility: domain.VisibilityPublic})
+		Title: "Status", Visibility: domain.VisibilityPublic}, fixtureAuditActor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +193,7 @@ func (r *fr048Rig) webhook(name string, orgWide bool) string {
 	if orgWide {
 		h.ProjectID = ""
 	}
-	created, err := r.p.st.CreateWebhook(r.p.ctx, h)
+	created, err := r.p.st.CreateWebhook(r.p.ctx, h, fixtureAuditActor)
 	if err != nil {
 		r.t.Fatal(err)
 	}

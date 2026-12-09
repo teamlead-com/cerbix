@@ -36,7 +36,7 @@ func raceUserDeletion(t *testing.T, st *Store, ctx context.Context, userID strin
 	t.Helper()
 	attempts := countAttempts(t, st)
 	werr, derr := forceDeletionRace(t, st, ctx, holdUser(userID),
-		func(ctx context.Context) error { return st.deleteUserOnce(ctx, userID) }, writer)
+		func(ctx context.Context) error { return st.deleteUserOnce(ctx, userID, fixtureActor) }, writer)
 	assertNoDeadlockRetry(t, attempts)
 	if isDeadlock(werr) || isDeadlock(derr) {
 		t.Fatalf("40P01: writer %v; DeleteUser %v", werr, derr)
@@ -93,7 +93,7 @@ func TestPasswordResetDoesNotDeadlockWithDeleteUser(t *testing.T) {
 				uid, err = st.ResetPasswordWithToken(ctx, HashToken("reset-ahead"), "new-hash")
 				return err
 			},
-			func(ctx context.Context) error { return st.deleteUserOnce(ctx, u) })
+			func(ctx context.Context) error { return st.deleteUserOnce(ctx, u, fixtureActor) })
 		assertNoDeadlockRetry(t, attempts)
 		if rerr != nil || uid != u {
 			t.Fatalf("a reset ahead of the deletion answered (%q, %v), want (%q, nil)", uid, rerr, u)
@@ -165,7 +165,7 @@ func TestRecoveryCodeReplacementDoesNotDeadlockWithDeleteUser(t *testing.T) {
 		attempts := countAttempts(t, st)
 		rerr, derr := forceDeletionRace(t, st, ctx, holdUser(u),
 			func(ctx context.Context) error { return st.ReplaceRecoveryCodes(ctx, u, fresh) },
-			func(ctx context.Context) error { return st.deleteUserOnce(ctx, u) })
+			func(ctx context.Context) error { return st.deleteUserOnce(ctx, u, fixtureActor) })
 		assertNoDeadlockRetry(t, attempts)
 		if rerr != nil {
 			t.Fatalf("a replacement ahead of the deletion: %v", rerr)
@@ -302,5 +302,116 @@ func TestRecoveryCodeReplacementDoesNotDeadlockWithTOTPWriters(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// iter-0232 round 8, step 2 (P2-2): DeleteUser takes two rows of `users` — its actor's FOR KEY SHARE,
+// so a deletion of the actor waits for the act, and the deleted person's FOR UPDATE. It took them in
+// the order of its own steps: the actor first, then the person's channels, then the person. Two
+// administrators deleting each other each held their own row and asked for the other's (40P01). Both
+// rows are now one pass in ascending id order, after the person's channels (lock_order.go, "Rows of
+// users"): the two deletions meet at the lower id, and the one that comes second finds its actor gone
+// and answers what an act of a person deleted meanwhile answers, ActingUserGone (the API's 401), with
+// nothing kept.
+//
+// The interleaving is forced: a holder locks one channel naming each person; each deletion queues at
+// its person's channel — under the old order holding its actor's row — and the holder lets go. Both
+// calls are the retrying door, DeleteUser: the store's attempt seam (countAttempts) sees the second
+// run a 40P01 victim would get, and assertNoDeadlockRetry fails it.
+func TestTwoAdministratorsDeletingEachOtherDoNotDeadlock(t *testing.T) {
+	st, ctx := userRaceCtx(t)
+	org, err := st.CreateOrganization(ctx, "mutual", "Mutual deletion")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "mutual-p", "Mutual deletion project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admins := map[string]string{}
+	channels := []string{}
+	for _, email := range []string{"admin-a@example.com", "admin-b@example.com"} {
+		u := phoneUser(t, st, ctx, email)
+		admins[email] = u
+		if _, err := st.pool.Exec(ctx, `UPDATE users SET is_global_admin = true WHERE id = $1`, u); err != nil {
+			t.Fatal(err)
+		}
+		var ch string
+		if err := st.pool.QueryRow(ctx, `INSERT INTO notification_channels (project_id, type, name, recipient, recipient_user_id)
+			 VALUES ($1, 'sms', $2, 'user', $3) RETURNING id::text`, proj.ID, "page "+email, u).Scan(&ch); err != nil {
+			t.Fatal(err)
+		}
+		channels = append(channels, ch)
+	}
+	a, b := admins["admin-a@example.com"], admins["admin-b@example.com"]
+	actorA := AuditActor{ActorUserID: a, Label: "admin-a@example.com"}
+	actorB := AuditActor{ActorUserID: b, Label: "admin-b@example.com"}
+
+	holder, err := st.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback(context.Background()) }()
+	var pid int
+	if err := holder.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.Exec(ctx, `SELECT 1 FROM notification_channels WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE`, channels); err != nil {
+		t.Fatal(err)
+	}
+	attempts := countAttempts(t, st)
+	type answer struct {
+		deleter, deleted string
+		err              error
+	}
+	done := make(chan error, 2)
+	answers := make(chan answer, 2)
+	for _, d := range []struct {
+		actor   AuditActor
+		deleted string
+	}{{actorA, b}, {actorB, a}} {
+		d := d
+		go func() {
+			err := st.DeleteUser(ctx, d.deleted, d.actor)
+			answers <- answer{d.actor.Label, d.deleted, err}
+			done <- err
+		}()
+	}
+	if ok, err := waitForBlockedBy(st, ctx, pid, 2, done); err != nil || !ok {
+		_ = holder.Rollback(ctx)
+		t.Fatalf("the two deletions never both queued at their person's channel (%v): the interleaving was not forced", err)
+	}
+	if err := holder.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := []answer{<-answers, <-answers}
+	for _, g := range got {
+		t.Logf("%s deleting %s answered %v", g.deleter, g.deleted, g.err)
+	}
+	assertNoDeadlockRetry(t, attempts)
+	var won, lost []answer
+	for _, g := range got {
+		switch {
+		case g.err == nil:
+			won = append(won, g)
+		case isDeadlock(g.err):
+			t.Fatalf("%s deleting the other answered 40P01: %v", g.deleter, g.err)
+		case ActingUserGone(g.err):
+			lost = append(lost, g)
+		default:
+			t.Fatalf("%s deleting the other answered %v, want nil or ActingUserGone", g.deleter, g.err)
+		}
+	}
+	if len(won) != 1 || len(lost) != 1 {
+		t.Fatalf("%d deletions succeeded and %d found their actor gone, want one of each", len(won), len(lost))
+	}
+	if n := countRows(t, st, ctx, `SELECT count(*) FROM users WHERE id = $1`, won[0].deleted); n != 0 {
+		t.Fatalf("the winner's deletion of %s is not there", won[0].deleted)
+	}
+	if n := countRows(t, st, ctx, `SELECT count(*) FROM users WHERE id = $1`, lost[0].deleted); n != 1 {
+		t.Fatalf("the loser's act stood: %s is gone", lost[0].deleted)
+	}
+	if n := countRows(t, st, ctx, `SELECT count(*) FROM audit_logs WHERE action = 'user.delete'`); n != 1 {
+		t.Fatalf("%d user.delete rows, want the winner's one", n)
 	}
 }

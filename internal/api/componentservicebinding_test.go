@@ -89,8 +89,9 @@ func TestComponentBindingIDsAreValidatedAtTheTransport(t *testing.T) {
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("malformed %s = %d, want 400: %s", tt.field, rec.Code, rec.Body.String())
 			}
-			if !strings.Contains(rec.Body.String(), tt.field+" must be a UUID") {
-				t.Fatalf("response does not name malformed %s: %s", tt.field, rec.Body.String())
+			// The one rule for a malformed id (iter-0232 round 2): the sentence every route answers.
+			if got := strings.TrimSpace(rec.Body.String()); got != `{"error":"an id in the request is not a UUID"}` {
+				t.Fatalf("malformed %s answered %s", tt.field, got)
 			}
 		})
 	}

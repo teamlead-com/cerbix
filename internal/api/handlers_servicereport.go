@@ -2,7 +2,6 @@ package api
 
 import (
 	"net/http"
-	"regexp"
 	"time"
 
 	"github.com/teamlead-com/cerbix/internal/authz"
@@ -16,20 +15,9 @@ import (
 // semantics. A nonexistent or foreign service is 404 from the store's own tenant check —
 // never a no_sli-shaped 200 that doubles as an existence oracle.
 
-// serviceUUIDPattern is strict 8-4-4-4-12 hex: transport owns request format, so a
-// malformed ID is 400 HERE — the store must never see a value PostgreSQL rejects with a
-// uuid cast error that would surface as 500 — while a well-formed but absent UUID is the
-// store's honest 404.
-var serviceUUIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-
-func serviceIDParam(w http.ResponseWriter, r *http.Request) (string, bool) {
-	id := r.PathValue("serviceID")
-	if !serviceUUIDPattern.MatchString(id) {
-		writeError(w, http.StatusBadRequest, "serviceID must be a UUID")
-		return "", false
-	}
-	return id, true
-}
+// The service's id in the path is held to the one rule for an id before the handler runs
+// (idCheckedMux): a malformed one is 400 whoever asks, a well-formed but absent one the store's
+// honest 404.
 
 // serviceReliability returns the §11 window report. The window is one of the product's
 // standard names (24h/7d/30d/90d); anything else is 400 — arbitrary windows would be
@@ -48,10 +36,7 @@ func (h *Handler) serviceReliability(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "unknown window")
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	rep, err := h.store.ServiceReliabilityReport(r.Context(), proj.ID, serviceID, window)
 	if h.writeServiceError(w, "service_reliability_report", err) {
 		return
@@ -67,10 +52,7 @@ func (h *Handler) serviceHealth(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	health, err := h.store.ServiceHealthNow(r.Context(), proj.ID, serviceID)
 	if h.writeServiceError(w, "service_health_now", err) {
 		return
@@ -127,10 +109,7 @@ func (h *Handler) serviceReliabilitySeries(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "step must be hour or day")
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	points, err := h.store.ServiceReliabilitySeries(r.Context(), proj.ID, serviceID, from, to, step)
 	if h.writeServiceError(w, "service_reliability_series", err) {
 		return
@@ -177,10 +156,7 @@ func (h *Handler) setServiceSLATarget(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	serviceID, ok := serviceIDParam(w, r)
-	if !ok {
-		return
-	}
+	serviceID := r.PathValue("serviceID")
 	if err := h.store.UpsertServiceSLATarget(r.Context(), proj.ID, serviceID, body.Window, objective); h.writeServiceError(w, "upsert_service_sla_target", err) {
 		return
 	}

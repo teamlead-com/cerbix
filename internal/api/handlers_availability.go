@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/teamlead-com/cerbix/internal/authz"
+	"github.com/teamlead-com/cerbix/internal/store"
 )
 
 const (
@@ -40,6 +41,9 @@ func (h *Handler) monitorAvailability(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "monitor_availability", err)
 		return
 	}
+	if days == nil {
+		days = []store.DailyAvailability{} // no days is an empty list, not null (iter-0232 round 2)
+	}
 	writeJSON(w, http.StatusOK, days)
 }
 
@@ -53,6 +57,9 @@ func (h *Handler) projectAvailability(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.serverError(w, "project_availability", err)
 		return
+	}
+	if days == nil {
+		days = []store.DailyAvailability{} // no days is an empty list, not null (iter-0232 round 2)
 	}
 	writeJSON(w, http.StatusOK, days)
 }

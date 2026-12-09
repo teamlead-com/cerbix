@@ -20,6 +20,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import { api } from "@/api/client";
+import { refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import ReliabilityCellReadout from "@/components/ReliabilityCellReadout.vue";
 import ReliabilityStrip, { type StripMark } from "@/components/ReliabilityStrip.vue";
@@ -111,7 +112,7 @@ async function load() {
       api.GET("/api/v1/projects/{projectID}/services/{serviceID}/health", { params: { path } }),
     );
     if (gen !== loadGen) return;
-    if (h.error || !h.data) healthError.value = true;
+    if (refused(h) || !h.data) healthError.value = true;
     else health.value = h.data;
   })();
 
@@ -124,7 +125,7 @@ async function load() {
   );
   if (gen !== loadGen) return;
   loading.value = false;
-  if (rep.error || !rep.data) {
+  if (refused(rep) || !rep.data) {
     error.value = "Could not load the reliability report.";
     return;
   }
@@ -158,13 +159,13 @@ async function load() {
         : Promise.resolve({ data: { points: [] as SeriesPoint[] }, error: undefined });
     const [sealedRes, tailRes] = await Promise.all([sealedReq, tailReq]);
     if (gen !== loadGen) return;
-    if (sealedRes.error || !sealedRes.data) {
+    if (refused(sealedRes) || !sealedRes.data) {
       seriesError.value = true;
     } else {
       // Deterministic merge: the sealed window first, then the tail — both arrive ordered
       // from the API and the requested ranges are disjoint by construction.
-      if (tailRes.error) seriesError.value = true;
-      const tail = tailRes.error || !tailRes.data ? [] : (tailRes.data.points ?? []);
+      if (unread(tailRes)) seriesError.value = true;
+      const tail = refused(tailRes) || !tailRes.data ? [] : (tailRes.data.points ?? []);
       points.value = [...(sealedRes.data.points ?? []), ...tail];
     }
   }
@@ -396,8 +397,9 @@ async function saveObjective() {
   );
   if (gen !== loadGen) return;
   savingObjective.value = false;
-  if (res.error) {
-    objectiveError.value = (res.error as { error?: string })?.error || "Could not save the objective.";
+  // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too.
+  if (refused(res)) {
+    objectiveError.value = (res.error as { error?: string } | undefined)?.error || "Could not save the objective.";
     return;
   }
   editingObjective.value = false;

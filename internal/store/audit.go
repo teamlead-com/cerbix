@@ -9,23 +9,47 @@ import (
 	"github.com/teamlead-com/cerbix/internal/domain"
 )
 
-// RecordAudit appends an audit entry. An empty ActorUserID is stored as NULL
-// (e.g. a machine actor without a resolved user); an empty OrgID too —
-// instance-level actions of a global admin have no organization.
-func (s *Store) RecordAudit(ctx context.Context, e domain.AuditEntry) error {
-	var actor, org *string
-	if e.ActorUserID != "" {
-		actor = &e.ActorUserID
+// insertAuditTx writes one audit row inside the act's own transaction (iter-0232 round 7, step 13):
+// the act and its row are both written or neither is. Every audited act of a person or a token that
+// internal/api starts writes its row here or through insertProjectAudit — none after its commit.
+// orgID "" is an instance-level row (org_id NULL): a global admin's own acts and a person's own
+// account. A zero-valued actor is refused before anything runs.
+//
+// An error here aborts the act. The actor's foreign key (audit_logs_actor_user_id_fkey) refuses the
+// row of a person deleted while the act ran (23503): ActingUserGone, which the API answers 401 —
+// nothing of the act is kept.
+func insertAuditTx(ctx context.Context, tx pgx.Tx, orgID string, actor AuditActor, action, target string) error {
+	if err := actor.valid(); err != nil {
+		return err
 	}
-	if e.OrgID != "" {
-		org = &e.OrgID
+	var org *string
+	if orgID != "" {
+		org = &orgID
 	}
-	_, err := s.pool.Exec(ctx,
+	if _, err := tx.Exec(ctx,
 		`INSERT INTO audit_logs (org_id, actor_user_id, via_token, action, target)
 		 VALUES ($1, $2, $3, $4, $5)`,
-		org, actor, e.ViaToken, e.Action, e.Target)
-	if err != nil {
-		return fmt.Errorf("store: record audit: %w", err)
+		org, actor.userID(), actor.ViaToken, action, target); err != nil {
+		return fmt.Errorf("store: audit %s: %w", action, err)
+	}
+	return nil
+}
+
+// keyShareActorTx takes the acting person's user row FOR KEY SHARE, after the act's tenant and before
+// any other row of the act (iter-0232 round 7, step 13). DeleteUser takes the person's organizations
+// FOR KEY SHARE, then the person FOR UPDATE, then cascades into the person's memberships and phone
+// rows: an act that held one of those rows and only then asked for the person — the audit row's
+// foreign key does, at the end of its INSERT — closed a cycle with it. Held here, the deletion waits
+// for the act; an act that comes after a deletion holds nothing of the person and its audit row is
+// refused (ActingUserGone). A token principal (no user) and an id that is not a uuid lock nothing.
+func keyShareActorTx(ctx context.Context, tx pgx.Tx, actor AuditActor) error {
+	if !pgUUIDText(actor.ActorUserID) {
+		return nil
+	}
+	var one int
+	err := tx.QueryRow(ctx, `SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE`, actor.ActorUserID).Scan(&one)
+	if err != nil && !noRows(err) {
+		return fmt.Errorf("store: key-share the acting person: %w", err)
 	}
 	return nil
 }
@@ -62,7 +86,7 @@ func (s *Store) ListAuditByOrg(ctx context.Context, orgID string, limit int) ([]
 }
 
 // ListGlobalAudit returns the INSTANCE-level entries — the ones a global admin's actions leave,
-// which carry no organization (`RecordAudit` stores an empty OrgID as NULL). They are deliberately
+// which carry no organization (`insertAuditTx` stores an empty OrgID as NULL). They are deliberately
 // a separate read rather than an org listing with a wider filter: an org admin must never see
 // instance-level history, and a query that could be widened by a parameter is one authz bug away
 // from doing exactly that.

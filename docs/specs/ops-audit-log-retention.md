@@ -59,8 +59,8 @@ it does not read environment variables or invent fallback values.
    organization id and therefore cannot accidentally delete one tenant while retaining another.
 7. Retention deletion does not write another `audit_logs` row: doing so would create a self-sustaining
    tail. It emits structured operational logs and metrics instead.
-8. The existing `RecordAudit` best-effort contract remains unchanged. Retention cannot make a primary
-   product mutation fail merely because its audit append failed.
+8. Retention cannot make a primary product mutation fail. Each audited act writes its row in its own
+   transaction (iter-0232 round 7); retention deletes only rows past the horizon, never a row in flight.
 
 ### Readability and physical lifetime
 

@@ -38,9 +38,9 @@ import (
 
 // composedAuditActions: function (package dir + name) → the actions it chooses between at run time.
 var composedAuditActions = map[string][]string{
-	"internal/store.addIncidentUpdate":    {"incident.note", "incident.status"},
-	"internal/store.SetMonitorSuccessor":  {"monitor.successor.cleared", "monitor.successor.set"},
-	"internal/store.PutProjectGatePolicy": {"gate.project_policy.create", "gate.project_policy.update"},
+	"internal/store.addIncidentUpdate":       {"incident.note", "incident.status"},
+	"internal/store.setMonitorSuccessorOnce": {"monitor.successor.cleared", "monitor.successor.set"},
+	"internal/store.PutProjectGatePolicy":    {"gate.project_policy.create", "gate.project_policy.update"},
 }
 
 const auditLabelsFile = "frontend/src/lib/auditActions.ts"
@@ -84,8 +84,12 @@ func TestEveryAuditActionTheServerWritesHasASPALabel(t *testing.T) {
 			unwritten = append(unwritten, act)
 		}
 	}
+	// iter-0232 (D-0297) item 21: a label is for an act the server records. A label with no writer names
+	// an act that does not exist — as provider.reload and provider.disable did: no Go file in the
+	// repository's history ever wrote either — so it is an error, not a note.
 	if len(unwritten) > 0 {
-		t.Logf("labels with no server writer today (kept, harmless): %s", strings.Join(unwritten, ", "))
+		t.Errorf("%d label(s) in %s name an action no server path writes; remove them:\n  %s",
+			len(unwritten), auditLabelsFile, strings.Join(unwritten, "\n  "))
 	}
 	if testing.Verbose() {
 		for _, act := range sortedKeys(actions) {

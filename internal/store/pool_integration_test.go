@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/teamlead-com/cerbix/internal/store"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // TestPoolSizingFitsFileProviderLeaders proves FR-049 I16 end to end against a real Postgres
@@ -53,7 +54,7 @@ func TestPoolSizingFitsFileProviderLeaders(t *testing.T) {
 			s.Release()
 		}
 	}()
-	base := int64(918273645000) + time.Now().UnixNano()%1000*100
+	base := testdb.LockKey()
 	for i := 0; i < providers; i++ {
 		ls, ok, err := st.TryBecomeLongLivedLeader(ctx, base+int64(i), store.LeaderHolderFileProvider)
 		if err != nil {

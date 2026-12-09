@@ -194,6 +194,15 @@ describe("IncidentDetailView — Preceded by (D-0210 item 4, D7)", () => {
     expect(has(w2, "incident-preceded-row")).toBe(false);
   });
 
+  it("a rejected read of the change links is one fixed sentence, never the browser's words (iter-0232 round 4, item 8)", async () => {
+    serve({ changes: () => Promise.reject(new TypeError("Failed to fetch")) });
+    const w = mountView();
+    await settle();
+    expect(t(w, "incident-preceded-error").text()).toBe("Could not reach the server.");
+    expect(t(w, "incident-preceded-error").attributes("data-status")).toBe("0");
+    expect(has(w, "incident-preceded-row")).toBe(false);
+  });
+
   it("a MONITOR incident has no service and asks for nothing — the section is absent", async () => {
     serve({ incident: { service_id: undefined, monitor_id: "mon1" } });
     const w = mountView();

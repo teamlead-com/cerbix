@@ -25,6 +25,9 @@ import (
 	"github.com/teamlead-com/cerbix/internal/worker"
 )
 
+// storeFixtureActor is the principal these tests act as on the store's principal doors.
+var storeFixtureActor = store.AuditActor{ViaToken: true, Label: "token:fixture"}
+
 // These tests require a real Postgres. They are opt-in via CERBIX_TEST_DATABASE_DSN
 // and skipped otherwise, so default `go test ./...` and CI stay hermetic.
 // upsertHuman is the fixture form of the interactive OIDC provisioning (sec-hardening-2 H-1); the
@@ -95,7 +98,7 @@ func TestOrgProjectUserMembershipRoundTrip(t *testing.T) {
 
 	m, err := st.CreateMembership(ctx, domain.Membership{
 		UserID: u1.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin,
-	})
+	}, storeFixtureActor)
 	if err != nil {
 		t.Fatalf("create membership: %v", err)
 	}
@@ -168,42 +171,75 @@ func TestGetNotFound(t *testing.T) {
 func TestTenantIsolation(t *testing.T) {
 	st, ctx := testStore(t)
 
-	acme, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	globex, _ := st.CreateOrganization(ctx, "globex", "Globex")
-	lApi, _ := st.CreateProject(ctx, acme.ID, "api", "API")
-	lAuth, _ := st.CreateProject(ctx, acme.ID, "orders", "Orders")
-	_, _ = st.CreateProject(ctx, globex.ID, "file-service", "File Service")
+	acme, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	globex, err := st.CreateOrganization(ctx, "globex", "Globex")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	lApi, err := st.CreateProject(ctx, acme.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	lAuth, err := st.CreateProject(ctx, acme.ID, "orders", "Orders")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	_, err = st.CreateProject(ctx, globex.ID, "file-service", "File Service")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	// alice: org-level member of Acme → sees Acme + all its projects only.
-	alice, _ := upsertHuman(ctx, st, "https://idp.test", "alice", "alice@x", "Alice")
+	alice, err := upsertHuman(ctx, st, "https://idp.test", "alice", "alice@x", "Alice")
+	if err != nil {
+		t.Fatalf("upsert user alice: %v", err)
+	}
 	if _, err := st.CreateMembership(ctx, domain.Membership{
 		UserID: alice.ID, OrgID: acme.ID, Role: domain.RoleViewer,
-	}); err != nil {
+	}, storeFixtureActor); err != nil {
 		t.Fatalf("alice membership: %v", err)
 	}
 
 	// bob: project-level member of Acme/api only → sees just that project.
-	bob, _ := upsertHuman(ctx, st, "https://idp.test", "bob", "bob@x", "Bob")
+	bob, err := upsertHuman(ctx, st, "https://idp.test", "bob", "bob@x", "Bob")
+	if err != nil {
+		t.Fatalf("upsert user bob: %v", err)
+	}
 	if _, err := st.CreateMembership(ctx, domain.Membership{
 		UserID: bob.ID, OrgID: acme.ID, ProjectID: lApi.ID, Role: domain.RoleProjectAdmin,
-	}); err != nil {
+	}, storeFixtureActor); err != nil {
 		t.Fatalf("bob membership: %v", err)
 	}
 
-	aliceOrgs, _ := st.ListOrganizationsForUser(ctx, alice.ID)
+	aliceOrgs, err := st.ListOrganizationsForUser(ctx, alice.ID)
+	if err != nil {
+		t.Fatalf("ListOrganizationsForUser: %v", err)
+	}
 	if len(aliceOrgs) != 1 || aliceOrgs[0].ID != acme.ID {
 		t.Fatalf("alice orgs = %+v, want only Acme", aliceOrgs)
 	}
-	aliceProjects, _ := st.ListProjectsForUser(ctx, alice.ID)
+	aliceProjects, err := st.ListProjectsForUser(ctx, alice.ID)
+	if err != nil {
+		t.Fatalf("ListProjectsForUser: %v", err)
+	}
 	if len(aliceProjects) != 2 {
 		t.Fatalf("alice should see 2 Acme projects, got %d", len(aliceProjects))
 	}
 
-	bobProjects, _ := st.ListProjectsForUser(ctx, bob.ID)
+	bobProjects, err := st.ListProjectsForUser(ctx, bob.ID)
+	if err != nil {
+		t.Fatalf("ListProjectsForUser: %v", err)
+	}
 	if len(bobProjects) != 1 || bobProjects[0].ID != lApi.ID {
 		t.Fatalf("bob projects = %+v, want only Acme/api", bobProjects)
 	}
-	bobOrgs, _ := st.ListOrganizationsForUser(ctx, bob.ID)
+	bobOrgs, err := st.ListOrganizationsForUser(ctx, bob.ID)
+	if err != nil {
+		t.Fatalf("ListOrganizationsForUser: %v", err)
+	}
 	if len(bobOrgs) != 1 || bobOrgs[0].ID != acme.ID {
 		t.Fatalf("bob orgs = %+v, want Acme", bobOrgs)
 	}
@@ -214,10 +250,22 @@ func TestTenantIsolation(t *testing.T) {
 func TestListAndAdminHelpers(t *testing.T) {
 	st, ctx := testStore(t)
 
-	acme, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	globex, _ := st.CreateOrganization(ctx, "globex", "Globex")
-	_, _ = st.CreateProject(ctx, acme.ID, "api", "API")
-	_, _ = st.CreateProject(ctx, acme.ID, "webhook", "Webhook")
+	acme, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	globex, err := st.CreateOrganization(ctx, "globex", "Globex")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	_, err = st.CreateProject(ctx, acme.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	_, err = st.CreateProject(ctx, acme.ID, "webhook", "Webhook")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	// ListOrganizations returns all (global-admin view).
 	orgs, err := st.ListOrganizations(ctx)
@@ -230,12 +278,17 @@ func TestListAndAdminHelpers(t *testing.T) {
 	if err != nil || len(limProjects) != 2 {
 		t.Fatalf("acme projects = %+v (err %v), want 2", limProjects, err)
 	}
-	if p, _ := st.ListProjectsByOrg(ctx, globex.ID); len(p) != 0 {
+	if p, err := st.ListProjectsByOrg(ctx, globex.ID); err != nil {
+		t.Fatalf("ListProjectsByOrg: %v", err)
+	} else if len(p) != 0 {
 		t.Fatalf("globex projects = %+v, want 0", p)
 	}
 
 	// User lookups + global-admin toggle.
-	u, _ := upsertHuman(ctx, st, "https://idp.test", "carol", "carol@x", "Carol")
+	u, err := upsertHuman(ctx, st, "https://idp.test", "carol", "carol@x", "Carol")
+	if err != nil {
+		t.Fatalf("upsert user u: %v", err)
+	}
 	bySub, err := st.GetUserByOIDCSub(ctx, "carol")
 	if err != nil || bySub.ID != u.ID {
 		t.Fatalf("get by sub = %+v (err %v)", bySub, err)
@@ -246,7 +299,9 @@ func TestListAndAdminHelpers(t *testing.T) {
 	if err := st.SetGlobalAdmin(ctx, u.ID, true); err != nil {
 		t.Fatalf("set global admin: %v", err)
 	}
-	if got, _ := st.GetUser(ctx, u.ID); !got.IsGlobalAdmin {
+	if got, err := st.GetUser(ctx, u.ID); err != nil {
+		t.Fatalf("GetUser: %v", err)
+	} else if !got.IsGlobalAdmin {
 		t.Fatal("global admin flag not persisted")
 	}
 	if err := st.SetGlobalAdmin(ctx, "00000000-0000-0000-0000-000000000000", true); err != store.ErrNotFound {
@@ -255,10 +310,10 @@ func TestListAndAdminHelpers(t *testing.T) {
 
 	// Memberships listing (org- and project-level).
 	proj := limProjects[0]
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: u.ID, OrgID: acme.ID, Role: domain.RoleEditor}); err != nil {
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: u.ID, OrgID: acme.ID, Role: domain.RoleEditor}, storeFixtureActor); err != nil {
 		t.Fatalf("org membership: %v", err)
 	}
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: u.ID, OrgID: acme.ID, ProjectID: proj.ID, Role: domain.RoleViewer}); err != nil {
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: u.ID, OrgID: acme.ID, ProjectID: proj.ID, Role: domain.RoleViewer}, storeFixtureActor); err != nil {
 		t.Fatalf("project membership: %v", err)
 	}
 	ms, err := st.ListMembershipsForUser(ctx, u.ID)
@@ -273,17 +328,26 @@ func TestListAndAdminHelpers(t *testing.T) {
 
 func TestCreateMembershipRejectsInvalidDomain(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	u, _ := upsertHuman(ctx, st, "https://idp.test", "dave", "dave@x", "Dave")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	u, err := upsertHuman(ctx, st, "https://idp.test", "dave", "dave@x", "Dave")
+	if err != nil {
+		t.Fatalf("upsert user u: %v", err)
+	}
 	// project_admin at org scope is rejected by domain.Validate before any SQL.
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: u.ID, OrgID: org.ID, Role: domain.RoleProjectAdmin}); err == nil {
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: u.ID, OrgID: org.ID, Role: domain.RoleProjectAdmin}, storeFixtureActor); err == nil {
 		t.Fatal("expected domain validation error for project_admin at org scope")
 	}
 }
 
 func TestSessionLifecycle(t *testing.T) {
 	st, ctx := testStore(t)
-	u, _ := upsertHuman(ctx, st, "https://idp.test", "sess-user", "s@x", "S")
+	u, err := upsertHuman(ctx, st, "https://idp.test", "sess-user", "s@x", "S")
+	if err != nil {
+		t.Fatalf("upsert user u: %v", err)
+	}
 
 	sess, err := st.CreateSession(ctx, u.ID, "raw-token-1", time.Now().Add(time.Hour))
 	if err != nil || sess.UserID != u.ID {
@@ -319,8 +383,14 @@ func TestSessionLifecycle(t *testing.T) {
 
 func TestDeleteSessionsByUser(t *testing.T) {
 	st, ctx := testStore(t)
-	u, _ := upsertHuman(ctx, st, "https://idp.test", "multi-sess", "m@x", "M")
-	other, _ := upsertHuman(ctx, st, "https://idp.test", "other-user", "o@x", "O")
+	u, err := upsertHuman(ctx, st, "https://idp.test", "multi-sess", "m@x", "M")
+	if err != nil {
+		t.Fatalf("upsert user u: %v", err)
+	}
+	other, err := upsertHuman(ctx, st, "https://idp.test", "other-user", "o@x", "O")
+	if err != nil {
+		t.Fatalf("upsert user other: %v", err)
+	}
 	mk := func(uid, tok string) {
 		if _, err := st.CreateSession(ctx, uid, tok, time.Now().Add(time.Hour)); err != nil {
 			t.Fatalf("create session %s: %v", tok, err)
@@ -372,7 +442,9 @@ func TestAuthFlowConsumedOnce(t *testing.T) {
 		t.Fatalf("second take = %v, want ErrNotFound", err)
 	}
 	// Expired flow is not returned.
-	_ = st.CreateAuthFlow(ctx, store.AuthFlow{State: "st-2", Nonce: "n", PKCEVerifier: "v", ExpiresAt: time.Now().Add(-time.Minute)})
+	if err := st.CreateAuthFlow(ctx, store.AuthFlow{State: "st-2", Nonce: "n", PKCEVerifier: "v", ExpiresAt: time.Now().Add(-time.Minute)}); err != nil {
+		t.Fatalf("CreateAuthFlow: %v", err)
+	}
 	if _, err := st.TakeAuthFlow(ctx, "st-2"); err != store.ErrNotFound {
 		t.Fatalf("expired take = %v, want ErrNotFound", err)
 	}
@@ -383,12 +455,30 @@ func TestAuthFlowConsumedOnce(t *testing.T) {
 
 func TestListMembershipsByOrg(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	ua, _ := upsertHuman(ctx, st, "https://idp.test", "a", "a@x", "A")
-	ub, _ := upsertHuman(ctx, st, "https://idp.test", "b", "b@x", "B")
-	_, _ = st.CreateMembership(ctx, domain.Membership{UserID: ua.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin})
-	_, _ = st.CreateMembership(ctx, domain.Membership{UserID: ub.ID, OrgID: org.ID, ProjectID: proj.ID, Role: domain.RoleViewer})
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	ua, err := upsertHuman(ctx, st, "https://idp.test", "a", "a@x", "A")
+	if err != nil {
+		t.Fatalf("upsert user ua: %v", err)
+	}
+	ub, err := upsertHuman(ctx, st, "https://idp.test", "b", "b@x", "B")
+	if err != nil {
+		t.Fatalf("upsert user ub: %v", err)
+	}
+	_, err = st.CreateMembership(ctx, domain.Membership{UserID: ua.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin}, storeFixtureActor)
+	if err != nil {
+		t.Fatalf("CreateMembership: %v", err)
+	}
+	_, err = st.CreateMembership(ctx, domain.Membership{UserID: ub.ID, OrgID: org.ID, ProjectID: proj.ID, Role: domain.RoleViewer}, storeFixtureActor)
+	if err != nil {
+		t.Fatalf("CreateMembership: %v", err)
+	}
 
 	members, err := st.ListMembershipsByOrg(ctx, org.ID)
 	if err != nil || len(members) != 2 {
@@ -398,8 +488,14 @@ func TestListMembershipsByOrg(t *testing.T) {
 
 func TestMonitorCRUDAndHeartbeats(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
@@ -442,13 +538,19 @@ func TestMonitorCRUDAndHeartbeats(t *testing.T) {
 	if upd, err := st.UpdateMonitor(ctx, mon); err != nil || upd.AutoIncident {
 		t.Fatalf("update AutoIncident=false: err=%v got=%+v", err, upd)
 	}
-	if reread, _ := st.GetMonitor(ctx, mon.ID); reread.AutoIncident {
+	if reread, err := st.GetMonitor(ctx, mon.ID); err != nil {
+		t.Fatalf("GetMonitor: %v", err)
+	} else if reread.AutoIncident {
 		t.Fatalf("AutoIncident should persist false: %+v", reread)
 	}
-	if list, _ := st.ListMonitorsByProject(ctx, proj.ID); len(list) != 1 {
+	if list, err := st.ListMonitorsByProject(ctx, proj.ID); err != nil {
+		t.Fatalf("ListMonitorsByProject: %v", err)
+	} else if len(list) != 1 {
 		t.Fatalf("list monitors = %d, want 1", len(list))
 	}
-	if enabled, _ := st.ListEnabledMonitors(ctx); len(enabled) != 1 {
+	if enabled, err := st.ListEnabledMonitors(ctx); err != nil {
+		t.Fatalf("ListEnabledMonitors: %v", err)
+	} else if len(enabled) != 1 {
 		t.Fatalf("enabled monitors = %d, want 1", len(enabled))
 	}
 
@@ -472,7 +574,9 @@ func TestMonitorCRUDAndHeartbeats(t *testing.T) {
 	if _, err := st.SetMonitorStatus(ctx, mon.ID, domain.StatusUp); err != nil {
 		t.Fatalf("set status: %v", err)
 	}
-	if got, _ := st.GetMonitor(ctx, mon.ID); got.Status != domain.StatusUp {
+	if got, err := st.GetMonitor(ctx, mon.ID); err != nil {
+		t.Fatalf("GetMonitor: %v", err)
+	} else if got.Status != domain.StatusUp {
 		t.Fatalf("status not persisted: %q", got.Status)
 	}
 	if err := st.DeleteMonitor(ctx, mon.ID); err != nil {
@@ -485,7 +589,7 @@ func TestMonitorCRUDAndHeartbeats(t *testing.T) {
 
 func TestLeadershipMutualExclusion(t *testing.T) {
 	st, ctx := testStore(t)
-	const key int64 = 0x123456
+	key := testdb.LockKey()
 
 	// Each won leadership is released in a Cleanup registered at once (iter-0229 F): a stop while
 	// one is held would otherwise keep its connection out of the pool, and the store's Close would
@@ -528,8 +632,14 @@ func TestCheckingPipelineEndToEnd(t *testing.T) {
 	defer target.Close()
 
 	setup, cancelSetup := context.WithTimeout(context.Background(), 10*time.Second)
-	org, _ := st.CreateOrganization(setup, "acme", "Acme")
-	proj, _ := st.CreateProject(setup, org.ID, "api", "API")
+	org, err := st.CreateOrganization(setup, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(setup, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(setup, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "health", Type: domain.MonitorHTTP, Target: target.URL,
@@ -553,13 +663,13 @@ func TestCheckingPipelineEndToEnd(t *testing.T) {
 	for {
 		poll, cancelPoll := context.WithTimeout(context.Background(), 2*time.Second)
 		hb, err := st.LatestHeartbeat(poll, mon.ID)
-		got, _ := st.GetMonitor(poll, mon.ID)
+		got, gerr := st.GetMonitor(poll, mon.ID)
 		cancelPoll()
-		if err == nil && hb.Up && got.Status == domain.StatusUp {
+		if err == nil && gerr == nil && hb.Up && got.Status == domain.StatusUp {
 			return // success
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("pipeline did not produce an up heartbeat in time (hb=%+v err=%v status=%q)", hb, err, got.Status)
+			t.Fatalf("pipeline did not produce an up heartbeat in time (hb=%+v err=%v status=%q, monitor read: %v)", hb, err, got.Status, gerr)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
@@ -601,24 +711,37 @@ func TestLocalUsersCoexistWithOIDC(t *testing.T) {
 	if _, err := st.ChangePassword(ctx, local.ID, "hash-xyz", ""); err != nil {
 		t.Fatalf("change password: %v", err)
 	}
-	if h, _ := st.PasswordHashByID(ctx, local.ID); h != "hash-xyz" {
+	if h, err := st.PasswordHashByID(ctx, local.ID); err != nil {
+		t.Fatalf("PasswordHashByID: %v", err)
+	} else if h != "hash-xyz" {
 		t.Fatalf("password not updated: %q", h)
 	}
 
-	if n, _ := st.CountUsers(ctx); n != 2 {
+	if n, err := st.CountUsers(ctx); err != nil {
+		t.Fatalf("CountUsers: %v", err)
+	} else if n != 2 {
 		t.Fatalf("count users = %d, want 2", n)
 	}
 }
 
 func TestSLAAndMaintenanceExclusion(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	mon, _ := st.CreateMonitor(ctx, domain.Monitor{
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "health", Type: domain.MonitorHTTP, Target: "https://x",
 		IntervalSeconds: 60, TimeoutSeconds: 5, Enabled: true,
 	})
+	if err != nil {
+		t.Fatalf("create monitor mon: %v", err)
+	}
 
 	// 4 heartbeats (~now): 3 up, 1 down.
 	for _, up := range []bool{true, true, false, true} {
@@ -655,9 +778,18 @@ func TestSLAAndMaintenanceExclusion(t *testing.T) {
 
 func TestSLATargetUpsert(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	mon, _ := st.CreateMonitor(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "h", Type: domain.MonitorHTTP, Target: "https://x", IntervalSeconds: 60, TimeoutSeconds: 5, Enabled: true})
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	mon, err := st.CreateMonitor(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "h", Type: domain.MonitorHTTP, Target: "https://x", IntervalSeconds: 60, TimeoutSeconds: 5, Enabled: true})
+	if err != nil {
+		t.Fatalf("create monitor mon: %v", err)
+	}
 
 	if _, err := st.GetMonitorSLATarget(ctx, mon.ID, "30d"); err != store.ErrNotFound {
 		t.Fatalf("no target yet → ErrNotFound, got %v", err)
@@ -679,8 +811,14 @@ func TestSLATargetUpsert(t *testing.T) {
 
 func TestMaintenanceWindowLifecycleIsArchiveNotDelete(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	now := time.Now()
 	mw, err := st.SeedMaintenanceWindowForTest(ctx, domain.MaintenanceWindow{
 		ProjectID: proj.ID, StartsAt: now, EndsAt: now.Add(time.Hour), Reason: "x",
@@ -699,22 +837,28 @@ func TestMaintenanceWindowLifecycleIsArchiveNotDelete(t *testing.T) {
 	// retained exclusion record, and only an annul removes its past effect. There is no
 	// exported hard delete any more — that path destroyed the provenance a later recompute
 	// depends on.
-	if err := st.ArchiveMaintenanceWindow(ctx, proj.ID, mw.ID); err != nil {
+	if err := st.ArchiveMaintenanceWindow(ctx, proj.ID, mw.ID, storeFixtureActor); err != nil {
 		t.Fatalf("archive: %v", err)
 	}
 	if _, err := st.GetMaintenanceWindow(ctx, mw.ID); err != nil {
 		t.Fatalf("an archived window vanished; archiving must retain the row: %v", err)
 	}
 	// Archiving is idempotent-hostile on purpose: the second archive finds nothing active.
-	if err := st.ArchiveMaintenanceWindow(ctx, proj.ID, mw.ID); err != store.ErrNotFound {
+	if err := st.ArchiveMaintenanceWindow(ctx, proj.ID, mw.ID, storeFixtureActor); err != store.ErrNotFound {
 		t.Fatalf("second archive = %v, want ErrNotFound", err)
 	}
 }
 
 func TestIncidentLifecyclePersistence(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	inc, err := st.CreateIncidentByPrincipal(ctx, domain.Incident{
 		ProjectID: proj.ID, Title: "api down", Status: domain.IncidentInvestigating,
@@ -734,12 +878,12 @@ func TestIncidentLifecyclePersistence(t *testing.T) {
 	}
 
 	// Advancing status is reflected on the incident; resolving stamps resolved_at.
-	if _, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+	if _, err := st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 		IncidentID: inc.ID, Status: domain.IncidentIdentified, Body: "found it", Author: "author1",
 	}); err != nil {
 		t.Fatalf("add update: %v", err)
 	}
-	if _, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+	if _, err := st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 		IncidentID: inc.ID, Status: domain.IncidentResolved, Body: "fixed", Author: "author1",
 	}); err != nil {
 		t.Fatalf("resolve: %v", err)
@@ -754,7 +898,9 @@ func TestIncidentLifecyclePersistence(t *testing.T) {
 	if got.ResolvedAt == nil {
 		t.Fatal("resolved_at should be stamped once resolved")
 	}
-	if ups, _ := st.ListIncidentUpdates(ctx, inc.ID); len(ups) != 3 {
+	if ups, err := st.ListIncidentUpdates(ctx, inc.ID); err != nil {
+		t.Fatalf("ListIncidentUpdates: %v", err)
+	} else if len(ups) != 3 {
 		t.Fatalf("timeline = %d entries, want 3", len(ups))
 	}
 
@@ -775,7 +921,9 @@ func TestIncidentLifecyclePersistence(t *testing.T) {
 	}
 
 	// Incidents are project-isolated.
-	if list, _ := st.ListIncidentsByProject(ctx, proj.ID); len(list) != 1 {
+	if list, err := st.ListIncidentsByProject(ctx, proj.ID); err != nil {
+		t.Fatalf("ListIncidentsByProject: %v", err)
+	} else if len(list) != 1 {
 		t.Fatalf("list incidents = %d, want 1", len(list))
 	}
 	if _, err := st.GetPostmortem(ctx, "00000000-0000-0000-0000-000000000000"); err != store.ErrNotFound {
@@ -785,24 +933,33 @@ func TestIncidentLifecyclePersistence(t *testing.T) {
 
 func TestStatusPageAndComponentPersistence(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	mon, _ := st.CreateMonitor(ctx, domain.Monitor{
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "api-health", Type: domain.MonitorHTTP, Target: "https://x",
 		IntervalSeconds: 60, TimeoutSeconds: 10, Enabled: true,
 	})
+	if err != nil {
+		t.Fatalf("create monitor mon: %v", err)
+	}
 
 	sp, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: org.ID, Slug: "acme-status", Title: "Acme", Visibility: domain.VisibilityPublic,
-	})
+	}, storeFixtureActor)
 	if err != nil {
 		t.Fatalf("create status page: %v", err)
 	}
 	// Slug is unique.
 	if _, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: org.ID, Slug: "acme-status", Title: "Dup", Visibility: domain.VisibilityPublic,
-	}); err == nil {
+	}, storeFixtureActor); err == nil {
 		t.Fatal("duplicate slug should be rejected")
 	}
 
@@ -813,13 +970,13 @@ func TestStatusPageAndComponentPersistence(t *testing.T) {
 
 	comp, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: sp.ID, Name: "API", MonitorID: mon.ID, Position: 1,
-	})
+	}, storeFixtureActor)
 	if err != nil {
 		t.Fatalf("create component: %v", err)
 	}
 	manual, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: sp.ID, Name: "Docs", ManualStatus: domain.CompOperational, Position: 2,
-	})
+	}, storeFixtureActor)
 	if err != nil {
 		t.Fatalf("create manual component: %v", err)
 	}
@@ -828,7 +985,7 @@ func TestStatusPageAndComponentPersistence(t *testing.T) {
 		t.Fatalf("list components = %+v (err %v), want 2 ordered", comps, err)
 	}
 
-	if err := st.DeleteComponent(ctx, manual.ID); err != nil {
+	if err := st.DeleteComponent(ctx, manual.ID, storeFixtureActor); err != nil {
 		t.Fatalf("delete component: %v", err)
 	}
 	if _, err := st.GetComponent(ctx, manual.ID); err != store.ErrNotFound {
@@ -836,14 +993,20 @@ func TestStatusPageAndComponentPersistence(t *testing.T) {
 	}
 
 	// Open-incident query excludes resolved ones.
-	openInc, _ := st.CreateIncidentByPrincipal(ctx, domain.Incident{
+	openInc, err := st.CreateIncidentByPrincipal(ctx, domain.Incident{
 		ProjectID: proj.ID, Title: "down", Status: domain.IncidentInvestigating,
 		Impact: domain.ImpactMajor, Source: domain.SourceManual,
 	}, domain.ImpactBasisManual, "opening", "a", store.AuditActor{ViaToken: true, Label: "token:fixture"})
-	_, _ = st.CreateIncidentByPrincipal(ctx, domain.Incident{
+	if err != nil {
+		t.Fatalf("CreateIncidentByPrincipal: %v", err)
+	}
+	_, err = st.CreateIncidentByPrincipal(ctx, domain.Incident{
 		ProjectID: proj.ID, Title: "old", Status: domain.IncidentResolved,
 		Impact: domain.ImpactMinor, Source: domain.SourceManual,
 	}, domain.ImpactBasisManual, "opening", "a", store.AuditActor{ViaToken: true, Label: "token:fixture"})
+	if err != nil {
+		t.Fatalf("CreateIncidentByPrincipal: %v", err)
+	}
 	open, err := st.ListOpenIncidentsByProject(ctx, proj.ID)
 	if err != nil || len(open) != 1 || open[0].ID != openInc.ID {
 		t.Fatalf("open incidents = %+v (err %v), want 1 unresolved", open, err)
@@ -852,17 +1015,20 @@ func TestStatusPageAndComponentPersistence(t *testing.T) {
 
 func TestStatusPageUpdateAndDeleteCascade(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
 
 	sp, err := st.CreateStatusPage(ctx, domain.StatusPage{
 		OrgID: org.ID, Slug: "s", Title: "S", Visibility: domain.VisibilityInternal,
-	})
+	}, storeFixtureActor)
 	if err != nil {
 		t.Fatalf("create status page: %v", err)
 	}
 	comp, err := st.CreateComponent(ctx, domain.Component{
 		StatusPageID: sp.ID, Name: "API", ManualStatus: domain.CompOperational,
-	})
+	}, storeFixtureActor)
 	if err != nil {
 		t.Fatalf("create component: %v", err)
 	}
@@ -871,7 +1037,7 @@ func TestStatusPageUpdateAndDeleteCascade(t *testing.T) {
 	sp.Title = "Renamed"
 	sp.Visibility = domain.VisibilityUnlisted
 	sp.UnlistedToken = "tok123"
-	updated, err := st.UpdateStatusPage(ctx, sp)
+	updated, err := st.UpdateStatusPage(ctx, sp, storeFixtureActor)
 	if err != nil {
 		t.Fatalf("update status page: %v", err)
 	}
@@ -880,7 +1046,7 @@ func TestStatusPageUpdateAndDeleteCascade(t *testing.T) {
 	}
 
 	// Delete the page → its components cascade away (FK ON DELETE CASCADE).
-	if err := st.DeleteStatusPage(ctx, sp.ID); err != nil {
+	if err := st.DeleteStatusPage(ctx, sp.ID, storeFixtureActor); err != nil {
 		t.Fatalf("delete status page: %v", err)
 	}
 	if _, err := st.GetStatusPage(ctx, sp.ID); err != store.ErrNotFound {
@@ -890,20 +1056,29 @@ func TestStatusPageUpdateAndDeleteCascade(t *testing.T) {
 		t.Fatalf("component after page delete = %v, want ErrNotFound (cascade)", err)
 	}
 	// Deleting a missing page is ErrNotFound.
-	if err := st.DeleteStatusPage(ctx, sp.ID); err != store.ErrNotFound {
+	if err := st.DeleteStatusPage(ctx, sp.ID, storeFixtureActor); err != store.ErrNotFound {
 		t.Fatalf("delete missing = %v, want ErrNotFound", err)
 	}
 }
 
 func TestStateSequenceIncrementsOnTransition(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	mon, _ := st.CreateMonitor(ctx, domain.Monitor{
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "seq", Type: domain.MonitorHTTP, Target: "https://x",
 		IntervalSeconds: 60, TimeoutSeconds: 10, Enabled: true,
 	})
+	if err != nil {
+		t.Fatalf("create monitor mon: %v", err)
+	}
 
 	// pending→down (seq 1), down→up (seq 2), up→up (no transition, seq unchanged).
 	for _, s := range []domain.MonitorStatus{domain.StatusDown, domain.StatusUp, domain.StatusUp} {
@@ -950,20 +1125,32 @@ func TestStateSequenceIncrementsOnTransition(t *testing.T) {
 
 func TestMonitorStatusTransitionAndAutoIncident(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	mon, _ := st.CreateMonitor(ctx, domain.Monitor{
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "api-health", Type: domain.MonitorHTTP, Target: "https://x",
 		IntervalSeconds: 60, TimeoutSeconds: 10, Enabled: true,
 	})
+	if err != nil {
+		t.Fatalf("create monitor mon: %v", err)
+	}
 
 	// SetMonitorStatus returns the previous status (transition detection).
 	prev, err := st.SetMonitorStatus(ctx, mon.ID, domain.StatusDown)
 	if err != nil || prev != domain.StatusPending {
 		t.Fatalf("first transition prev = %q (err %v), want pending", prev, err)
 	}
-	prev, _ = st.SetMonitorStatus(ctx, mon.ID, domain.StatusUp)
+	prev, err = st.SetMonitorStatus(ctx, mon.ID, domain.StatusUp)
+	if err != nil {
+		t.Fatalf("SetMonitorStatus: %v", err)
+	}
 	if prev != domain.StatusDown {
 		t.Fatalf("second transition prev = %q, want down", prev)
 	}
@@ -972,7 +1159,7 @@ func TestMonitorStatusTransitionAndAutoIncident(t *testing.T) {
 	}
 
 	// An auto-incident links to the monitor and is found while open.
-	inc, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+	inc, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 		ProjectID: proj.ID, MonitorID: mon.ID, Title: "api-health is down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, "auto-opened", "auto")
@@ -985,7 +1172,7 @@ func TestMonitorStatusTransitionAndAutoIncident(t *testing.T) {
 	}
 
 	// Resolving it clears the open lookup.
-	if _, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+	if _, err := st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 		IncidentID: inc.ID, Status: domain.IncidentResolved, Author: "auto",
 	}); err != nil {
 		t.Fatalf("resolve: %v", err)
@@ -997,15 +1184,36 @@ func TestMonitorStatusTransitionAndAutoIncident(t *testing.T) {
 
 func TestWebhookScopeSelection(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	p1, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	p2, _ := st.CreateProject(ctx, org.ID, "web", "Web")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	p1, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	p2, err := st.CreateProject(ctx, org.ID, "web", "Web")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	// Org-wide (enabled), p1-scoped (enabled), p2-scoped (enabled), and a disabled org-wide.
-	orgWide, _ := st.CreateWebhook(ctx, domain.Webhook{OrgID: org.ID, URL: "https://a", Enabled: true})
-	p1Hook, _ := st.CreateWebhook(ctx, domain.Webhook{OrgID: org.ID, ProjectID: p1.ID, URL: "https://b", Enabled: true})
-	_, _ = st.CreateWebhook(ctx, domain.Webhook{OrgID: org.ID, ProjectID: p2.ID, URL: "https://c", Enabled: true})
-	_, _ = st.CreateWebhook(ctx, domain.Webhook{OrgID: org.ID, URL: "https://d", Enabled: false})
+	orgWide, err := st.CreateWebhook(ctx, domain.Webhook{OrgID: org.ID, URL: "https://a", Enabled: true}, storeFixtureActor)
+	if err != nil {
+		t.Fatalf("CreateWebhook: %v", err)
+	}
+	p1Hook, err := st.CreateWebhook(ctx, domain.Webhook{OrgID: org.ID, ProjectID: p1.ID, URL: "https://b", Enabled: true}, storeFixtureActor)
+	if err != nil {
+		t.Fatalf("CreateWebhook: %v", err)
+	}
+	_, err = st.CreateWebhook(ctx, domain.Webhook{OrgID: org.ID, ProjectID: p2.ID, URL: "https://c", Enabled: true}, storeFixtureActor)
+	if err != nil {
+		t.Fatalf("CreateWebhook: %v", err)
+	}
+	_, err = st.CreateWebhook(ctx, domain.Webhook{OrgID: org.ID, URL: "https://d", Enabled: false}, storeFixtureActor)
+	if err != nil {
+		t.Fatalf("CreateWebhook: %v", err)
+	}
 
 	hooks, err := st.ListEnabledWebhooksForProject(ctx, p1.ID)
 	if err != nil {
@@ -1021,7 +1229,7 @@ func TestWebhookScopeSelection(t *testing.T) {
 	}
 
 	// Delete works.
-	if err := st.DeleteWebhook(ctx, p1Hook.ID); err != nil {
+	if err := st.DeleteWebhook(ctx, p1Hook.ID, storeFixtureActor); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 	if _, err := st.GetWebhook(ctx, p1Hook.ID); err != store.ErrNotFound {
@@ -1031,13 +1239,22 @@ func TestWebhookScopeSelection(t *testing.T) {
 
 func TestNotificationChannelPersistence(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	mon, _ := st.CreateMonitor(ctx, domain.Monitor{
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "api-health", Type: domain.MonitorHTTP, Target: "https://x",
 		IntervalSeconds: 60, TimeoutSeconds: 10, Enabled: true,
 	})
+	if err != nil {
+		t.Fatalf("create monitor mon: %v", err)
+	}
 
 	enabled, err := st.CreateNotificationChannel(ctx, domain.NotificationChannel{
 		ProjectID: proj.ID, Type: domain.ChannelWebhook, Name: "ops",
@@ -1049,12 +1266,17 @@ func TestNotificationChannelPersistence(t *testing.T) {
 	if enabled.Config["url"] != "https://hook/x" {
 		t.Fatalf("config not round-tripped: %+v", enabled.Config)
 	}
-	disabled, _ := st.CreateNotificationChannel(ctx, domain.NotificationChannel{
+	disabled, err := st.CreateNotificationChannel(ctx, domain.NotificationChannel{
 		ProjectID: proj.ID, Type: domain.ChannelSlack, Name: "muted",
 		Config: map[string]string{"url": "https://hook/y"}, Enabled: false,
 	})
+	if err != nil {
+		t.Fatalf("CreateNotificationChannel: %v", err)
+	}
 
-	if list, _ := st.ListChannelsByProject(ctx, proj.ID); len(list) != 2 {
+	if list, err := st.ListChannelsByProject(ctx, proj.ID); err != nil {
+		t.Fatalf("ListChannelsByProject: %v", err)
+	} else if len(list) != 2 {
 		t.Fatalf("list channels = %d, want 2", len(list))
 	}
 
@@ -1062,11 +1284,15 @@ func TestNotificationChannelPersistence(t *testing.T) {
 	if err := st.LinkMonitorChannel(ctx, mon.ID, enabled.ID); err != nil {
 		t.Fatalf("link: %v", err)
 	}
-	_ = st.LinkMonitorChannel(ctx, mon.ID, disabled.ID)
+	if err := st.LinkMonitorChannel(ctx, mon.ID, disabled.ID); err != nil {
+		t.Fatalf("LinkMonitorChannel: %v", err)
+	}
 	if err := st.LinkMonitorChannel(ctx, mon.ID, enabled.ID); err != nil {
 		t.Fatalf("re-link should be idempotent: %v", err)
 	}
-	if linked, _ := st.ListMonitorChannels(ctx, mon.ID); len(linked) != 2 {
+	if linked, err := st.ListMonitorChannels(ctx, mon.ID); err != nil {
+		t.Fatalf("ListMonitorChannels: %v", err)
+	} else if len(linked) != 2 {
 		t.Fatalf("linked channels = %d, want 2", len(linked))
 	}
 	forDelivery, err := st.ListEnabledChannelsForMonitor(ctx, mon.ID)
@@ -1078,7 +1304,13 @@ func TestNotificationChannelPersistence(t *testing.T) {
 	if err := st.UnlinkMonitorChannel(ctx, mon.ID, enabled.ID); err != nil {
 		t.Fatalf("unlink: %v", err)
 	}
-	if linked, _ := st.ListMonitorChannels(ctx, mon.ID); len(linked) != 1 {
+	// A link that is not there is ErrNotFound (iter-0232 round 3).
+	if err := st.UnlinkMonitorChannel(ctx, mon.ID, enabled.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unlink again = %v, want ErrNotFound", err)
+	}
+	if linked, err := st.ListMonitorChannels(ctx, mon.ID); err != nil {
+		t.Fatalf("ListMonitorChannels: %v", err)
+	} else if len(linked) != 1 {
 		t.Fatalf("after unlink = %d, want 1", len(linked))
 	}
 	if err := st.DeleteNotificationChannel(ctx, disabled.ID); err != nil {
@@ -1091,7 +1323,10 @@ func TestNotificationChannelPersistence(t *testing.T) {
 
 func TestGetUserByEmail(t *testing.T) {
 	st, ctx := testStore(t)
-	u, _ := upsertHuman(ctx, st, "https://idp.test", "kc-1", "alice@x", "Alice")
+	u, err := upsertHuman(ctx, st, "https://idp.test", "kc-1", "alice@x", "Alice")
+	if err != nil {
+		t.Fatalf("upsert user u: %v", err)
+	}
 	got, err := st.GetUserByEmail(ctx, "alice@x")
 	if err != nil || got.ID != u.ID {
 		t.Fatalf("by email = %+v (err %v)", got, err)
@@ -1103,13 +1338,22 @@ func TestGetUserByEmail(t *testing.T) {
 
 func TestUpdateMonitor(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	mon, _ := st.CreateMonitor(ctx, domain.Monitor{
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "old", Type: domain.MonitorHTTP, Target: "https://a",
 		IntervalSeconds: 60, TimeoutSeconds: 10, Conditions: []string{"[STATUS] == 200"}, Enabled: true,
 	})
+	if err != nil {
+		t.Fatalf("create monitor mon: %v", err)
+	}
 
 	mon.Name = "new"
 	mon.Target = "https://b"
@@ -1128,7 +1372,10 @@ func TestUpdateMonitor(t *testing.T) {
 		t.Fatalf("type should be immutable, got %q", updated.Type)
 	}
 	// Persisted.
-	got, _ := st.GetMonitor(ctx, mon.ID)
+	got, err := st.GetMonitor(ctx, mon.ID)
+	if err != nil {
+		t.Fatalf("GetMonitor: %v", err)
+	}
 	if got.Name != "new" || got.IntervalSeconds != 30 {
 		t.Fatalf("update not persisted: %+v", got)
 	}
@@ -1142,8 +1389,14 @@ func TestUpdateMonitor(t *testing.T) {
 
 func TestPushMonitorToken(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	created, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
@@ -1167,12 +1420,15 @@ func TestPushMonitorToken(t *testing.T) {
 
 func TestApiTokenPersistence(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
 
 	hash := store.HashToken("cbx_secret-value")
 	tok, err := st.CreateApiToken(ctx, domain.ApiToken{
 		OrgID: org.ID, Name: "ci", Role: domain.RoleEditor, CreatedBy: "u1",
-	}, hash)
+	}, hash, storeFixtureActor)
 	if err != nil {
 		t.Fatalf("create token: %v", err)
 	}
@@ -1191,7 +1447,10 @@ func TestApiTokenPersistence(t *testing.T) {
 	if err := st.TouchApiToken(ctx, tok.ID); err != nil {
 		t.Fatalf("touch: %v", err)
 	}
-	after, _ := st.GetApiToken(ctx, tok.ID)
+	after, err := st.GetApiToken(ctx, tok.ID)
+	if err != nil {
+		t.Fatalf("GetApiToken: %v", err)
+	}
 	if after.LastUsedAt == nil {
 		t.Fatal("last_used_at should be set after touch")
 	}
@@ -1202,11 +1461,11 @@ func TestApiTokenPersistence(t *testing.T) {
 	}
 
 	// Hash uniqueness.
-	if _, err := st.CreateApiToken(ctx, domain.ApiToken{OrgID: org.ID, Name: "dup", Role: domain.RoleViewer}, hash); err == nil {
+	if _, err := st.CreateApiToken(ctx, domain.ApiToken{OrgID: org.ID, Name: "dup", Role: domain.RoleViewer}, hash, storeFixtureActor); err == nil {
 		t.Fatal("duplicate hash should be rejected")
 	}
 
-	if err := st.DeleteApiToken(ctx, tok.ID); err != nil {
+	if err := st.DeleteApiToken(ctx, tok.ID, storeFixtureActor); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 	if _, err := st.GetApiToken(ctx, tok.ID); err != store.ErrNotFound {
@@ -1217,16 +1476,28 @@ func TestApiTokenPersistence(t *testing.T) {
 func TestProjectMembershipMustBelongToOrg(t *testing.T) {
 	st, ctx := testStore(t)
 
-	acme, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	globex, _ := st.CreateOrganization(ctx, "globex", "Globex")
-	globexProj, _ := st.CreateProject(ctx, globex.ID, "file-service", "File Service")
-	user, _ := upsertHuman(ctx, st, "https://idp.test", "eve", "eve@x", "Eve")
+	acme, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	globex, err := st.CreateOrganization(ctx, "globex", "Globex")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	globexProj, err := st.CreateProject(ctx, globex.ID, "file-service", "File Service")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	user, err := upsertHuman(ctx, st, "https://idp.test", "eve", "eve@x", "Eve")
+	if err != nil {
+		t.Fatalf("upsert user user: %v", err)
+	}
 
 	// Grant references a project from a different org than org_id → composite FK
 	// must reject it.
-	_, err := st.CreateMembership(ctx, domain.Membership{
+	_, err = st.CreateMembership(ctx, domain.Membership{
 		UserID: user.ID, OrgID: acme.ID, ProjectID: globexProj.ID, Role: domain.RoleEditor,
-	})
+	}, storeFixtureActor)
 	if err == nil {
 		t.Fatal("expected FK violation for cross-org project membership")
 	}
@@ -1234,11 +1505,26 @@ func TestProjectMembershipMustBelongToOrg(t *testing.T) {
 
 func TestOrgMembersEnrichmentAndMutation(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	admin, _ := upsertHuman(ctx, st, "https://idp.test", "sub-admin", "admin@x.com", "Ada Admin")
-	editor, _ := upsertHuman(ctx, st, "https://idp.test", "sub-ed", "ed@x.com", "Ed Editor")
-	am, _ := st.CreateMembership(ctx, domain.Membership{UserID: admin.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin})
-	em, _ := st.CreateMembership(ctx, domain.Membership{UserID: editor.ID, OrgID: org.ID, Role: domain.RoleEditor})
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	admin, err := upsertHuman(ctx, st, "https://idp.test", "sub-admin", "admin@x.com", "Ada Admin")
+	if err != nil {
+		t.Fatalf("upsert user admin: %v", err)
+	}
+	editor, err := upsertHuman(ctx, st, "https://idp.test", "sub-ed", "ed@x.com", "Ed Editor")
+	if err != nil {
+		t.Fatalf("upsert user editor: %v", err)
+	}
+	am, err := st.CreateMembership(ctx, domain.Membership{UserID: admin.ID, OrgID: org.ID, Role: domain.RoleOrgAdmin}, storeFixtureActor)
+	if err != nil {
+		t.Fatalf("CreateMembership: %v", err)
+	}
+	em, err := st.CreateMembership(ctx, domain.Membership{UserID: editor.ID, OrgID: org.ID, Role: domain.RoleEditor}, storeFixtureActor)
+	if err != nil {
+		t.Fatalf("CreateMembership: %v", err)
+	}
 	// A session makes the editor "last active".
 	if _, err := st.CreateSession(ctx, editor.ID, "tok-ed", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("create session: %v", err)
@@ -1263,35 +1549,53 @@ func TestOrgMembersEnrichmentAndMutation(t *testing.T) {
 	}
 
 	// Admin count reflects the single org admin.
-	if n, _ := st.CountOrgAdmins(ctx, org.ID); n != 1 {
+	if n, err := st.CountOrgAdmins(ctx, org.ID); err != nil {
+		t.Fatalf("CountOrgAdmins: %v", err)
+	} else if n != 1 {
 		t.Fatalf("org admins = %d, want 1", n)
 	}
 	// Promote the editor to org admin.
-	if _, err := st.UpdateMembershipRole(ctx, em.ID, domain.RoleOrgAdmin); err != nil {
+	if _, err := st.UpdateMembershipRole(ctx, em.ID, domain.RoleOrgAdmin, storeFixtureActor); err != nil {
 		t.Fatalf("update role: %v", err)
 	}
-	if n, _ := st.CountOrgAdmins(ctx, org.ID); n != 2 {
+	if n, err := st.CountOrgAdmins(ctx, org.ID); err != nil {
+		t.Fatalf("CountOrgAdmins: %v", err)
+	} else if n != 2 {
 		t.Fatalf("org admins after promote = %d, want 2", n)
 	}
 	// Remove the original admin; one admin remains.
-	if err := st.DeleteMembership(ctx, am.ID); err != nil {
+	if _, err := st.DeleteMembership(ctx, am.ID, storeFixtureActor); err != nil {
 		t.Fatalf("delete membership: %v", err)
 	}
 	if _, err := st.GetMembership(ctx, am.ID); err != store.ErrNotFound {
 		t.Fatalf("get after delete = %v, want ErrNotFound", err)
 	}
-	if n, _ := st.CountOrgAdmins(ctx, org.ID); n != 1 {
+	if n, err := st.CountOrgAdmins(ctx, org.ID); err != nil {
+		t.Fatalf("CountOrgAdmins: %v", err)
+	} else if n != 1 {
 		t.Fatalf("org admins after delete = %d, want 1", n)
 	}
 }
 
 func TestSubscriberLifecycleAndFanout(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
-	mon, _ := st.CreateMonitor(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "api", Type: domain.MonitorHTTP, Target: "https://x", IntervalSeconds: 60, TimeoutSeconds: 5})
-	page, _ := st.CreateStatusPage(ctx, domain.StatusPage{OrgID: org.ID, Slug: "s", Title: "S", Visibility: domain.VisibilityPublic})
-	if _, err := st.CreateComponent(ctx, domain.Component{StatusPageID: page.ID, Name: "API", MonitorID: mon.ID}); err != nil {
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	mon, err := st.CreateMonitor(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "api", Type: domain.MonitorHTTP, Target: "https://x", IntervalSeconds: 60, TimeoutSeconds: 5})
+	if err != nil {
+		t.Fatalf("create monitor mon: %v", err)
+	}
+	page, err := st.CreateStatusPage(ctx, domain.StatusPage{OrgID: org.ID, Slug: "s", Title: "S", Visibility: domain.VisibilityPublic}, storeFixtureActor)
+	if err != nil {
+		t.Fatalf("CreateStatusPage: %v", err)
+	}
+	if _, err := st.CreateComponent(ctx, domain.Component{StatusPageID: page.ID, Name: "API", MonitorID: mon.ID}, storeFixtureActor); err != nil {
 		t.Fatalf("component: %v", err)
 	}
 
@@ -1300,12 +1604,17 @@ func TestSubscriberLifecycleAndFanout(t *testing.T) {
 	if err != nil || sub.ConfirmedAt != nil {
 		t.Fatalf("create = %+v (err %v)", sub, err)
 	}
-	if emails, _ := st.ConfirmedSubscriberEmailsForProject(ctx, proj.ID); len(emails) != 0 {
+	if emails, err := st.ConfirmedSubscriberEmailsForProject(ctx, proj.ID); err != nil {
+		t.Fatalf("ConfirmedSubscriberEmailsForProject: %v", err)
+	} else if len(emails) != 0 {
 		t.Fatalf("unconfirmed appeared: %v", emails)
 	}
 
 	// Re-subscribing the same email re-issues the token on the same row.
-	sub2, _ := st.CreateSubscriber(ctx, domain.Subscriber{StatusPageID: page.ID, Email: "a@x.com", ConfirmToken: "tok2"})
+	sub2, err := st.CreateSubscriber(ctx, domain.Subscriber{StatusPageID: page.ID, Email: "a@x.com", ConfirmToken: "tok2"})
+	if err != nil {
+		t.Fatalf("CreateSubscriber: %v", err)
+	}
 	if sub2.ID != sub.ID || sub2.ConfirmToken != "tok2" {
 		t.Fatalf("re-subscribe = %+v, want same id / new token", sub2)
 	}
@@ -1314,13 +1623,18 @@ func TestSubscriberLifecycleAndFanout(t *testing.T) {
 	if _, err := st.ConfirmSubscriber(ctx, "tok2"); err != nil {
 		t.Fatalf("confirm: %v", err)
 	}
-	emails, _ := st.ConfirmedSubscriberEmailsForProject(ctx, proj.ID)
+	emails, err := st.ConfirmedSubscriberEmailsForProject(ctx, proj.ID)
+	if err != nil {
+		t.Fatalf("ConfirmedSubscriberEmailsForProject: %v", err)
+	}
 	if len(emails) != 1 || emails[0] != "a@x.com" {
 		t.Fatalf("fanout = %v, want [a@x.com]", emails)
 	}
 	// Re-subscribing an ALREADY-CONFIRMED address must NOT rotate the token (that token
 	// is also the unsubscribe link) — the returned row keeps tok2 and stays confirmed.
-	if resub, _ := st.CreateSubscriber(ctx, domain.Subscriber{StatusPageID: page.ID, Email: "a@x.com", ConfirmToken: "tok3"}); resub.ConfirmToken != "tok2" || resub.ConfirmedAt == nil {
+	if resub, err := st.CreateSubscriber(ctx, domain.Subscriber{StatusPageID: page.ID, Email: "a@x.com", ConfirmToken: "tok3"}); err != nil {
+		t.Fatalf("CreateSubscriber: %v", err)
+	} else if resub.ConfirmToken != "tok2" || resub.ConfirmedAt == nil {
 		t.Fatalf("re-subscribe of confirmed addr = %+v, want token unchanged (tok2) + confirmed", resub)
 	}
 	if _, err := st.ConfirmSubscriber(ctx, "nope"); err != store.ErrNotFound {
@@ -1331,7 +1645,9 @@ func TestSubscriberLifecycleAndFanout(t *testing.T) {
 	if err := st.DeleteSubscriberByToken(ctx, "tok2"); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	if emails, _ := st.ConfirmedSubscriberEmailsForProject(ctx, proj.ID); len(emails) != 0 {
+	if emails, err := st.ConfirmedSubscriberEmailsForProject(ctx, proj.ID); err != nil {
+		t.Fatalf("ConfirmedSubscriberEmailsForProject: %v", err)
+	} else if len(emails) != 0 {
 		t.Fatalf("after unsubscribe = %v, want empty", emails)
 	}
 	if err := st.DeleteSubscriberByToken(ctx, "tok2"); err != store.ErrNotFound {
@@ -1341,9 +1657,18 @@ func TestSubscriberLifecycleAndFanout(t *testing.T) {
 
 func TestAuditRecordAndList(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	other, _ := st.CreateOrganization(ctx, "globex", "Globex")
-	actor, _ := upsertHuman(ctx, st, "https://idp.test", "sub-a", "ada@x.com", "Ada")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	other, err := st.CreateOrganization(ctx, "globex", "Globex")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	actor, err := upsertHuman(ctx, st, "https://idp.test", "sub-a", "ada@x.com", "Ada")
+	if err != nil {
+		t.Fatalf("upsert user actor: %v", err)
+	}
 
 	if err := st.RecordAudit(ctx, domain.AuditEntry{OrgID: org.ID, ActorUserID: actor.ID, Action: "member.add", Target: "viewer"}); err != nil {
 		t.Fatalf("record 1: %v", err)
@@ -1373,18 +1698,32 @@ func TestAuditRecordAndList(t *testing.T) {
 		t.Fatalf("second = %+v, want token.create by ada via token", entries[1])
 	}
 	// Limit is honoured.
-	if lim, _ := st.ListAuditByOrg(ctx, org.ID, 1); len(lim) != 1 {
+	if lim, err := st.ListAuditByOrg(ctx, org.ID, 1); err != nil {
+		t.Fatalf("ListAuditByOrg: %v", err)
+	} else if len(lim) != 1 {
 		t.Fatalf("limit 1 returned %d", len(lim))
 	}
 }
 
 func TestMonitorConfigAndStatuses(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
-	a, _ := st.CreateMonitor(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "a", Type: domain.MonitorHTTP, Target: "https://a", IntervalSeconds: 60, TimeoutSeconds: 5})
-	b, _ := st.CreateMonitor(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "b", Type: domain.MonitorHTTP, Target: "https://b", IntervalSeconds: 60, TimeoutSeconds: 5})
+	a, err := st.CreateMonitor(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "a", Type: domain.MonitorHTTP, Target: "https://a", IntervalSeconds: 60, TimeoutSeconds: 5})
+	if err != nil {
+		t.Fatalf("create monitor a: %v", err)
+	}
+	b, err := st.CreateMonitor(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "b", Type: domain.MonitorHTTP, Target: "https://b", IntervalSeconds: 60, TimeoutSeconds: 5})
+	if err != nil {
+		t.Fatalf("create monitor b: %v", err)
+	}
 
 	// A composite persists and round-trips its config map.
 	comp, err := st.CreateMonitor(ctx, domain.Monitor{
@@ -1395,7 +1734,10 @@ func TestMonitorConfigAndStatuses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create composite: %v", err)
 	}
-	got, _ := st.GetMonitor(ctx, comp.ID)
+	got, err := st.GetMonitor(ctx, comp.ID)
+	if err != nil {
+		t.Fatalf("GetMonitor: %v", err)
+	}
 	if got.Config["mode"] != "any" || len(got.ChildIDs()) != 2 {
 		t.Fatalf("config round-trip = %+v", got.Config)
 	}
@@ -1431,7 +1773,9 @@ func TestTOTPSecretAndRecoveryCodes(t *testing.T) {
 	if err := st.SetTOTPSecret(ctx, u.ID, "JBSWY3DPEHPK3PXP"); err != nil {
 		t.Fatalf("set secret: %v", err)
 	}
-	if sec, en, _ := st.GetTOTP(ctx, u.ID); sec != "JBSWY3DPEHPK3PXP" || en {
+	if sec, en, err := st.GetTOTP(ctx, u.ID); err != nil {
+		t.Fatalf("GetTOTP: %v", err)
+	} else if sec != "JBSWY3DPEHPK3PXP" || en {
 		t.Fatalf("pending totp = (%q,%v), want secret/false", sec, en)
 	}
 	// Credential lookup must surface the decrypted secret + enabled flag for login.
@@ -1456,13 +1800,19 @@ func TestTOTPSecretAndRecoveryCodes(t *testing.T) {
 	if err := st.SetTOTPSecret(ctx, u.ID, "NEWSECRET234567"); !errors.Is(err, store.ErrTOTPAlreadyEnabled) {
 		t.Fatalf("enroll over an enabled 2FA = %v, want ErrTOTPAlreadyEnabled", err)
 	}
-	if sec, en, _ := st.GetTOTP(ctx, u.ID); sec != "JBSWY3DPEHPK3PXP" || !en {
+	if sec, en, err := st.GetTOTP(ctx, u.ID); err != nil {
+		t.Fatalf("GetTOTP: %v", err)
+	} else if sec != "JBSWY3DPEHPK3PXP" || !en {
 		t.Fatalf("after a refused enroll: (%q, %v), want the live secret, enabled", sec, en)
 	}
-	if ok, _ := st.ConsumeRecoveryCode(ctx, u.ID, store.HashToken("code-z")); ok {
+	if ok, err := st.ConsumeRecoveryCode(ctx, u.ID, store.HashToken("code-z")); err != nil {
+		t.Fatalf("ConsumeRecoveryCode: %v", err)
+	} else if ok {
 		t.Fatal("a refused enable stored its recovery codes")
 	}
-	if cred, _ := st.LocalCredentialByEmail(ctx, "2fa@x"); !cred.TOTPEnabled {
+	if cred, err := st.LocalCredentialByEmail(ctx, "2fa@x"); err != nil {
+		t.Fatalf("LocalCredentialByEmail: %v", err)
+	} else if !cred.TOTPEnabled {
 		t.Fatal("cred should be TOTPEnabled after enable")
 	}
 
@@ -1470,11 +1820,15 @@ func TestTOTPSecretAndRecoveryCodes(t *testing.T) {
 	if ok, err := st.ConsumeRecoveryCode(ctx, u.ID, store.HashToken("code-a")); err != nil || !ok {
 		t.Fatalf("first consume = (%v,%v), want true", ok, err)
 	}
-	if ok, _ := st.ConsumeRecoveryCode(ctx, u.ID, store.HashToken("code-a")); ok {
+	if ok, err := st.ConsumeRecoveryCode(ctx, u.ID, store.HashToken("code-a")); err != nil {
+		t.Fatalf("ConsumeRecoveryCode: %v", err)
+	} else if ok {
 		t.Fatal("reused recovery code should not consume again")
 	}
 	// Unknown code never matches.
-	if ok, _ := st.ConsumeRecoveryCode(ctx, u.ID, store.HashToken("nope")); ok {
+	if ok, err := st.ConsumeRecoveryCode(ctx, u.ID, store.HashToken("nope")); err != nil {
+		t.Fatalf("ConsumeRecoveryCode: %v", err)
+	} else if ok {
 		t.Fatal("unknown recovery code should not consume")
 	}
 
@@ -1482,7 +1836,9 @@ func TestTOTPSecretAndRecoveryCodes(t *testing.T) {
 	if err := st.ReplaceRecoveryCodes(ctx, u.ID, []string{store.HashToken("code-c")}); err != nil {
 		t.Fatalf("replace again: %v", err)
 	}
-	if ok, _ := st.ConsumeRecoveryCode(ctx, u.ID, store.HashToken("code-b")); ok {
+	if ok, err := st.ConsumeRecoveryCode(ctx, u.ID, store.HashToken("code-b")); err != nil {
+		t.Fatalf("ConsumeRecoveryCode: %v", err)
+	} else if ok {
 		t.Fatal("old recovery code should be gone after replace")
 	}
 
@@ -1490,10 +1846,14 @@ func TestTOTPSecretAndRecoveryCodes(t *testing.T) {
 	if err := st.DisableTOTP(ctx, u.ID); err != nil {
 		t.Fatalf("disable: %v", err)
 	}
-	if sec, en, _ := st.GetTOTP(ctx, u.ID); sec != "" || en {
+	if sec, en, err := st.GetTOTP(ctx, u.ID); err != nil {
+		t.Fatalf("GetTOTP: %v", err)
+	} else if sec != "" || en {
 		t.Fatalf("post-disable totp = (%q,%v), want empty/false", sec, en)
 	}
-	if ok, _ := st.ConsumeRecoveryCode(ctx, u.ID, store.HashToken("code-c")); ok {
+	if ok, err := st.ConsumeRecoveryCode(ctx, u.ID, store.HashToken("code-c")); err != nil {
+		t.Fatalf("ConsumeRecoveryCode: %v", err)
+	} else if ok {
 		t.Fatal("recovery codes should be cleared on disable")
 	}
 }
@@ -1583,7 +1943,9 @@ func TestPasswordResetTokens(t *testing.T) {
 	if uid, err := st.ResetPasswordWithToken(ctx, store.HashToken("tok-r"), "new-hash"); err != nil || uid != u.ID {
 		t.Fatalf("reset = (%q,%v), want %q/nil", uid, err, u.ID)
 	}
-	if got, _ := st.PasswordHashByID(ctx, u.ID); got != "new-hash" {
+	if got, err := st.PasswordHashByID(ctx, u.ID); err != nil {
+		t.Fatalf("PasswordHashByID: %v", err)
+	} else if got != "new-hash" {
 		t.Fatalf("password not set atomically: %q", got)
 	}
 	if _, err := st.ResetPasswordWithToken(ctx, store.HashToken("tok-r"), "again"); err != store.ErrNotFound {
@@ -1593,8 +1955,14 @@ func TestPasswordResetTokens(t *testing.T) {
 
 func TestRecordCheckStatusConfirmationsAndMaintenance(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "api", Type: domain.MonitorHTTP, Target: "https://x",
@@ -1617,10 +1985,14 @@ func TestRecordCheckStatusConfirmationsAndMaintenance(t *testing.T) {
 		t.Fatalf("2nd fail: (%q→%q sup=%v err=%v), want up→down not suppressed", prev, cur, sup, err)
 	}
 	// Recovery is immediate and resets the counter.
-	if _, cur, _, _ := st.RecordCheckStatus(ctx, mon.ID, true); cur != domain.StatusUp {
+	if _, cur, _, err := st.RecordCheckStatus(ctx, mon.ID, true); err != nil {
+		t.Fatalf("RecordCheckStatus: %v", err)
+	} else if cur != domain.StatusUp {
 		t.Fatalf("recovery cur=%q, want up", cur)
 	}
-	if _, cur, _, _ := st.RecordCheckStatus(ctx, mon.ID, false); cur != domain.StatusUp {
+	if _, cur, _, err := st.RecordCheckStatus(ctx, mon.ID, false); err != nil {
+		t.Fatalf("RecordCheckStatus: %v", err)
+	} else if cur != domain.StatusUp {
 		t.Fatalf("counter should reset after recovery: 1 fail cur=%q, want up", cur)
 	}
 
@@ -1639,24 +2011,40 @@ func TestRecordCheckStatusConfirmationsAndMaintenance(t *testing.T) {
 
 func TestRenotifyReminders(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	// One monitor with re-notify on, one with it off (default).
-	on, _ := st.CreateMonitor(ctx, domain.Monitor{
+	on, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "on", Type: domain.MonitorHTTP, Target: "https://x",
 		IntervalSeconds: 60, TimeoutSeconds: 5, Enabled: true, FailureThreshold: 1, RenotifySeconds: 1,
 	})
-	off, _ := st.CreateMonitor(ctx, domain.Monitor{
+	if err != nil {
+		t.Fatalf("create monitor on: %v", err)
+	}
+	off, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "off", Type: domain.MonitorHTTP, Target: "https://y",
 		IntervalSeconds: 60, TimeoutSeconds: 5, Enabled: true, FailureThreshold: 1, RenotifySeconds: 0,
 	})
+	if err != nil {
+		t.Fatalf("create monitor off: %v", err)
+	}
 	// Both go down (threshold 1 → immediate); this stamps last_notified_at.
-	if _, cur, _, _ := st.RecordCheckStatus(ctx, on.ID, false); cur != domain.StatusDown {
+	if _, cur, _, err := st.RecordCheckStatus(ctx, on.ID, false); err != nil {
+		t.Fatalf("RecordCheckStatus: %v", err)
+	} else if cur != domain.StatusDown {
 		t.Fatalf("on should be down")
 	}
-	if _, cur, _, _ := st.RecordCheckStatus(ctx, off.ID, false); cur != domain.StatusDown {
+	if _, cur, _, err := st.RecordCheckStatus(ctx, off.ID, false); err != nil {
+		t.Fatalf("RecordCheckStatus: %v", err)
+	} else if cur != domain.StatusDown {
 		t.Fatalf("off should be down")
 	}
 
@@ -1670,15 +2058,21 @@ func TestRenotifyReminders(t *testing.T) {
 		t.Fatalf("due renotify = (%d,%v), want 1 (only 'on')", n, err)
 	}
 	// Bumped → not due again immediately.
-	if n, _ := st.EnqueueRenotifyReminders(ctx); n != 0 {
+	if n, err := st.EnqueueRenotifyReminders(ctx); err != nil {
+		t.Fatalf("EnqueueRenotifyReminders: %v", err)
+	} else if n != 0 {
 		t.Fatalf("renotify should have bumped last_notified_at, got %d due", n)
 	}
 	// Recovery clears last_notified_at → never due again.
-	if _, cur, _, _ := st.RecordCheckStatus(ctx, on.ID, true); cur != domain.StatusUp {
+	if _, cur, _, err := st.RecordCheckStatus(ctx, on.ID, true); err != nil {
+		t.Fatalf("RecordCheckStatus: %v", err)
+	} else if cur != domain.StatusUp {
 		t.Fatalf("on should recover")
 	}
 	time.Sleep(1200 * time.Millisecond)
-	if n, _ := st.EnqueueRenotifyReminders(ctx); n != 0 {
+	if n, err := st.EnqueueRenotifyReminders(ctx); err != nil {
+		t.Fatalf("EnqueueRenotifyReminders: %v", err)
+	} else if n != 0 {
 		t.Fatalf("recovered monitor must not renotify, got %d", n)
 	}
 }
@@ -1689,10 +2083,22 @@ func TestRenotifyReminders(t *testing.T) {
 // would be crowded out (the global top-8 were all the other tenant's, then removed).
 func TestSearchScopeBeforeLimit(t *testing.T) {
 	st, ctx := testStore(t)
-	orgA, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	orgB, _ := st.CreateOrganization(ctx, "globex", "Globex")
-	pA, _ := st.CreateProject(ctx, orgA.ID, "a", "A")
-	pB, _ := st.CreateProject(ctx, orgB.ID, "b", "B")
+	orgA, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	orgB, err := st.CreateOrganization(ctx, "globex", "Globex")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	pA, err := st.CreateProject(ctx, orgA.ID, "a", "A")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	pB, err := st.CreateProject(ctx, orgB.ID, "b", "B")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	mk := func(projectID, name string) {
 		if _, err := st.CreateMonitor(ctx, domain.Monitor{
@@ -1740,8 +2146,14 @@ func TestSearchScopeBeforeLimit(t *testing.T) {
 
 func TestFileManagedOwnershipGuard(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "payments", "Payments")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "payments", "Payments")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "api", Type: domain.MonitorHTTP, Target: "https://x",
@@ -1752,7 +2164,9 @@ func TestFileManagedOwnershipGuard(t *testing.T) {
 	}
 
 	// Unmanaged: normal CRUD works, provenance absent.
-	if _, ok, _ := st.MonitorProvenance(ctx, mon.ID); ok {
+	if _, ok, err := st.MonitorProvenance(ctx, mon.ID); err != nil {
+		t.Fatalf("MonitorProvenance: %v", err)
+	} else if ok {
 		t.Fatal("fresh monitor must have no provenance")
 	}
 	mon.Name = "api-renamed"
@@ -1786,7 +2200,9 @@ func TestFileManagedOwnershipGuard(t *testing.T) {
 	}
 
 	// The composite FK proves tenant integrity: the monitor still lives in its project.
-	if got, _ := st.GetMonitor(ctx, mon.ID); got.ProjectID != proj.ID {
+	if got, err := st.GetMonitor(ctx, mon.ID); err != nil {
+		t.Fatalf("GetMonitor: %v", err)
+	} else if got.ProjectID != proj.ID {
 		t.Fatalf("monitor project drift: %s", got.ProjectID)
 	}
 }
@@ -1796,9 +2212,18 @@ func TestFileManagedOwnershipGuard(t *testing.T) {
 func TestDeleteProject(t *testing.T) {
 	st, ctx := testStore(t)
 
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	other, _ := st.CreateOrganization(ctx, "globex", "Globex")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	other, err := st.CreateOrganization(ctx, "globex", "Globex")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "web", Type: domain.MonitorHTTP,
@@ -1809,7 +2234,7 @@ func TestDeleteProject(t *testing.T) {
 	}
 
 	// Tenant scoping: deleting under the wrong org matches nothing and leaves it intact.
-	if err := st.DeleteProject(ctx, other.ID, proj.ID); !errors.Is(err, store.ErrNotFound) {
+	if err := st.DeleteProject(ctx, other.ID, proj.ID, storeFixtureActor); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("cross-tenant delete = %v, want ErrNotFound", err)
 	}
 	if _, err := st.GetProject(ctx, proj.ID); err != nil {
@@ -1817,7 +2242,7 @@ func TestDeleteProject(t *testing.T) {
 	}
 
 	// Happy path: the project is gone and its monitors cascade away.
-	if err := st.DeleteProject(ctx, org.ID, proj.ID); err != nil {
+	if err := st.DeleteProject(ctx, org.ID, proj.ID, storeFixtureActor); err != nil {
 		t.Fatalf("delete project: %v", err)
 	}
 	if _, err := st.GetProject(ctx, proj.ID); !errors.Is(err, store.ErrNotFound) {
@@ -1831,12 +2256,18 @@ func TestDeleteProject(t *testing.T) {
 	}
 
 	// A file-provider-owned project is refused and survives (a reconcile would recreate it).
-	proj2, _ := st.CreateProject(ctx, org.ID, "orders", "Orders")
-	mon2, _ := st.CreateMonitor(ctx, domain.Monitor{
+	proj2, err := st.CreateProject(ctx, org.ID, "orders", "Orders")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	mon2, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj2.ID, Name: "orders", Type: domain.MonitorHTTP,
 		Target: "https://y", IntervalSeconds: 60, TimeoutSeconds: 5, Enabled: true,
 	})
+	if err != nil {
+		t.Fatalf("create monitor mon2: %v", err)
+	}
 	conn, err := pgx.Connect(ctx, os.Getenv("CERBIX_TEST_DATABASE_DSN"))
 	if err != nil {
 		t.Fatalf("connect: %v", err)
@@ -1848,7 +2279,7 @@ func TestDeleteProject(t *testing.T) {
 		mon2.ID, org.ID, proj2.ID); err != nil {
 		t.Fatalf("seed ownership: %v", err)
 	}
-	if err := st.DeleteProject(ctx, org.ID, proj2.ID); !errors.Is(err, store.ErrManagedByFile) {
+	if err := st.DeleteProject(ctx, org.ID, proj2.ID, storeFixtureActor); !errors.Is(err, store.ErrManagedByFile) {
 		t.Fatalf("delete file-managed project = %v, want ErrManagedByFile", err)
 	}
 	if _, err := st.GetProject(ctx, proj2.ID); err != nil {
@@ -1862,9 +2293,18 @@ func TestDeleteProject(t *testing.T) {
 func TestDeleteOrganization(t *testing.T) {
 	st, ctx := testStore(t)
 
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	other, _ := st.CreateOrganization(ctx, "globex", "Globex")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	other, err := st.CreateOrganization(ctx, "globex", "Globex")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "web", Type: domain.MonitorHTTP,
@@ -1875,12 +2315,12 @@ func TestDeleteOrganization(t *testing.T) {
 	}
 
 	// Unknown org ⇒ ErrNotFound (a valid but absent UUID).
-	if err := st.DeleteOrganization(ctx, "00000000-0000-0000-0000-000000000000"); !errors.Is(err, store.ErrNotFound) {
+	if err := st.DeleteOrganization(ctx, "00000000-0000-0000-0000-000000000000", storeFixtureActor); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("delete unknown org = %v, want ErrNotFound", err)
 	}
 
 	// Happy path: cascades through projects → monitors; other orgs survive.
-	if err := st.DeleteOrganization(ctx, org.ID); err != nil {
+	if err := st.DeleteOrganization(ctx, org.ID, storeFixtureActor); err != nil {
 		t.Fatalf("delete org: %v", err)
 	}
 	if _, err := st.GetOrganization(ctx, org.ID); !errors.Is(err, store.ErrNotFound) {
@@ -1897,13 +2337,22 @@ func TestDeleteOrganization(t *testing.T) {
 	}
 
 	// A file-provider-owned org is refused and survives.
-	org2, _ := st.CreateOrganization(ctx, "beta", "Beta")
-	proj2, _ := st.CreateProject(ctx, org2.ID, "svc", "Svc")
-	mon2, _ := st.CreateMonitor(ctx, domain.Monitor{
+	org2, err := st.CreateOrganization(ctx, "beta", "Beta")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj2, err := st.CreateProject(ctx, org2.ID, "svc", "Svc")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	mon2, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj2.ID, Name: "svc", Type: domain.MonitorHTTP,
 		Target: "https://y", IntervalSeconds: 60, TimeoutSeconds: 5, Enabled: true,
 	})
+	if err != nil {
+		t.Fatalf("create monitor mon2: %v", err)
+	}
 	conn, err := pgx.Connect(ctx, os.Getenv("CERBIX_TEST_DATABASE_DSN"))
 	if err != nil {
 		t.Fatalf("connect: %v", err)
@@ -1915,7 +2364,7 @@ func TestDeleteOrganization(t *testing.T) {
 		mon2.ID, org2.ID, proj2.ID); err != nil {
 		t.Fatalf("seed ownership: %v", err)
 	}
-	if err := st.DeleteOrganization(ctx, org2.ID); !errors.Is(err, store.ErrManagedByFile) {
+	if err := st.DeleteOrganization(ctx, org2.ID, storeFixtureActor); !errors.Is(err, store.ErrManagedByFile) {
 		t.Fatalf("delete file-managed org = %v, want ErrManagedByFile", err)
 	}
 	if _, err := st.GetOrganization(ctx, org2.ID); err != nil {
@@ -1930,8 +2379,14 @@ func TestDeleteOrganization(t *testing.T) {
 // rows would do the reverse.
 func TestGlobalAuditIsSeparateFromEveryOrgListing(t *testing.T) {
 	st, ctx := testStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	actor, _ := upsertHuman(ctx, st, "https://idp.test", "sub-ga", "ga@x.com", "Grace")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	actor, err := upsertHuman(ctx, st, "https://idp.test", "sub-ga", "ga@x.com", "Grace")
+	if err != nil {
+		t.Fatalf("upsert user actor: %v", err)
+	}
 
 	// Two instance-level entries (no org) and one org-scoped entry.
 	if err := st.RecordAudit(ctx, domain.AuditEntry{ActorUserID: actor.ID, Action: "user.global_admin", Target: "u2"}); err != nil {
@@ -1978,5 +2433,23 @@ func TestGlobalAuditIsSeparateFromEveryOrgListing(t *testing.T) {
 	}
 	if len(byOrg) != 1 || byOrg[0].Action != "member.add" {
 		t.Fatalf("org listing = %+v, want exactly its own entry — an instance row leaked into an org view", byOrg)
+	}
+}
+
+// TestCreateUnderAnAbsentOrganizationIsNotFound: a project, an API token or a webhook created under an
+// organization that does not exist — a well-formed id naming nothing, or one deleted under the write —
+// is ErrNotFound, as a read of the organization is, not the foreign key's error (iter-0232 round 2:
+// the API answered it 500).
+func TestCreateUnderAnAbsentOrganizationIsNotFound(t *testing.T) {
+	st, ctx := testStore(t)
+	const absent = "00000000-0000-4000-8000-0000000000ef"
+	if _, err := st.CreateProject(ctx, absent, "p", "P"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("CreateProject under an absent organization: %v, want ErrNotFound", err)
+	}
+	if _, err := st.CreateApiToken(ctx, domain.ApiToken{OrgID: absent, Name: "t", Role: domain.RoleViewer}, store.HashToken("absent-org"), storeFixtureActor); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("CreateApiToken under an absent organization: %v, want ErrNotFound", err)
+	}
+	if _, err := st.CreateWebhook(ctx, domain.Webhook{OrgID: absent, URL: "https://hooks.example.com/x", Secret: "s", Enabled: true}, storeFixtureActor); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("CreateWebhook under an absent organization: %v, want ErrNotFound", err)
 	}
 }

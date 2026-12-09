@@ -149,7 +149,10 @@ func TestAnInvalidProjectDefaultIsRefusedBeforeAnyWrite(t *testing.T) {
 			t.Fatalf("%q was accepted", bad)
 		}
 	}
-	got, _ := st.GetProject(ctx, projID)
+	got, err := st.GetProject(ctx, projID)
+	if err != nil {
+		t.Fatalf("GetProject: %v", err)
+	}
 	if got.DefaultIncidentImpact != domain.ImpactMajor {
 		t.Fatalf("stored %q after refusals", got.DefaultIncidentImpact)
 	}
@@ -162,7 +165,7 @@ func TestAProjectWithFileManagedObjectsTakesTheDefault(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
 	orgID, projID := seedTenant(t, st, ctx)
 	applyServiceBundle(t, st, ctx, svcBundle)
-	if err := st.DeleteProject(ctx, orgID, projID); !errors.Is(err, ErrManagedByFile) {
+	if err := st.DeleteProject(ctx, orgID, projID, fixtureActor); !errors.Is(err, ErrManagedByFile) {
 		t.Fatalf("DeleteProject = %v, want ErrManagedByFile (the applied bundle did not make the project file-managed)", err)
 	}
 	got, err := st.SetProjectDefaultIncidentImpact(ctx, projID, domain.ImpactNone,
@@ -181,7 +184,10 @@ func TestAZeroActorCannotSetTheProjectDefault(t *testing.T) {
 	if _, err := st.SetProjectDefaultIncidentImpact(ctx, projID, domain.ImpactCritical, AuditActor{}); err == nil {
 		t.Fatal("a zero actor was accepted")
 	}
-	got, _ := st.GetProject(ctx, projID)
+	got, err := st.GetProject(ctx, projID)
+	if err != nil {
+		t.Fatalf("GetProject: %v", err)
+	}
 	if got.DefaultIncidentImpact != domain.ImpactMajor {
 		t.Fatalf("stored %q: the write survived its failed audit", got.DefaultIncidentImpact)
 	}

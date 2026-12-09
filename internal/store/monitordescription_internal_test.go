@@ -14,7 +14,9 @@ func TestMonitorDescriptionRoundTripsAndReadsEmptyWhenNeverSet(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Invariant 3: a monitor that never had one reads back empty — the column default, not NULL.
-	if got, _ := st.GetMonitor(ctx, plain.ID); got.Description != "" {
+	if got, err := st.GetMonitor(ctx, plain.ID); err != nil {
+		t.Fatalf("GetMonitor: %v", err)
+	} else if got.Description != "" {
 		t.Fatalf("a monitor created without a description reads %q", got.Description)
 	}
 	described := auditedHTTPMonitor(projID)
@@ -75,7 +77,9 @@ func TestABundleOwnsTheDescriptionLikeEveryOtherField(t *testing.T) {
 	if res := applyBundle(t, st, ctx, reworded, time.Hour); res.NoChange {
 		t.Fatalf("a description-only change read as no change: %+v", res)
 	}
-	if m, _ = st.GetMonitor(ctx, id); m.Description != "Reworded." {
+	if m, err = st.GetMonitor(ctx, id); err != nil {
+		t.Fatalf("GetMonitor: %v", err)
+	} else if m.Description != "Reworded." {
 		t.Fatalf("after the reworded bundle: %q", m.Description)
 	}
 	// The UI cannot write it: the monitor is the bundle's.
@@ -87,7 +91,9 @@ func TestABundleOwnsTheDescriptionLikeEveryOtherField(t *testing.T) {
 	if res := applyBundle(t, st, ctx, head, time.Hour); res.NoChange {
 		t.Fatalf("dropping the key was not a change: %+v", res)
 	}
-	if m, _ = st.GetMonitor(ctx, id); m.Description != "" {
+	if m, err = st.GetMonitor(ctx, id); err != nil {
+		t.Fatalf("GetMonitor: %v", err)
+	} else if m.Description != "" {
 		t.Fatalf("the bundle without the key left %q", m.Description)
 	}
 }

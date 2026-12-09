@@ -37,7 +37,7 @@ func (h *Handler) listDeadOutbox(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "list_dead_outbox", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, events)
+	writeJSON(w, http.StatusOK, emptyIfNil(events))
 }
 
 // replayDeadOutbox requeues one dead event for delivery — with, for an incident's event, the
@@ -47,7 +47,7 @@ func (h *Handler) replayDeadOutbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("eventID")
-	n, err := h.store.ReplayDeadOutbox(r.Context(), id)
+	n, err := h.store.ReplayDeadOutbox(r.Context(), id, h.requestActor(r))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "no dead outbox event with that id")
@@ -60,14 +60,10 @@ func (h *Handler) replayDeadOutbox(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "replay_dead_outbox", err)
 		return
 	}
+	// iter-0230 D: a global admin's instance act, audited by the store in the replay's transaction
+	// (iter-0232 round 7, step 13). FR-048 D6: the replay of an incident's event may requeue the
+	// incident's other dead events too, and the row records what the replay did.
 	h.logger.Info("outbox_dead_replayed", "event_id", id, "count", n)
-	// iter-0230 D: a global admin's instance act. FR-048 D6: the replay of an incident's event may
-	// requeue the incident's other dead events too, and the row records what the replay did.
-	target := "event " + id
-	if n > 1 {
-		target += " (+" + strconv.Itoa(n-1) + " of its incident)"
-	}
-	h.audit(r, "", "outbox.replay", target)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -76,7 +72,7 @@ func (h *Handler) replayAllDeadOutbox(w http.ResponseWriter, r *http.Request) {
 	if !h.requireGlobalAdmin(w, r) {
 		return
 	}
-	n, err := h.store.ReplayAllDeadOutbox(r.Context())
+	n, err := h.store.ReplayAllDeadOutbox(r.Context(), h.requestActor(r))
 	if err != nil {
 		if errors.Is(err, store.ErrOutboxReplayTimeout) {
 			h.replayTimedOut(w, "replay_all_dead_outbox", err)
@@ -86,7 +82,6 @@ func (h *Handler) replayAllDeadOutbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.logger.Info("outbox_dead_replayed_all", "count", n)
-	h.audit(r, "", "outbox.replay_all", strconv.Itoa(n)+" events") // iter-0230 D
 	writeJSON(w, http.StatusOK, map[string]int{"replayed": n})
 }
 

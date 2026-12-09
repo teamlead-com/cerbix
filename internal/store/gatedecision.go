@@ -114,7 +114,7 @@ func (s *Store) decideGateOnce(ctx context.Context, projectID, serviceID string,
 	// any per-statement bound existed (review [20]).
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	rawTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	rawTx, err := beginTxUnder(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return domain.GateDecision{}, fmt.Errorf("store: begin gate decision: %w", err)
 	}
@@ -814,6 +814,7 @@ func insertGateDecisionTx(ctx context.Context, tx pgx.Tx, projectID string, dec 
 		mode := string(policy.WindowMode)
 		windowMode = &mode
 	}
+	// lock-order: one service row, the decision's.
 	_, err = tx.Exec(ctx, `
 		INSERT INTO service_gate_decisions
 		    (id, project_id, service_id, service_slug, service_name, state, action, reasons, evidence,

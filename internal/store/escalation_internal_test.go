@@ -12,8 +12,14 @@ import (
 // current participant, the ladder latches (no repeats), and acknowledgement stops it.
 func TestAdvanceEscalations(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	mkChannel := func(name string) domain.NotificationChannel {
 		ch, err := st.CreateNotificationChannel(ctx, domain.NotificationChannel{
@@ -57,7 +63,7 @@ func TestAdvanceEscalations(t *testing.T) {
 	if _, err := st.pool.Exec(ctx, `UPDATE monitors SET status = 'down' WHERE id = $1`, mon.ID); err != nil {
 		t.Fatalf("set down: %v", err)
 	}
-	inc, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+	inc, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 		ProjectID: proj.ID, MonitorID: mon.ID, Title: "down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, "auto opened", "system")
@@ -119,8 +125,14 @@ func TestAdvanceEscalations(t *testing.T) {
 // auto-recover to resolve the incident, and would otherwise page forever.
 func TestAdvanceEscalationsSkipsDisabledMonitor(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	ch, err := st.CreateNotificationChannel(ctx, domain.NotificationChannel{
 		ProjectID: proj.ID, Type: domain.ChannelWebhook, Name: "primary",
 		Config: map[string]string{"url": "https://example.com/x"}, Enabled: true,
@@ -149,7 +161,7 @@ func TestAdvanceEscalationsSkipsDisabledMonitor(t *testing.T) {
 	if _, err := st.pool.Exec(ctx, `UPDATE monitors SET status = 'down' WHERE id = $1`, mon.ID); err != nil {
 		t.Fatalf("set down: %v", err)
 	}
-	if _, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+	if _, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 		ProjectID: proj.ID, MonitorID: mon.ID, Title: "down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, "auto opened", "system"); err != nil {
@@ -177,8 +189,14 @@ func TestAdvanceEscalationsSkipsDisabledMonitor(t *testing.T) {
 // a manual incident is unaffected; a fresh auto-incident is allowed once the first resolves.
 func TestCreateIncidentRejectsSecondOpenAuto(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "api", Type: domain.MonitorHTTP, Target: "https://x",
@@ -188,7 +206,7 @@ func TestCreateIncidentRejectsSecondOpenAuto(t *testing.T) {
 		t.Fatalf("monitor: %v", err)
 	}
 	auto := func() (domain.Incident, error) {
-		return st.CreateIncidentBySystem(ctx, domain.Incident{
+		return st.OpenAutoIncidentForTest(ctx, domain.Incident{
 			ProjectID: proj.ID, MonitorID: mon.ID, Title: "down",
 			Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 		}, "auto", "system")
@@ -206,7 +224,7 @@ func TestCreateIncidentRejectsSecondOpenAuto(t *testing.T) {
 		Status: domain.IncidentInvestigating, Impact: domain.ImpactMinor, Source: domain.SourceManual,
 	})
 	// Resolve the first → a new auto-incident is allowed again.
-	if _, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{
+	if _, err := st.AddIncidentUpdateForTest(ctx, domain.IncidentUpdate{
 		IncidentID: first.ID, Status: domain.IncidentResolved, Body: "recovered", Author: "system",
 	}); err != nil {
 		t.Fatalf("resolve first: %v", err)
@@ -220,8 +238,14 @@ func TestCreateIncidentRejectsSecondOpenAuto(t *testing.T) {
 // overrides so OnCall(now) returns the override channel during its window.
 func TestOnCallOverrideStore(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mk := func(name string) domain.NotificationChannel {
 		ch, err := st.CreateNotificationChannel(ctx, domain.NotificationChannel{
 			ProjectID: proj.ID, Type: domain.ChannelWebhook, Name: name,
@@ -241,7 +265,10 @@ func TestOnCallOverrideStore(t *testing.T) {
 		t.Fatalf("schedule: %v", err)
 	}
 	// No override yet → rotation resolves to the sole participant.
-	got, _ := st.GetOnCallSchedule(ctx, sc.ID)
+	got, err := st.GetOnCallSchedule(ctx, sc.ID)
+	if err != nil {
+		t.Fatalf("GetOnCallSchedule: %v", err)
+	}
 	if got.OnCall(time.Now()) != primary.ID {
 		t.Fatalf("no override on-call = %q, want primary", got.OnCall(time.Now()))
 	}
@@ -253,18 +280,26 @@ func TestOnCallOverrideStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("add override: %v", err)
 	}
-	got, _ = st.GetOnCallSchedule(ctx, sc.ID)
+	got, err = st.GetOnCallSchedule(ctx, sc.ID)
+	if err != nil {
+		t.Fatalf("GetOnCallSchedule: %v", err)
+	}
 	if got.OnCall(time.Now()) != cover.ID {
 		t.Fatalf("override on-call = %q, want cover", got.OnCall(time.Now()))
 	}
-	if list, _ := st.ListOnCallOverrides(ctx, sc.ID); len(list) != 1 {
+	if list, err := st.ListOnCallOverrides(ctx, sc.ID); err != nil {
+		t.Fatalf("ListOnCallOverrides: %v", err)
+	} else if len(list) != 1 {
 		t.Fatalf("list overrides = %d, want 1", len(list))
 	}
 	// Delete → back to rotation.
 	if err := st.DeleteOnCallOverride(ctx, ov.ID); err != nil {
 		t.Fatalf("delete override: %v", err)
 	}
-	got, _ = st.GetOnCallSchedule(ctx, sc.ID)
+	got, err = st.GetOnCallSchedule(ctx, sc.ID)
+	if err != nil {
+		t.Fatalf("GetOnCallSchedule: %v", err)
+	}
 	if got.OnCall(time.Now()) != primary.ID {
 		t.Fatalf("after delete on-call = %q, want primary", got.OnCall(time.Now()))
 	}
@@ -274,8 +309,14 @@ func TestOnCallOverrideStore(t *testing.T) {
 // monitor's renotify cadence until acknowledged.
 func TestAdvanceEscalationsRepeatLast(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	ch, err := st.CreateNotificationChannel(ctx, domain.NotificationChannel{
 		ProjectID: proj.ID, Type: domain.ChannelWebhook, Name: "c",
 		Config: map[string]string{"url": "https://example.com/c"}, Enabled: true,
@@ -304,7 +345,7 @@ func TestAdvanceEscalationsRepeatLast(t *testing.T) {
 	if _, err := st.pool.Exec(ctx, `UPDATE monitors SET status = 'down' WHERE id = $1`, mon.ID); err != nil {
 		t.Fatalf("set down: %v", err)
 	}
-	inc, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+	inc, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 		ProjectID: proj.ID, MonitorID: mon.ID, Title: "down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, "auto", "system")
@@ -313,17 +354,23 @@ func TestAdvanceEscalationsRepeatLast(t *testing.T) {
 	}
 	count := func() int { return st.countOutbox(ctx, t, domain.TopicEscalationStep, "pending") }
 
-	if n, _ := st.AdvanceEscalations(ctx); n.MonitorSteps != 1 { // step0 fires
+	if n, err := st.AdvanceEscalations(ctx); err != nil {
+		t.Fatalf("AdvanceEscalations: %v", err)
+	} else if n.MonitorSteps != 1 { // step0 fires
 		t.Fatalf("step0 fired=%d, want 1", n)
 	}
-	if n, _ := st.AdvanceEscalations(ctx); n.MonitorSteps != 0 { // within renotify window → no repeat
+	if n, err := st.AdvanceEscalations(ctx); err != nil {
+		t.Fatalf("AdvanceEscalations: %v", err)
+	} else if n.MonitorSteps != 0 { // within renotify window → no repeat
 		t.Fatalf("within window fired=%d, want 0", n)
 	}
 	// Backdate last_escalated_at past the renotify cadence → repeat fires once.
 	if _, err := st.pool.Exec(ctx, `UPDATE incidents SET last_escalated_at = now() - interval '10 minutes' WHERE id = $1`, inc.ID); err != nil {
 		t.Fatalf("backdate: %v", err)
 	}
-	if n, _ := st.AdvanceEscalations(ctx); n.MonitorSteps != 1 {
+	if n, err := st.AdvanceEscalations(ctx); err != nil {
+		t.Fatalf("AdvanceEscalations: %v", err)
+	} else if n.MonitorSteps != 1 {
 		t.Fatalf("repeat fired=%d, want 1", n)
 	}
 	if count() != 2 {
@@ -337,8 +384,14 @@ func TestAdvanceEscalationsRepeatLast(t *testing.T) {
 // page the ladder until it is confirmed down again.
 func TestAdvanceEscalationsRequiresDownStatus(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	ch, err := st.CreateNotificationChannel(ctx, domain.NotificationChannel{
 		ProjectID: proj.ID, Type: domain.ChannelWebhook, Name: "primary",
 		Config: map[string]string{"url": "https://example.com/x"}, Enabled: true,
@@ -362,7 +415,7 @@ func TestAdvanceEscalationsRequiresDownStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("monitor: %v", err)
 	}
-	if _, err := st.CreateIncidentBySystem(ctx, domain.Incident{
+	if _, err := st.OpenAutoIncidentForTest(ctx, domain.Incident{
 		ProjectID: proj.ID, MonitorID: mon.ID, Title: "down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, "auto opened", "system"); err != nil {

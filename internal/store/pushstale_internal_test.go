@@ -13,8 +13,14 @@ import (
 // excluded.
 func TestStalePushMonitors(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	mk := func(name string) domain.Monitor {
 		m, err := st.CreateMonitor(ctx, domain.Monitor{
@@ -92,8 +98,14 @@ func TestStalePushMonitors(t *testing.T) {
 // enable moment (push_armed_at) without fabricating a last_result_ts.
 func TestPushUpdatePreservesLiveness(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	inStale := func(id string) bool {
 		got, err := st.StalePushMonitors(ctx)
@@ -217,11 +229,23 @@ func TestPushUpdatePreservesLiveness(t *testing.T) {
 // TestStalePushGrace covers grace_seconds extending the liveness window.
 func TestStalePushGrace(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
-	tolerant, _ := st.CreateMonitor(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "tolerant", Type: domain.MonitorPush, IntervalSeconds: 60, GraceSeconds: 3600, Enabled: true})
-	strict, _ := st.CreateMonitor(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "strict", Type: domain.MonitorPush, IntervalSeconds: 60, GraceSeconds: 0, Enabled: true})
+	tolerant, err := st.CreateMonitor(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "tolerant", Type: domain.MonitorPush, IntervalSeconds: 60, GraceSeconds: 3600, Enabled: true})
+	if err != nil {
+		t.Fatalf("create monitor tolerant: %v", err)
+	}
+	strict, err := st.CreateMonitor(ctx, domain.Monitor{RecoveryThreshold: 1, ProjectID: proj.ID, Name: "strict", Type: domain.MonitorPush, IntervalSeconds: 60, GraceSeconds: 0, Enabled: true})
+	if err != nil {
+		t.Fatalf("create monitor strict: %v", err)
+	}
 	// Both last reported 120s ago (no heartbeat, past created_at).
 	for _, id := range []string{tolerant.ID, strict.ID} {
 		if _, err := st.pool.Exec(ctx, `UPDATE monitors SET created_at = $1 WHERE id = $2`, time.Now().Add(-120*time.Second), id); err != nil {
@@ -250,8 +274,14 @@ func TestStalePushGrace(t *testing.T) {
 // outbox.TestStaleTransitionSuppressed). The bump is silent (no new transition event).
 func TestReEnableSupersedesQueuedDown(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "cron", Type: domain.MonitorPush,
@@ -281,7 +311,10 @@ func TestReEnableSupersedesQueuedDown(t *testing.T) {
 		  WHERE topic = 'monitor_transition' ORDER BY created_at DESC, id DESC LIMIT 1`).Scan(&eventSeq); err != nil {
 		t.Fatalf("read event seq: %v", err)
 	}
-	downMon, _ := st.GetMonitor(ctx, mon.ID)
+	downMon, err := st.GetMonitor(ctx, mon.ID)
+	if err != nil {
+		t.Fatalf("GetMonitor: %v", err)
+	}
 	if eventSeq != 1 || downMon.StateSequence != 1 {
 		t.Fatalf("after DOWN: event seq=%d, monitor state_sequence=%d, want 1/1", eventSeq, downMon.StateSequence)
 	}

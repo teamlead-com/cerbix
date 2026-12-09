@@ -23,7 +23,7 @@ func (h *Handler) listEscalationPolicies(w http.ResponseWriter, r *http.Request)
 		h.serverError(w, "list_escalation_policies", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, policies)
+	writeJSON(w, http.StatusOK, emptyIfNil(policies))
 }
 
 type escalationPolicyBody struct {
@@ -38,7 +38,7 @@ func (h *Handler) createEscalationPolicy(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var body escalationPolicyBody
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || !h.escalationTargetsWellFormed(w, body.Steps) {
 		return
 	}
 	p := domain.EscalationPolicy{ProjectID: proj.ID, Name: body.Name, RepeatLast: body.RepeatLast, Steps: body.Steps}
@@ -62,7 +62,7 @@ func (h *Handler) updateEscalationPolicy(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var body escalationPolicyBody
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || !h.escalationTargetsWellFormed(w, body.Steps) {
 		return
 	}
 	name, ok := textChange(w, domain.TextFieldName, body.Name, p.Name, alerttext.NameMax) // FR-044 D3
@@ -75,7 +75,7 @@ func (h *Handler) updateEscalationPolicy(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	updated, err := h.store.UpdateEscalationPolicy(r.Context(), p)
-	if h.routingReferenceError(w, "update_escalation_policy", err) {
+	if targetGone(w, err) || h.routingReferenceError(w, "update_escalation_policy", err) { // gone: deleted after the access check (iter-0232 round 7)
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -87,10 +87,27 @@ func (h *Handler) deleteEscalationPolicy(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err := h.store.DeleteEscalationPolicy(r.Context(), p.ID); err != nil {
+		if targetGone(w, err) { // deleted after the access check (iter-0232 round 7)
+			return
+		}
 		h.serverError(w, "delete_escalation_policy", err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// escalationTargetsWellFormed answers 400 for the first target id of a policy's steps that is
+// malformed (the one rule for an id; a target names a channel or a schedule, so an empty id is
+// malformed), before the policy is validated or stored, and spells every target id canonically.
+func (h *Handler) escalationTargetsWellFormed(w http.ResponseWriter, steps []domain.EscalationStep) bool {
+	for i := range steps {
+		for j := range steps[i].Targets {
+			if !h.requiredIDs(w, &steps[i].Targets[j].ID) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // escalationPolicyAccess loads a policy by path id and checks project access.
@@ -122,7 +139,7 @@ func (h *Handler) listOnCallSchedules(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "list_oncall_schedules", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, schedules)
+	writeJSON(w, http.StatusOK, emptyIfNil(schedules))
 }
 
 type onCallScheduleBody struct {
@@ -138,7 +155,7 @@ func (h *Handler) createOnCallSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body onCallScheduleBody
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || !h.idList(w, body.Participants) {
 		return
 	}
 	sc := domain.OnCallSchedule{
@@ -165,7 +182,7 @@ func (h *Handler) updateOnCallSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body onCallScheduleBody
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || !h.idList(w, body.Participants) {
 		return
 	}
 	name, ok := textChange(w, domain.TextFieldName, body.Name, sc.Name, alerttext.NameMax) // FR-044 D3
@@ -178,7 +195,7 @@ func (h *Handler) updateOnCallSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated, err := h.store.UpdateOnCallSchedule(r.Context(), sc)
-	if h.routingReferenceError(w, "update_oncall_schedule", err) {
+	if targetGone(w, err) || h.routingReferenceError(w, "update_oncall_schedule", err) { // gone: deleted after the access check (iter-0232 round 7)
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -190,6 +207,9 @@ func (h *Handler) deleteOnCallSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.store.DeleteOnCallSchedule(r.Context(), sc.ID); err != nil {
+		if targetGone(w, err) { // deleted after the access check (iter-0232 round 7)
+			return
+		}
 		h.serverError(w, "delete_oncall_schedule", err)
 		return
 	}
@@ -220,7 +240,7 @@ func (h *Handler) listOverrides(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "list_overrides", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, overrides)
+	writeJSON(w, http.StatusOK, emptyIfNil(overrides))
 }
 
 // addOverride adds a vacation-cover override to a schedule (editor+).
@@ -234,7 +254,7 @@ func (h *Handler) addOverride(w http.ResponseWriter, r *http.Request) {
 		StartsAt  time.Time `json:"starts_at"`
 		EndsAt    time.Time `json:"ends_at"`
 	}
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || !h.requiredIDs(w, &body.ChannelID) {
 		return
 	}
 	o := domain.OnCallOverride{ScheduleID: sc.ID, ChannelID: body.ChannelID, StartsAt: body.StartsAt, EndsAt: body.EndsAt}
@@ -262,6 +282,9 @@ func (h *Handler) deleteOverride(w http.ResponseWriter, r *http.Request) {
 	}
 	sc, err := h.store.GetOnCallSchedule(r.Context(), o.ScheduleID)
 	if err != nil {
+		if targetGone(w, err) { // deleted after the access check (iter-0232 round 7)
+			return
+		}
 		h.serverError(w, "get_override_schedule", err)
 		return
 	}
@@ -269,6 +292,9 @@ func (h *Handler) deleteOverride(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.store.DeleteOnCallOverride(r.Context(), o.ID); err != nil {
+		if targetGone(w, err) { // deleted after the access check (iter-0232 round 7)
+			return
+		}
 		h.serverError(w, "delete_override", err)
 		return
 	}

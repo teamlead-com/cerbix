@@ -99,7 +99,7 @@ func TestPhoneChannelRecipientDisplayName(t *testing.T) {
 		}
 	}
 
-	if err := w.st.DeleteUser(w.ctx, bob); err != nil {
+	if err := w.st.DeleteUser(w.ctx, bob, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	deleted := w.get(t, created.ID)
@@ -192,7 +192,7 @@ func TestPhoneChannelOnlyRouteFor(t *testing.T) {
 	agree("the second route paused", only)
 
 	// The channel stops being a route: its recipient's number goes, then the channel is paused.
-	if err := w.st.DeleteUserPhone(w.ctx, w.admin); err != nil {
+	if err := w.st.DeleteUserPhone(w.ctx, w.admin, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	agree("no verified number", []domain.ServiceWithoutRoute{})
@@ -419,7 +419,7 @@ func TestPhoneDeliveryReadsSaySubjectStateStepRecipient(t *testing.T) {
 	if err := w.st.DeleteMonitor(w.ctx, m); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.st.DeleteUser(w.ctx, bob); err != nil {
+	if err := w.st.DeleteUser(w.ctx, bob, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	userViews, err = w.st.ListChannelPhoneDeliveries(w.ctx, userCh.ID, 50)
@@ -464,7 +464,7 @@ func TestPhoneDeliverySubjectIsTheServiceWhenTheRowNamesOne(t *testing.T) {
 	if got := subject(); !reflect.DeepEqual(got, &domain.PhoneDeliverySubject{Kind: domain.PhoneDeliverySubjectService, Name: "Payments"}) {
 		t.Fatalf("subject %+v; want the service", got)
 	}
-	if err := w.st.DeleteService(w.ctx, w.project, svc.ID); err != nil {
+	if err := w.st.DeleteService(w.ctx, w.project, svc.ID, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	if got := subject(); got != nil {
@@ -598,7 +598,7 @@ func TestSendUserPhoneCode(t *testing.T) {
 	if err != nil || number != phoneA || second != "222222" {
 		t.Fatalf("resend = %q, %q, %v; want the stored number and a new code", number, second, err)
 	}
-	if _, err := w.st.VerifyUserPhone(w.ctx, bob, first); !errors.Is(err, domain.ErrPhoneCodeIncorrect) {
+	if _, err := w.st.VerifyUserPhone(w.ctx, bob, first, fixtureActor); !errors.Is(err, domain.ErrPhoneCodeIncorrect) {
 		t.Fatalf("the first code after a resend: %v; want code_incorrect (replaced)", err)
 	}
 	if _, _, err := w.st.SendUserPhoneCode(w.ctx, bob); err != nil {
@@ -611,7 +611,7 @@ func TestSendUserPhoneCode(t *testing.T) {
 	if n := verificationRows(t, w.st, w.ctx, domain.PhoneSubjectUser, bob); n != 3 {
 		t.Fatalf("%d code rows; want 3", n)
 	}
-	if _, err := w.st.VerifyUserPhone(w.ctx, bob, "000000"); !errors.Is(err, domain.ErrPhoneCodeIncorrect) {
+	if _, err := w.st.VerifyUserPhone(w.ctx, bob, "000000", fixtureActor); !errors.Is(err, domain.ErrPhoneCodeIncorrect) {
 		t.Fatalf("wrong code: %v", err)
 	}
 	// The latest code verifies the stored number.
@@ -620,7 +620,7 @@ func TestSendUserPhoneCode(t *testing.T) {
 	if _, code, err := w.st.SendUserPhoneCode(w.ctx, bob); err != nil || code != "444444" {
 		t.Fatalf("resend after the hour: %q, %v", code, err)
 	}
-	if p, err := w.st.VerifyUserPhone(w.ctx, bob, "444444"); err != nil || !p.Verified {
+	if p, err := w.st.VerifyUserPhone(w.ctx, bob, "444444", fixtureActor); err != nil || !p.Verified {
 		t.Fatalf("verify the resent code: %+v, %v", p, err)
 	}
 	if _, _, err := w.st.SendUserPhoneCode(w.ctx, bob); !errors.Is(err, domain.ErrPhoneAlreadyVerified) {
@@ -657,7 +657,7 @@ func TestTelephonyVoiceLanguage(t *testing.T) {
 	ts := twilioTS(true, "tok")
 	ts.VoiceLanguage = "tr-TR"
 	ts.Normalize()
-	if err := st.SaveTelephonySettings(ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := st.SaveTelephonySettings(ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := st.TelephonyVoiceLanguage(ctx); err != nil || got != "tr-TR" {
@@ -694,7 +694,7 @@ func TestTelephonyCanCall(t *testing.T) {
 		{"twilio with a number again", twilioTS(true, "tok"), true},
 	}
 	for _, tc := range cases {
-		if err := st.SaveTelephonySettings(ctx, tc.ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+		if err := st.SaveTelephonySettings(ctx, tc.ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureActor); err != nil {
 			t.Fatalf("%s: save: %v", tc.name, err)
 		}
 		if got, err := st.TelephonyCanCall(ctx); err != nil || got != tc.want {

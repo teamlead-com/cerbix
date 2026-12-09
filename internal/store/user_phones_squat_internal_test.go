@@ -58,17 +58,19 @@ func TestUserPhoneUnverifiedSquatterWithoutActiveCodeYields(t *testing.T) {
 	mustSetPhone(t, st, ctx, squatter, phoneA)
 	endPhoneCodes(t, st, ctx, squatter)
 
-	phone, code, err := st.SetUserPhone(ctx, owner, phoneA)
+	phone, code, err := st.SetUserPhone(ctx, owner, phoneA, fixtureActor)
 	if err != nil || code != "222222" || phone.Verified {
 		t.Fatalf("owner's claim: %+v code=%q %v; want the number stored unverified with a code", phone, code, err)
 	}
 	if got, err := st.GetUserPhone(ctx, squatter); err != nil || got != nil {
 		t.Fatalf("squatter's phone after the claim: %+v %v; want none", got, err)
 	}
-	if got, _ := st.GetUserPhone(ctx, owner); got == nil || got.NumberMasked != "+90•••••6869" {
+	if got, err := st.GetUserPhone(ctx, owner); err != nil {
+		t.Fatalf("GetUserPhone: %v", err)
+	} else if got == nil || got.NumberMasked != "+90•••••6869" {
 		t.Fatalf("owner's phone: %+v", got)
 	}
-	if verified, err := st.VerifyUserPhone(ctx, owner, "222222"); err != nil || !verified.Verified {
+	if verified, err := st.VerifyUserPhone(ctx, owner, "222222", fixtureActor); err != nil || !verified.Verified {
 		t.Fatalf("owner verifies: %+v %v", verified, err)
 	}
 	// The squatter's code rows stay: they count for the limits (R6).
@@ -130,16 +132,20 @@ func TestUserPhoneVerifiedOwnerIsNeverDisplaced(t *testing.T) {
 	owner := phoneUser(t, st, ctx, "owner@example.com")
 	other := phoneUser(t, st, ctx, "other@example.com")
 	mustSetPhone(t, st, ctx, owner, phoneA)
-	if _, err := st.VerifyUserPhone(ctx, owner, "111111"); err != nil {
+	if _, err := st.VerifyUserPhone(ctx, owner, "111111", fixtureActor); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.SetUserPhone(ctx, other, phoneA); !errors.Is(err, domain.ErrPhoneNumberInUse) {
+	if _, _, err := st.SetUserPhone(ctx, other, phoneA, fixtureActor); !errors.Is(err, domain.ErrPhoneNumberInUse) {
 		t.Fatalf("claim of a verified number: err = %v, want ErrPhoneNumberInUse", err)
 	}
-	if got, _ := st.GetUserPhone(ctx, owner); got == nil || !got.Verified {
+	if got, err := st.GetUserPhone(ctx, owner); err != nil {
+		t.Fatalf("GetUserPhone: %v", err)
+	} else if got == nil || !got.Verified {
 		t.Fatalf("owner's phone after the refused claim: %+v", got)
 	}
-	if got, _ := st.GetUserPhone(ctx, other); got != nil {
+	if got, err := st.GetUserPhone(ctx, other); err != nil {
+		t.Fatalf("GetUserPhone: %v", err)
+	} else if got != nil {
 		t.Fatalf("the refused user got a phone: %+v", got)
 	}
 }
@@ -150,13 +156,15 @@ func TestUserPhoneActiveCodeKeepsTheRow(t *testing.T) {
 	first := phoneUser(t, st, ctx, "first@example.com")
 	second := phoneUser(t, st, ctx, "second@example.com")
 	mustSetPhone(t, st, ctx, first, phoneA)
-	if _, _, err := st.SetUserPhone(ctx, second, phoneA); !errors.Is(err, domain.ErrPhoneNumberInUse) {
+	if _, _, err := st.SetUserPhone(ctx, second, phoneA, fixtureActor); !errors.Is(err, domain.ErrPhoneNumberInUse) {
 		t.Fatalf("claim while the holder's code runs: err = %v, want ErrPhoneNumberInUse", err)
 	}
-	if got, _ := st.GetUserPhone(ctx, first); got == nil {
+	if got, err := st.GetUserPhone(ctx, first); err != nil {
+		t.Fatalf("GetUserPhone: %v", err)
+	} else if got == nil {
 		t.Fatal("the holder lost the number while its code was running")
 	}
-	if verified, err := st.VerifyUserPhone(ctx, first, "111111"); err != nil || !verified.Verified {
+	if verified, err := st.VerifyUserPhone(ctx, first, "111111", fixtureActor); err != nil || !verified.Verified {
 		t.Fatalf("the holder verifies after the refused claim: %+v %v", verified, err)
 	}
 }
@@ -179,18 +187,22 @@ func TestUserPhoneDisplacementKeepsTheSendLimits(t *testing.T) {
 		}
 	}
 	// The tenth code of the day displaces the squatter.
-	if _, _, err := st.SetUserPhone(ctx, owner, phoneA); err != nil {
+	if _, _, err := st.SetUserPhone(ctx, owner, phoneA, fixtureActor); err != nil {
 		t.Fatalf("owner's claim, the tenth code: %v", err)
 	}
 	endPhoneCodes(t, st, ctx, owner)
 	// The eleventh is refused: the squatter's code still counts, and nothing changes.
-	if _, _, err := st.SetUserPhone(ctx, late, phoneA); !errors.Is(err, domain.ErrPhoneSendLimited) {
+	if _, _, err := st.SetUserPhone(ctx, late, phoneA, fixtureActor); !errors.Is(err, domain.ErrPhoneSendLimited) {
 		t.Fatalf("eleventh code to the number: err = %v, want ErrPhoneSendLimited", err)
 	}
-	if got, _ := st.GetUserPhone(ctx, owner); got == nil {
+	if got, err := st.GetUserPhone(ctx, owner); err != nil {
+		t.Fatalf("GetUserPhone: %v", err)
+	} else if got == nil {
 		t.Fatal("a claim refused by the limit displaced the holder")
 	}
-	if got, _ := st.GetUserPhone(ctx, late); got != nil {
+	if got, err := st.GetUserPhone(ctx, late); err != nil {
+		t.Fatalf("GetUserPhone: %v", err)
+	} else if got != nil {
 		t.Fatalf("the refused claim stored a phone: %+v", got)
 	}
 	// The squatter's own hourly budget is still spent by its code.
@@ -223,7 +235,7 @@ func TestUserPhoneConcurrentClaimsYieldOneOwner(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				_, _, errs[i] = st.SetUserPhone(ctx, u, phoneA)
+				_, _, errs[i] = st.SetUserPhone(ctx, u, phoneA, fixtureActor)
 			}()
 		}
 		wg.Wait()
@@ -260,18 +272,18 @@ func TestUserPhoneNumberInUseCountsAgainstTheHourlyBudget(t *testing.T) {
 	owner := phoneUser(t, st, ctx, "owner@example.com")
 	prober := phoneUser(t, st, ctx, "prober@example.com")
 	mustSetPhone(t, st, ctx, owner, phoneA)
-	if _, err := st.VerifyUserPhone(ctx, owner, "111111"); err != nil {
+	if _, err := st.VerifyUserPhone(ctx, owner, "111111", fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	mustSetPhone(t, st, ctx, prober, phoneB) // the prober's own number, code 222222
 
 	for i := 1; i < domain.PhoneCodesPerRequesterPerHour; i++ {
-		if _, _, err := st.SetUserPhone(ctx, prober, phoneA); !errors.Is(err, domain.ErrPhoneNumberInUse) {
+		if _, _, err := st.SetUserPhone(ctx, prober, phoneA, fixtureActor); !errors.Is(err, domain.ErrPhoneNumberInUse) {
 			t.Fatalf("probe %d: err = %v, want ErrPhoneNumberInUse", i, err)
 		}
 	}
 	// The budget of the hour is spent: the next probe learns nothing.
-	if _, _, err := st.SetUserPhone(ctx, prober, phoneA); !errors.Is(err, domain.ErrPhoneSendLimited) {
+	if _, _, err := st.SetUserPhone(ctx, prober, phoneA, fixtureActor); !errors.Is(err, domain.ErrPhoneSendLimited) {
 		t.Fatalf("probe past the budget: err = %v, want ErrPhoneSendLimited", err)
 	}
 	if n := numberCodes(t, st, ctx, c, phoneA); n != 1 {
@@ -281,7 +293,7 @@ func TestUserPhoneNumberInUseCountsAgainstTheHourlyBudget(t *testing.T) {
 		t.Fatalf("prober's issued codes = %d, want 1", n)
 	}
 	// The refusals did not end the prober's running code.
-	if verified, err := st.VerifyUserPhone(ctx, prober, "222222"); err != nil || !verified.Verified {
+	if verified, err := st.VerifyUserPhone(ctx, prober, "222222", fixtureActor); err != nil || !verified.Verified {
 		t.Fatalf("prober verifies its own number after the refusals: %+v %v", verified, err)
 	}
 }
@@ -355,7 +367,7 @@ func TestUserPhoneSwapOfUnverifiedNumbersDoesNotDeadlock(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _, err := st.SetUserPhone(ctx, user, number)
+			_, _, err := st.SetUserPhone(ctx, user, number, fixtureActor)
 			meet.gone(user)
 			mu.Lock()
 			errs[user] = err

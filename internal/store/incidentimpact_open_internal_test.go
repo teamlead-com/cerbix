@@ -95,7 +95,7 @@ func TestTheBasisSnapshotOutlivesTheService(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	if err := st.DeleteService(ctx, f.projectID, f.serviceID); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, f.serviceID, fixtureActor); err != nil {
 		t.Fatalf("delete service: %v", err)
 	}
 	var serviceNull bool
@@ -138,7 +138,7 @@ func TestTheEvaluatorOpensAtTheMappedImpact(t *testing.T) {
 	f := alertingService(t, st, ctx)
 	m := domain.ImpactMapping{Degraded: domain.ImpactMinor, Down: domain.ImpactCritical, Unknown: domain.ImpactNone}
 	if _, err := st.UpdateServiceAlertPolicy(ctx, f.projectID, f.serviceID,
-		ServiceAlertPolicyPatch{ImpactByState: &m}, AlertActor{}); err != nil {
+		ServiceAlertPolicyPatch{ImpactByState: &m}, fixtureActor); err != nil {
 		t.Fatalf("set mapping: %v", err)
 	}
 	setMemberHealth(t, st, ctx, f, true)

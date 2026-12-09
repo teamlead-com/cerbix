@@ -1054,7 +1054,9 @@ func TestGateDecisionPresenceRawJSON(t *testing.T) {
 	gateFreshLatches(t, st, ctx, f)
 	gateArmCoverage(t, st, ctx, f, 90*time.Second)
 
-	always := []string{"decision_id", "evaluated_at", "reasons", "schema_version", "service_id", "service_name", "service_slug", "state"}
+	// evaluated_windows is always present, [] when no window was evaluated (iter-0232 round 6).
+	always := []string{"decision_id", "evaluated_at", "evaluated_windows", "reasons", "schema_version", "service_id", "service_name",
+		"service_slug", "state"}
 
 	// NOT_CONFIGURED: the always-present fields and nothing else; a recorded row with action NULL.
 	dec := gateDecide(t, st, ctx, f)

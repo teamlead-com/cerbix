@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/teamlead-com/cerbix/internal/domain"
 	"github.com/teamlead-com/cerbix/internal/secret"
 )
@@ -58,7 +60,7 @@ func (w phoneDeliveryWorld) setSeq(t *testing.T, monitorID string, seq int64) {
 
 func (w phoneDeliveryWorld) openAuto(t *testing.T, monitorID string) domain.Incident {
 	t.Helper()
-	inc, err := w.st.CreateIncidentBySystem(w.ctx, domain.Incident{
+	inc, err := w.st.OpenAutoIncidentForTest(w.ctx, domain.Incident{
 		ProjectID: w.project, MonitorID: monitorID, Title: "down",
 		Status: domain.IncidentInvestigating, Source: domain.SourceAuto,
 	}, "monitor reported down", "system")
@@ -712,7 +714,7 @@ func TestRecordUnsentPhoneDelivery(t *testing.T) {
 	if _, err := w.st.pool.Exec(w.ctx, `UPDATE monitors SET state_sequence = 2 WHERE id = $1`, noSeq.MonitorID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.st.CreateIncidentBySystem(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: noSeq.MonitorID,
+	if _, err := w.st.OpenAutoIncidentForTest(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: noSeq.MonitorID,
 		Title: "down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "system"); err != nil {
 		t.Fatal(err)
 	}
@@ -786,18 +788,18 @@ func TestPhoneDeliveryToADeletedChannel(t *testing.T) {
 	}
 }
 
-// waitAdvisoryWaiters blocks until n transactions wait on monitorID's D32 lock — that lock only, by
-// its class and key, so a waiter on any other advisory lock in the database (another test, another
-// package) cannot end the wait early.
-func (w phoneDeliveryWorld) waitAdvisoryWaiters(t *testing.T, monitorID string, n int) {
+// waitAdvisoryWaiters blocks until n transactions wait behind blocker (the test's holder) on
+// monitorID's D32 lock — that lock only, by its class and key, so a waiter on any other advisory lock
+// in the database (another test, another package) cannot end the wait early.
+func (w phoneDeliveryWorld) waitAdvisoryWaiters(t *testing.T, blocker pgx.Tx, monitorID string, n int) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	blockerPID := backendPID(t, w.ctx, blocker)
+	deadline := time.Now().Add(lockWaitWithin)
 	for {
-		var got int
-		if err := w.st.pool.QueryRow(w.ctx, `SELECT count(*) FROM pg_locks
-			 WHERE locktype = 'advisory' AND NOT granted AND objsubid = 2
-			   AND classid = hashtext('phone_delivery_monitor')::oid
-			   AND objid = hashtext($1::uuid::text)::oid`, monitorID).Scan(&got); err != nil {
+		got, err := lockWaitersBehind(w.ctx, w.st, blockerPID, `l.locktype = 'advisory' AND l.objsubid = 2
+			   AND l.classid = hashtext('phone_delivery_monitor')::oid
+			   AND l.objid = hashtext($2::uuid::text)::oid`, monitorID)
+		if err != nil {
 			t.Fatal(err)
 		}
 		if got >= n {
@@ -851,7 +853,7 @@ func TestPhoneDeliveryAttachRace(t *testing.T) {
 			}
 			open := func() {
 				defer wg.Done()
-				inc, incErr = w.st.CreateIncidentBySystem(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: m,
+				inc, incErr = w.st.OpenAutoIncidentForTest(w.ctx, domain.Incident{ProjectID: w.project, MonitorID: m,
 					Title: "down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "system")
 			}
 			first, second := open, reserve
@@ -860,9 +862,9 @@ func TestPhoneDeliveryAttachRace(t *testing.T) {
 			}
 			wg.Add(2)
 			go first()
-			w.waitAdvisoryWaiters(t, m, 1)
+			w.waitAdvisoryWaiters(t, blocker, m, 1)
 			go second()
-			w.waitAdvisoryWaiters(t, m, 2)
+			w.waitAdvisoryWaiters(t, blocker, m, 2)
 			if err := blocker.Rollback(w.ctx); err != nil {
 				t.Fatal(err)
 			}

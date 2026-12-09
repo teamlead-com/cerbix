@@ -195,7 +195,7 @@ describe("GateDecisionView", () => {
     expect(t(w, "gate-decision-json").text()).toContain('"service_id": null');
   });
 
-  it("404 is one sentence with its status; 400 is the server's message verbatim; a network failure its words", async () => {
+  it("404 is one sentence with its status; 400 is the server's message verbatim; a network failure one fixed sentence", async () => {
     let w = mountView(refused(404, "not found"));
     await settle();
     expect(t(w, "gate-decision-error").text()).toBe("This decision does not exist in this project, or you cannot see it.");
@@ -209,7 +209,7 @@ describe("GateDecisionView", () => {
 
     w = mountView(Promise.reject(new Error("Failed to fetch")));
     await settle();
-    expect(t(w, "gate-decision-error").text()).toBe("Could not reach the server: Failed to fetch");
+    expect(t(w, "gate-decision-error").text()).toBe("Could not reach the server.");
     expect(t(w, "gate-decision-error").attributes("data-status")).toBe("0");
   });
 

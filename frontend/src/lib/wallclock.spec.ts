@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -72,6 +72,36 @@ describe("the offset is resolved at the instant, not cached", () => {
     expect(utcCellExtentLabel("2026-03-29T00:00:00Z", "2026-03-30T00:00:00Z", "Europe/Berlin")).toBe(
       "29.03 01:00 → 30.03 02:00 (UTC+01:00 → UTC+02:00)",
     );
+  });
+
+  // iter-0232 round 5, open defect 11: every rendering built four new `Intl.DateTimeFormat`s, and
+  // building one costs about twenty times what formatting with it does — the snooze strip's test
+  // (phone.spec.ts, 7 206 renderings) spent 0.3–0.8 s of CPU on that alone and timed out at 5 s on
+  // a loaded machine. A formatter is kept per zone and shape; what is kept is never an offset, which
+  // the second half holds: two hundred minutes across Berlin's spring change, one set of
+  // formatters, both offsets, each at its own instant.
+  it("builds a formatter once per zone and shape, never once per rendering", () => {
+    const Real = Intl.DateTimeFormat;
+    // Counted, and still the real formatter: `new` on the spy returns what this function returns.
+    const built = vi.spyOn(Intl, "DateTimeFormat").mockImplementation(function (
+      ...args: ConstructorParameters<typeof Intl.DateTimeFormat>
+    ) {
+      return new Real(...args);
+    } as unknown as typeof Intl.DateTimeFormat);
+    try {
+      const now = new Date("2026-03-29T12:00:00Z");
+      const labels = Array.from({ length: 200 }, (_, i) =>
+        instantClockDayLabel(new Date(Date.UTC(2026, 2, 28, 23, i)), now, "Europe/Berlin"),
+      );
+      // The instant, today, the day before (in UTC) and the offset: four shapes at most.
+      expect(built.mock.calls.length).toBeLessThanOrEqual(4);
+      expect(labels[0]).toEqual({ clock: "00:00:00", day: "today", offset: "UTC+01:00" });
+      expect(labels[119]).toEqual({ clock: "01:59:00", day: "today", offset: "UTC+01:00" });
+      expect(labels[120]).toEqual({ clock: "03:00:00", day: "today", offset: "UTC+02:00" });
+      expect(labels[199]).toEqual({ clock: "04:19:00", day: "today", offset: "UTC+02:00" });
+    } finally {
+      built.mockRestore();
+    }
   });
 });
 
@@ -237,8 +267,25 @@ describe("the mechanism's shape", () => {
     return out;
   }
 
+  // iter-0232 round 5, open defect 11: the tree is read and stripped ONCE, while this file is
+  // collected — no test's time budget runs then — and every sweep below reads it from memory. Each
+  // sweep used to read and strip the whole tree inside its own 5 s budget, and on a loaded machine
+  // two of them ran out of it.
+  const FILES = walk(SRC);
+  const RAW = new Map(FILES.map((f) => [f, readFileSync(f, "utf8")]));
+  const STRIPPED = new Map(FILES.map((f) => [f, stripComments(RAW.get(f)!)]));
+  function rawOf(file: string): string {
+    const text = RAW.get(file);
+    if (text === undefined) throw new Error(`${file} is not in the tree read at collection`);
+    return text;
+  }
+  function textOf(file: string): string {
+    rawOf(file);
+    return STRIPPED.get(file)!;
+  }
+
   it("exports named instant and cell-extent functions and no generic date formatter", () => {
-    const src = stripComments(readFileSync(join(SRC, "lib/wallclock.ts"), "utf8"));
+    const src = textOf(join(SRC, "lib/wallclock.ts"));
     const exported = [...src.matchAll(/export function (\w+)/g)].map((m) => m[1]).sort();
     expect(exported).toEqual([
       "instantClockDayLabel", "instantLabel", "instantLabelShort", "instantRangeLabel",
@@ -256,9 +303,9 @@ describe("the mechanism's shape", () => {
     // Import statements are stripped FIRST. Matching the bare name counted an unused import
     // as a caller, which is exactly the state a dropped call site leaves behind — the
     // mutation that removed `utcMillisLabel`'s only call survived on its own import line.
-    const texts = walk(SRC)
+    const texts = FILES
       .filter((f) => !(f.endsWith("wallclock.ts") || f.endsWith(".spec.ts")))
-      .map((f) => stripComments(readFileSync(f, "utf8")).replace(/import[\s\S]*?from\s*["'][^"']*["'];/g, ""));
+      .map((f) => textOf(f).replace(/import[\s\S]*?from\s*["'][^"']*["'];/g, ""));
     for (const fn of exported) {
       const callers = texts.filter((text) => new RegExp(`\\b${fn}\\s*\\(`).test(text));
       expect(callers.length, `${fn} is exported and nothing calls it`).toBeGreaterThan(0);
@@ -298,9 +345,9 @@ describe("the mechanism's shape", () => {
   // exactly how five call sites came to show a local time with no zone beside a card showing UTC.
   it("has no product file rendering a timestamp through toLocaleString and friends", () => {
     const offenders: string[] = [];
-    for (const file of walk(SRC)) {
+    for (const file of FILES) {
       if (file.endsWith("wallclock.ts") || file.endsWith("wallclock.spec.ts")) continue;
-      const text = stripComments(readFileSync(file, "utf8"));
+      const text = textOf(file);
       for (const m of text.matchAll(/toLocale(?:Date|Time)?String\s*\(/g)) {
         offenders.push(`${file.split("/src/")[1]}: ${m[0]}`);
       }
@@ -366,12 +413,12 @@ describe("the mechanism's shape", () => {
     ].map((r) => r.source).join("|"), "g");
     const OWNERS = ["lib/wallclock.ts", "lib/datekeys.ts"];
     const offenders: string[] = [];
-    for (const file of walk(SRC)) {
+    for (const file of FILES) {
       const rel = file.split("/src/")[1];
       if (OWNERS.includes(rel) || rel.endsWith(".spec.ts")) continue;
       // Comments are stripped here too: a commented-out `toISOString` is not a call, and a
       // guard that reports one teaches its reader to ignore it.
-      for (const m of stripComments(readFileSync(file, "utf8")).matchAll(IDIOM)) offenders.push(`${rel}: ${m[0]}`);
+      for (const m of textOf(file).matchAll(IDIOM)) offenders.push(`${rel}: ${m[0]}`);
     }
     expect(offenders).toEqual([]);
 
@@ -410,8 +457,8 @@ describe("the mechanism's shape", () => {
   // what makes this a guard against a future edit rather than a repair.
   it("has no input whose TYPE is bound, so the control inventory cannot be walked past", () => {
     const offenders: string[] = [];
-    for (const file of walk(SRC).filter((f) => f.endsWith(".vue"))) {
-      const text = stripComments(readFileSync(file, "utf8"));
+    for (const file of FILES.filter((f) => f.endsWith(".vue"))) {
+      const text = textOf(file);
       for (const m of text.matchAll(/<input[^>]*?\s(?::type|v-bind:type)\s*=/g)) {
         offenders.push(`${file.split("/src/")[1]}: ${m[0].trim()}`);
       }
@@ -434,7 +481,7 @@ describe("the mechanism's shape", () => {
   // may never hand `partsAt` anything but the literal "UTC". Dropping that argument — the obvious
   // refactor, since `partsAt`'s zone is optional — fails here by name.
   it("pins UTC in every zone-less renderer, so none of them inherits the runner's zone", () => {
-    const src = stripComments(readFileSync(join(SRC, "lib/wallclock.ts"), "utf8"));
+    const src = textOf(join(SRC, "lib/wallclock.ts"));
     const bodies = [...src.matchAll(/export function (\w+)\(([\s\S]*?)\):[\s\S]*?\n\}/g)];
     const offenders: string[] = [];
     let checked = 0;
@@ -457,7 +504,7 @@ describe("the mechanism's shape", () => {
   // `MonitorDetailView.spec.ts` proves the rendering reaches a reader on one of them.
   it("splits the day strips' lookup key from what their tooltip shows", () => {
     for (const rel of ["views/DashboardView.vue", "views/MonitorDetailView.vue", "views/PublicStatusView.vue"]) {
-      const text = stripComments(readFileSync(join(SRC, rel), "utf8"));
+      const text = textOf(join(SRC, rel));
       expect(text, `${rel} no longer builds a day strip — this guard has to move`).toContain("utcDayBefore(today, i)");
       expect(text, `${rel} shows its lookup key instead of a labelled day`).toMatch(/label:\s*utcDayLabel\(/);
     }
@@ -504,7 +551,7 @@ describe("the mechanism's shape", () => {
     // The two buckets ARE the module's zone-less exports, no more and no less — so a new renderer
     // fails here until somebody decides which form it is in, and a rename cannot leave a stale
     // entry behind.
-    const src = stripComments(readFileSync(join(SRC, "lib/wallclock.ts"), "utf8"));
+    const src = textOf(join(SRC, "lib/wallclock.ts"));
     const zoneless = [...src.matchAll(/export function (\w+)\(([\s\S]*?)\):/g)]
       .filter((m) => !/\bzone\??\s*:/.test(m[2]))
       .map((m) => m[1])
@@ -569,9 +616,9 @@ describe("the mechanism's shape", () => {
       ["utcDay", /utcDayInputHint\(/g],
     ];
     const changed: string[] = [];
-    for (const file of walk(SRC).filter((f) => f.endsWith(".vue"))) {
-      const raw = readFileSync(file, "utf8");
-      const stripped = stripComments(raw);
+    for (const file of FILES.filter((f) => f.endsWith(".vue"))) {
+      const raw = rawOf(file);
+      const stripped = textOf(file);
       for (const [name, pat] of PATTERNS) {
         const a = (raw.match(pat) ?? []).length;
         const b = (stripped.match(pat) ?? []).length;
@@ -592,9 +639,9 @@ describe("the mechanism's shape", () => {
     // Only `.vue` files RENDER a control; a `.ts` module that quotes `type="date"` in a comment
     // explaining the contract is documentation, and flagging it would teach a reader that the
     // guard cries wolf.
-    for (const file of walk(SRC).filter((f) => f.endsWith(".vue"))) {
+    for (const file of FILES.filter((f) => f.endsWith(".vue"))) {
       const rel = file.split("/src/")[1];
-      const text = stripComments(readFileSync(file, "utf8"));
+      const text = textOf(file);
       // Controls live in the TEMPLATE and so must their hints — counted inside `{{ … }}`
       // interpolations rather than anywhere in the file. A helper's NAME in a live string literal
       // satisfied the file-wide count while the DOM had no hint at all (reviewer N6): the lexer
@@ -659,7 +706,7 @@ describe("the mechanism's shape", () => {
     };
     expect(Object.keys(SURFACES).sort()).toEqual(Object.keys(inventory).sort());
     for (const [control, spec] of Object.entries(SURFACES)) {
-      const text = readFileSync(join(SRC, spec), "utf8");
+      const text = rawOf(join(SRC, spec));
       expect(text, `${spec} does not assert a zone for ${control}`).toMatch(/-zone"|local time \(UTC|UTC days/);
     }
   });
@@ -672,9 +719,9 @@ describe("the mechanism's shape", () => {
   it("passes two distinct values to every range zone hint", () => {
     const offenders: string[] = [];
     let calls = 0;
-    for (const file of walk(SRC).filter((f) => f.endsWith(".vue"))) {
+    for (const file of FILES.filter((f) => f.endsWith(".vue"))) {
       const rel = file.split("/src/")[1];
-      const text = stripComments(readFileSync(file, "utf8"));
+      const text = textOf(file);
       // `callArgs` walks balanced parentheses; a regex stops at the first `)` of a nested call,
       // and every real call site here contains one (`ovDraft(s.id ?? '').starts_at`).
       for (const raw of callArgs(text, "localInputRangeZoneHint")) {
@@ -693,7 +740,7 @@ describe("the mechanism's shape", () => {
 
   it("names two owner modules that exist and that really do build dates", () => {
     for (const rel of ["lib/wallclock.ts", "lib/datekeys.ts"]) {
-      const text = stripComments(readFileSync(join(SRC, rel), "utf8"));
+      const text = textOf(join(SRC, rel));
       expect(text, `${rel} is not where dates are built`).toMatch(/toISOString\s*\(|getUTC\w+\s*\(|\.get(?:Hours|Minutes|Date|Month|FullYear)\s*\(/);
     }
   });
@@ -704,7 +751,7 @@ describe("the mechanism's shape", () => {
     // take `zone`, and the guard did not follow them — reviewer P2 at party [199]. A hand list is
     // what rots, so this one reads the parameter position out of the source and a future export
     // taking a `zone` is covered the moment it exists.
-    const src = stripComments(readFileSync(join(SRC, "lib/wallclock.ts"), "utf8"));
+    const src = textOf(join(SRC, "lib/wallclock.ts"));
     const zoneArg: Record<string, number> = {};
     for (const m of src.matchAll(/export function (\w+)\(([\s\S]*?)\):/g)) {
       const params = splitTopLevel(m[2]);
@@ -737,9 +784,9 @@ describe("the mechanism's shape", () => {
     // every importer above reaches `lib/wallclock` directly — and if one is ever added, this is
     // where it has to be taught about.
     const offenders: string[] = [];
-    for (const file of walk(SRC)) {
+    for (const file of FILES) {
       if (file.endsWith("wallclock.ts") || file.endsWith("wallclock.spec.ts")) continue;
-      const text = stripComments(readFileSync(file, "utf8"));
+      const text = textOf(file);
       const WC = /["'][^"']*lib\/wallclock["']/;
       /** what this file calls it -> what the module exports */
       const local: Record<string, string> = {};

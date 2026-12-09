@@ -36,6 +36,15 @@ func (s *Scheduler) auditRetentionLoop(ctx context.Context) {
 	}
 	run := func() {
 		report, acquired, result, err := runner.RunAuditRetentionPass(ctx, s.auditRetentionCfg)
+		if err != nil && stopping(ctx) {
+			// A pass the leader's stop interrupted has not failed and did not run out of its
+			// budget: it is neither logged nor counted as either (iter-0232 item 25). The rows its
+			// committed batches deleted are still counted, as a pass that deleted rows.
+			if s.auditRetentionMetrics != nil && report.Deleted > 0 {
+				_ = s.auditRetentionMetrics.RecordAuditRetentionPass("deleted", report.Deleted)
+			}
+			return
+		}
 		if s.auditRetentionMetrics != nil {
 			_ = s.auditRetentionMetrics.RecordAuditRetentionPass(result, report.Deleted)
 		}

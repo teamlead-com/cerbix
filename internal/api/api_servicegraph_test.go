@@ -250,8 +250,8 @@ func TestServiceDependenciesStrictRequestContract(t *testing.T) {
 		{"omitted depends_on", `{"graph_generation":1}`, "depends_on is required"},
 		{"null depends_on", `{"depends_on":null,"graph_generation":1}`, "depends_on is required"},
 		{"omitted generation", `{"depends_on":[]}`, "graph_generation is required"},
-		{"empty-string id", `{"depends_on":[""],"graph_generation":1}`, "depends_on entries must be UUIDs"},
-		{"malformed id", `{"depends_on":["not-a-uuid"],"graph_generation":1}`, "depends_on entries must be UUIDs"},
+		{"empty-string id", `{"depends_on":[""],"graph_generation":1}`, "an id in the request is not a UUID"},
+		{"malformed id", `{"depends_on":["not-a-uuid"],"graph_generation":1}`, "an id in the request is not a UUID"},
 	}
 	for _, c := range cases {
 		rec := do(h, p1Editor, http.MethodPut, "/api/v1/projects/p1/services/"+child+"/dependencies", c.body)
@@ -371,8 +371,8 @@ func TestCreateServiceWithDependenciesValidatesBodyUUIDs(t *testing.T) {
 		{"empty id", `{"slug":"checkout","depends_on":[""]}`},
 	} {
 		rec := do(h, p1Editor, http.MethodPost, "/api/v1/projects/p1/services", c.body)
-		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "depends_on entries must be UUIDs") {
-			t.Errorf("%s = %d: %s, want 400 depends_on entries must be UUIDs", c.name, rec.Code, rec.Body.String())
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "an id in the request is not a UUID") {
+			t.Errorf("%s = %d: %s, want 400 an id in the request is not a UUID", c.name, rec.Code, rec.Body.String())
 		}
 	}
 	// No service was created by any rejected request.

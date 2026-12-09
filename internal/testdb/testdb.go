@@ -75,6 +75,15 @@ func TruncateAll(ctx context.Context, db DB) error {
 	if !strings.Contains(strings.ToLower(dbName), "test") {
 		return fmt.Errorf("testdb: refusing TruncateAll on non-test database %q (name must contain \"test\")", dbName)
 	}
+	// The database CERBIX_TEST_DATABASE_DSN names is shared by every test binary started with it — the
+	// packages `go test ./...` runs side by side, a second worktree's run. Emptying it empties the
+	// tables under another binary's running tests (iter-0232 round 3 item 31), so a binary truncates
+	// only a database of its own: RunInOwnDatabase's, or a probe database it created.
+	if shared := SharedDatabase(); shared != "" && dbName == shared {
+		return fmt.Errorf("testdb: refusing TruncateAll on %q, the database %s names, which every test binary "+
+			"started with it shares: run the binary in a database of its own (testdb.RunInOwnDatabase) or truncate a "+
+			"probe database the test created", dbName, DSNEnv)
+	}
 	// A test process killed mid-test leaves its backends behind (the server notices a dead client
 	// only when it next writes to it), and one of them can sit in a transaction holding a lock on a
 	// table emptied here: the TRUNCATE then waited on it until ctx ended, or — when the leftover was

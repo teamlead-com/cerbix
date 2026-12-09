@@ -85,20 +85,16 @@ func (r phoneActionRig) wantGone(t *testing.T) {
 // fails the test with its answer.
 func waitWaitsOnTx(t *testing.T, st *Store, ctx context.Context, holder pgx.Tx, done <-chan error) {
 	t.Helper()
-	var xid string
-	if err := holder.QueryRow(ctx, `SELECT xid(pg_current_xact_id())::text`).Scan(&xid); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(10 * time.Second)
+	holderPID := backendPID(t, ctx, holder)
+	deadline := time.Now().Add(lockWaitWithin)
 	for {
 		select {
 		case err := <-done:
 			t.Fatalf("the phone action ended without waiting for the delete: %v", err)
 		default:
 		}
-		var got int
-		if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM pg_locks
-			 WHERE locktype = 'transactionid' AND NOT granted AND transactionid::text = $1`, xid).Scan(&got); err != nil {
+		got, err := lockWaitersBehind(ctx, st, holderPID, `l.locktype = 'transactionid'`)
+		if err != nil {
 			t.Fatal(err)
 		}
 		if got > 0 {
@@ -118,10 +114,10 @@ func TestPhoneActionAgainstADeleteOfItsProject(t *testing.T) {
 				r := newPhoneActionRig(t, action)
 				// DeleteProject locks the project's row before it deletes it (deleteProjectLockSQL).
 				stmts := []string{`DELETE FROM projects WHERE`, deleteProjectLockSQL}
-				del := func() error { return r.st.deleteProjectOnce(r.ctx, r.org, r.project) }
+				del := func() error { return r.st.deleteProjectOnce(r.ctx, r.org, r.project, fixtureActor) }
 				if what == "organization" {
-					stmts = []string{`DELETE FROM organizations WHERE`}
-					del = func() error { return r.st.deleteOrganizationOnce(r.ctx, r.org) }
+					stmts = []string{`DELETE FROM organizations WHERE`, deleteOrganizationLockSQL, deleteOrganizationProjectsLockSQL}
+					del = func() error { return r.st.deleteOrganizationOnce(r.ctx, r.org, fixtureActor) }
 				}
 				deleted := make(chan error, 1)
 				phoneActionStep = func(incidentID, step string) {

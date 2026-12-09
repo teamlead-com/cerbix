@@ -165,9 +165,14 @@ func (s *Store) decodeTelephony(raw []byte) (domain.TelephonySettings, error) {
 //   - A quota limit that differs from the stored one judges this month's counters of its scope and
 //     kind anew in the same transaction (§6.1, rejudgePhoneQuotaTx): the instance's pair the
 //     instance's counter, the per-project pair every project without a block of its own.
-func (s *Store) SaveTelephonySettings(ctx context.Context, ts domain.TelephonySettings, opts domain.TelephonySaveOptions) error {
+//   - A write that commits writes its `settings.telephony.update` audit row (instance-level) in its
+//     transaction, naming the actor (iter-0232 round 7, step 13); a refusal writes neither.
+func (s *Store) SaveTelephonySettings(ctx context.Context, ts domain.TelephonySettings, opts domain.TelephonySaveOptions, actor AuditActor) error {
 	if s.cipher == nil {
 		return domain.ErrEncryptionKeyMissing
+	}
+	if err := actor.valid(); err != nil {
+		return err
 	}
 	if opts.HeadersClear && len(ts.GenericHTTP.Headers) > 0 {
 		return domain.ErrTelephonyHeadersConflict
@@ -180,6 +185,9 @@ func (s *Store) SaveTelephonySettings(ctx context.Context, ts domain.TelephonySe
 		return fmt.Errorf("store: begin telephony save: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := keyShareActorTx(ctx, tx, actor); err != nil {
+		return err
+	}
 
 	// Lock the singleton row (creating it if needed) so concurrent saves serialize and the list below
 	// is computed against what this write replaces.
@@ -289,6 +297,9 @@ func (s *Store) SaveTelephonySettings(ctx context.Context, ts domain.TelephonySe
 	if err := rejudgeChangedPhoneQuotaTx(ctx, tx, rejudgeInstance, "",
 		domain.TelephonyQuotaLimits{SMSSegments: was.QuotaSMSSegments, CallMinutes: was.QuotaCallMinutes},
 		domain.TelephonyQuotaLimits{SMSSegments: ts.QuotaSMSSegments, CallMinutes: ts.QuotaCallMinutes}); err != nil {
+		return err
+	}
+	if err := insertAuditTx(ctx, tx, "", actor, "settings.telephony.update", TelephonySettingsAuditTarget); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {

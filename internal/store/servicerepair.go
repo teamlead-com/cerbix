@@ -158,6 +158,8 @@ func enqueueRepairRangeTx(
 		origin = &mergedOrigin
 	}
 	if _, err := tx.Exec(ctx,
+		// lock-order: one service row, the range's; a caller that enqueues for several services (the ingest, a
+		// maintenance mutation) takes them in ascending id order.
 		`INSERT INTO service_repair_ranges
 		   (service_id, project_id, range_start, range_end, reason, maintenance_generation, cursor_at, origin_id)
 		 VALUES ($1,$2,$3,$4,$5,$6,$3,$7)`,

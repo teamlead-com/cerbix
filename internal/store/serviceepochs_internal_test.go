@@ -39,7 +39,7 @@ func declaredService(t *testing.T, st *Store, ctx context.Context) (f declFixtur
 	f = seedDeclaration(t, st, ctx)
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "op"}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 		t.Fatalf("declaration: %v", err)
 	}
 	m, err := st.GetMonitor(ctx, f.http)
@@ -205,51 +205,59 @@ func TestMonitorInNoServiceWritesNothing(t *testing.T) {
 // boundary. The monitor write's epoch displaces the declaration's epoch — and if it resolved
 // "the revision active right now" it would point at the PREVIOUS revision, leaving that
 // boundary governed by the new declaration with its only epoch resolving to the old one. The
-// foreign key would hold and the meaning would not.
+// foreign key would hold and the meaning would not. A declaration and a monitor write the
+// database clock put in two minutes are no case of this test: that attempt runs again.
 func TestExecutionEpochResolvesThePendingDeclarationAtItsOwnBoundary(t *testing.T) {
-	st, ctx := declStore(t)
-	f, m := declaredService(t, st, ctx)
+	untilTheHostKeepsUp(t, func(int) string {
+		st, ctx := declStore(t)
+		f, m := declaredService(t, st, ctx)
 
-	// Revision 2, effective at the next boundary.
-	rev2, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
-		Monitors: []string{f.http, f.redis, f.synthetic}, SLI: []string{f.http, f.synthetic},
-	}, 1, DeclarationOptions{CreatedBy: "op"})
-	if err != nil {
-		t.Fatalf("revision 2: %v", err)
-	}
+		// Revision 2, effective at the next boundary.
+		clock := bracketDBClock(t, st, ctx)
+		rev2, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
+			Monitors: []string{f.http, f.redis, f.synthetic}, SLI: []string{f.http, f.synthetic},
+		}, 1, DeclarationOptions{CreatedBy: "op"}, fixtureActor)
+		if err != nil {
+			t.Fatalf("revision 2: %v", err)
+		}
 
-	// A monitor write in the same minute, landing on the same boundary.
-	m.Target = "https://checkout.example.com/healthz-v3"
-	if _, err := st.UpdateMonitor(ctx, m); err != nil {
-		t.Fatalf("update monitor: %v", err)
-	}
+		// A monitor write in the same minute, landing on the same boundary.
+		m.Target = "https://checkout.example.com/healthz-v3"
+		if _, err := st.UpdateMonitor(ctx, m); err != nil {
+			t.Fatalf("update monitor: %v", err)
+		}
+		if miss := clock.oneBoundary(t, st, ctx); miss != "" {
+			return miss
+		}
 
-	epochID, revisionID, _ := currentEpoch(t, st, ctx, f.serviceID)
-	var epochEffective, revEffective time.Time
-	if err := st.pool.QueryRow(ctx,
-		`SELECT effective_at FROM service_evaluation_epochs WHERE id=$1`, epochID).Scan(&epochEffective); err != nil {
-		t.Fatalf("epoch effective_at: %v", err)
-	}
-	revEffective = rev2.EffectiveAt
-	if !epochEffective.Equal(revEffective) {
-		t.Skip("the declaration and the monitor write landed in different minutes; this case needs one boundary")
-	}
-	if revisionID != rev2.ID {
-		t.Fatalf("the surviving epoch resolves to revision %s, want the pending revision %s that governs this boundary",
-			revisionID, rev2.ID)
-	}
+		epochID, revisionID, _ := currentEpoch(t, st, ctx, f.serviceID)
+		var epochEffective time.Time
+		if err := st.pool.QueryRow(ctx,
+			`SELECT effective_at FROM service_evaluation_epochs WHERE id=$1`, epochID).Scan(&epochEffective); err != nil {
+			t.Fatalf("epoch effective_at: %v", err)
+		}
+		if !epochEffective.Equal(rev2.EffectiveAt) {
+			t.Fatalf("a declaration and a monitor write inside one minute of the database clock: the current epoch begins at %s, the declaration at %s, want one boundary",
+				epochEffective.UTC().Format(time.RFC3339), rev2.EffectiveAt.UTC().Format(time.RFC3339))
+		}
+		if revisionID != rev2.ID {
+			t.Fatalf("the surviving epoch resolves to revision %s, want the pending revision %s that governs this boundary",
+				revisionID, rev2.ID)
+		}
 
-	// And exactly one effective epoch on that boundary, as the partial unique index requires.
-	var effective int
-	if err := st.pool.QueryRow(ctx,
-		`SELECT count(*) FROM service_evaluation_epochs
-		  WHERE service_id=$1 AND effective_at=$2 AND state='effective'`,
-		f.serviceID, epochEffective).Scan(&effective); err != nil {
-		t.Fatalf("count: %v", err)
-	}
-	if effective != 1 {
-		t.Errorf("%d effective epochs on one boundary", effective)
-	}
+		// And exactly one effective epoch on that boundary, as the partial unique index requires.
+		var effective int
+		if err := st.pool.QueryRow(ctx,
+			`SELECT count(*) FROM service_evaluation_epochs
+			  WHERE service_id=$1 AND effective_at=$2 AND state='effective'`,
+			f.serviceID, epochEffective).Scan(&effective); err != nil {
+			t.Fatalf("count: %v", err)
+		}
+		if effective != 1 {
+			t.Errorf("%d effective epochs on one boundary", effective)
+		}
+		return ""
+	})
 }
 
 // An execution change creates epochs for every referencing service and touches no
@@ -384,7 +392,7 @@ func TestChangingACredentialRefOpensAnEpochDescribingTheNewCredential(t *testing
 	}
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{mon.ID}, SLI: []string{mon.ID},
-	}, 0, DeclarationOptions{CreatedBy: "op"}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 		t.Fatalf("declare: %v", err)
 	}
 

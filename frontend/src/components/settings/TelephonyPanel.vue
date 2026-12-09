@@ -20,6 +20,7 @@
 // settings, never saved, and its failure blocks nothing (1u).
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { api } from "@/api/client";
+import { refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import PhoneQuotaLimitsFields from "@/components/settings/PhoneQuotaLimitsFields.vue";
 import PhoneQuotaUsage from "@/components/settings/PhoneQuotaUsage.vue";
@@ -256,7 +257,7 @@ async function loadUsage() {
     const res = await api.GET("/api/v1/settings/telephony/usage");
     if (seq !== usageSeq) return;
     // An answer without both counters is not a usage read: drawing it would invent zeros.
-    if (res.data?.sms_segments && res.data.call_minutes) {
+    if (!unread(res) && res.data?.sms_segments && res.data.call_minutes) {
       usage.value = res.data;
       usageFailed.value = false;
     } else {
@@ -286,12 +287,13 @@ async function load() {
       api.GET("/api/v1/settings/mail").catch(() => null),
     ]);
     if (gen !== generation) return;
-    if (!tel.data) {
+    if (unread(tel) || !tel.data) {
       loadError.value = phoneErrorMessage(tel.error, "Could not load the telephony settings.");
       return;
     }
     applyView(tel.data);
-    if (mail?.data) {
+    // Best-effort: the mail read only fills the inbound address's base; an unread one leaves it unknown.
+    if (mail && !unread(mail) && mail.data) {
       mailURL.value = mail.data.public_base_url ?? "";
       mailKnown.value = true;
     }
@@ -418,7 +420,7 @@ async function send(body: SetBody, cause: Cause, formKey: string) {
   try {
     const res = await api.PUT("/api/v1/settings/telephony", { body });
     if (gen !== generation) return;
-    if (res.data) {
+    if (!refused(res) && res.data) {
       unroutable.value = null;
       testRefusal.value = "";
       testResult.value = null;
@@ -561,7 +563,7 @@ async function sendTest() {
   try {
     const res = await api.POST("/api/v1/settings/telephony/test-sms");
     if (gen !== generation) return;
-    if (res.data) {
+    if (!refused(res) && res.data) {
       testResult.value = testSmsMessage(
         res.data as TelephonyTestSMSResult,
         view.value?.provider ?? "",

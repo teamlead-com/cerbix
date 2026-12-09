@@ -40,7 +40,7 @@ func TestPhoneRetryWithAnUnusableTargetIsStillSettledOrCleared(t *testing.T) {
 			mon2 := w.autoMonitor(t, name+"-settled")
 			inc := w.openAuto(t, mon2)
 			parent2, _ := w.scheduledCall(t, mon2)
-			if _, err := w.st.AddIncidentUpdateBySystem(w.ctx, domain.IncidentUpdate{IncidentID: inc.ID,
+			if _, err := w.st.AddIncidentUpdateForTest(w.ctx, domain.IncidentUpdate{IncidentID: inc.ID,
 				Status: domain.IncidentResolved, Body: "monitor recovered", Author: "system"}); err != nil {
 				t.Fatal(err)
 			}

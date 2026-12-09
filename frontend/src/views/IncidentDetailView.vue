@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { api } from "@/api/client";
+import { refusalText, refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
 import IncidentPhonePanel from "@/components/IncidentPhonePanel.vue";
@@ -176,7 +177,7 @@ async function loadPreceded(ticket: number, generation: number, projectID: strin
       params: { path: { projectID: inc.project_id, incidentID } },
     });
     if (!isCurrentContext(ticket, generation, projectID)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       const f = failureOf(res);
       precededError.value = describeChangeFailure(f, {
         notFound: "The change links of this incident cannot be read — the incident is not in this project, or it is gone.",
@@ -209,7 +210,7 @@ async function loadPhone(ticket: number, generation: number, projectID: string, 
       params: { path: { incidentID: id.value } },
     });
     if (!isCurrentContext(ticket, generation, projectID)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       const status = failureOf(res).status;
       phoneState.value = status === 403 || status === 404 ? "hidden" : "failed";
       return;
@@ -285,7 +286,7 @@ async function acknowledge() {
     // impact BASIS (FR-042 §4.6, D15): the acknowledge response never carries it, so without the
     // carry-over the line under the header would turn into "basis not recorded" after a click.
     // The incident's short `ref` (FR-041a D21) is on the authed detail only, so it is carried too.
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       ackError.value = (res.error as { error?: string } | undefined)?.error || "Could not acknowledge the incident.";
       return;
     }
@@ -338,7 +339,7 @@ async function load() {
     ]);
     const [inc, ups, pm] = [settledRead(reads[0]), settledRead(reads[1]), settledRead(reads[2])];
     if (!isCurrentContext(ticket, generation, projectID)) return;
-    if (inc.error || !inc.data) {
+    if (refused(inc) || !inc.data) {
       clearLoadedData();
       loadError.value = (inc.error as { error?: string } | undefined)?.error || "Could not load the incident.";
       loading.value = false;
@@ -372,17 +373,16 @@ const REJECTED_READ: ReadAnswer<never> = { data: undefined, error: {}, response:
 function settledRead<R>(r: PromiseSettledResult<R>): R | ReadAnswer<never> {
   return r.status === "fulfilled" ? r.value : REJECTED_READ;
 }
-/** A read the server refused: an error answer — also one whose body was empty — not a 2xx. */
-const refusedRead = (r: ReadAnswer<unknown>) => r.error !== undefined || r.response?.ok === false;
 /** A postmortem read that failed for another reason than "there is none" (404). */
-const pmReadFailed = (r: ReadAnswer<unknown>) => refusedRead(r) && r.response?.status !== 404;
+const pmReadFailed = (r: ReadAnswer<unknown>) => unread(r) && r.response?.status !== 404;
 function applyUpdatesRead(res: ReadAnswer<IncidentUpdate[]>) {
-  updatesUnread.value = refusedRead(res);
+  // iter-0232 round 3 (rule 3): a 2xx without a body is no timeline either; a JSON null is an empty one.
+  updatesUnread.value = unread(res);
   updates.value = updatesUnread.value ? [] : (res.data ?? []);
 }
 function applyPostmortemRead(res: ReadAnswer<Postmortem>) {
   pmUnread.value = pmReadFailed(res);
-  postmortem.value = refusedRead(res) ? null : (res.data ?? null);
+  postmortem.value = unread(res) ? null : (res.data ?? null);
 }
 
 // iter-0229 (D-0294), iter-0227 round 1 item 4: the re-read after a posted note or a Resolve. `load()`
@@ -414,14 +414,16 @@ async function refresh() {
     const [inc, ups, pm] = [settledRead(reads[0]), settledRead(reads[1]), settledRead(reads[2])];
     if (!isCurrentContext(ticket, generation, projectID)) return;
     let failed = false;
-    if (inc.error || !inc.data) failed = true;
+    if (refused(inc) || !inc.data) failed = true;
     else if (inc.data.project_id !== projectID) {
       // Never another tenant's incident on this page: as `load()` does it.
       clearLoadedData();
       loadError.value = "This incident does not belong to the selected project, or you cannot see it.";
       return;
     } else incident.value = inc.data;
-    if (refusedRead(ups)) failed = true;
+    // iter-0232 round 4, item 14: a 2xx without a body is a failed re-read too — it emptied the
+    // timeline on screen and said nothing; a failed re-read keeps what the page shows.
+    if (unread(ups)) failed = true;
     else applyUpdatesRead(ups);
     if (saves === pmSaves) {
       if (pmReadFailed(pm)) failed = true;
@@ -445,14 +447,15 @@ async function loadSubjectName(ticket: number, generation: number, projectID: st
     const res = await api.GET("/api/v1/projects/{projectID}/services/{serviceID}", {
       params: { path: { projectID, serviceID: inc.service_id } },
     });
-    if (isCurrentContext(ticket, generation, projectID)) {
+    // Best-effort (the chip still states the kind): a refused read names nothing (rule 3: judged).
+    if (isCurrentContext(ticket, generation, projectID) && !unread(res)) {
       subjectName.value = res.data?.service?.slug || res.data?.service?.name || "";
     }
   } else if (inc.monitor_id) {
     const res = await api.GET("/api/v1/monitors/{monitorID}", {
       params: { path: { monitorID: inc.monitor_id } },
     });
-    if (isCurrentContext(ticket, generation, projectID)) subjectName.value = res.data?.name || "";
+    if (isCurrentContext(ticket, generation, projectID) && !unread(res)) subjectName.value = res.data?.name || "";
   }
 }
 
@@ -489,8 +492,9 @@ async function addUpdate(forceResolve = false) {
       body: { ...(status ? { status: status as IncidentUpdate["status"] } : {}), body },
     });
     if (!isCurrentContext(ticket, generation, projectID)) return;
-    if (res.error) {
-      updateError.value = (res.error as { error?: string })?.error || "Could not post the update.";
+    // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too — the note stays in the composer.
+    if (refused(res)) {
+      updateError.value = refusalText(res, "Could not post the update.");
       return;
     }
     composer.body = "";
@@ -554,7 +558,7 @@ async function publishPostmortem() {
       body: { body: serializePostmortem(pm) },
     });
     if (!isCurrentContext(ticket, generation, projectID)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       pmError.value = (res.error as { error?: string })?.error || failed;
       return;
     }

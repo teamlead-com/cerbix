@@ -183,7 +183,7 @@ func (s *Store) runGateLedgerMaintenancePass(
 		budget = gateMinStatement
 	}
 	actx, cancel := context.WithTimeout(ctx, budget)
-	ls, ok, err := s.TryBecomeLeaderSession(actx, GateMaintenanceLockKey)
+	ls, ok, err := s.TryBecomeLeaderSession(actx, s.lockKeys.gateMaintenance)
 	cancel()
 	if err != nil || !ok {
 		return GateMaintenanceReport{}, false, err
@@ -489,7 +489,7 @@ func (p *gatePass) inTx(ctx context.Context, sliceEnd time.Time, stage string, f
 	}
 	tctx, cancel := context.WithTimeout(ctx, remaining+gateContextNet)
 	defer cancel()
-	raw, err := p.ls.conn.Begin(tctx)
+	raw, err := beginUnder(tctx, p.ls.conn)
 	if err != nil {
 		return p.fail(stage, err)
 	}

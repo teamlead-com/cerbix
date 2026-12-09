@@ -50,7 +50,7 @@ func newFallbackRouteWorld(t *testing.T) fallbackRouteWorld {
 		t.Fatal(err)
 	}
 	admin := phoneUser(t, st, ctx, "fbadmin@example.com")
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: admin, OrgID: org.ID, Role: domain.RoleOrgAdmin}); err != nil {
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: admin, OrgID: org.ID, Role: domain.RoleOrgAdmin}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	w := fallbackRouteWorld{phoneChannelWorld: phoneChannelWorld{st: st, ctx: ctx, c: c, org: org.ID, admin: admin,

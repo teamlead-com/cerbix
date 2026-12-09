@@ -2595,10 +2595,11 @@ project `service_membership` advisory xact lock                 (new — §10.9;
 → project `service_graph` advisory xact lock                    (phase 3 — §14.1; only on
                                                                  edge-mutating paths)
 → referenced secret rows,  id ascending                         (FR-020 §4.3 — unchanged)
-→ referenced routing rows (escalation policy, on-call schedule),
-                         id ascending, FOR KEY SHARE            (new — see below)
 → monitor rows,          id ascending                           (FR-020 §4.3 — unchanged)
 → service rows,          id ascending                           (new)
+→ routing rows (escalation policy, on-call schedule)            (after every monitor and
+                                                                 service row — iter-0232,
+                                                                 D-0297 decision 98; see below)
 → that service's declaration, epoch and range rows              (new)
 → service_bucket_ingest and fact rows, by (service_id, bucket_start) ascending   (new)
 → ownership / provenance / bundle state                         (as required)
@@ -2610,50 +2611,59 @@ range processing and format-2 apply. Existing paths keep the order FR-020 alread
 them — secret rotation, monitor create/update/delete/move — which is the same direction for
 every class they touch.
 
-**One legacy exception is named rather than asserted away.** `UpdateMonitor` acquires the
-monitor row before its FK check reaches the escalation policy, while deleting a policy acquires
-the policy first; those two disagree, as the analysis below shows. r5's sentence claimed every
-path including `UpdateMonitor` follows the order and then documented `UpdateMonitor` violating
-it — a direct contradiction in one section. The order above is asserted for FR-021's paths;
-`UpdateMonitor` versus policy deletion is recorded as **pre-existing FR-012 backlog**, out of
-scope here, and FR-021 is required only not to widen it.
+**Routing rows come after every monitor and service row (iter-0232 round 8, D-0297 decision
+98).** Up to revision r5 this section drew the order the other way — routing rows `FOR KEY SHARE`
+before the monitor rows — required a service-`owner` write to take those rows explicitly before
+its service row, and recorded `UpdateMonitor` against a policy's deletion as pre-existing FR-012
+backlog. That order could not be kept, and the reason is in what PostgreSQL locks without being
+asked.
 
-**Routing rows take no EXPLICIT lock — but referential integrity takes implicit ones, and the
-analysis has to include them.** r4 said "no routing lock class exists", and that was too strong:
-absence of `FOR UPDATE` is not absence of locking.
-
-Verified against the code: `escalation_policies` and `oncall_schedules` (migration `00035`) are
-taken under no explicit row lock by any write path — the only `FOR UPDATE` in
-`internal/store/escalation.go` is on `incidents` during the escalation sweep — and
-`monitors.escalation_policy_id` is protected by `ON DELETE SET NULL`. What that leaves is
-implicit RI locking, in **two opposite directions**:
+`escalation_policies` and `oncall_schedules` (migration `00035`) are named by
+`monitors.escalation_policy_id`, by a service's two owner columns and by `oncall_overrides`; each
+foreign key is `ON DELETE SET NULL` (the overrides' is `CASCADE`). Two kinds of lock meet on such
+a row:
 
 ```
-UpdateMonitor          locks the monitor row FOR UPDATE (monitors.go), then the UPDATE's
-                       FK check takes FOR KEY SHARE on the referenced policy
-                       →  monitor, then policy
+a writer of a monitor   takes FOR KEY SHARE on the policy at the END of the write — on an
+or service row          INSERT that names it, on an UPDATE that changes the reference, and
+                        on ANY second write of a row its own transaction wrote before
+                        (PostgreSQL checks every key of a row version the transaction
+                        created again, whatever the second write sets)
+                        →  monitor or service, then policy
 
-DELETE a policy        locks the policy row, then ON DELETE SET NULL locks and updates
-                       every referencing monitor
-                       →  policy, then monitor
+a deletion              takes the policy or the rotation FOR UPDATE, and its SET NULL
+                        writes every row that names it
 ```
 
-That is a pre-existing deadlock hazard in the product, not one FR-021 invents — and FR-021 adds
-a second identical owner FK, which would widen it. The rule that keeps FR-021 out of it:
+A push result and a scheduled result write their monitor twice, and a file apply writes a
+service's row and then its paging: each key-shares the routing row AFTER its own row, by
+construction, and no explicit lock taken earlier changes that. So the one order every path can
+keep is child before parent — the order the foreign keys lock in, and the order a project's or
+an organization's deletion already has:
 
-> **A write that sets or changes a service `owner` takes `FOR KEY SHARE` on the referenced
-> escalation-policy and on-call-schedule rows EXPLICITLY, by id ascending, in the
-> referenced-targets class — before locking the service row.** Both directions then agree, and
-> the service path never contributes to the cycle.
+> **A deletion of an escalation policy or an on-call rotation takes its tenant, then every
+> monitor row that names it, then every service row that names it — `FOR NO KEY UPDATE`, each
+> in one statement by id ascending — and only then its own row `FOR UPDATE`. A row that came to
+> name it meanwhile is locked again under that lock with `NOWAIT`; a held row rolls the attempt
+> back and the deletion runs again. A writer, once it holds a routing row, locks no monitor or
+> service row `FOR UPDATE` or `FOR NO KEY UPDATE`.**
 
-The monitor path is left as it is: changing it is a fix to FR-012's write path, not a change
-FR-021 is entitled to make silently. It is recorded here so the hazard is written down where the
-next person looks for it.
+A deletion that waits for a writer's row then holds nothing the writer asks for, and a writer
+that waits for a deletion's routing row holds no row the deletion still needs. A service-`owner`
+write keeps the rule with an owner check `FOR KEY SHARE` after its service row
+(`SetServiceEscalationPolicy`) or before the insert of a service nothing else can name yet
+(`CreateService`); a monitor's edit takes the services of its epochs before the write that sets
+a policy. `UpdateMonitor` against a policy's deletion is no longer backlog: it does not
+deadlock. The rule, the paths that write such a row and how each keeps it are written out in
+`internal/store/lock_order.go` ("Rows of escalation policies and on-call rotations").
 
-Acceptance therefore includes concurrency tests under a low `lock_timeout`: `UpdateMonitor`
-against `DeleteEscalationPolicy`, and a service-owner write against `DeleteEscalationPolicy` and
-`DeleteOncallSchedule`. The service tests must show no deadlock; the monitor test documents the
-existing behaviour rather than asserting it is safe.
+Acceptance therefore includes concurrency tests: a service-owner write against
+`DeleteEscalationPolicy` and `DeleteOncallSchedule` under a low `lock_timeout`, and every
+ordered pair of the paths that write a monitor or a service row against those two deletions
+(`TestMonitorRowWritersDoNotDeadlockWithEachOther`,
+`TestServiceRowWritersDoNotDeadlockWithEachOther`), a push result and a twice-written file
+service included. None may deadlock. A source guard refuses a foreign key to either table it
+does not know (`TestTheGuardsRoutingForeignKeysAreTheSchemas`).
 
 **The `(service_id, bucket_start)` ordering is mandatory for ingress and seal**, not advisory: a
 historical agent batch can touch many buckets across many services at once, and two overlapping
@@ -3587,10 +3597,10 @@ signal trails the watermark and could not have carried outage paging on its own.
 29. no generic time-series primitives are introduced (§3 non-goals);
 30. a deletion or move that invalidates a declaration follows the §15.1 matrix, in one
     transaction, under the lock order of §15.4, with a system audit entry;
-31. a service-`owner` write takes `FOR KEY SHARE` on the referenced routing rows explicitly, by
-    id ascending, before locking the service row, so the implicit RI locks of §15.4 cannot form
-    a cycle; proven by concurrency tests against policy and schedule deletion under a low
-    `lock_timeout`;
+31. an escalation policy or an on-call rotation is locked after every monitor and service row —
+    by its deletion, which takes the rows that name it first, and by a service-`owner` write,
+    whose owner check comes after its service row — so the implicit RI locks of §15.4 cannot
+    form a cycle; proven by concurrency tests against policy and schedule deletion (§15.4);
 32. every table carries `project_id` with composite tenant-safe FKs, every background query is
     project-scoped, and the cross-tenant negative tests of §16 pass;
 33. the fact carries BOTH result axes as durations, so a bucket that was HEALTHY throughout is

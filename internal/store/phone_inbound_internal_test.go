@@ -390,7 +390,7 @@ func TestNextOutageHasOneOpenCode(t *testing.T) {
 	if got := w.row(t, first.ID).incidentID; got != inc.ID {
 		t.Fatalf("first outage's row attached to %q; want %s", got, inc.ID)
 	}
-	if _, err := w.st.AddIncidentUpdateBySystem(w.ctx, domain.IncidentUpdate{IncidentID: inc.ID,
+	if _, err := w.st.AddIncidentUpdateForTest(w.ctx, domain.IncidentUpdate{IncidentID: inc.ID,
 		Status: domain.IncidentResolved, Body: "monitor recovered", Author: "system"}); err != nil {
 		t.Fatal(err)
 	}

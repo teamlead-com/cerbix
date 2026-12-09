@@ -58,7 +58,7 @@ func TestServiceResolveUnderRepeatableReadSurvivesConcurrentCallback(t *testing.
 		t.Fatal(err)
 	}
 
-	did, err := resolveServiceIncidentTx(w.ctx, tx, nil, svc, "the service recovered")
+	did, err := resolveServiceIncidentTx(w.ctx, tx, nil, nil, svc, "the service recovered")
 	if err != nil || !did {
 		t.Fatalf("resolve under REPEATABLE READ after a concurrent callback: %v %v; want the slice to go on", did, err)
 	}

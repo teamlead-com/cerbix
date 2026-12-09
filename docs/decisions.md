@@ -11434,3 +11434,1062 @@ below, no new log line or metric.
 3. **P3-1 — two statements of these documents.** The report's commit table had a row "the commit after it" for
    `cfcd050e` and no row for `04612ec2` and `e776147d`; all three are named by hash now. "`CHANGELOG.md` is unchanged" was true of round 2's fix (`0785a683`) but
    not of the branch: `e776147d` changed `CHANGELOG.md` afterwards; both places say so now.
+
+## D-0297 — small defects outside the tasks, fourth round: a malformed incident id is 400, a refusal's body is a fixed sentence and never a wrapped layer's text, a stopping leader logs no step its own stop interrupted, old `webhook.toggle` rows lose the URL (migration 00126), many monitors of one name always get a slug, a repeated revoke is audited once, the SPA tells a failed read or save from a refusal of rights, and the store's timing tests tell a slow host from a broken contract (iter-0232, 2026-12-03)
+
+**Context.** The sections "Defects found outside the task" of iter-0228, iter-0230 and iter-0231 left items open;
+the owner took items 8–36 of his list as one iteration without a spec and without a mock. Details, red lines and
+the sweep lists are in [`iter-0232.md`](iterations/iter-0232.md).
+
+**Decision.**
+1. **A malformed incident id is 400 (item 23).** The `{incidentID}` parameter accepts only a UUID:
+   `getIncidentSubroute` dispatches to by-ref only when the first segment is literally `by-ref`, and every other
+   value reaches `GetIncident`, which takes a UUID. So a value that is not UUID text is a request the client got
+   wrong, answered `400 an id in the request is not a UUID` on all seven `{incidentID}` operations; a well-formed
+   unknown id stays 404, by-ref keeps its single 404. The store's `GetIncident` keeps mapping 22P02 to
+   `ErrNotFound`, because `internal/outbox/phone.go` relies on it; the API decides by the text's shape. This
+   contradicts FR-041a's review P2-9, which pinned 404 for malformed incident and channel ids, and D-0295 item 3's
+   "a route that answered 400 or 404 for a malformed id keeps it"; the change is limited to the incidents, the
+   channel routes still answer 404, and `openapi.yaml`'s note names the exception. The inconsistency of the
+   channels is recorded as a new defect. (Round 2 replaced the limit to the incidents with one rule for every
+   route: decision 13.)
+2. **A refusal's body is a fixed sentence (item 19).** A 4xx body is the sentinel's sentence without `store: `,
+   followed by the detail its maker composed from values — never the text of a wrapped layer (a driver's, a
+   broker's, the database's). One helper, `refusalText`, and an AST check that the wrap sites compose values
+   only. Documented prefixes a client branches on are kept (`page_configuration_stale:`). The test connection's
+   502 says which of four causes it was — not answered, credential rejected, probe error, or the server's own
+   failure, which is logged as `test_connection_failed` and answered with a sentence naming only the region. The
+   OIDC `reload_error` keeps the identity provider's answer and replaces a failed read of the stored settings
+   with a fixed sentence.
+3. **A slug past the counter is the new row's id (item 17).** After `-1` … `-50` the store draws the new
+   monitor's id and the slug is `<base, trimmed>-<the id's 32 hex digits>`; the row is inserted with that id. It
+   cannot collide with another derived slug: two such slugs with the same suffix would be two rows with the same
+   primary key, and every counter-derived slug ends in at most two decimal digits, never in 32 hex digits. Only
+   a slug spelled exactly `<base>-<the new id>` before the id existed could equal it, and the existence check
+   refuses even that rather than leaving it to the unique index.
+4. **A stopping leader is not a failing one (item 25).** A leader step is *stopping* when its context has ended
+   and the cause is not the step's own time budget (`withTimeout` ends a step with the cause `errStepBudget`).
+   One method, `stepFailed`, logs a step's failure unless stopping and reports whether it logged, so a caller
+   counts exactly what it logged. A step interrupted by its leader's stop logs and counts nothing: the next leader
+   does the work again. A step out of its own budget is still a failure: `deadman_result_failed` is now logged
+   when its own 30 s bound expires, where it was silent. A stop is no longer a `scheduler_leadership_lost
+   reason=check_failed`, nor a canary shortage.
+5. **Old `webhook.toggle` rows lose the URL (item 26, migration 00126).** One guarded DO block rewrites every
+   `webhook.toggle` row not already in the current form, `webhook <id>[ · <host>][ · project <id>] →
+   enabled=<bool>`, byte for byte as `domain.Webhook.ToggleAuditTarget` builds it. Id and project come from the
+   organization's one webhook with that URL created no later than the row, and are left out when it was
+   deleted since or several share the URL — omitting what is not known rather than guessing. The host is
+   reproduced exactly for the subset of URLs the migration can read as `url.Parse` does; any other URL gets the
+   fixed marker `url removed`. Nothing of a path, query or userinfo stays. It is idempotent (a row in the new
+   form is never matched again) and reads no other action. The Down is a no-op: what was removed is not kept
+   anywhere. This replaces D-0295's consequence "rows written before the upgrade keep the URL".
+6. **The store's timing tests (item 28).** The thresholds are unchanged. Only an attempt the host caused — it
+   overran its budget plus tolerance, never reached its precondition, was refused for its budget before the
+   phase under test, or the client's net fired before the server's bound — is re-run on a fresh store, at most
+   20 times. The property survives: the blocker holds its lock for the whole attempt and the net is the client's
+   own timer, so code without the cap or without the server bound fails every attempt. The repair tests judge
+   progress, not wall time. Mutation proofs (a 60-bucket first batch, a tail refusal counted as a fault, a
+   lifecycle write without its cap, no server bound in `deadlineTx`) are each killed. A lock-wait probe is bound
+   to its own blocker in its own database (item 29).
+7. **Test lock keys (item 30).** Every test that elects takes `testdb.LockKey()`: the namespace 0x54 in the top
+   byte, which no product key carries (the cerbix slots are 0x63…, the file providers' keys 0x46…), 40 random
+   bits per call, and the low 16 bits zero so `key+i` stays inside. Each package that owns product keys proves
+   its range disjoint from it. Tests that mean a product key name it by its exported constant.
+8. **F22's guard covers every test body (item 31).** Every function handed `*testing.T`, `testing.TB` or
+   `*testing.B` — fixtures, tests and benchmarks — may not discard the error of a `*Store` method; no allow-list.
+   192 functions in 60 files were fixed. Test helpers that are not `*Store` methods stay outside it.
+9. **The SPA (items 8–12).** A save or member action reports a transport failure, a refusal and a 2xx without
+   the body it needs in the existing line; only a 401 signs a person out, and a failed `/me` read keeps what is
+   known and is retried, never a redirect to the login page; only a 401 is "Invalid email or password.", only a
+   404 or 403 is "does not exist, or you cannot see it"; a gate policy that could not be read claims nothing.
+   The labels `provider.reload` and `provider.disable` are removed, and a label no server path writes fails the
+   label guard (supersedes D-0295 item 4's "their labels stay").
+10. **Small items.** A conversion preview answers 404 for a component deleted after its plan and 409
+    `page_configuration_stale` when a binding it keeps was deleted meanwhile (items 14, 15); a confirm chosen as a
+    deadlock victim runs again (16); an on-call participant that is not a channel id is a typed store refusal
+    (18); an agent token's revoke reports whether it revoked and is audited only then (20); composite
+    evaluation skips a malformed stored child and carries no database text (22); `outbox_delivered` names the
+    attempt that delivered (24); `make` dev and geo targets refuse a Compose project whose containers belong to
+    another working directory, and `make fmt-check` formats only tracked files (32, 34).
+11. **The two approved mocks keep the old subtitle (iter-0230 item 14, the owner's decision).**
+    `docs/design/mock-instance-audit.html` and `docs/design/mock-phone-alerts-b.html` show the instance audit
+    panel's subtitle as it was when they were approved; they are historical documents and are not edited.
+
+**Consequences.**
+- A client that read 404 for a malformed incident id gets 400. (Round 2 extends it to every route; see its
+  consequences below.)
+- A 4xx body no longer starts with `store: `; a client that matched on that prefix must match the sentence.
+- Rolling FR-049 back now migrates down to version 124: a single `goose down` reverts only the last
+  migration (00127 since round 2).
+- A shutdown of the scheduler's leader writes no `*_failed` line and no false leadership loss; a log alert on
+  those lines no longer fires at every deploy.
+- Defaults the owner accepted in round 2: 00126's omitted id and project when the webhook cannot be identified,
+  and its marker `url removed`; an audit-retention pass interrupted by the leader's stop still counts the rows
+  its committed batches deleted as `deleted`; a client net that fires before the server's bound is a bounded
+  retry, at most 20 attempts (item 28). Not accepted, and replaced in round 2: item 23 limited to the incidents
+  (decision 13 below), and a blank protected page while `/me` is retried (decision 14 below).
+
+**Round 2 (the defects round 1 found outside its task, and two defaults the owner did not accept).**
+
+12. **Defaults accepted.** The owner accepted round 1's defaults 1, 2, 3 and 5 as recorded in the consequences
+    above; they are decisions, no longer open.
+13. **One rule for a malformed id on every route (round 2 item 5).** An id in a request that is not UUID text
+    is the request's fault: 400 `an id in the request is not a UUID` on every route, whoever asks; one with a
+    NUL character or bytes that are not UTF-8 is 400 `a text value contains a NUL character or is not valid
+    UTF-8`; a well-formed id that names nothing is the route's own 404. A path id — every wildcard named
+    `…ID` — is checked by the router itself (`idCheckedMux`) right after authentication, before rights,
+    membership and existence, so no handler has to remember it and a route added later is held to it too. The
+    ids of a request body (`format: uuid` fields and id arrays) and the UUID query parameters are held to the
+    same rule. UUID text is what PostgreSQL's `uuid` takes (`store.IsUUIDText`); the services, gate, change and
+    `depends_on` routes keep their hyphenated 8-4-4-4-12 form, with the same sentence. A well-formed
+    organization id that names no organization is 404 on a global admin's create of a project, a token or a
+    webhook (the store maps the organization foreign key's 23503 to `ErrNotFound`), where it was 500. Exempt:
+    path values that are not ids (a slug, a secret's name, a token, a short reference) and the telephony
+    provider callbacks under `/api/v1/telephony/`, which are verified by signature first and answered in the
+    provider's terms. This supersedes, in this part, FR-041a's review P2-9 (404 for a malformed incident or
+    channel id), D-0295 item 3 ("a route that answered 400 or 404 for a malformed id keeps it") and decision 1's
+    limit to the incidents.
+14. **A protected page whose session cannot be read says so (round 2 item 6; the mock
+    `docs/design/mock-session-read-failed.html`, which the owner approves together with the iteration report; built as drawn).** On a protected route
+    whose read of `/me` failed — a network failure, a 5xx, any refusal but a 401, a 2xx without a body — the SPA
+    shows one card in the sign-in card's layout, without its uptime strip: "The server is unavailable", "Your
+    session could not be read. This page keeps trying and opens as soon as the server answers." and a button
+    "Retry now" ("Retrying…" while the read it started is in flight). It appears on the first failed read; the
+    automatic reads go on behind it on round 1's schedule (0.5, 1, 2, 4 s, then every 5 s) and the page opens
+    by itself; the button wakes the loop for one read now without resetting the schedule and sends no second
+    request while one is in flight. One sentence for every failure, no code and no server text. Before the first
+    read answers nothing is drawn, as before; only a 401 goes to the login page; a public route never shows the
+    card. It replaces the blank page round 1 left while the read is retried (decision 9).
+15. **A spec records its own commit.** Rows of a spec that describe "today's" behaviour which a later iteration
+    changed (e.g. `docs/specs/sec-hardening-3.md` line 993) are not edited: a spec fixes the state at the commit
+    it was written against, and its citations are pinned there. The current behaviour is told by the iteration
+    reports and this file. Round 1's outside defect 21 is closed by this rule, with no change to the spec.
+16. **A file-managed monitor is refused alike (item 12).** Every route that refuses a monitor because a file
+    provider owns it answers 409 `{"error":"managed_by_file","management":{…}}` with its provenance — retire,
+    reactivate and convert-to-service too, which answered a sentence. A UI monitor that a file-owned service
+    declares is refused on delete with 409 `managed_by_file` and the code alone (it was 500), as the services
+    routes refuse a file-owned service. `openapi.yaml` names the schema `ManagedByFileError`.
+17. **A maintenance preview out of its time budget is 503 (item 15).** A budget refusal (`errSliceBudget`, a
+    statement or lock bound of the server, the client's net) while the caller's context lives is
+    `ErrPreviewTimedOut`, answered 503 `the preview timed out; try again` and logged WARN
+    `maintenance_preview_timed_out`. It can arise only before the first service — the membership lock, the raw
+    floor, the affected set, the generation — or in the token's own write: no token, not even an approximate
+    one, was minted, and nothing changed. A budget spent inside a service's projection still degrades that
+    service to `wall_budget` in a 200. The caller's own cancellation is not a timeout.
+18. **A derived slug yields to a concurrent create (item 14).** A derived slug is chosen by a read that cannot
+    see an uncommitted create of the same name, so its `INSERT` takes `ON CONFLICT (project_id, slug) DO
+    NOTHING`: it waits for the other transaction, and when that one committed the slug is resolved again and
+    the next free one taken, at most `derivedSlugCounterMax` + 3 times — enough, because each lost race takes a
+    slug for good and past the counter the slug carries the new row's own id (decision 3). An explicit slug
+    never moves; a taken one fails as before.
+19. **A write cut by the slice's own deadline is a budget refusal (item 16).** pgx answers a write that a
+    context deadline cut at the socket with the socket's error (`i/o timeout`, `os.ErrDeadlineExceeded`), not a
+    context error. `cutByOwnDeadline` makes such an error also `context.DeadlineExceeded` — only when the
+    statement's own context deadline has passed, because then that deadline set the socket's. A socket deadline
+    while the context lives, or a closed connection, stays a failure. It covers every answer of `deadlineTx`
+    and `openFenced`'s begin, bounds and fence.
+20. **No log call writes a key slog reserves (item 17).** `time`, `level` and `msg` are slog's own; an
+    attribute of the same name writes a second key into the JSON line. The quota warning's threshold is
+    `threshold_percent`. A source guard over every non-test file of `cmd/` and `internal/` refuses those keys
+    in every logging form, wrappers included.
+21. **A stop gives a quota warning back (item 18).** The claim reads its recipients inside its transaction and
+    commits only while its context lives; the warning carries the level it replaced (`Prior`). A leader that
+    stops before any recipient accepted the mail gives the claim back (`ReleasePhoneQuotaWarning`: `warned`
+    returns to `Prior` only while it still holds the claimed level, so a limit saved meanwhile keeps its
+    verdict; INFO `phone_quota_warning_released`), and the next leader sends it — to every recipient, one whose
+    send had failed included. A leader that stops after one recipient accepted finishes the others on contexts
+    the stop does not cut, 15 s each, so nobody receives it twice. A crash between the claim and the mail still
+    loses it, as `docs/specs/func-phone-alerts.md` accepts (a warning is claimed before it is mailed). A send
+    that fails while the leader lives is still not retried — unless a stop then gives the claim back.
+22. **A transition records the incident work it owes (item 19, migration 00127).** A monitor's transition into
+    down or up writes `monitors.incident_due_seq` (its `state_sequence`) and `incident_due_at` in its own
+    transaction — none for a DOWN that begins in maintenance — and the reconciler clears them once the
+    automatic incident is opened or resolved. The scheduler's leader, every 30 s, repairs each debt older than
+    two minutes from the monitor's state now: a superseded transition, or a DOWN an automatic incident already
+    covers (resolved by a person or not), is only cleared; a DOWN opens its incident with the standard body; an
+    UP resolves it. INFO `incident_reconciles_repaired`, ERROR `incident_reconcile_repair_failed` and
+    `incident_due_settle_failed`; the reconciler's failure lines are silent when its context was cancelled. Every
+    origin of a transition is covered — the prober results, the dead-man pass, ingest and push. An older binary
+    neither writes nor reads the columns, so versions may be mixed across 00127; its own transitions go
+    unrepaired.
+23. **Test hygiene, by guards (items 20–23).** A lock-wait probe names its blocker: a query of
+    `pg_stat_activity` or `pg_locks` for waiters must bind a pid (`pg_blocking_pids(…)` or `pid = $n`), checked
+    by a source guard. A fixed-name trigger, function, sequence or type a test creates is created idempotently
+    and removed in the test's cleanup, also checked by a guard; one created in a private database or an
+    uncommitted transaction is allow-listed with its reason. The store's single-owner work (gate maintenance,
+    audit retention, the outbox replay) takes its advisory-lock keys from a field of the store; `Open` sets the
+    product's slots, and this package's tests set keys of their own process (`testdb.LockKey()`), so two test
+    processes on one database, or a test and a deployment, never take each other's lock. F22's guard covers the
+    package's test helpers that return an error, as it covers `*Store` methods (extends decision 8).
+24. **Small items (items 11, 13, 24, 25).** A stored on-call value that is not a channel id is the named error
+    `ErrStoredOnCallNotChannel`, whose text names the schedule's id and never the stored value; `make
+    dev-build` and `geo-build` refuse another working directory's Compose project as the other dev and geo
+    targets do (decision 10); `docs/specs/sec-hardening-3.md`'s `last_error` row names `SettleHeldOutbox` (a
+    correction of a citation row, not of the spec's decision); `frontend/README.md` and `CLAUDE.md` name the
+    specs and commands as they are.
+
+**Consequences of round 2.**
+- Any malformed id is 400 with one sentence on every route. A client that branched on 404 for a malformed
+  channel, membership or organization id, on 403 for a malformed id on an admin route (a non-admin now gets 400
+  there), or on a route's own sentence (`serviceID must be a UUID`, `depends_on entries must be UUIDs`, …) must
+  read the 400. A malformed body id is refused where some were accepted: maintenance create (`preview_id`, was
+  201), annul (was 204 or 404), convert-to-service (`sli[]`, was 200). A global admin's create under an
+  organization that does not exist is 404, not 500.
+- Retire, reactivate and convert-to-service of a file-managed monitor answer 409 `managed_by_file` with
+  `management` instead of a sentence; `DELETE` of a monitor a file-owned service declares answers 409
+  `managed_by_file`, not 500.
+- `POST /api/v1/projects/{projectID}/maintenance/preview` can answer 503 `the preview timed out; try again`;
+  the request may be sent again.
+- Two creates of one name at once both answer 201 with different slugs.
+- The quota warning lines carry `threshold_percent`, not `level`. New lines: WARN
+  `maintenance_preview_timed_out`; INFO `phone_quota_warning_released`; INFO `incident_reconciles_repaired`;
+  ERROR `incident_reconcile_repair_failed` and `incident_due_settle_failed`. A service slice whose write its
+  own deadline cut is a WARN `service_slice_budget` counted as `budget`, no longer ERROR `service_slice_failed`.
+  `phone_quota_warning_not_sent` now means a send that failed while the leader lived, or a give-back that failed.
+- Migration 00127 adds two nullable columns and a partial index to `monitors`; versions may be mixed across it.
+  Its Down drops them; an older binary runs on the new schema unchanged, so a rollback of iter-0232 need not
+  run it. Rolling FR-049 back still migrates down to version 124, which now reverts 00127, 00126 and 00125.
+- A protected page during an outage shows the session-read card instead of a blank page.
+
+
+**Round 3 (the owner's word on round 2's defaults, the findings of round 2's review and the defects round 2 found
+outside its task; iter-0232, 2026-12-04).** Details, red lines and the sweep lists are in
+[`iter-0232.md`](iterations/iter-0232.md#round-3).
+
+25. **The owner's word on round 2's defaults (round 3 item 3).** The mock `docs/design/mock-session-read-failed.html`
+    is approved (2026-12-04) with its decisions D-1 … D-8. Accepted: a path id is checked before rights; the quota
+    warning on a stop (decision 21: who sends it again, the stopping leader finishing at 15 s per recipient); the
+    incident repair's parameters (a grace of two minutes, a pass every 30 s, the standard opening text); migration
+    00127 is a defect fix without a spec of its own. Replaced: round 2's two definitions of UUID text, by decision 30.
+    Not accepted: a delete refused by a file-owned service answering the code alone — decision 26.
+26. **A file-managed monitor's refusal changes nothing and names the file to edit (items 4, 7).** A UI monitor that a
+    file-owned service declares is refused on delete with 409 `managed_by_file` and `management` the provenance of
+    that service (provider, uid, bundle path) plus `"via":"service"`; the first such service in service-id order is
+    named. The monitor's own provenance keeps its body, without `via`. A `PATCH` with `depends_on` replaces the edges
+    inside the update's transaction, after the ownership, slug and secret checks under the monitor's row lock, so a
+    refused `PATCH` changes no field and no dependency. Lock order: the dependency-graph advisory lock, the tenant,
+    the secret rows, the monitor `FOR UPDATE`, then the edges; no path takes that advisory lock after a row lock.
+    This supersedes decision 16's "the code alone".
+27. **The invariants of the 00127 mechanism (items 5, 12), each held by a test:**
+    1. A transition into any status records its owed reconcile (`incident_due_seq` = its `state_sequence`,
+       `incident_due_at`) in its own transaction; a DOWN that begins in maintenance records none —
+       `TestATransitionRecordsTheReconcileItOwes`.
+    2. A later transition supersedes an earlier debt (a flip replaces it, a DOWN in maintenance clears it, a re-arm or
+       a retire moves `state_sequence`) — `TestATransitionRecordsTheReconcileItOwes`,
+       `TestAnOwedReconcileIsSupersededByALaterFlip`.
+    3. The reconciler's open and resolve judge the transition under the monitor's row lock, in the transaction that
+       writes the incident — `TestTheTransitionDoorsJudgeUnderTheMonitorsRowLock`.
+    4. A reconcile, repair or live, acts only on the monitor's current transition —
+       `TestARepairOpensNothingForAMonitorThatCameUpMeanwhile`, `TestARepairResolvesNothingForAMonitorThatFellAgain`,
+       `TestALateReconcileOfASupersededDownOpensNothing`, `TestALateReconcileOfASupersededUpResolvesNothing`.
+    5. A settled debt is never acted on again — `TestARepairDoesNotReopenAnIncidentAPersonResolvedMeanwhile`,
+       `TestAReconciledDownIsNotOpenedAgainAfterAPersonResolvesIt`.
+    6. An automatic incident of the outage or a later one, open or resolved by a person, covers a DOWN: the debt is
+       only settled — `TestACoveredDownIsSettledNotOpenedAgain`,
+       `TestARepairDoesNotReopenACoveredIncidentAPersonResolvedMeanwhile`.
+    7. The work and the settling of its debt commit together or not at all — `TestAnOpeningAndItsSettlingCommitTogether`.
+    8. A resolve that finds the incident already resolved is work done: no error, no second update, the debt settled —
+       `TestAFencedResolveOfAnIncidentAPersonResolvesMeanwhileIsWorkDone`, `TestAResolveOfAnIncidentAlreadyClosedIsWorkDone`.
+    9. A fenced reconcile publishes nothing; the live reconciler publishes only for a current transition whose work
+       committed, the repair only for an incident it opened or resolved — the repair and late-reconcile tests above,
+       `TestRepairDueWorksFromTheMonitorsState`.
+    10. A reconcile a stop or a failure cut off leaves the debt standing, logs no failure on a stop, and the next
+        leader's repair does the work — `TestADeadmanDownWhoseReconcileAStopCutOffStillOpensItsIncident`,
+        `TestAPushUpWhoseReconcileAStopCutOffStillResolvesItsIncident`, `TestReconcileOutcomeSettlesOnlyWorkDone`,
+        `TestALeaderStoppingWritesNoStepFailure`.
+    11. The repair leaves a debt younger than its grace to the live reconciler —
+        `TestTheRepairLeavesAFreshDebtToTheLiveReconciler`.
+    12. A debt the repair cannot repair holds no queue — `TestUnrepairableDebtsDoNotStarveTheRepairQueue`,
+        `TestATransitionRecordsTheReconcileItOwes`.
+    13. The repair's claim never waits for a monitor's row — `TestTheRepairsClaimSkipsAMonitorAFlipHolds`.
+    14. The fenced doors take part in no lock cycle with a deletion of the organization or the project —
+        `TestSiblingInsertsDoNotDeadlockUnderAnotherCheckOrder/OpenAutoIncidentOfTransition/*`,
+        `TestSystemResolveDoesNotDeadlockUnderAnotherCascadeOrder/ResolveAutoIncidentOfTransition/*`.
+    15. Every origin of a transition reconciles at once through `ReconcileOutcome` — scheduled results
+        (`TestAutoIncidentOpenAndResolve`), push and the dead-man pass
+        (`TestADeadmanDownAndAPushDownOpenTheirIncidentsAtOnce`), a canary shortage
+        (`TestACanaryShortageOpensItsIncidentAtOnce`).
+28. **The fence (item 5).** A reconcile — the leader's repair and the live reconciler alike — acts only on the
+    monitor's current transition, judged under the monitor's row lock (`FOR NO KEY UPDATE`) in the very transaction
+    that opens or resolves the automatic incident: owed means `state_sequence = seq AND incident_due_seq = seq`, and an
+    opening also needs no automatic incident with `monitor_seq >= seq`. Work done settles the debt in the same
+    transaction; a transition no longer owed writes nothing but the settling of its debt and publishes nothing. Two
+    system doors carry it, `OpenAutoIncidentOfTransition` and `ResolveAutoIncidentOfTransition`; lock order tenant →
+    monitor row → incident → phone rows, the order of a raise and of a deletion; a flip, which holds the monitor
+    `FOR UPDATE`, takes no incident or tenant lock after it. A live reconcile publishes its SSE status event only for
+    a current transition whose work committed.
+29. **The repair's claim (item 12).** `ClaimDueIncidentReconciles` claims up to 100 due debts, oldest first, `FOR NO
+    KEY UPDATE SKIP LOCKED`, and sets each claimed row's `incident_due_at` to the statement's clock: a claimed debt is
+    due again only a grace later, whatever its fate, and a monitor a flip holds is skipped, never waited for. One
+    opening attempt per debt per pass (the next pass is its retry); the live reconciler keeps three. N unrepairable
+    debts delay a repairable one by at most ceil(N/100) passes. A canary shortage that turns a monitor down
+    reconciles at once like every other origin; its opening reads `Automatically opened: dispatch: <reason>`. An
+    incident a person resolved first is work done, never an ERROR. Batch, cadence and grace are unchanged; no schema
+    change.
+30. **One definition of a UUID (item 10).** An id is the hyphenated 8-4-4-4-12 form, 32 hex digits, either case
+    (`domain.IsUUID`): what `format: uuid` means, how the server spells every id it issues, and one entity is never
+    named by two spellings. Every path id and UUID query parameter is checked by the router right after
+    authentication, before rights, membership and existence, so a malformed one is one 400 whoever asks; no handler
+    checks a path id again (`serviceIDParam` and its kin are gone). Upper case is accepted. This replaces decision
+    13's "UUID text is what PostgreSQL's `uuid` takes; the services … routes keep their hyphenated form" — the rest of
+    decision 13 stands.
+31. **Every id of a request body before any change (items 9, 18).** A handler checks its body ids right after
+    decoding, before business logic, a transaction or a publish: no create-then-delete for a refused `depends_on`, no
+    PostgreSQL refusal of a cast, no agent result published before its `ack` or ids are refused. Every request-body
+    field that names an id is `format: uuid` in `openapi.yaml` or named in the sweep's exceptions with what it is
+    (`external_id`, the OIDC `client_id`), and the sweep fails a malformed body id that changed the database or reached
+    PostgreSQL.
+32. **The wraps of `refusalText`'s named errors carry values only (item 13).** A guard type-checks every
+    `fmt.Errorf`/`errors.Join` of `internal/` and `cmd/` that holds an error `refusalText` renders, and refuses an error
+    value or an error's text after it, a second `%w`, a format that is not a constant, or `errors.Join` holding it —
+    the check decision 2 promised.
+33. **A list is `[]`, never `null` (item 25).** Every answer and field that `openapi.yaml` describes as an array is
+    made `[]` at the handler (`emptyIfNil`); a `nullable` array whose `null` the contract gives a meaning (a token's
+    `actions`, an incident's `impacts`) keeps it. A source-driven guard calls every route that describes an array.
+34. **An organization that does not exist is 404 (item 26).** On every `{orgID}` route, when the organization is in
+    the caller's reach (a global admin, a member), the router looks it up after the id check and answers 404 `not
+    found` if it is not there; for anyone else nothing is looked up and the answer is as before, so existence never
+    leaks. The check holds no lock.
+35. **A nested delete of something that is not there is 404 (item 27).** A `DELETE` whose target is not there answers
+    404 `not found`; for a link, "not there" means "this monitor has no link to that channel" — an unknown channel,
+    another project's, one never linked, one already unlinked, alike. No route is idempotent-204. The survey of every
+    other `DELETE` found 404 everywhere (the singletons with their own 404 sentence) and 204 only on
+    `DELETE /monitors/{monitorID}/notifications/{channelID}`, which now follows the rule.
+36. **A bundle's slug another monitor of the project holds is a named refusal (item 29).** A 23505 on
+    `monitors_project_slug_uniq` from a bundle's explicit-slug create is `slug_taken`: the bundle is `rejected` with
+    `last_error` `slug_taken [<uid>]: the slug "<s>" is held by another monitor of the project`, the log line names
+    `slug`, the other projects apply. Such a refusal, which a project's own monitor caused, does not hold the
+    provider's `last_success` back; every other refusal still does (an exception to func-monitoring-as-code §16, put
+    to the owner).
+37. **A mail the server accepted is sent, and the quota warnings mail off the tick (item 11).** `internal/mailer`
+    marks `ErrNotAccepted` on every failure up to the writing of the message's end and on a refusal of the end; a
+    failure to read the end's answer is unmarked (maybe delivered); after the end's 250 a send succeeds whatever QUIT
+    does. A cancelled context closes the connection at once, and the step in flight decides by the same rule. This
+    holds for every mail. The quota warnings run in a loop of their own per leadership (first at once, then every
+    minute), off the leader's tick; the pass's budget bounds its gauge and claims only, and each recipient is sent with
+    its own 15 s. A stop gives a claim back only while the server holds the warning for nobody; a failed send is sent
+    again by the next leader only when it carries `ErrNotAccepted`; a maybe-delivered send is never resent. The loop's
+    stop may wait up to the remaining recipients × 15 s. This refines decision 21.
+38. **Every transaction start under the store's own deadline is cut by it (item 15).** A `Begin`, `BeginTx` or
+    `Acquire` whose context carries a deadline the store set goes through `beginUnder`, `beginTxUnder` or `acquireUnder`,
+    so a BEGIN that deadline cut at the socket is a budget refusal (decision 19's rule, extended to starts): the
+    maintenance preview answers 503, a gate decision `ErrGateBudgetExceeded`, a lifecycle write a budget refusal. A
+    source guard holds every such start of `internal/store` to it.
+39. **The SPA judges every answer by its status (item 8).** An answer is refused when it carries an error body or its
+    response is not ok (`refused()`), and unread when refused or without a body (`unread()`; a JSON `null` is a body);
+    an empty 502 or 503 is never a success, a refused read never an empty list, "not found" or the browser's words. A
+    source guard: (1) no answer judged by `.error` alone; (2) every action's answer judged by `refused()`; (3) every
+    read judged by `refused()`/`unread()` before its name is bound again. A read with no place to say its failure falls
+    back to something that states nothing false (best-effort, listed in the report). `lib/gate.ts` keeps the
+    transport's own words, pending the owner.
+40. **The session card belongs to the protected navigation that waits (items 6, 14).** Only a running read loop whose
+    last read failed raises the card; a public navigation stops the loop and lowers the card; the newest navigation's
+    end — `afterEach`, or `onError` for a route chunk that failed to load — settles it; "Retry now" always starts or
+    joins a read; a loop stopped by a public navigation is not resumed, a later protected navigation reads at once. A
+    `/me` answered 200 without a person is a failed read, not a sign-out. D-1 … D-8 are unchanged.
+41. **Test hygiene (items 30, 31).** A test binary of `internal/store` or `internal/testdb` runs in a database of its
+    own on the same server (from `template1`, so a TimescaleDB server keeps hypertable mode), dropped at the end, a
+    leftover older than 24 h with nobody connected dropped by a later run; `TruncateAll` refuses the shared database.
+    A trigger, function or sequence a test creates is named for its run and a trigger fires only on the test's own
+    rows (a required WHEN), held by a source guard. A wait for a statement is bound to its backend and transaction. A
+    timing test whose miss is the host's — a re-issued bound, a slice ended before its fence, a client cut inside the
+    spec's 25 ms tolerance — is re-run on a fresh world (`untilTheHostKeepsUp`, at most 20 attempts), never loosened.
+42. **The real-binary smokes are a run's own (item 32).** `e2e/mac-smoke.sh` and `e2e/secret-inventory-smoke.sh` name
+    their containers, databases and roles by a run id, take Docker-assigned ports, remove only what they made, and
+    `mac-smoke` starts a Postgres of its own unless `PG_CONTAINER` names one.
+43. **Small items (items 16, 17, 28).** A derived slug's last insert attempt takes `<base>-<new id>`, past the counter,
+    so a create ends within its attempts whatever concurrent creates and deletes do (refines decisions 3 and 18). Migration
+    00126, unreleased, is edited in place to leave a row the product wrote whose host is an IPv6 literal with a zone (a
+    space, `]` or non-ASCII after `%`). A push token, and every path value that is not an id, with a NUL or bytes that
+    are not UTF-8 is 400 with the NUL sentence (decision 13's rule for text).
+
+**Consequences of round 3.**
+- A client that sends an id without hyphens, in braces or regrouped gets 400 `an id in the request is not a UUID` on
+  every route (it reached the entity on about 120 routes); a body id that is malformed is refused before anything
+  changes — no `monitor.create`/`monitor.delete` pair for a refused `depends_on`, no published agent result for a
+  malformed `ack`; a malformed `results[].job_id` is 400 (was 200).
+- A list is `[]` where 18 answers said `null`; a global admin's `{orgID}` request for an organization that does not
+  exist is 404; unlinking an unlinked channel is 404 (was 204); a push token with a NUL is 400 (was 404);
+  `managed_by_file` on a service-declared monitor's delete carries the service's provenance and `via`.
+- A repair or a late reconcile never undoes what committed after its read of the monitor; a canary shortage's incident
+  opens at once, naming the shortage; a resolve a person beat is not an ERROR; unrepairable debts no longer stop the
+  repair queue. **Correction of round 2's text:** iter-0232's round-2 item 19 says "`ReconcileOutcome` replaces the
+  three call sites", and decision 22 lists the origins as "the prober results, the dead-man pass, ingest and push".
+  Since round 3 `ReconcileOutcome` has four call sites — `internal/ingest/ingest.go` `Consumer.handle` (scheduled
+  results), `internal/ingest/pushrecorder.go` `PushRecorder.Record` (push), `internal/scheduler/scheduler.go`
+  `checkStalePush` (the dead-man pass) and `reportCanaryShortage` (a canary shortage, new) — plus the leader's repair,
+  `repairIncidentReconciles` → `Reconciler.RepairDue`. `Store.DueIncidentReconciles` is now
+  `ClaimDueIncidentReconciles` (it writes), `SettleIncidentDue` answers `(current, err)`, and the repair's "open, then
+  settle, two steps" of round 2 is one transaction. Those texts are history and stay as written; the living documents
+  state the current truth.
+- `incident_due_at` means "due at": the transition's clock, then the last claim's. 00127's schema is unchanged; only its
+  header comment says so.
+- No mail the server accepted is sent twice — quota warnings, outbox email channels, status-page subscriptions and
+  password resets alike — and a cancelled send ends at once. A hung mail server delays only the next quota pass.
+- A bundle refused for a slug another monitor holds is `rejected` with a `last_error` naming the slug, and does not hold
+  the provider's `last_success` back.
+- The SPA says a refused or failed read or action where it used to show an empty list, a success or the browser's
+  words; a public page never shows the session card.
+- A store or testdb test run needs a test role with CREATEDB, as the `appmux`, `api`, `outbox` and `scheduler` tests
+  already did; `CLAUDE.md`'s advice to drop and recreate
+  `cerbix_test` after changing an applied migration no longer applies to the store suite (each run migrates a fresh
+  database). `CLAUDE.md` is not edited in this round; the owner decides.
+- `docs/specs/func-reliability-gate.md` lines 518, 543 and 637 cite `serviceIDParam`, removed in round 3; the semantics
+  they state (400 for a malformed id, 404 for another project's) still hold, from the router. Under decision 15 the spec
+  is not edited. The line-number citations in `docs/specs/sec-hardening-3.md` that `make docs-check` required
+  (`scheduler.go`, `MonitorDetailView.vue`) were moved by the tracks and the coordinator, line numbers only.
+- No new migration. A database that applied round 2's 00126 keeps its result: a zoned IPv6 row it rewrote stays
+  rewritten (only dev and test databases can have run it).
+
+**Round 4 (the owner's decisions on round 3's defaults, the findings of the second review and the defects round 3
+found outside its task; iter-0232, 2026-12-05).** Details, red lines and the sweep counts are in
+[`iter-0232.md`](iterations/iter-0232.md#round-4). The step numbers are the owner's round-4 brief's.
+
+44. **The owner's decisions of 2026-12-05 (round 4 step 3).** Of round 3's twenty-six defaults
+    ([iter-0232](iterations/iter-0232.md#needs-the-owners-decision-round-3)) the owner accepted 1, 2, 3, 6, 7, 8,
+    10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 22, 23 and 25 as recorded. Default 14 (a database of its own for every
+    store and testdb test run) is accepted with a correction: `CLAUDE.md`'s line about dropping and recreating
+    `cerbix_test` after a changed migration now says it does not apply to the packages whose runs make a database
+    of their own and still applies to every other DB-gated package. Not accepted, and redone: default 4 (the quota
+    stop waiting 15 s per recipient) — decision 51; default 5 (`slug_taken` not holding `last_success`) — decision
+    54; default 9 (`CreateIncidentBySystem` kept) — decision 55; default 21 (a create whose links fail keeps its
+    form) — decision 46; default 24 (`transportFailure` keeping the browser's words) — decision 58; default 26 (a
+    NUL in an agent result left open) — decision 48.
+45. **One lock order for dependency edges and monitor deletion (step 10).** A monitor deletion takes the project's
+    dependency-graph advisory lock after the service-membership lock and before the tenant — the order the file
+    apply already takes — also for a monitor with no edges, so a dependency write and a monitor deletion of one
+    project never overlap. Replacing a monitor's edges (`replaceMonitorDependenciesTx`, shared by create, update and
+    `ReplaceMonitorDependencies`) checks its parents under their row locks (`FOR KEY SHARE`, in id order) before
+    the old edges are deleted. A parent deleted before is missing: 400 `dependencies must be other monitors of the
+    same project`, never 40P01 or 23503 as a 500. Refines decision 26's lock order.
+46. **A monitor's create is one transaction (steps 7, 21).** `POST /api/v1/projects/{projectID}/monitors` takes an
+    optional `notification_channel_ids` (`format: uuid`, list elements under decision 47). The monitor, its
+    dependencies, its channel links and its `monitor.create` audit record are written in ONE transaction
+    (`CreateMonitorWithLinksByPrincipal`): the graph lock (only with parents), the tenant, the secret rows, the
+    insert, the parents, the channels (`FOR KEY SHARE`, in id order), then the audit record. A channel that is not
+    the project's, or does not exist, answers 400 `routing reference is not in this project` — the link route's
+    sentence for the same condition; a foreign or deleted parent the dependency sentence; a refused create writes
+    no monitor, edge, link or audit record. No create is rolled back by a DELETE, in the server or in the SPA: the
+    handler's parent pre-check and its rollback are gone, and the SPA sends the chosen channels in the create (a
+    multi-region set: each member `[]`, the quorum composite the chosen ones) and links nothing after it. A set
+    refused part way keeps the members already created and says how many stay and that they are deleted from the
+    monitors list. Linking on create writes no audit record of its own, as the link route writes none. Editing
+    stays `PATCH` + link, and a failed link keeps the edit form. This replaces decision 31's remaining rollback "for
+    a parent deleted in between" and round 3's default 21.
+47. **Required and optional ids, and one spelling (steps 12, 23, 24).** An optional scalar id's `""` is the field
+    left out; a required id — one `openapi.yaml` marks required, or any element of a list of ids — is never empty:
+    `""` there is a malformed id, 400 `an id in the request is not a UUID` before anything is read, published or
+    written. The one required id whose `""` is documented as none is a service's `escalation_policy_id`
+    (`PUT …/services/{serviceID}/escalation-policy`). An empty escalation target, on-call participant or override
+    channel answers the rule's sentence instead of a sentence of its own; `POST /api/v1/agent/test-results` keeps
+    its `id is required`, checked first. Every id is turned to lower case where it enters the API — a path value
+    (rewritten on the request), a query parameter, a body field or list element (rewritten in place) — so either
+    case names one entity, and the server answers and stores ids in lower case; no store comparison changes. Ids
+    enter only through the helpers (`optionalIDs`, `requiredIDs`, `idList`, `queryID`, `idRefusal`), held by a
+    source guard. A composite's `config.children` is a comma-separated list of ids under the same rule, checked
+    right after decoding, before defaults and validation: an empty element (`a,,b`, a trailing comma) is malformed,
+    spaces around an id are tolerated, and the list is stored `id,id` in lower case. Refines decision 30 ("upper
+    case is accepted": accepted, and folded) and decision 31.
+48. **An agent's result text is kept; a bad run key drops its result alone (step 9).** In `POST
+    /api/v1/agent/results` a NUL character or bytes that are not UTF-8 in `results[].msg` or `probe_error.reason`
+    are replaced by U+FFFD and the result is kept. A result whose `canary_run_key` holds one is dropped alone, with
+    one WARN `agent_result_dropped` (`reason=unstorable_canary_run_key`, `monitor_id`, `region`) and one count of
+    `cerbix_result_rejected_total{reason="unstorable_canary_run_key"}`; the batch's other results are taken, its
+    `ack` is acknowledged whole (the dropped result's job included), and the answer is 200 with `accepted` the
+    results taken. `openapi.yaml` describes this one agent route. Replaces round 3's default 26.
+49. **Request texts before any write, on `/auth` and the Alertmanager receiver too (steps 15, 18).** A `username`
+    on `POST /auth/local/login` or an `email` on `POST /auth/local/reset/request` with a NUL character or bytes that
+    are not UTF-8 is 400 with the NUL sentence (`domain.UnstorableTextSentence`, one sentence with the API's) before
+    the account is looked up, before the per-email limiter and the failure count, with no log line; a password and
+    a second factor reach no statement as text and are not checked. Every text of an Alertmanager batch — status,
+    fingerprint, label and annotation keys and values — is checked right after decoding; one bad text is 400 for the
+    whole batch, which then opens, resolves and audits nothing. The request-value sweep covers every documented
+    `/auth/*` operation and holds them to no ERROR line.
+50. **The mail session (step 11).** The dialled connection is held in a variable never reassigned; TLS wraps it in
+    another. A cancellation closes the dialled connection, never the TLS one, so it never waits for a
+    `close_notify`; every session ends with that close (a session that ended well still sends QUIT first). A
+    failed write of the message returns at once: the message's end is never written after it. Implicit TLS and its
+    roots are a package-internal setting (`sessionTLS`; the product: port 465, the host's roots), so a test runs
+    implicit TLS on a port of its choosing. Refines decision 37.
+51. **A stopping quota loop waits one 15 s window (step 4).** On a stop with a warning the server holds for some
+    recipient, the remaining recipients are mailed at once, one session each, inside ONE window of 15 s opened when
+    the stop is seen; a send the stop cut with `ErrNotAccepted` is decided again inside it; a failure is WARN
+    `phone_quota_warning_not_sent` and is not retried. No cap on parallel sessions (a warning has a handful of
+    recipients). A stop before anything is held still gives the claim back. **This replaces decision 37's sentence
+    "The loop's stop may wait up to the remaining recipients × 15 s."**; the rest of decision 37 stands.
+52. **The repair publishes only work done (step 17).** The leader's repair counts a debt repaired and publishes a
+    status event only for an incident it opened or resolved: not for a resolve that found nothing open or the
+    incident already closed (`ErrIncidentTerminal`), nor for an opening answered `ErrAlreadyOpen`. A monitor
+    deleted before its reconcile (`GetMonitor` → `store.ErrNotFound`) owes nothing: no log line, nothing settled or
+    published. The live reconciler publishes as before. Makes decision 27's invariant 9 hold for the repair.
+53. **An escalation pass judges each incident at the later of its clock and the incident's start (step 28).** The
+    pass's clock is its transaction's start; an incident it sees may have started after it (an opening that commits
+    between the pass's BEGIN and its candidate read) or ahead of it (a database clock that steps back between two
+    transactions — measured: 15 steps back in 900 s, the worst 39 ms, on the loaded Docker VM). Per incident the
+    pass now uses `max(pass clock, incident base)`: elapsed time is never below zero, a step due at once fires in
+    the pass that first sees the incident (it was left one pass, 15 s, late — the outage's first page for an
+    escalation-policy monitor), and a fired step is never stamped before `started_at`. For every other incident
+    nothing changes. The other clock comparisons of the product were surveyed and left (listed in the report).
+54. **A `slug_taken` refusal holds `last_success` back (step 5).** `ReconcileReport.ProjectConflicts` is gone; the
+    provider's `last_success` advances only on a scan with no rejection, as `docs/specs/func-monitoring-as-code.md`
+    §16 says. The refusal itself is unchanged (named, `rejected`, the scan's other bundles apply). **This replaces
+    decision 36's sentence that such a refusal "does not hold the provider's `last_success` back … (an exception to
+    func-monitoring-as-code §16, put to the owner)"**; the rest of decision 36 stands. The runbook names the two
+    ways out: change the bundle monitor's slug, or delete the monitor that holds it and recreate it after the next
+    scan (an existing monitor's slug cannot be changed).
+55. **No system door without a machine caller (step 6).** `CreateIncidentBySystem` and `AddIncidentUpdateBySystem`
+    are gone from `internal/store` (neither had a caller outside the tests); the system doors are
+    `OpenAutoIncidentOfTransition` and `ResolveAutoIncidentOfTransition`, the reconciler's (decision 28). Tests use
+    helpers of their own: `OpenAutoIncidentForTest` and `AddIncidentUpdateForTest` (`internal/store/export_test.go`)
+    inside the store, `testdb.OpenAutoIncident` — through the product door — elsewhere. The guards of
+    `internal/api/incidentdoors_test.go` list both transition doors in `systemDoors` and judge a door by the list or
+    the `BySystem` suffix (guards 1 and 3) and, in guard 2, also by structure: an exported function that reaches an
+    incident writer with a literal `nil` actor, directly or through any chain of package functions. Guard 2b: every
+    listed door has a call in a non-test file outside `internal/store`, `internal/api` and `internal/testdb`.
+    Replaces round 3's default 9.
+56. **Lists on an empty selection, and required arrays (steps 16, 25).** `GET /api/v1/organizations`, `GET
+    /api/v1/admin/users`, `GET /api/v1/incidents/{incidentID}/updates`, a status page's incident `updates` (render
+    and history) and a conversion preview's `notes` answer `[]` when empty. The list guard calls each route again on
+    an empty selection (twelve recipes) and fails an array place seen only with elements unless it is named, with its
+    reason, as one that cannot be empty; every array `openapi.yaml` marks required must be present in every answer the
+    guard obtains, with a floor of 40 such checks so the guard cannot go blind. Extends decision 33.
+57. **The refusal-text guard sees through helpers; a non-member hears the same bytes (step 22).** The guard of
+    decision 32 follows a named error into every parameter it is handed to, across helpers, and judges the helper's
+    wrap as the error's own; a value computed from an error and saved in a variable counts as the error's text. The
+    one product site it found (`componentconversion.go`, a binding kind derived from the database error) answers a
+    constant sentence per binding. On every `{orgID}` route a non-member's answer for an organization that exists
+    and for one that does not is byte-identical — status, every header, body — and writes nothing (decision 34).
+58. **The SPA says a failure in its own words (steps 7, 8, 13, 14, 19).** A request that got no answer is one fixed
+    sentence, `Could not reach the server.` (`transportFailure`), on all nine surfaces, our own deadline included.
+    **This replaces decision 39's last sentence, "`lib/gate.ts` keeps the transport's own words, pending the
+    owner."** An error's text reaches the person only as a `UserFacingError`, through `sayOf(error, fallback)`;
+    every other error shows the caller's own sentence. A failed workspace read (`ws.init()`) is said in the SPA's
+    words on every page that awaits it (the store's sentence, or `Could not load the workspace.`), never the
+    browser's and never under an empty state; the switcher's Retry with no failed organization reads again. A read
+    answered 2xx without a body is no answer, also through a wrapper (the gate card's and the change scope's
+    fallback sentences); a status page's create, add and save catch a rejected request and say so. A session read
+    names a person only by an object with a non-empty string `id`, otherwise it is a failed read; only the newest
+    `fetchMe()` of the session is applied (a generation counter), so an older answer never overwrites a newer one.
+59. **The SPA answer guard, rules 2–6 (steps 13, 14, 22).** Rule 2: an action's judgement is looked for within the
+    action's own function only. Rule 3: a read is judged by `unread()`, or by `refused()` with an explicit body
+    check; `refused()` alone is no judgement of a read, also for a read carried into another name or handed to a
+    wrapper, and a wrapper judges only if it does so itself. Rule 4: no API call in a `try … finally` without a
+    `catch`, unless it has its own `.catch(` or an enclosing `try` with a `catch` of the same function. Rule 5: every
+    `ws.init()` sits in a `try` with a non-empty `catch` of the same function, or carries a `.catch(`, and never
+    hands its error to `transportFailure()`. Rule 6: no `.message`, `String(x)` or `${x}` of a caught error in any
+    SPA source but `lib/apiResult.ts`. Every rule has planted cases; the guard has no per-file exception.
+60. **Test hygiene (step 27).** The test runs of `internal/fileprovider/runtime`, `internal/scheduler`,
+    `internal/prober` and `internal/appmux` use a database of their own (`testdb.RunInOwnDatabase`, as decision 41
+    for store and testdb): fileprovider/runtime and appmux migrate it, scheduler and prober do not (their DB tests
+    make and migrate per-test databases, now from the run's own); a later run drops a killed run's leftovers older
+    than 24 h. Each package holds it with `TestThisPackageRunsInADatabaseOfItsOwn` and
+    `TestARunOfThisPackageDropsTheLeftoversOfKilledRuns` (`testdb.RequireOwnDatabase`, `RequireLeftoverSweep`).
+    The test role needs CREATEDB. Extends decision 41.
+61. **Small items (steps 20, 21, 26).** A `managed_by_file` refusal names `path` only when the bundle has one, in
+    the monitor's own block and in the `via: service` block alike. The FR-049 rollback names its command (`goose …
+    down-to 124` from a checkout of the release; `cerbix migrate` only applies Ups); the runbook's 00126 section
+    says a row the product wrote for a zoned IPv6 host is left as written; the phone log lines list
+    `phone_quota_warning_released`. A spec cites a function that moves by its name, not a line
+    (`func-expected-run-ledger.md`'s `commitOutcome`); the line citations of `sec-hardening-3.md` into
+    `handlers_monitors.go` and `mailer.go` are moved to the current tree, line numbers only (decision 15).
+
+**Consequences of round 4.**
+- `POST /api/v1/projects/{projectID}/monitors` takes `notification_channel_ids` and writes the monitor, its edges and
+  its links together: a refused create leaves no monitor and no audit record, and no `monitor.create` +
+  `monitor.delete` pair is ever written for one. A multi-region set refused part way keeps its created members, and
+  the form says so. A dependency edit racing a parent's deletion is 400, never 500; a project's deletions and
+  dependency edits run one after the other.
+- An empty required id is 400 `an id in the request is not a UUID` (it was published, 200, 409, a route's own
+  sentence or a PostgreSQL refusal); the sentences `escalation policy: step N has an empty target id`, `on-call
+  schedule: participant N is empty` and `on-call override: channel_id is required` are no longer answered by the API.
+  An id in upper case names the same entity as in lower case on every route (an organization admin's upper-case
+  `{orgID}` was 404; an upper-case participant or target was `routing reference is not in this project`; one member
+  in two cases was 500), and ids are answered and stored in lower case. A composite's children are held to the rule
+  and stored `id,id` in lower case.
+- An agent's result with a NUL in its message is kept (it was answered 200 and lost); a result whose run key holds
+  one is dropped alone with WARN `agent_result_dropped` and `cerbix_result_rejected_total{reason="unstorable_canary_run_key"}`.
+- A sign-in or reset with a NUL in the email is 400 (was 500 or 200, each with an ERROR line); an Alertmanager batch
+  with a NUL anywhere is 400 and writes nothing (it opened the alerts before the bad one, or all of them).
+- `GET /api/v1/organizations`, `/admin/users`, an incident's `/updates`, a status page's incident `updates` and a
+  conversion preview's `notes` answer `[]` when empty; `managed_by_file` omits an empty `path`.
+- A cancelled mail send over implicit TLS ends at once (it could wait 5 s for a `close_notify`); a stopping
+  scheduler waits at most 15 s for a held quota warning's remaining recipients; the repair publishes no status event
+  and counts nothing for a debt whose incident it did not change, and a deleted monitor's reconcile logs no
+  `transition_get_monitor_failed`; an escalation step due at once fires in the first pass that sees its incident.
+- A `slug_taken` refusal holds the provider's `last_success` back: `cerbix_file_provider_last_success_timestamp_seconds`
+  stops advancing until the conflict is resolved, so a stale-success alert fires on it. Round 3's text said the
+  opposite; that text is history and stays as written.
+- The SPA never shows the browser's words: `Could not reach the server.` on the gate and change surfaces, the SPA's
+  sentence for a failed workspace read; a 2xx without a body is a failed read on the incidents list, the search,
+  the gate card, the change lists and an incident's timeline; a session answer without a person's id is a failed
+  read.
+- `CreateIncidentBySystem` and `AddIncidentUpdateBySystem` no longer exist. `docs/specs/func-alert-text-bounds.md`,
+  `func-incident-impact.md` and `func-recovery-threshold.md` still name them; under decision 15 the specs are not
+  edited, and `docs/traceability.md` states the current doors.
+- `CLAUDE.md` says which packages make a database of their own per test run; the test role needs CREATEDB for them.
+- No migration; `openapi.yaml` gains `notification_channel_ids`, the id paragraph (required ids, lower case),
+  `config.children`, the `/auth` and Alertmanager 400s and `POST /api/v1/agent/results`.
+
+**Round 5 (the owner's decisions on round 4's defaults, the findings of the third review and the defects round 4
+found outside its task; iter-0232, 2026-12-05).** Details, red lines and the sweep counts are in
+[`iter-0232.md`](iterations/iter-0232.md#round-5). The step numbers are the owner's round-5 brief's.
+
+62. **The owner's decisions of 2026-12-05 on round 4's defaults (round 5 step 3).** Of round 4's forty-six defaults
+    ([iter-0232](iterations/iter-0232.md#needs-the-owners-decision-round-4)) the owner accepted every one but 5, 6 and
+    22. Defaults 10 and 11 (an empty required id is malformed; a required id is what `openapi.yaml` requires, or a
+    list's element) are accepted with step 10's correction — decision 68; default 12 (`config.children`) with step 9's
+    — decision 67; default 20 (guard 2 matches calls by name and a literal `nil`) with step 11's — decision 69. Not
+    accepted, and redone: default 5 (`CreateMonitorByPrincipal` and `ReplaceMonitorDependencies` stay) and default 6
+    (a multi-region set refused part way keeps its members) — decision 63; default 22 (16 of 64 required-array places
+    unreached) — decision 70.
+63. **One create door, and a multi-region set in one request and one transaction (steps 4, 5; the coordinator's
+    follow-up D1).** The store has one door that creates a monitor, `CreateMonitorWithLinksByPrincipal`;
+    `CreateMonitorByPrincipal` and `ReplaceMonitorDependencies` are gone (neither had a product caller), and tests use
+    that door or `ReplaceMonitorDependenciesForTest` (`internal/store/export_test.go`). `POST
+    /api/v1/projects/{projectID}/monitor-sets` creates 2 to 32 members and their quorum composite as
+    `docs/specs/func-multi-region-quorum.md`'s Amendment says: the single create's checks and sentences for every
+    monitor, every id of every monitor checked first, then the body's own faults (no `member`), then the members in
+    order, then the composite; the server sets the composite's `children` (the members' ids in order), `mode=quorum`
+    and `quorum`; one transaction writes every monitor, edge, link and one `monitor.create` audit record per monitor
+    (`CreateMonitorSetByPrincipal`, a loop over the single create's transaction body `createMonitorTx`), or nothing;
+    201 `{"composite", "members"}`; a refused monitor answers its single-create status and sentence plus `member` (its
+    index, or `"composite"`). The SPA's wizard sends that one request, its look unchanged, and nothing in the SPA
+    removes a created monitor with a DELETE. Where the Amendment could not be met as written, and only there, the
+    nearest behaviour replaces its text: a deadlock (40P01) is retried at most three runs for the set AND the single
+    create (which was not retried at all), 40001 is not (no snapshot can fail with it), so "never 500" holds up to the
+    third deadlock in a row; there is no 503, because the single create has no store deadline; a member refusal the
+    single create answers with another status than 400 keeps it and adds `member`; and the dependency graph's advisory
+    lock is taken once, first, when any monitor of the set names parents — the single create's own lock at its own
+    place. A create (single or set) whose project or organization is deleted after the access check answers 404 `not
+    found` (`ErrMonitorTenantGone`, from the tenant's `FOR KEY SHARE` finding no row), never a 23503 as 500. **This
+    replaces decision 46's sentence "A set refused part way keeps the members already created and says how many stay
+    and that they are deleted from the monitors list."** and round 4's defaults 5 and 6; the rest of decision 46
+    stands.
+64. **One order for the rows of `monitors` (step 7; follow-up 4).** Every path that locks more than one row of
+    `monitors` takes its locks in ONE order, written once as the comment "Rows of monitors" in
+    `internal/store/lock_order.go`: (1) the advisory locks — the file provider's quota, the service membership, the
+    service graph, the monitor dependency graph; (2) the tenant; (3) `project_secrets` rows in id order; (4) every
+    monitor row the transaction will lock, in ONE pass in ascending id order (`lockMonitorRowsTx`), each in the
+    strongest mode it needs — FOR UPDATE a row written or deleted, FOR KEY SHARE a row named — and nothing of steps
+    1–4 after it; (5) rows below the monitors, then services, epochs, metric counters, pages and the audit row. The
+    paths: a monitor's edit (the monitor and its parents in one pass), its create and a multi-region set's
+    (`lockMonitorCreatesTx`: steps 1–4 once for every monitor created, before the first insert), its deletion (the
+    monitor and the remaining members of its services, read first by `planMonitorRetirementTx`), a secret's rotation
+    and its rename (every referencing monitor locked before the refs are listed), a composite's conversion (the
+    composite and its children; read again under the lock, and run again when the children changed, at most three
+    runs, then 409 `the composite's children changed while it was being converted; try again`, writing nothing), a
+    service declaration, and a file provider's apply (one pass over every existing monitor it writes or names, its
+    slugs read there). A new path is a row of the pair matrix (`TestMonitorRowWritersDoNotDeadlockWithEachOther`,
+    every pair of paths in both orders, forced into the interleaving that closes a cycle): no pair answers 40P01 or
+    500. **This replaces decision 26's lock-order sentence ("the dependency-graph advisory lock, the tenant, the secret
+    rows, the monitor `FOR UPDATE`, then the edges") and refines decision 45**: the monitor and its parents are one
+    pass. A file apply sees the monitors that existed when its pass read the slugs, plus its own creates.
+65. **A check result judges maintenance after the monitor's row lock (step 14).** The result paths
+    (`RecordCheckStatus`, scheduled and push results, the dead-man pass) take the monitor's row lock in a statement of
+    their own and may wait there; the maintenance read (`recordCheckStatusTx`'s `maint` CTE, the only one of the result
+    paths) runs at `statement_timestamp()` of the statement after that lock, not at the transaction's start, so a
+    window archived during the wait has ended and one started during it has begun. Other `now()`s of those
+    transactions (`last_notified_at`, `updated_at`) are not maintenance judgements and stay.
+66. **Text values before the database: `/auth`, every text query value, every monitor text (step 8; follow-up D2).**
+    `GET /auth/login`'s `redirect` that is not valid UTF-8 is `/`, as one with a control character. `GET
+    /auth/callback` refuses a `state`, `code` or `error` with a NUL or bytes that are not UTF-8 with 400 and the shared
+    sentence, plain text, before the provider's error is echoed and before the pending flow is looked up or spent, with
+    no log line. A documented string query parameter with such a value is 400 (the NUL sentence, or the route's own for
+    a value outside its form) unless the route keeps and looks up no such text — named, with its answer and reason, in
+    the sweep's `queryTextAnswers`; PostgreSQL never refuses one and no ERROR is logged, held by the request-value
+    sweep's step 2b over every documented operation. Every text of a monitor create, set or `PATCH` body — `config`
+    keys and values included, and a field the monitor's type ignores (`method`, `region`) — is held to the same rule
+    after the id rule and before validation. Extends decision 49.
+67. **A composite's children, each once (step 9; follow-up 2, migration 00128).** `config.children` is stored with
+    every repeat removed after lower-casing, each child kept where it is first named, so one child is one vote of a
+    quorum and Validate judges the quorum against the distinct children. Migration 00128 rewrites every stored
+    composite's `config.children` to that form (trimmed, lower case, once, empty elements dropped; only composites;
+    a row already in the form untouched; `execution_revision` not bumped; its Down a no-op): the SPA parses the stored
+    text itself, so the stored form, not a Go reader, is the one rule. Refines decision 47's `config.children` and round
+    4's default 12.
+68. **An empty optional id is the field left out, on every route (step 10).** An optional UUID query parameter, an
+    optional UUID body field and an optional id an object does not require are, when `""`, exactly the field left out
+    (`emptyIDsOmitted`, `queryID`), on `decision_id`, the phone channels' `fallback_channel_id` and `recipient_user_id`
+    and the gate decisions' `?service_id` among them; an empty optional id on a non-phone channel is no phone field;
+    white space is not empty. A route where `""` means something else documents it in `openapi.yaml` and is listed in
+    the sweep's `emptyIDIsNone`: a service's `escalation_policy_id` (`PUT …/escalation-policy`, required, `""` clears)
+    and a monitor's `escalation_policy_id` on `PATCH` (`""` clears, left out keeps). The sweep's step 6 sends every
+    optional id `""` and left out and requires the same answer. Refines decision 47 and round 4's defaults 10 and 11.
+69. **The incident doors found by type (step 11).** Guard 2 type-checks `internal/store` and follows its call graph:
+    an exported entry is a door when it writes `incidents` or `incident_updates` — through its own statement, a helper,
+    a named constant, a package variable, a method value, a closure or an interface of the package — and takes no
+    `AuditActor`, or hands an actor-taking writer anything but its own caller's actor. `systemDoors` lists the 12 doors
+    with machine callers (the transition doors, `AdvanceEscalations`, `AppendIncidentContext`, `AppendSuppressionNote`,
+    `CorrelateIncident`, `LinkPrecedingChanges`, `RecordSuppression`, the leader's `ApplyFileManagedBundle`,
+    `EvaluateServiceAlerts`, `OpenServiceIncidentTx`, `ResolveServiceIncidentTx`); `principalConsequenceDoors` pins,
+    with reasons, the 3 entries the API calls whose incident write is a §16.4a consequence; the found set must equal
+    both lists, and no two doors share a name (the pool variant of `ApplyFileManagedBundle` is gone, a test helper
+    now). Guards 1 and 3 match the list; guard 2b counts a machine caller outside store/api/testdb, or inside the store
+    under a door that has one. **This replaces decision 55's guard 2 ("an exported function that reaches an incident
+    writer with a literal `nil` actor … through any chain of package functions") and its two-door `systemDoors`**, and
+    round 4's default 20; the rest of decision 55 stands.
+70. **Every required array and every `oneOf` branch reached (step 6, P3-2 point 2).** The list guard walks every
+    branch of a `oneOf` a value matches as a place of its own and fails a value no branch describes; after the walk,
+    every required-array place and every `oneOf` branch `openapi.yaml` declares is reached, or pinned with its reason in
+    `requiredArrayUnreachable` / `oneOfBranchUnreachable` — both empty today: 64 of 64 places, 2 of 2 branches. A new
+    unreached place, a pin on a reached one, or a pin on one no walked answer declares fails the guard. **This replaces
+    decision 56's floor of 40 checks** and round 4's default 22.
+71. **A result's text and its drop, one rule for every transport (steps 15, 16, 17; follow-up 1).** The results
+    consumer makes a result's `msg` and `probe_error.reason` storable (`domain.StorableResult`: NUL and bytes that are
+    not UTF-8 → U+FFFD) for every transport — the AMQP worker, in-process, the pull agent; the agent door publishes the
+    text as sent. One rule drops a result alone, `domain.ResultDropReason`: a `canary_run_key` that cannot be held —
+    at the agent door (`/results` and `/backfill`, WARN `agent_result_dropped`) and in the consumer for every other
+    transport (WARN `result_dropped`), each counted once under `cerbix_result_rejected_total{reason="unstorable_canary_run_key"}`.
+    A probe error's reason outside the vocabulary is recorded as `unknown` (a new reason no executor sends) after one
+    WARN `probe_error_reason_unknown` naming the reason sent, cut to 64 bytes. `/api/v1/agent/backfill` applies the
+    per-result rule and the cleaning to each result and counts a dropped one in `skipped`; the agent drops a batch the
+    server answered 400 with one ERROR `agent_backfill_refused` and keeps it on every other failure. **This replaces
+    decision 48's first sentence (the text cleaned at the agent door)**; the rest of decision 48 stands.
+72. **An escalation pass judges a snooze's end and whoever is on call at `incNow` (step 18).** The instant decision 53
+    judges steps and the repeat at — the later of the pass's clock and the incident's start (`due_base` for a service
+    incident) — is a column of the candidate queries, and the snooze predicate, the pause and the on-call choice
+    (overrides included) use it too. For an incident whose start is not after the pass's clock that instant is the
+    pass's clock: a snooze ending or an override starting between the pass's start and its candidate read is seen by
+    the next pass (≤ 15 s), as a step due in that gap. Refines decision 53.
+73. **Test hygiene (steps 13, 22, 24; follow-up D3).** The test-SQL guards read the non-test files of
+    `internal/testdb` with every `*_test.go`; a finding there is pinned by file and function with its reason. The
+    refusal-text guard follows a named error into every variable it is saved in, local or at package level (extends
+    decision 57). A wall budget around work that is not the property under test is re-bound to the event it is about
+    (a gate timeline armed at the DETACH's intent, a loop of rounds on a context that stops a hang only, a budget per
+    round), and a miss whose cause is the host's — the client net firing before the server's cut — is re-run as
+    decision 41 says, never loosened. The leftover sweep skips a database with a client backend instead of waiting for
+    it; server workers do not count. Extends decisions 23, 41 and 60.
+74. **The SPA's tests do not depend on the machine's speed (step 23).** Every component a test mounts is unmounted
+    when the test ends (`frontend/vitest.setup.ts`, `enableAutoUnmount`), so no component's timer fires into a later
+    test. A source sweep reads, strips and judges the tree once while its file is collected, never inside a test's
+    budget; no sweep has a budget of its own. `lib/wallclock.ts` keeps one `Intl.DateTimeFormat` per zone and option
+    shape (never an offset: the offset is resolved at each instant). **This replaces round 4's default 46 (the guard's
+    sweeps under a 60 s `SWEEP_MS`)**.
+75. **Small items (steps 12, 19, 20).** `openapi.yaml` declares every tag an operation carries (`agent`, `escalation`,
+    `public` added; held by `TestEveryOperationTagIsDeclared`), documents no `agent_id` on `POST
+    /api/v1/agent/results`, and names a composite's modes `all|any|quorum`. A create the SPA sees answered 2xx without
+    the new monitor's id (or a set's without `composite.id`) is a failed create with a fixed sentence and no navigation.
+    A store door a living document names — an identifier ending in `BySystem`, `ByPrincipal`, `OfTransition` or `Tx` —
+    must be declared in the product's Go source (`make docs-check`), unless its sentence marks it gone or it is allowed
+    with a reason (`AcknowledgeIncidentBySystem`, the door FR-026 D3 forbids); the five spec citations of the doors
+    round 4 removed name the transition doors, as the brief directs (an exception to decision 15 for these citations
+    only).
+
+**Consequences of round 5.**
+- New route `POST /api/v1/projects/{projectID}/monitor-sets`: a multi-region set is created whole or not at all, with
+  `member` naming a refused monitor; the wizard sends it. A single create, too, is run again when chosen as a deadlock
+  victim (up to three runs). A create whose project or organization is deleted while it runs answers 404 `not found`
+  (it was 500).
+- Every text of a monitor's create, set or edit with a NUL or bytes that are not UTF-8 answers `400 a text value
+  contains a NUL character or is not valid UTF-8`, the shared sentence: validation's sentences for such a `type`,
+  `method`, `region` or `target` are no longer answered, and a `method` or `region` the type ignores is refused, not
+  dropped.
+- `""` in an optional id is the field left out on every route: `decision_id`, a phone channel's `fallback_channel_id`
+  and `recipient_user_id` (POST and PATCH), a phone id on a non-phone channel and `?service_id` were 400 before;
+  `PATCH` of a phone channel with only `""` is the empty edit's 400.
+- `/auth/login` with a `redirect` that is not UTF-8 goes to `/` (it was 500 and ERROR `auth_flow_create_failed`);
+  `/auth/callback` answers 400 (plain text) for a `state`, `code` or `error` with a NUL or such bytes (it was 500 and
+  ERROR `auth_flow_take_failed`, a spent flow, or an echoed error). `GET /api/v1/search?q` and `GET
+  /api/v1/admin/users?q` answer 400 for such a value; `PUT …/sla-target` no longer documents a `window` query parameter.
+- A composite names each child once; migration 00128 rewrites stored composites' `config.children` on upgrade (its
+  Down is a no-op), so a child stored in upper case is no longer a down vote for ever, a child named twice is one
+  vote, and the SPA's edit form no longer drops an upper-case child on save.
+- A result whose message holds a NUL is kept on every transport (a worker's was lost); a worker's or in-process result
+  with a run key that cannot be held is dropped alone with WARN `result_dropped`. A probe error's reason outside the
+  vocabulary is recorded as `unknown` (a new value of `monitors.last_probe_error_reason`, of
+  `cerbix_executor_probe_error_total`'s label and of the `openapi.yaml` enum) with WARN `probe_error_reason_unknown`
+  (it was lost with ERROR `record_probe_error_failed`). A backfill takes each result as `/results` (`skipped` counts a
+  dropped one); an agent logs ERROR `agent_backfill_refused` and drops a batch answered 400 instead of re-sending it
+  for ever.
+- A check result's maintenance is judged after the monitor's row lock; an escalation's snooze and on-call choice at the
+  instant its steps are judged.
+- `openapi.yaml`: the new route and its schemas, the root tags `agent`, `escalation` and `public`, no `agent_id`,
+  `/auth/callback`'s parameters and `text/plain` 400, the 400s of `search` and `admin/users`, the `""` meanings, the
+  `unknown` reason, the composite `mode` names.
+- The incident-door guards, the required-array guard and the test-SQL guards see everything they claim to;
+  `(*Store).ApplyFileManagedBundle` (the pool variant) is a test helper now. `make docs-check` refuses a store door a
+  living document names that the tree lacks.
+- A `PATCH` with `depends_on` no longer answers 500 against a secret's rotation or rename or a composite's conversion;
+  a monitor's deletion not against a rotation or a rename; a file provider's apply not against a rotation; a set's
+  create not against a rotation. A conversion whose composite's children keep changing under it answers 409 `the
+  composite's children changed while it was being converted; try again` after three runs, and nothing is written
+  (`openapi.yaml` names it). A UI monitor created while a file apply runs is seen by the next reconcile.
+- A check result that waited for the monitor's row lock is judged against the maintenance window as it is then: a
+  window archived during the wait no longer silences the flip, and one begun during it does.
+
+**Round 6 (the owner's decisions on round 5's defaults, the findings of the fourth review and the defects round 5
+found outside its task; iter-0232, 2026-12-05).** Details, red lines and the three lists the owner asked for (every
+locking statement, every door that writes a reference to a row it did not lock, every audit insert) are in
+[`iter-0232.md`](iterations/iter-0232.md#round-6). The step numbers are the owner's round-6 brief's.
+
+76. **The owner's decisions of 2026-12-05 on round 5's defaults (round 6 step 3).** Of round 5's thirty defaults
+    ([iter-0232](iterations/iter-0232.md#needs-the-owners-decision-round-5)) the owner accepted every one but 15 and 24.
+    Default 20 (migration 00128 rewrites stored composites) is accepted with step 6's correction — decision 79.
+    Defaults 1–4, the divergences from the Amendment of `docs/specs/func-multi-region-quorum.md`, are accepted, and the
+    owner brought the spec to them (`d719e796`). Not accepted, and redone: default 15 (`decision_id` of white space is
+    the field left out) — decision 77; default 24 (the agent drops a backfill only on a 400), with round 5's open
+    defect 1 — decision 78.
+77. **An id is judged as sent (step 4).** `decision_id` of a change record is held to the one rule of an optional id
+    before any normalization: `""` is the field left out; white space alone or at an end of a UUID is 400 `an id in the
+    request is not a UUID`. The same holds for a phone channel's `fallback_channel_id` and `recipient_user_id` on
+    create and `PATCH`, whose white space answered `fallback_not_found` / `recipient_not_eligible` (round 5's default
+    16; round 6's default 1 asks the owner). The request-value sweep sends every id field of every documented body
+    white space and a UUID padded with it; the one exception, pinned with its reason, is a composite's
+    `config.children`, a comma-separated text whose white space around a comma is part of the separator. **This
+    replaces round 5's default 15 and decision 68's last clause for `decision_id` ("white space is not empty" stays
+    true; it is now the malformed-id 400 everywhere)**.
+78. **A backfill skips a result of a monitor of another region alone, and the agent drops a batch on a refusal of its
+    content (step 5).** `POST /api/v1/agent/backfill` no longer refuses a batch for a monitor that is now in another
+    region: that result is skipped and counted in `skipped`, with one WARN `agent_result_dropped reason=foreign_region`
+    (naming `monitor_region`) and one count of `cerbix_result_rejected_total{reason="foreign_region"}`; a batch of only
+    such results answers 200. `POST /api/v1/agent/results` keeps its 403 for the whole batch, naming its first foreign
+    result. The agent drops a backfill on every 4xx but 401, 403, 408 and 429, with one ERROR `agent_backfill_refused`
+    that now names the `status`, and retries those four, every 5xx and any other status that is not 200. The route is
+    documented in `openapi.yaml`. **This replaces decision 71's sentence "the agent drops a batch the server answered 400
+    … and keeps it on every other failure"** and round 5's default 24.
+79. **Migration 00128 leaves no quorum the children cannot reach (step 6).** After the collapse of decision 67, a
+    composite whose `config.mode` is exactly `quorum` and whose quorum is a string of decimal digits above the number N
+    of its distinct children gets the quorum N when N ≥ 1; when N = 0 it is paused (`enabled = false`, its
+    `monitor_schedule` row removed, its config only collapsed) — a composite with no child is a down result for ever
+    (`composite has no child monitors`) and pages. Nothing else is read; nothing bumps `execution_revision` or writes an
+    audit row; the migration stays idempotent and its Down a no-op that restores neither the quorum nor `enabled`.
+    `docs/runbook.md` holds the query that finds the paused composites, which a store test runs. 00128 is unreleased
+    and edited in place. Refines decision 67 and round 5's default 20.
+80. **Every locking statement is one row, ordered by its table's key, or explained (steps 7, 8, 19).** A statement of
+    `internal/store` that locks rows (`FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`) pins one row by
+    a unique key with `=` (or `LIMIT 1`), or locks several rows of one table `ORDER BY` the key `lock_order.go`
+    declares for that table (its list "The order of a table's rows", which the guard reads), or never waits (`SKIP
+    LOCKED`, `NOWAIT`), or carries `// lock-order: <reason>` next to it; `TestEveryMultiRowLockIsOrderedOrExplained`
+    fails anything else. The renotify pass is the tenth path of "Rows of monitors" (`ORDER BY id`). `lock_order.go` adds
+    "Rows of incidents" — after the monitor's row, the service's row and its targets and the pages, in ONE pass in id
+    order; `AdvanceEscalations` locks its monitor and service candidates in one statement, `CorrelateIncident`
+    key-shares the services its links name before the incidents, and the live service evaluation walks its slice in the
+    order of the services' open incidents — and "Rows of sla_targets" — after the monitor or service they belong to,
+    before any incident, in id order (`EvaluateBurnAlerts`). A leader pass that runs over every tenant — the burn
+    evaluation, the renotify pass, the escalation pass — reads its candidates unlocked, takes their tenants FOR KEY
+    SHARE (step 2) and only then locks its rows `ORDER BY id`, so a monitor's, a project's or an organization's deletion,
+    whose cascade takes rows in its own scan's order, meets it at the tenant row; a monitor's deletion locks the
+    monitor's `sla_targets` `ORDER BY id` before its DELETE (the locks track's follow-up 1). Each pair matrix records
+    both paths' answers in every cell and fails a missing one. Extends decision 64.
+81. **A row deleted while a door writes a reference to it is the route's refusal, never a 500 (steps 9, 10).** A door
+    that names a row through a foreign key takes that row `FOR KEY SHARE` in the order of `lock_order.go` before it
+    writes (`CreateComponent`'s binding before its page, `SetMonitorSuccessor`'s service after its monitor, a monitor's
+    or a service's SLA target, a change phase's service, an incident's monitor), or maps the 23503 to the refusal its
+    handler already answers for a missing row (an escalation policy deleted under a monitor's write, a declaration
+    naming a monitor that is not the project's — new code `monitor_not_in_project`); a stale existence check answers
+    its route's 404 or 400. `CreateComponent` and `SetMonitorSuccessor` are retrying doors. A request whose acting
+    person is deleted while it runs, refused by the foreign key on its actor (`store.ActingUserGone`), answers 401
+    `unauthorized` with INFO `api_actor_deleted_meanwhile`; a session for a person deleted meanwhile is 401; a phone
+    action by one is the permission-gone reply. Only `TestLoginTOTPPolicyFailsClosed`'s pinned 500 is kept, for the
+    owner (round 6's default 23).
+82. **A principal's act writes audit rows that name the principal (steps 13, 14).** `DeleteService` and
+    `UpdateServiceAlertPolicy` take the principal (`AuditActor`, refused when zero), and the §16.4a resolve of the
+    service's open auto-incident they cause writes `incident.status` in their transaction; the evaluator's resolve and
+    the file provider's write none. No store entry the API calls may reach an `INSERT INTO audit_logs` that writes
+    `NULL, false` (`TestNoPrincipalPathWritesAnAuditRowNamingNobody`): `service.deleted`, `service.declaration_put`,
+    `maintenance.window_archived`, `service.maintenance_mutated` and `service.member_retired` carry the principal; only
+    the file provider's apply and the materializer's recompute stay anonymous (machines). Guard 2 follows a call's
+    constant arguments into the branch that writes, so a burn-only close is no door; `principalConsequenceDoors` is
+    gone and the found doors must equal `systemDoors` exactly. **This replaces decision 69's sentence on
+    `principalConsequenceDoors`**; the rest of decision 69 stands.
+83. **A status page's `now` is the database's clock (step 15).** The render's recent incidents and maintenance and the
+    incident history are bounded above by `DatabaseNow` (`SELECT clock_timestamp()`), read once per request — the clock
+    that wrote `resolved_at` — and keep contract R1-4 (`func-status-pages-incidents.md` §13.4 rule 3) on it; a failed
+    read answers 500.
+84. **Small contract items and documents (steps 11, 12, 16, 17, 20).** `POST …/monitors/test` holds every text of its
+    spec to the shared NUL rule before validation and the executor, as a create does (it extends decision 66 to the one
+    route round 5 left out); the two other write-nothing routes are checked and compare their texts in memory. The
+    request-value sweep fails any request that hands the check executor an unstorable text. `openapi.yaml`'s
+    `CreateMonitorSet` narrows its composite and members to what the server takes (`CreateMonitorSetMember`,
+    `CreateMonitorSetComposite`). A gate decision always answers `evaluated_windows` (`[]` when no window was
+    evaluated), a ledger column that a new row's `evidence` no longer repeats. `func-secret-inventory.md` names the
+    reason `unknown`, `func-incident-audit.md` D1 lists the twelve machine writers guard 2 finds, and four living specs
+    (`func-change-intelligence.md`, `func-reliability-gate.md`, `func-status-pages-incidents.md`, `sec-hardening-3.md`)
+    say what this round changed — an exception to decision 15 for those sentences only.
+
+85. **The store's timing tests take a host's refusal of a product budget as a miss, bound to the event they are about
+    (step 18).** A forced deadlock victim's next run waits for the counter it deadlocked with, so the test forces one
+    deadlock; a repair cell whose 100 ms claim or closing write the host did not fit, a production forward slice refused
+    for its budget and an attach the host placed outside the slice's last 2 s are misses (`untilTheHostKeepsUp`, or a
+    counted refusal under a bound that only stops a hang), and the gate-boundary test places the attach it asserts
+    about; a retried service slice waits for the refused slice's backend to release the row it claimed
+    (`waitForARefusedForwardPass`), as the repair queue's retry already did. At the `-count=200` gate's density the
+    same tests bind to the event they assert about rather than to a host's speed: the long-era test measures the
+    recompute in tuples read (`pg_stat_xact_user_tables`, within its 1440-bucket window), not in time; the boundary test
+    checks each attach's refusal and brackets the clamp between the instants around its derivation; a caller's stop
+    fires on its batch's first statement; a closing write refused by the host is made again on its own range; a forced
+    victim the host delayed past the path's one deadlock check is a miss measured on the server's clock; and a lock-order
+    matrix accepts a 55P03 only from a path under a product lock bound (the file apply), only when its retry answers as
+    the product's next reconcile would, and only with `deadlock_timeout` below that bound, so no deadlock can hide
+    behind it. The final gate added four: every test that drives the service-slice drivers runs its body on a context
+    that only stops a hang; a caller-stop cell whose stop never fired is a miss, bound in time (five minutes of misses
+    skip with that said, one attempt over two minutes fails as a hang); a failure record is repeated only when surely
+    unwritten; and the budget leader's election refused for its bound runs again. No product deadline, budget or bound
+    changed. Extends decisions 41 and 73.
+
+**Consequences of round 6.**
+- An agent whose monitor moved to another region while it held the monitor's results flushes its backfill; the
+  moved monitor's results are skipped with WARN `agent_result_dropped reason=foreign_region` and counted under
+  `cerbix_result_rejected_total{reason="foreign_region"}`. The agent drops a backfill answered 404, 409, 413, 422 or
+  another refusal of its content (ERROR `agent_backfill_refused … status=<code>`), and keeps it on 401, 403, 408, 429
+  and 5xx.
+- Migration 00128 also brings a quorum composite's quorum within its distinct children and pauses one left with none
+  (`docs/runbook.md` finds them).
+- `decision_id`, `fallback_channel_id` and `recipient_user_id` of white space answer 400 `an id in the request is not a
+  UUID`.
+- The scheduler's renotify and escalation passes, the live service evaluation, an incident's correlation and the burn
+  evaluation take their rows in one order, so none of them deadlocks with another, with a monitor's writers, or with a
+  monitor's, a project's or an organization's deletion.
+- A component's create, a successor, an SLA target, a change record, an incident, a monitor's write naming an escalation
+  policy and a service declaration no longer answer 500 when the row they name is deleted meanwhile; a request whose
+  person is deleted meanwhile answers 401.
+- Deleting a service, or a paging-policy edit that ends its paging, records the auto-incident it resolves as
+  `incident.status` by the person; the service and maintenance audit rows name who acted.
+- A status page no longer drops an incident resolved within the lag of the API process's clock behind the database's.
+- `POST …/monitors/test` answers 400 for a NUL in its spec; a gate decision always carries `evaluated_windows`;
+  `openapi.yaml` documents `POST /api/v1/agent/backfill`, the set's narrowed schemas and the new 400/404 answers.
+
+**Round 7 (the owner's decisions on round 6's defaults, the findings of the review of round 6 and the defects round 6
+found outside its task; iter-0232, 2026-12-08).** Details, red lines and the three lists the owner asked for (the
+tests of round 6 that could end in a skip, the 32 audit paths moved into their act's transaction, every door that
+hands a store error to the 500) are in [`iter-0232.md`](iterations/iter-0232.md#round-7). The step numbers are the
+owner's round-7 brief's. The scope of the round was closed: what the tracks found beyond it is listed there, not fixed.
+
+86. **The owner's decisions of 2026-12-08 on round 6's defaults (round 7 step 4).** Of round 6's thirty-one defaults
+    ([iter-0232](iterations/iter-0232.md#needs-the-owners-decision-round-6)) the owner accepted every one but 13 and
+    23. Default 12 (migration 00128 brings a quorum within its distinct children) is accepted with step 5's addition:
+    a composite with no child is paused whatever its mode and quorum — decision 87. Not accepted, and redone: default
+    13 (00128 bumps no `execution_revision`, writes no timeline row and opens no epoch) — decision 87; default 23 (a
+    person deleted between the local sign-in's credential read and its two-factor policy read answers 500) — decision
+    88.
+87. **Migration 00128 revises what it changes in meaning, as a PATCH would (step 5).** 00128 is a Go migration of the
+    same version (`internal/store/migration00128.go`; the SQL file is gone, no 00129), because SQL cannot write the
+    epoch a PATCH writes: the snapshot is the JSON of each SLI member's evaluation semantics and its hash a Go
+    encoding, so the migration calls the store's own `BumpEpochsForMonitor`. A composite whose `enabled`,
+    `config.quorum` or votes it changes — votes judged by mode: in `quorum` each element is a vote, so a dropped
+    duplicate (one differing in case included) is a revision; in `all` and `any` only the set counts — gets, in one
+    transaction under its row lock (composites `ORDER BY id`, after the tenants), the fenced `execution_revision`
+    write, a revision-timeline row, `updated_at = now()`, its schedule synchronized as a PATCH's (the open segment
+    closed, missed windows materialized within the instance's `ledger` bounds, `MigrateWithLedgerPolicy`; the row
+    removed when paused), and then one epoch per service whose SLI names it, describing every revised composite of
+    that service. Spelling only (case, white space, duplicates in `all`/`any`) writes the canonical text and nothing
+    else. A composite with no child is paused in any mode and quorum when it is enabled. No audit row. A rerun writes
+    nothing. The migration refuses where a PATCH would (more than 25 services naming one composite) and then stops
+    the start. A rollback past it deletes its `goose_db_version` row (a goose tool cannot run a Go migration). The
+    epoch reader never decrypts a push token (`readSemantics`). Convert-to-service answers a quorum out of 1..n of
+    the chosen inputs with its own sentence, `ErrCompositeQuorumOutOfRange` (step 11). **This replaces decision 79's
+    "nothing bumps `execution_revision`" and its limit of the N = 0 pause to quorum composites**, and round 6's
+    defaults 11 and 13.
+88. **A sign-in of a person deleted between its reads is 401 (step 6).** The local sign-in's two-factor policy read
+    answers a person deleted after the credential read with 401 `unauthorized`, no session, no log line and no failed
+    login counted; only a real read failure is 500. **This replaces decision 81's sentence keeping
+    `TestLoginTOTPPolicyFailsClosed`'s 500.**
+89. **An escaped deadlock is 503 and an escaped reference to a deleted row 409, on every route (steps 7, 12).** A store
+    error that reaches `serverError`, the sign-in doors' `storeFailed` or the telephony callbacks' `inboundFailed`
+    is judged by SQLSTATE only (`auth.StoreConflictOf`): `40P01` answers 503 `the request conflicted with another
+    one; try again` with `Retry-After: 1` and one WARN `api_deadlock` (`op`); `23503` answers 409 `a record the
+    request refers to was deleted meanwhile; try again` and one WARN `api_reference_gone` (`op`, `constraint`); no
+    database text in either. It comes after a route's own answers (canceled, value too long, request value refused,
+    acting person gone), so a route that answers the case itself keeps its answer. `openapi.yaml` states it once in
+    its general rules with the shared responses `RequestConflicted` and `ReferenceDeletedMeanwhile`; the fault sweep
+    `TestStoreConflictsAreNeverServerErrors` injects both codes on every table and holds every mounted route to it.
+    A reset requested for a person deleted meanwhile is the designed 200 with INFO `reset_user_deleted_meanwhile`.
+90. **Rows of services are locked in one pass in id order (step 8).** Every path that locks more than one `services`
+    row takes them through `lockServiceRowsTx` — one statement per run of a mode, `ORDER BY id`: `FOR UPDATE` for a
+    service written or deleted, `FOR NO KEY UPDATE` for one whose evaluation epoch it opens, `FOR KEY SHARE` for one
+    only named — after its monitors and before anything that names the services (`lock_order.go`, "Rows of
+    services"). A deletion of a project or an organization locks its monitors, then its services, before its cascade;
+    the deletion of an escalation policy or an on-call schedule runs in one transaction and locks the rows its SET NULL
+    writes. A service, an ingest mark, an epoch or an agent result whose row was deleted meanwhile is the path's
+    `ErrNotFound` or is skipped, never a raw 23503. The lock guard knows the foreign keys that point at `services`
+    (checked against `pg_constraint`); the 16-path matrix records no `40P01` and no 500. Extends decision 80.
+91. **A creating door refuses a row deleted meanwhile with its own answer (steps 9, 12).** A maintenance window takes
+    its tenant and its monitor `FOR KEY SHARE` before it writes (the monitor has no foreign key since 00070), and an
+    API token or a webhook its project of the organization: a monitor deleted meanwhile is 400 `monitor does not
+    belong to this project`, a project 404 (window) or 400 `project is not in this organization` (token, webhook).
+    Adding an organization member answers 400 `could not create membership` only for a constraint of `memberships`
+    itself (`ErrMembershipRefused`); any other error goes through `serverError`. Extends decision 81.
+92. **An audit row is written in its act's transaction (step 13).** Each of the 32 audited acts the API wrote through
+    `h.audit` after its commit takes the principal (`store.AuditActor`) and, in its own transaction, takes the actor's
+    user row `FOR KEY SHARE` after its tenant and writes its row with `insertAuditTx`; the target text is built from
+    the rows the transaction reads. `h.audit`, `auditWriteTimeout`, `RecordAudit` in the API's store interface and
+    `audit_record_failed` are gone; `TestNoHandlerWritesAnAuditRowAfterItsAct` refuses a store entry the API can call
+    that writes an audit row and nothing else, and a handler-side audit helper. A person deleted while their act runs
+    gets 401 and the act does not happen. **This replaces D-0293's round-3 decision (the row written after the commit
+    on a context of its own, bounded by 3 s)**; a replay's row is bounded by the replay's own bounds.
+93. **A store `ErrNotFound` for a door's own target is the door's 404 (step 14).** A door whose store call can mean
+    nothing else by `ErrNotFound` answers it through `targetGone` — 404 `not found`, the access check's answer — or
+    401 where the row is the person acting (`GET /me`, `POST /me/totp/enroll`, a session, a machine bearer). No blanket
+    mapping in `serverError`: `TestAStoreNotFoundOnADoorsOwnTargetIsNever500` walks every `serverError` call of
+    `internal/api`, resolves where its error came from and fails an unanswered site whose origin may return
+    `ErrNotFound` unless `serverErrorNotFoundExempt` names it with a reason.
+94. **A contract miss in a test never ends in a skip (step 10).** A test may skip only for its environment (no
+    database, a storage mode); a miss of the host — a slice its budget stopped, two writes in different minutes of the
+    database clock — is retried, and a run of misses past its limit fails. The fenced-slice test proves its stop by
+    the fence statements it counts, not by time, and an election refused for its bound runs again under a new key.
+    **This replaces decision 85's clause "five minutes of misses skip with that said".**
+95. **The documents of round 7 (step 15).** `CHANGELOG.md`, `docs/runbook.md` (00128's revision, its rollback's
+    `DELETE`, the round's answers and log lines), `docs/traceability.md`; `openapi.yaml` was changed by the tracks.
+    The rows of `docs/traceability.md` that linked the removed SQL file of 00128 link `migration00128.go`.
+
+**Consequences of round 7.**
+- A composite whose meaning migration 00128 changes is revised as an edit would revise it: old results are refused as
+  stale, the expected runs follow, and its services get one new epoch; a composite with no child is paused in any mode.
+- No route answers 500 for a deadlock or a reference deleted meanwhile: 503 with `Retry-After: 1`, or 409, with WARN
+  `api_deadlock` / `api_reference_gone`; a door whose own row is deleted meanwhile answers 404, a person deleted
+  meanwhile 401.
+- Writers of several services no longer deadlock with each other or with a deletion of their tenant.
+- An audited act and its audit row are both kept or neither; `audit_record_failed` no longer exists.
+- A maintenance window is never created over a deleted monitor; adding a member answers 500 for a server failure.
+
+**Round 8 (the findings of the sixth review and round 7's defaults 10, 15 and 18; iter-0232, 2026-12-09).** Details,
+red lines, the round's defaults and what the tracks found beyond the scope are in
+[`iter-0232.md`](iterations/iter-0232.md#round-8). The step numbers are the owner's round-8 brief's.
+
+96. **Migration 00128 is frozen at schema 128 and refuses no composite for its services (step 1).** 00128 uses its own
+    statements with the columns of schema 128 and no package-level declaration of `internal/store` outside its file
+    (`internal/store/migration00128.go`; besides the standard library, pgx and goose only `internal/domain`'s in-memory
+    projection, which reads no table), so it runs on a database at version 127 with the code of any later release;
+    `TestMigration00128IsFrozenAtSchema128` refuses a reference to the package's code. It opens one epoch for every
+    service whose SLI names a revised composite, with no `MaxServicesPerMonitor` cap, all such services locked in one
+    pass in id order and one boundary for the whole migration; an attempt whose epochs a minute boundary overtook
+    (an epoch effective before it was created) is rolled back to a savepoint and made again at the next boundary, up
+    to three attempts, the last kept as a PATCH keeps it. **This replaces decision 87's "the migration refuses
+    where a PATCH would … and then stops the start"** and round 7's default 10.
+97. **A deletion of a person takes the two `users` rows in one pass in id order (step 2).** `DeleteUser` locks the
+    person `FOR UPDATE` and the actor `FOR KEY SHARE` in one `lockUserRowsTx` pass (`lock_order.go`, "Rows of users"),
+    after the tenants and the person's channels; it no longer takes the actor first. Of two administrators deleting each
+    other one waits for the other, which commits; the second then finds its actor gone and its act rolls back with
+    `ActingUserGone` (401), as decision 92 and round 7's default 30 say — no `40P01`, no retry.
+98. **An escalation policy or an on-call rotation comes after every `monitors` and `services` row (step 3).** Its
+    deletion takes the tenant, the monitors (a policy only) and the services its SET NULL writes `FOR NO KEY UPDATE`
+    in id order, then its own row `FOR UPDATE`, then the same rows again `NOWAIT`; a row that came to name it meanwhile
+    and is held rolls the attempt back, at most 5 attempts (20 ms × attempt), and a fifth `55P03` is a 500 as for
+    `DeleteUser`. A monitor's edit and the file apply's monitor update take their epochs' services before the write
+    that may set a policy. A writer that checks a policy's or a rotation's key again in a second write — a push or
+    scheduled result, a file apply writing a service twice — no longer deadlocks with its deletion. The lock guard
+    counts every foreign key to `escalation_policies` and `oncall_schedules`, checked against `pg_constraint`. **This
+    replaces the routing-rows-first order of `docs/specs/func-service-reliability.md` §15.4 and its acceptance item 31**
+    (not yet rewritten) and extends decision 90.
+99. **A door that answers a store conflict itself logs it as the rule's WARN (step 4).** `POST /auth/logout`, `POST
+    /auth/local/reset/request`, the first-administrator grant of `GET /auth/callback` and `POST
+    /api/v1/public/push/{token}` log a `40P01` as WARN `api_deadlock` and a `23503` as WARN `api_reference_gone`
+    (`op` = `session_delete`, `reset_lookup`, `reset_token_store`, `bootstrap_admin`, `record_push_result`), with none
+    of the database's text; any other error keeps the door's ERROR `<op>_failed`. Their answers are kept, but for one:
+    a sign-out whose delete lost a deadlock answers the rule's 503 with `Retry-After: 1` and keeps the cookie, because
+    the session still stands. The push's own 503 has no `Retry-After`; the push's log moves from the ingest recorder to
+    the handler. **This replaces round 7's default 18** (a `40P01` on a reset's token stayed ERROR) and extends decision
+    89.
+100. **`/auth/login` and `/auth/callback` answer the rule in plain text (step 5).** A `40P01` or `23503` there is 503
+     (with `Retry-After: 1`) or 409 as `text/plain; charset=utf-8`, the sentence alone, like every other refusal of the
+     identity provider's doors; `openapi.yaml` says so in its general rule and lists both on the two routes. **This
+     replaces round 7's default 15** ("their 503 and 409 are JSON").
+
+**Consequences of round 8.**
+- An upgrade runs 00128 on a database at version 127 with any later release, and no longer stops at a composite named
+  by more than 25 services.
+- Two administrators deleting each other no longer deadlock; deleting an escalation policy or an on-call rotation no
+  longer deadlocks with a push result, a file apply or an edit.
+- A sign-out that lost a deadlock answers 503 and keeps the session; the sign-in doors answer 503 and 409 in plain text;
+  the doors that keep their own answer log a conflict as WARN `api_deadlock` / `api_reference_gone`, not ERROR with
+  the database's text.

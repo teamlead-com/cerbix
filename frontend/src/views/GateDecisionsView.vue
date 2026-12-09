@@ -26,6 +26,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 
 import { api } from "@/api/client";
+import { refused, unread } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
 import {
@@ -51,7 +52,7 @@ import {
   transportFailure,
 } from "@/lib/gateLedger";
 import { sealedLabel } from "@/lib/services";
-import { useWorkspace } from "@/stores/workspace";
+import { useWorkspace, workspaceFailure } from "@/stores/workspace";
 import { utcDayInputHint } from "@/lib/wallclock";
 
 type Summary = components["schemas"]["GateDecisionSummary"];
@@ -181,7 +182,7 @@ async function loadFirst() {
       signal: controller.signal,
     });
     if (stale(mine)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       failed(res);
       return;
     }
@@ -209,7 +210,7 @@ async function loadMore() {
       signal: controller.signal,
     });
     if (stale(mine)) return;
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       failed(res);
       return;
     }
@@ -239,6 +240,8 @@ async function loadServices() {
     // Keyed on the project, not on the page generation: an Apply while the list is still coming
     // must not throw the picker's options away — the options belong to the project, not the page.
     if (controller.signal.aborted || projectID !== ws.projectId) return;
+    // A refused read degrades the picker exactly as a rejected one does (rule 3: judged).
+    if (unread(res)) return;
     services.value = (res.data ?? []).slice().sort((a, b) => a.service.slug.localeCompare(b.service.slug));
   } catch {
     /* the picker degrades to "All services" + the pre-selected id */
@@ -275,7 +278,14 @@ function start(fromRoute: boolean) {
 let booted = false;
 
 onMounted(async () => {
-  await ws.init();
+  // iter-0232 round 4, item 13: a failed workspace read is said in the page's error line — it was an
+  // unhandled rejection under "No decisions between … and …".
+  try {
+    await ws.init();
+  } catch (e) {
+    setError(workspaceFailure(e), 0);
+    return;
+  }
   if (ws.projectId && !booted) start(true);
 });
 // iter-0223: the rows, the cursor, the error line and the picker's options are ONE project's. A

@@ -363,7 +363,7 @@ func pageDeclaredService(t *testing.T, st *Store, ctx context.Context, projectID
 	}
 	if _, _, err := st.PutServiceDeclaration(ctx, projectID, svc.ID, domain.ServiceDeclaration{
 		Monitors: []string{mon.ID}, SLI: []string{mon.ID},
-	}, 0, DeclarationOptions{CreatedBy: "test"}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "test"}, fixtureActor); err != nil {
 		t.Fatalf("declare %s: %v", slug, err)
 	}
 	// A declaration takes effect at the NEXT canonical bucket boundary, which is correct and is

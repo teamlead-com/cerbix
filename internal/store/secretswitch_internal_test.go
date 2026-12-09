@@ -37,7 +37,7 @@ func TestAConfigLessUpdateChecksTheLockedRowForReferences(t *testing.T) {
 		before := snapshot(m.ID)
 		m.Enabled = !m.Enabled
 		m.Target = "elsewhere.example:5432"
-		_, err := st.UpdateMonitorByPrincipal(ctx, m, tokenActor, false)
+		_, err := st.UpdateMonitorByPrincipal(ctx, m, tokenActor, false, nil)
 		if !errors.Is(err, ErrSecretsFeatureDisabled) {
 			t.Errorf("%s: update = %v, want ErrSecretsFeatureDisabled", name, err)
 		}
@@ -74,7 +74,7 @@ func TestAConfigLessUpdateChecksTheLockedRowForReferences(t *testing.T) {
 		t.Fatal(err)
 	}
 	fresh.Config = map[string]string{"username": "u", "database": "d", "password_ref": "db-password", "sslmode": "disable"}
-	if _, err := st.UpdateMonitorByPrincipal(ctx, fresh, tokenActor, true); err != nil {
+	if _, err := st.UpdateMonitorByPrincipal(ctx, fresh, tokenActor, true, nil); err != nil {
 		t.Fatalf("adding the reference: %v", err)
 	}
 	// (d) a monitor without references.
@@ -102,7 +102,7 @@ func TestAConfigLessUpdateChecksTheLockedRowForReferences(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.Enabled = !m.Enabled
-	if _, err := st.UpdateMonitorByPrincipal(ctx, m, tokenActor, false); err != nil {
+	if _, err := st.UpdateMonitorByPrincipal(ctx, m, tokenActor, false, nil); err != nil {
 		t.Errorf("(d) a monitor without references, switch off: %v", err)
 	}
 
@@ -114,7 +114,7 @@ func TestAConfigLessUpdateChecksTheLockedRowForReferences(t *testing.T) {
 	}
 	before := storedConfigAndRefs(ctx, t, st, withRef.ID)
 	m.Enabled = !m.Enabled
-	if _, err := st.UpdateMonitorByPrincipal(ctx, m, tokenActor, false); err != nil {
+	if _, err := st.UpdateMonitorByPrincipal(ctx, m, tokenActor, false, nil); err != nil {
 		t.Fatalf("(d) switch on: %v", err)
 	}
 	if after := storedConfigAndRefs(ctx, t, st, withRef.ID); after != before {

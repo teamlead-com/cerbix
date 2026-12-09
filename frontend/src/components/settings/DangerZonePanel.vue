@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { useRouter } from "vue-router";
+import { sayOf } from "@/lib/apiResult";
 import { useWorkspace } from "@/stores/workspace";
 
 const ws = useWorkspace();
@@ -89,7 +90,8 @@ async function confirmDelete() {
     router.push({ name: "dashboard" });
   } catch (cause) {
     if (ws.projectId !== t.id) return resetDialog();
-    error.value = cause instanceof Error ? cause.message : "Could not delete the project.";
+    // iter-0232 round 4, item 13: the store's sentence or ours, never an error's own text (the browser's words).
+    error.value = sayOf(cause, "Could not delete the project.");
   } finally {
     busy.value = false;
     movedAway = false;

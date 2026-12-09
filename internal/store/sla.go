@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -163,14 +164,25 @@ func (s *Store) GetProjectSLATarget(ctx context.Context, projectID, window strin
 // `sla_targets_project_no_burn_chk` refuses a paging project target, so this write cannot become an
 // alerting write by accident. The objective must already be canonical — `domain.CanonicalObjective`
 // is the one rule for every scope and runs at the request boundary.
-func (s *Store) UpsertProjectSLATarget(ctx context.Context, projectID, window string, objective float64) (domain.SLATarget, error) {
-	row := s.pool.QueryRow(ctx,
-		`INSERT INTO sla_targets (project_id, window_name, objective, burn_alert_enabled, burn_rules)
-		 VALUES ($1, $2, $3, false, '[]'::jsonb)
-		 ON CONFLICT (project_id, window_name) WHERE project_id IS NOT NULL DO UPDATE
-		    SET objective = EXCLUDED.objective, updated_at = now()
-		 RETURNING `+slaTargetColumns, projectID, window, objective)
-	t, err := scanSLATarget(row)
+//
+// Its `project.sla_target` audit row ("<project slug> <window>") is written in the organization's
+// trail in its transaction, naming the actor (iter-0232 round 7, step 13). A project that does not
+// exist is ErrNotFound.
+func (s *Store) UpsertProjectSLATarget(ctx context.Context, projectID, window string, objective float64, actor AuditActor) (domain.SLATarget, error) {
+	var t domain.SLATarget
+	err := s.projectSLAActTx(ctx, projectID, window, actor, "project.sla_target", func(tx pgx.Tx) error {
+		var err error
+		t, err = scanSLATarget(tx.QueryRow(ctx,
+			`INSERT INTO sla_targets (project_id, window_name, objective, burn_alert_enabled, burn_rules)
+			 VALUES ($1, $2, $3, false, '[]'::jsonb)
+			 ON CONFLICT (project_id, window_name) WHERE project_id IS NOT NULL DO UPDATE
+			    SET objective = EXCLUDED.objective, updated_at = now()
+			 RETURNING `+slaTargetColumns, projectID, window, objective))
+		return err
+	})
+	if errors.Is(err, ErrNotFound) {
+		return domain.SLATarget{}, ErrNotFound
+	}
 	if err != nil {
 		return domain.SLATarget{}, fmt.Errorf("store: upsert project sla target: %w", err)
 	}
@@ -184,16 +196,53 @@ func (s *Store) UpsertProjectSLATarget(ctx context.Context, projectID, window st
 //
 // Deleting the objective deletes the budget with it — there is no stored budget, it is derived — which
 // is why the row returns to dashes rather than to 100%.
-func (s *Store) DeleteProjectSLATarget(ctx context.Context, projectID, window string) error {
-	tag, err := s.pool.Exec(ctx,
-		`DELETE FROM sla_targets WHERE project_id = $1 AND window_name = $2`, projectID, window)
+//
+// Its `project.sla_target_clear` audit row is written in its transaction, naming the actor (iter-0232
+// round 7, step 13).
+func (s *Store) DeleteProjectSLATarget(ctx context.Context, projectID, window string, actor AuditActor) error {
+	err := s.projectSLAActTx(ctx, projectID, window, actor, "project.sla_target_clear", func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `DELETE FROM sla_targets WHERE project_id = $1 AND window_name = $2`, projectID, window)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+	if errors.Is(err, ErrNotFound) {
+		return ErrNotFound
+	}
 	if err != nil {
 		return fmt.Errorf("store: delete project sla target: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
 	return nil
+}
+
+// projectSLAActTx runs one write of a project's objective and its audit row in one transaction: the
+// project's tenant, then the actor, then the row (lock_order.go). A project that does not exist is
+// ErrNotFound.
+func (s *Store) projectSLAActTx(ctx context.Context, projectID, window string, actor AuditActor, action string,
+	write func(tx pgx.Tx) error) error {
+	if err := actor.valid(); err != nil {
+		return err
+	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := keyShareTenantFoundTx(ctx, tx, projectID); err != nil {
+			return err
+		}
+		if err := keyShareActorTx(ctx, tx, actor); err != nil {
+			return err
+		}
+		var orgID, slug string
+		if err := tx.QueryRow(ctx, `SELECT org_id, slug FROM projects WHERE id = $1`, projectID).Scan(&orgID, &slug); err != nil {
+			return err
+		}
+		if err := write(tx); err != nil {
+			return err
+		}
+		return insertAuditTx(ctx, tx, orgID, actor, action, ProjectSLAAuditTarget(slug, window))
+	})
 }
 
 // UpsertMonitorSLATarget sets (or replaces) a monitor's SLO objective for a
@@ -208,6 +257,14 @@ func (s *Store) UpsertMonitorSLATarget(ctx context.Context, monitorID, window st
 		return domain.SLATarget{}, fmt.Errorf("store: begin upsert sla target: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+
+	// The monitor FOR KEY SHARE before its target (lock_order.go, step 4 before the rows below it):
+	// a first target's insert met the monitor only at its foreign key, and a deletion of the monitor
+	// that committed in between made it 23503, answered 500 (iter-0232 round 6, item 10). A monitor
+	// gone, or never there, is ErrNotFound — the answer the route gives a monitor it does not find.
+	if err := keyShareMonitorRowTx(ctx, tx, monitorID); err != nil {
+		return domain.SLATarget{}, err
+	}
 
 	var existing []domain.BurnRule
 	var raw []byte
@@ -285,11 +342,44 @@ func (s *Store) EvaluateBurnAlerts(ctx context.Context) (fired, resolved int, er
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
+	// The tenants of the targets first, FOR KEY SHARE (lock_order.go, step 2), then the targets in id
+	// order. A deletion of a project or an organization holds its tenant's row before its cascade
+	// reaches the targets, which it takes in the cascade's own order: met at the tenant, it waits for
+	// this pass or this pass for it, holding no target (iter-0232 round 6, follow-up 1). A target
+	// enabled after the read below waits for the next pass.
+	cand, err := tx.Query(ctx,
+		`SELECT t.id::text, m.project_id::text FROM sla_targets t JOIN monitors m ON m.id = t.monitor_id
+		  WHERE t.burn_alert_enabled AND t.burn_rules <> '[]'`)
+	if err != nil {
+		return 0, 0, fmt.Errorf("store: read burn targets: %w", err)
+	}
+	var candIDs, projectIDs []string
+	for cand.Next() {
+		var id, projectID string
+		if err := cand.Scan(&id, &projectID); err != nil {
+			cand.Close()
+			return 0, 0, fmt.Errorf("store: read burn targets: %w", err)
+		}
+		candIDs, projectIDs = append(candIDs, id), append(projectIDs, projectID)
+	}
+	cand.Close()
+	if err := cand.Err(); err != nil {
+		return 0, 0, fmt.Errorf("store: read burn targets: %w", err)
+	}
+	if len(candIDs) == 0 {
+		return 0, 0, tx.Commit(ctx)
+	}
+	if err := keyShareTenantsTx(ctx, tx, projectIDs); err != nil {
+		return 0, 0, err
+	}
+
 	rows, err := tx.Query(ctx,
 		`SELECT id, monitor_id, window_name, objective, burn_rules
 		   FROM sla_targets
-		  WHERE burn_alert_enabled AND monitor_id IS NOT NULL AND burn_rules <> '[]'
-		  FOR UPDATE`)
+		  WHERE id = ANY($1::uuid[]) AND burn_alert_enabled AND monitor_id IS NOT NULL AND burn_rules <> '[]'
+		  -- In id order (lock_order.go, "Rows of sla_targets"), not the heap's.
+		  ORDER BY id
+		  FOR UPDATE`, candIDs)
 	if err != nil {
 		return 0, 0, fmt.Errorf("store: select burn targets: %w", err)
 	}

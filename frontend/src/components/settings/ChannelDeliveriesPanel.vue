@@ -28,6 +28,7 @@
 import { computed, onMounted, ref } from "vue";
 import { RouterLink } from "vue-router";
 import { api } from "@/api/client";
+import { refused } from "@/lib/apiResult";
 import PhoneDeliveryRow from "@/components/PhoneDeliveryRow.vue";
 import { CHIP_BASE } from "@/lib/gate";
 import { type PhoneDelivery, alertSummary, channelDeliveryEntries, retryOutcome } from "@/lib/phone";
@@ -44,7 +45,7 @@ async function load() {
     const res = await api.GET("/api/v1/notification-channels/{channelID}/phone-deliveries", {
       params: { path: { channelID: props.channelId } },
     });
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       state.value = "failed";
       return;
     }

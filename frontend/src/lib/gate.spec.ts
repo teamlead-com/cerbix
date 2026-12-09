@@ -28,6 +28,7 @@ import {
   shortId,
   statePill,
   templateWindow,
+  transportFailure,
   transportFailureOf,
   validateClauses,
   validateDraft,
@@ -254,11 +255,13 @@ describe("failureOf / describeFailure", () => {
     expect(describeFailure(f403, { denied: "You cannot read this service's gate." })).toBe("You cannot read this service's gate.");
   });
 
-  it("a network failure is the transport's own words, verbatim", () => {
+  it("a network failure is one fixed sentence, never the browser's words (iter-0232 round 4, item 8)", () => {
     const f = transportFailureOf(new Error("ECONNREFUSED 127.0.0.1:8080"));
     expect(f.status).toBe(0);
-    expect(describeFailure(f)).toBe("Could not reach the server: ECONNREFUSED 127.0.0.1:8080");
-    expect(describeFailure(transportFailureOf(new Error("")))).toBe("Could not reach the server: network error");
+    expect(describeFailure(f)).toBe("Could not reach the server.");
+    expect(describeFailure(transportFailureOf(new Error("")))).toBe("Could not reach the server.");
+    expect(transportFailure(new TypeError("Failed to fetch"))).toBe("Could not reach the server.");
+    expect(transportFailure("NetworkError when attempting to fetch resource.")).toBe("Could not reach the server.");
   });
 
   it("range_too_wide is the mock's sentence; an unknown code is shown verbatim, never swallowed", () => {

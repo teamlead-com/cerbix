@@ -42,14 +42,19 @@ func (a *Authenticator) RequireAuth(next http.Handler) http.Handler {
 			unauthorized(w)
 			return
 		case err != nil:
-			a.logger.Error("session_lookup_failed", "error", err.Error())
-			http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+			a.storeFailed(w, "session_lookup", err)
 			return
 		}
 		principal, err := a.loadPrincipal(r.Context(), sess.UserID)
+		if errors.Is(err, store.ErrNotFound) {
+			// The person was deleted after their session was read, the session with them (iter-0232
+			// round 7): a stale cookie, as above.
+			a.clearSessionCookie(w)
+			unauthorized(w)
+			return
+		}
 		if err != nil {
-			a.logger.Error("principal_load_failed", "error", err.Error())
-			http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+			a.storeFailed(w, "principal_load", err)
 			return
 		}
 		a.refreshSeen(r.Context(), sess.UserID)
@@ -78,15 +83,13 @@ func (a *Authenticator) serveBearer(w http.ResponseWriter, r *http.Request, next
 		next.ServeHTTP(w, r.WithContext(WithPrincipal(r.Context(), principal)))
 		return
 	case !errors.Is(err, store.ErrNotFound):
-		a.logger.Error("token_lookup_failed", "error", err.Error())
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		a.storeFailed(w, "token_lookup", err)
 		return
 	}
 	// Not a service token — try an OIDC client-credentials JWT.
 	jwtPrincipal, ok, jerr := a.principalFromJWT(r.Context(), tok)
 	if jerr != nil {
-		a.logger.Error("jwt_principal_failed", "error", jerr.Error())
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+		a.storeFailed(w, "jwt_principal", jerr)
 		return
 	}
 	if ok {

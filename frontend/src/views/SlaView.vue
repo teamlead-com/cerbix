@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { api } from "@/api/client";
+import { refusalText, refused, unread } from "@/lib/apiResult";
 import { canonicalObjective } from "@/lib/objective";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
@@ -134,7 +135,8 @@ async function saveProjectObjective() {
       body: { window: projWindow, objective },
     });
     if (gen !== loadGen) return;
-    if (res.error) {
+    // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too.
+    if (refused(res)) {
       projErr.value = "Could not save the project objective.";
       return;
     }
@@ -144,6 +146,8 @@ async function saveProjectObjective() {
     projEditing.value = false;
     flashProjectSaved();
     await load();
+  } catch {
+    if (gen === loadGen) projErr.value = "Could not save the project objective.";
   } finally {
     if (gen === loadGen) projSaving.value = false;
   }
@@ -159,13 +163,15 @@ async function clearProjectObjective() {
       params: { path: { projectID: ws.projectId }, query: { window: projWindow } },
     });
     if (gen !== loadGen) return;
-    if (res.error) {
+    if (refused(res)) {
       projErr.value = "Could not clear the project objective.";
       return;
     }
     projDraft.value = "";
     projEditing.value = false;
     await load();
+  } catch {
+    if (gen === loadGen) projErr.value = "Could not clear the project objective.";
   } finally {
     if (gen === loadGen) projSaving.value = false;
   }
@@ -303,9 +309,12 @@ const monitorName = (id?: string | null) =>
   id ? (rows.value.find((r) => r.monitor.id === id)?.monitor.name ?? "monitor") : "Project-wide";
 
 // ---- data loading --------------------------------------------------------
-async function loadRow(m: Monitor): Promise<Row> {
+// iter-0232 round 3 (rule 3): a monitor's SLA read that was refused — with or without a body, a 2xx
+// without one — is no row: null, never a row of unset objectives.
+async function loadRow(m: Monitor): Promise<Row | null> {
   const res = await api.GET("/api/v1/monitors/{monitorID}/sla", { params: { path: { monitorID: m.id! } } });
-  return { monitor: m, windows: res.data?.windows ?? [] };
+  if (unread(res) || !res.data) return null;
+  return { monitor: m, windows: res.data.windows ?? [] };
 }
 
 async function load() {
@@ -332,14 +341,24 @@ async function load() {
       api.GET("/api/v1/projects/{projectID}/maintenance", { params: { path: { projectID } } }),
     ]);
     if (gen !== loadGen) return;
-    projectWindows.value = projSla.data?.windows ?? [];
-    reportEnabled.value = projSla.data?.sla_report_weekly ?? false;
+    // iter-0232 round 3 (rule 3): any of the three refused is the page's read error, not an empty
+    // project; the project SLA needs its body; a JSON null list is an empty list.
+    if (unread(projSla) || !projSla.data || unread(monitors) || unread(maint)) {
+      error.value = "Could not load SLA data.";
+      return;
+    }
+    projectWindows.value = projSla.data.windows ?? [];
+    reportEnabled.value = projSla.data.sla_report_weekly ?? false;
     // Archived windows stay in the API payload as history, not in the scheduler list: before
     // this filter an archived window came back on every reload, undoing the archive visually.
     maintenance.value = (maint.data ?? []).filter((w) => !w.archived_at);
     const loaded = await Promise.all((monitors.data ?? []).map(loadRow));
     if (gen !== loadGen) return;
-    rows.value = loaded;
+    if (loaded.some((r) => r === null)) {
+      error.value = "Could not load SLA data.";
+      return;
+    }
+    rows.value = loaded as Row[];
   } catch {
     if (gen !== loadGen) return;
     error.value = "Could not load SLA data.";
@@ -390,12 +409,17 @@ async function saveSlo(m: Monitor) {
       body: { objective, window: "30d", burn_alert: rules.length > 0, burn_rules: rules },
     });
     if (gen !== loadGen) return;
-    if (res.error) {
-      rowError.value = (res.error as { error?: string })?.error || "Could not save the objective.";
+    if (refused(res)) {
+      rowError.value = refusalText(res, "Could not save the objective.");
       return;
     }
     const updated = await loadRow(m);
     if (gen !== loadGen) return;
+    if (!updated) {
+      // Saved, but the row could not be read again: the editor stays, the stored target is unknown here.
+      rowError.value = "The objective was saved, but it could not be read again. Reload the page.";
+      return;
+    }
     const idx = rows.value.findIndex((r) => r.monitor.id === m.id);
     if (idx >= 0) rows.value[idx] = updated;
     editingId.value = null; // close the editor
@@ -414,18 +438,26 @@ async function saveSlo(m: Monitor) {
 // ---- weekly SLA report toggle -------------------------------------------
 const reportEnabled = ref(false);
 const reportSaving = ref(false);
+// iter-0232 round 3, item 8: a toggle the server refused — with an empty body too — or a rejected
+// request leaves the switch as it was and says so; it was silent.
+const reportError = ref("");
 async function toggleReport() {
   if (!ws.projectId || reportSaving.value) return;
   const gen = loadGen;
   const next = !reportEnabled.value;
   reportSaving.value = true;
+  reportError.value = "";
+  const failed = next ? "Could not turn the weekly report on." : "Could not turn the weekly report off.";
   try {
     const res = await api.PUT("/api/v1/projects/{projectID}/sla-report", {
       params: { path: { projectID: ws.projectId } },
       body: { enabled: next },
     });
     if (gen !== loadGen) return; // project A's toggle must not land on project B's switch
-    if (!res.error) reportEnabled.value = res.data?.sla_report_weekly ?? next;
+    if (refused(res)) reportError.value = refusalText(res, failed);
+    else reportEnabled.value = res.data?.sla_report_weekly ?? next;
+  } catch {
+    if (gen === loadGen) reportError.value = failed;
   } finally {
     if (gen === loadGen) reportSaving.value = false;
   }
@@ -436,6 +468,8 @@ const showMaint = ref(false);
 const maintForm = reactive({ monitor_id: "", starts_at: "", ends_at: "", reason: "" });
 const maintSaving = ref(false);
 const maintError = ref("");
+// The maintenance list's own line: an archive or an annul's preview that failed (round 3, item 8).
+const windowError = ref("");
 // FR-046 D1: the reason as sent (the form sends it as typed), in code points. A window has no door
 // that edits its reason, so there is no stored value to keep.
 const maintReasonBound = computed(() => checkBound("reason", REASON_MAX, maintForm.reason));
@@ -503,6 +537,8 @@ function resetMaintenanceState() {
   preview.value = null;
   annulTarget.value = null;
   maintError.value = "";
+  windowError.value = "";
+  reportError.value = "";
   maintForm.monitor_id = "";
   maintForm.starts_at = "";
   maintForm.ends_at = "";
@@ -557,7 +593,7 @@ async function addMaintenance(previewID?: string) {
       body,
     });
     if (gen !== loadGen) return; // the project moved under this response
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       const code = (res.error as { error?: string })?.error || "";
       if (code === "preview_required") {
         // Not an error the operator caused — the change simply has to be shown first.
@@ -589,17 +625,23 @@ async function addMaintenance(previewID?: string) {
 async function loadPreview() {
   if (!ws.projectId) return;
   const gen = loadGen;
-  const res = await api.POST("/api/v1/projects/{projectID}/maintenance/preview", {
-    params: { path: { projectID: ws.projectId } },
-    body: {
-      monitor_id: maintForm.monitor_id || undefined,
-      mutation: "create",
-      starts_at: isoInstant(new Date(maintForm.starts_at)),
-      ends_at: isoInstant(new Date(maintForm.ends_at)),
-    },
-  });
+  let res;
+  try {
+    res = await api.POST("/api/v1/projects/{projectID}/maintenance/preview", {
+      params: { path: { projectID: ws.projectId } },
+      body: {
+        monitor_id: maintForm.monitor_id || undefined,
+        mutation: "create",
+        starts_at: isoInstant(new Date(maintForm.starts_at)),
+        ends_at: isoInstant(new Date(maintForm.ends_at)),
+      },
+    });
+  } catch {
+    if (gen === loadGen) maintError.value = "Could not preview the change.";
+    return;
+  }
   if (gen !== loadGen) return;
-  if (res.error || !res.data) {
+  if (refused(res) || !res.data) {
     maintError.value = (res.error as { error?: string })?.error || "Could not preview the change.";
     return;
   }
@@ -616,19 +658,27 @@ async function startAnnul(w: MaintenanceWindow) {
   if (!ws.projectId || !w.id || !w.starts_at || !w.ends_at) return;
   const gen = loadGen;
   maintError.value = "";
-  const res = await api.POST("/api/v1/projects/{projectID}/maintenance/preview", {
-    params: { path: { projectID: ws.projectId } },
-    body: {
-      monitor_id: w.monitor_id || undefined,
-      mutation: "annul",
-      maintenance_id: w.id,
-      starts_at: w.starts_at,
-      ends_at: w.ends_at,
-    },
-  });
+  windowError.value = "";
+  let res;
+  try {
+    res = await api.POST("/api/v1/projects/{projectID}/maintenance/preview", {
+      params: { path: { projectID: ws.projectId } },
+      body: {
+        monitor_id: w.monitor_id || undefined,
+        mutation: "annul",
+        maintenance_id: w.id,
+        starts_at: w.starts_at,
+        ends_at: w.ends_at,
+      },
+    });
+  } catch {
+    if (gen === loadGen) windowError.value = "Could not preview the annul.";
+    return;
+  }
   if (gen !== loadGen) return;
-  if (res.error || !res.data) {
-    maintError.value = (res.error as { error?: string })?.error || "Could not preview the annul.";
+  // iter-0232 round 3, item 8: said above the list — the panel that holds maintError is closed here.
+  if (refused(res) || !res.data) {
+    windowError.value = refusalText(res, "Could not preview the annul.");
     return;
   }
   showMaint.value = true;
@@ -648,24 +698,37 @@ async function confirmAnnul() {
       body: { preview_id: token },
     });
     if (gen !== loadGen) return;
-    if (res.error) {
-      maintError.value = (res.error as { error?: string })?.error || "Could not annul the window.";
+    if (refused(res)) {
+      maintError.value = refusalText(res, "Could not annul the window.");
       return;
     }
     maintenance.value = maintenance.value.filter((w) => w.id !== target.id);
     preview.value = null;
     annulTarget.value = null;
     showMaint.value = false;
+  } catch {
+    if (gen === loadGen) maintError.value = "Could not annul the window.";
   } finally {
     if (gen === loadGen) maintSaving.value = false;
   }
 }
 
+// iter-0232 round 3, item 8: an archive the server refused — with an empty body too — or whose request
+// was rejected keeps the window listed and says so; an empty 502 took it off the list.
 async function deleteMaintenance(id: string) {
   const gen = loadGen;
-  const res = await api.DELETE("/api/v1/maintenance/{maintenanceID}", { params: { path: { maintenanceID: id } } });
-  if (gen !== loadGen) return; // a late archive from project A must not edit B's list
-  if (!res.error) maintenance.value = maintenance.value.filter((w) => w.id !== id);
+  windowError.value = "";
+  try {
+    const res = await api.DELETE("/api/v1/maintenance/{maintenanceID}", { params: { path: { maintenanceID: id } } });
+    if (gen !== loadGen) return; // a late archive from project A must not edit B's list
+    if (refused(res)) {
+      windowError.value = refusalText(res, "Could not archive the window.");
+      return;
+    }
+    maintenance.value = maintenance.value.filter((w) => w.id !== id);
+  } catch {
+    if (gen === loadGen) windowError.value = "Could not archive the window.";
+  }
 }
 
 onMounted(load);
@@ -707,6 +770,7 @@ watch(() => ws.projectId, () => {
         </div>
       </div>
 
+      <p v-if="reportError" class="mb-3 text-[12.5px] text-down" data-testid="report-error">{{ reportError }}</p>
       <div v-if="error" class="rounded border border-down/40 bg-down-weak p-4 text-[13px] text-down">{{ error }}</div>
 
       <template v-else>
@@ -1127,6 +1191,7 @@ watch(() => ws.projectId, () => {
           </div>
         </div>
 
+        <p v-if="windowError" class="mb-2 text-[12.5px] text-down" data-testid="maint-window-error">{{ windowError }}</p>
         <section class="rounded border border-border bg-surface shadow-card">
           <div v-for="w in maintenance" :key="w.id" class="flex items-center gap-[14px] border-b border-border px-4 py-3 last:border-b-0">
             <span class="grid h-[32px] w-[32px] flex-none place-items-center rounded-sm bg-maint-weak text-maint">

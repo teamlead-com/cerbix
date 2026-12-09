@@ -25,7 +25,9 @@ const deadlockAttempts = 3
 // Used where the owner chose a retry over a tenant lock (iter-0220): the deletions of an
 // organization, a project, a monitor, a service and a user, and the hot and batch paths the
 // lock order does not cover (expected-run reserve and confirm, the daily rollup, the agent backfill,
-// and the recording of a scheduled or a push result).
+// and the recording of a scheduled or a push result); the confirmation of a component conversion,
+// which a monitor deletion's trigger meets at the page (iter-0232); and a component's create and a
+// composite's successor, which take their bindings before the page (iter-0232 round 6).
 func (s *Store) retryOnDeadlock(ctx context.Context, fn func() error) error {
 	_, err := retryOnDeadlockValue(ctx, s, func() (struct{}, error) { return struct{}{}, fn() })
 	return err

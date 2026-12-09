@@ -53,7 +53,7 @@ func TestUpdateWithoutConfigKeepsTheStoredConfig(t *testing.T) {
 				t.Fatal(err)
 			}
 			m.Enabled = !m.Enabled
-			updated, err := st.updateMonitor(ctx, m, nil, false)
+			updated, err := st.updateMonitor(ctx, m, nil, false, nil)
 			if err != nil {
 				t.Fatalf("an update without config was refused: %v", err)
 			}

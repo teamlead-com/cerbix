@@ -223,7 +223,7 @@ func nfr036Setup(t *testing.T, ctx context.Context, st *store.Store, orgID strin
 	// boundary followed each declaration — and the era starts early enough for the 24h window.
 	rev, epoch, err := st.PutServiceDeclaration(ctx, proj.ID, svc.ID, domain.ServiceDeclaration{
 		Monitors: []string{mon.ID}, SLI: []string{mon.ID},
-	}, 0, store.DeclarationOptions{CreatedBy: "nfr-036", BackfillFrom: backfill})
+	}, 0, store.DeclarationOptions{CreatedBy: "nfr-036", BackfillFrom: backfill}, storeFixtureActor)
 	if err != nil {
 		t.Fatalf("%s: declaration: %v", side.label, err)
 	}

@@ -64,9 +64,10 @@ type MetricsSink interface {
 }
 
 // fileProviderLeaderNamespace tags the high byte of every file-provider leadership advisory
-// key. It is disjoint from the scheduler (0x6365726269780001) and migrate
-// (0x6365726269780002) fixed keys — those sit under the 0x6365726269780000 prefix — and
-// leaves the low 56 bits for a per-provider identity hash.
+// key. It is disjoint from the fixed cerbix keys (store.SchedulerLeaderLockKey,
+// store.MigrateLockKey and the other slots under the 0x6365726269780000 prefix, top byte 0x63)
+// and from the tests' keys (testdb.LockKeyNamespace, top byte 0x54), and leaves the low 56 bits
+// for a per-provider identity hash.
 const fileProviderLeaderNamespace int64 = 0x46 << 56 // 'F' for file provider
 
 // leaderKeyFor derives a stable, provider-specific advisory-lock key from the provider name
@@ -600,13 +601,22 @@ func (p *Provider) reconcileInner(ctx context.Context, session LeaderSession) Re
 			// below, not orphaned.
 			rep.Rejected++
 			reason, status := classify(aerr), "error"
-			rep.LastError = reason
+			lastErr := reason
+			kv := []any{"org", dp.Organization, "project", dp.Project, "reason", reason}
 			var be *fileprovider.BundleError
 			if errorsAs(aerr, &be) {
 				status = "rejected"
+				// A slug another monitor of the project holds is named — in the log line and in
+				// last_error — so the operator knows which. It holds last_success back like any
+				// other refusal of the scan (spec §16; iter-0232 round 4).
+				if be.Reason == fileprovider.ReasonSlugTaken {
+					lastErr = be.Error()
+					kv = append(kv, "slug", be.Slug)
+				}
 			}
-			p.warnThrottled(key, "file_provider_apply_failed", "org", dp.Organization, "project", dp.Project, "reason", reason)
-			if p.persistAttempt(ctx, session, dp.Organization, dp.Project, grp.Paths[key], status, reason) {
+			rep.LastError = lastErr
+			p.warnThrottled(key, "file_provider_apply_failed", kv...)
+			if p.persistAttempt(ctx, session, dp.Organization, dp.Project, grp.Paths[key], status, lastErr) {
 				return stopped(rep)
 			}
 			continue
@@ -727,7 +737,8 @@ func (p *Provider) publishMetrics(ctx context.Context, rep ReconcileReport, dur 
 		outcome = "rejected"
 	}
 	// last_success advances ONLY on a clean, fully-verified scan — no rejection, not degraded,
-	// counts known (spec §16), so a stale-success alert still fires while anything is wrong.
+	// counts known (spec §16), so a stale-success alert still fires while anything is wrong — a
+	// slug_taken refusal included: the bundle is not applied, whoever holds the slug.
 	var success int64
 	if !rep.Degraded && rep.Rejected == 0 && countsOK {
 		success = time.Now().Unix()

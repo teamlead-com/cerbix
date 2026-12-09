@@ -13,6 +13,12 @@ import (
 // deleted) counts as not-up.
 type compositeProber struct{ r *Runner }
 
+// compositeStatusesUnreadable is a composite's check result when its children's statuses cannot be
+// read. The reader's error is not repeated: the result is shown to every reader of the monitor, and
+// the error may be a database's text with the value it refused (item 22, iter-0232). The process
+// that wires the reader logs it.
+const compositeStatusesUnreadable = "composite evaluation failed: the child monitors' statuses could not be read"
+
 func (p compositeProber) Probe(ctx context.Context, m domain.Monitor) Result {
 	if p.r.childStatus == nil {
 		return Result{Connected: false, Msg: "composite evaluation unavailable"}
@@ -23,7 +29,7 @@ func (p compositeProber) Probe(ctx context.Context, m domain.Monitor) Result {
 	}
 	statuses, err := p.r.childStatus(ctx, ids)
 	if err != nil {
-		return Result{Connected: false, Msg: err.Error()}
+		return Result{Connected: false, Msg: compositeStatusesUnreadable}
 	}
 
 	upCount := 0

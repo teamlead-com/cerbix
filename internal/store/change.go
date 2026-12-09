@@ -223,7 +223,10 @@ func (s *Store) RecordChangePhase(ctx context.Context, in RecordChangeInput) (do
 		}
 		return domain.ChangePhaseRow{}, false, fmt.Errorf("store: lock change identity: %w", err)
 	}
-	if err := serviceExistsOn(ctx, tx, in.ProjectID, in.ServiceID); err != nil {
+	// The service FOR KEY SHARE, not only seen (iter-0232 round 6, item 10): the insert below met it
+	// again only at its foreign key, and a deletion of the service that committed in between made it
+	// 23503, answered 500. A service gone, or not of the project, is ErrNotFound, as before.
+	if err := keyShareServiceInProjectTx(ctx, tx, in.ProjectID, in.ServiceID); err != nil {
 		return domain.ChangePhaseRow{}, false, err
 	}
 	now, err := dbNow(ctx, tx)
@@ -286,6 +289,7 @@ func (s *Store) RecordChangePhase(ctx context.Context, in RecordChangeInput) (do
 	if err != nil {
 		return domain.ChangePhaseRow{}, false, err
 	}
+	// lock-order: one service row, the change's.
 	row, err := scanChangeRow(tx.QueryRow(ctx, `
 		INSERT INTO service_changes AS c
 		    (id, project_id, service_id, source, external_id, kind, phase, ref, url,

@@ -1,0 +1,1 @@
+async function e(e,t,n){let r=await e.json().catch(()=>null),i=r&&typeof r==`object`&&`error`in r&&typeof r.error==`string`?r.error.trim():``;return n&&e.status===n.status&&i===n.error?n.sentence:e.status===429?i||`Too many attempts. Try again later.`:e.status>=500||!i?t:i}export{e as t};

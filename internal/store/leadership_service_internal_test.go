@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // The fenced slice end to end on a long-lived session (FR-049): it commits its work, a second
@@ -49,7 +51,7 @@ func TestFencedRepairSliceCannotCommitAfterLosingTheLock(t *testing.T) {
 			session.Release()
 			session = nil
 		}
-		key = time.Now().UnixNano()
+		key = testdb.LockKey()
 		s, ok, err := st.TryBecomeLongLivedLeader(ctx, key, LeaderHolderScheduler)
 		if err != nil || !ok {
 			t.Fatalf("elect: %v ok=%v", err, ok)
@@ -123,7 +125,7 @@ func TestFencedSliceOnAnEmptyQueueIsCheap(t *testing.T) {
 		}},
 	} {
 		// A key per attempt keeps the attempts independent of each other.
-		key := time.Now().UnixNano() + 1
+		key := testdb.LockKey()
 		err := untilWithinBudget(t, ctx, lifecycleWriteBound, func(ctx context.Context) error {
 			key++
 			session, ok, err := st.TryBecomeLongLivedLeader(ctx, key, LeaderHolderScheduler)
@@ -178,11 +180,32 @@ func untilWithinBudgetIf(t *testing.T, ctx context.Context, budget time.Duration
 		started := time.Now()
 		err := attempt(ctx)
 		late := time.Since(started)
-		if err == nil || !isBudgetRefusal(err) || !ours(err) || late < budget || ctx.Err() != nil {
+		if err == nil || !isBudgetRefusal(err) || !ours(err) || (late < budget && !timeoutReportedAtBegin(err)) || ctx.Err() != nil {
 			return err
 		}
 		t.Logf("attempt %d refused after %v against a %v budget, again: %v", n, late, budget, err)
 	}
+}
+
+// timeoutReportedAtBegin reports a statement timeout answered to a BEGIN. A BEGIN carries no bound
+// of its own — an envelope's SET LOCALs come after it — so the timeout is the previous statement's:
+// when its timer fires as that statement ends, PostgreSQL reports it against the next command it
+// reads on the backend, which on a work connection the session keeps between fenced transactions is
+// the next transaction's BEGIN. It is the host's, early or not: at the gate's density the claim of a
+// repair slice answered `store: begin claim: store: begin fenced transaction: ERROR: canceling
+// statement due to statement timeout (SQLSTATE 57014)` within its first 100 ms, and the early
+// refusal was taken for a verdict (iter-0232 round 6 gates, once in forty runs).
+func timeoutReportedAtBegin(err error) bool {
+	if err == nil || !isStatementTimeout(err) {
+		return false
+	}
+	msg := err.Error()
+	for _, at := range []string{"begin fenced transaction: ", "begin lifecycle write: ", "begin repair batch: ", "begin claim: "} {
+		if i := strings.Index(msg, at); i >= 0 && strings.HasPrefix(msg[i+len(at):], "ERROR: ") {
+			return true
+		}
+	}
+	return false
 }
 
 // ── The repair queue under lifecycleWriteBound (iter-0227 item 8) ──────────────────────────────
@@ -371,11 +394,25 @@ type budgetLeader struct {
 	statements *atomic.Int32
 }
 
-func electBudgetLeader(t *testing.T, st *Store, ctx context.Context) *budgetLeader {
+func electBudgetLeader(t *testing.T, st *Store, _ context.Context) *budgetLeader {
 	t.Helper()
 	b := &budgetLeader{t: t, st: st, statements: countSliceStatements(t)}
-	if err := b.elect(ctx); err != nil {
-		t.Fatalf("leader session: %v", err)
+	// The election's own steps are bounded (the session bounds, the keepalives and the epoch write,
+	// each under the session bound), and a loaded host refuses them for that bound like any other
+	// budgeted step (iter-0232 round 6 gates: `leader session: store: leader session bounds: timeout:
+	// context deadline exceeded`). Such a refusal is the host's and the election runs again, on a
+	// context that only stops a hang; any other error is fatal. A retried slice re-elects through
+	// repairStepWithinBudget, which already runs a refused election again.
+	ectx := sliceLoopContext(t)
+	for n := 1; ; n++ {
+		err := b.elect(ectx)
+		if err == nil {
+			break
+		}
+		if !isBudgetRefusal(err) || ectx.Err() != nil {
+			t.Fatalf("leader session: %v", err)
+		}
+		t.Logf("election %d was refused for its bound on this host, again: %v", n, err)
 	}
 	t.Cleanup(func() {
 		if b.ls != nil {
@@ -390,7 +427,7 @@ func (b *budgetLeader) elect(ctx context.Context) error {
 		b.ls.Release()
 		b.ls = nil
 	}
-	b.key = time.Now().UnixNano()
+	b.key = testdb.LockKey()
 	ls, ok, err := b.st.TryBecomeLongLivedLeader(ctx, b.key, LeaderHolderScheduler)
 	if err != nil {
 		return err
@@ -413,10 +450,14 @@ func (b *budgetLeader) slice(ctx context.Context, rule sliceRule, each func(work
 		return sliceRefusalIsOurs(rule, worked, b.statements.Load(), err)
 	}, func(ctx context.Context, retry bool) error {
 		if retry {
+			if err := waitForARefusedForwardPass(ctx, b.st); err != nil {
+				return err
+			}
 			if err := b.elect(ctx); err != nil {
 				return fmt.Errorf("re-elect: %w", err)
 			}
 		}
+		warmPool(ctx, b.st)
 		b.statements.Store(0)
 		var err error
 		worked, err = run(ctx, b.ls)
@@ -426,6 +467,42 @@ func (b *budgetLeader) slice(ctx context.Context, rule sliceRule, each func(work
 		return err
 	})
 	return worked, err
+}
+
+// waitForARefusedForwardPass is the barrier behind a refused slice's forward pass, as
+// rearmRepairQueue is behind its claim. A slice cut by its client net closes its work connection,
+// and on a loaded host its backend may still be running — a backend that waits for a core notices
+// the closed socket only at its next write — holding the service_materialization row the forward
+// pass claimed FOR UPDATE. The forward pass claims with SKIP LOCKED, so the retry skipped that row
+// and answered "no work", and a caller that stops on "no work" (leaderSliceFor) stopped with the
+// service unmaterialized: `test setup: … is not sealed (sealed_through=<nil>)` (iter-0232 round 6,
+// reproduced by stopping the forward pass's backend). Locking every row here waits for such a
+// backend to end; the rows are released at once.
+func waitForARefusedForwardPass(ctx context.Context, st *Store) error {
+	tx, err := st.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("wait for a refused forward pass: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM service_materialization ORDER BY service_id FOR UPDATE`); err != nil {
+		return fmt.Errorf("wait for a refused forward pass: %w", err)
+	}
+	return nil
+}
+
+// warmPool leaves the pool a connection used a moment ago, before a slice takes its work connection.
+// A refused opening closes its work connection and a re-election takes a lock connection of its own,
+// so a retried slice found the pool empty and its claim opened a new connection inside its 100 ms
+// (lifecycleWriteBound) — about 100 ms alone at the gate's density, where a round trip took 17 ms
+// (p50) to 51 ms (p90), so the claim was refused on almost every attempt (iter-0232 round 6 gates:
+// `store: begin claim: store: acquire work connection: context deadline exceeded`, the commonest
+// refusal). A live service's pool is not idle like a test's; the pool hands out its most recently
+// used connection first. Failure here is not the test's concern: the slice then meets the pool as it
+// is.
+func warmPool(ctx context.Context, st *Store) {
+	wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, _ = st.pool.Exec(wctx, `SELECT 1`)
 }
 
 // repairSlice is RunServiceRepairSlice with a deadline `within` from each attempt's start.

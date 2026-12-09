@@ -696,7 +696,7 @@ var impactReaderAllowList = map[string]string{
 	// Creating path.
 	"api/handlers_incidents.go:(*Handler).createIncident:selector":             "creating path: the manual create's default impact and its log line",
 	"store/incidents.go:(*Store).CreateIncidentByPrincipal:selector":           "creating path: the principal door refuses an empty impact",
-	"store/incidents.go:(*Store).CreateIncidentBySystem:selector":              "creating path: the system door refuses a supplied impact",
+	"store/incidents.go:(*Store).OpenAutoIncidentOfTransition:selector":        "creating path: the reconciler's system door refuses a supplied impact",
 	"store/incidents.go:(*Store).createIncident:selector":                      "creating path: the INSERT's impact parameter",
 	"store/incidents.go:(*Store).createIncident:sql-literal":                   "creating path: the INSERT names impact (and reads default_incident_impact)",
 	"store/incidents.go:(*Store).createIncident:incidentColumns":               "creating path: RETURNING the created row",

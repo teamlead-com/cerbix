@@ -23,7 +23,7 @@ func (d *inDB) setEncoding(enc string) {
 	ts.Storm = domain.TelephonyStorm{PerIncidentPerHour: 1000, PerNumberPerHour: 1000}
 	ts.SMSEncoding = enc
 	ts.Normalize()
-	if err := d.st.SaveTelephonySettings(d.ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}); err != nil {
+	if err := d.st.SaveTelephonySettings(d.ctx, ts, domain.TelephonySaveOptions{ConfirmUnroutable: true}, fixtureAuditActor); err != nil {
 		d.t.Fatalf("save telephony settings: %v", err)
 	}
 	d.key = d.routeKey()

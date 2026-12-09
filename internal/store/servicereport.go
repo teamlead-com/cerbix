@@ -946,17 +946,28 @@ func (s *Store) UpsertServiceSLATarget(ctx context.Context, projectID, serviceID
 	if _, ok := sla.WindowByName(window); !ok {
 		return fmt.Errorf("store: unknown SLA window %q", window)
 	}
-	tag, err := s.pool.Exec(ctx, `
-		INSERT INTO sla_targets (service_id, window_name, objective)
-		SELECT s.id, $3, $4 FROM services s WHERE s.id = $1 AND s.project_id = $2
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("store: begin upsert service SLA target: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The service FOR KEY SHARE before its target (iter-0232 round 6, item 10). The statement below
+	// read the service unlocked and met it again only at its foreign key: a deletion of the service
+	// that committed in between made the insert 23503, answered 500. A service gone, or not of the
+	// project, is ErrNotFound, as before.
+	if err := keyShareServiceInProjectTx(ctx, tx, projectID, serviceID); err != nil {
+		return err
+	}
+	// lock-order: one service row, the target's.
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO sla_targets (service_id, window_name, objective) VALUES ($1, $2, $3)
 		ON CONFLICT (service_id, window_name) WHERE service_id IS NOT NULL
 		DO UPDATE SET objective = EXCLUDED.objective, updated_at = now()`,
-		serviceID, projectID, window, objective)
-	if err != nil {
+		serviceID, window, objective); err != nil {
 		return fmt.Errorf("store: upsert service SLA target: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("store: commit service SLA target: %w", err)
 	}
 	return nil
 }

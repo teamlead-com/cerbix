@@ -28,8 +28,14 @@ func TestScenarioIsEncryptedAtRestAndReadPerMode(t *testing.T) {
 	}
 	st.WithCipher(cipher)
 
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	m, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "checkout journey", Type: domain.MonitorSynthetic,
@@ -90,8 +96,14 @@ func TestScenarioSurvivesAPartialUpdate(t *testing.T) {
 	cipher, _ := secret.New(key)
 	st.WithCipher(cipher)
 
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	m, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "journey", Type: domain.MonitorSynthetic,
@@ -122,10 +134,16 @@ func TestScenarioSurvivesAPartialUpdate(t *testing.T) {
 // is the point: a service must not go down for an unset variable.
 func TestScenarioWriteRefusedWithoutAnAtRestKey(t *testing.T) {
 	st, ctx := outboxTestStore(t) // no WithCipher: this is a keyless instance
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
-	_, err := st.CreateMonitor(ctx, domain.Monitor{
+	_, err = st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "journey", Type: domain.MonitorSynthetic,
 		IntervalSeconds: 60, TimeoutSeconds: 30, Enabled: true,
@@ -149,8 +167,14 @@ func TestScenarioWriteRefusedWithoutAnAtRestKey(t *testing.T) {
 // turns on — reports rather than fails.
 func TestBackfillMonitorConfigEncIsIdempotent(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	// Write the legacy shape directly: a monitor created before stage 1 existed.
 	var id string

@@ -429,12 +429,12 @@ func TestPhoneQuotaConcurrentDeliveriesOneUnitLeft(t *testing.T) {
 	inputs := make([]domain.PhoneReserveInput, n)
 	for i := 0; i < n; i++ {
 		u := phoneUser(t, w.st, w.ctx, fmt.Sprintf("p13-%d@example.com", i))
-		if _, err := w.st.CreateProjectMembership(w.ctx, w.plain, u, domain.RoleEditor); err != nil {
+		if _, err := w.st.CreateProjectMembership(w.ctx, w.plain, u, domain.RoleEditor, fixtureActor); err != nil {
 			t.Fatal(err)
 		}
 		number := fmt.Sprintf("+1555010%04d", 100+i)
 		code := mustSetPhone(t, w.st, w.ctx, u, number)
-		if _, err := w.st.VerifyUserPhone(w.ctx, u, code); err != nil {
+		if _, err := w.st.VerifyUserPhone(w.ctx, u, code, fixtureActor); err != nil {
 			t.Fatal(err)
 		}
 		ch, err := w.st.CreatePhoneChannel(w.ctx, domain.NotificationChannel{ProjectID: w.plain, Type: domain.ChannelSMS,
@@ -631,7 +631,7 @@ func TestPhoneQuotaVerificationCodes(t *testing.T) {
 	}
 	u := phoneUser(t, w.st, w.ctx, "ada@example.com")
 	c := domain.PhoneQuotaCharge{Instance: true, Kind: qSMS, Amount: 1}
-	if _, code, err := w.st.SetUserPhone(w.ctx, u, "+15550100201", &c); err != nil || code == "" {
+	if _, code, err := w.st.SetUserPhone(w.ctx, u, "+15550100201", fixtureActor, &c); err != nil || code == "" {
 		t.Fatalf("a person's code: %v", err)
 	}
 	if c.Month.IsZero() || w.usage(t, qI, "", qSMS) != 1 || w.usage(t, qP, w.plain, qSMS) != 0 {
@@ -663,7 +663,7 @@ func TestPhoneQuotaVerificationCodes(t *testing.T) {
 	}
 	// A new number refused by the quota leaves the stored number as it was.
 	c = domain.PhoneQuotaCharge{Instance: true, Kind: qSMS, Amount: 1}
-	if _, _, err := w.st.SetUserPhone(w.ctx, u, "+15550100202", &c); !errors.Is(err, domain.ErrPhoneQuotaExceeded) {
+	if _, _, err := w.st.SetUserPhone(w.ctx, u, "+15550100202", fixtureActor, &c); !errors.Is(err, domain.ErrPhoneQuotaExceeded) {
 		t.Fatalf("a new number on a spent quota: %v", err)
 	}
 	if w.count(t, `SELECT count(*) FROM user_phones WHERE user_id = $1 AND number_masked LIKE '%0201'`, u) != 1 {
@@ -760,11 +760,11 @@ func TestPhoneQuotaWarningsClaimedOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	padmin := phoneUser(t, w.st, w.ctx, "dara@example.com")
-	if _, err := w.st.CreateProjectMembership(w.ctx, w.plain, padmin, domain.RoleProjectAdmin); err != nil {
+	if _, err := w.st.CreateProjectMembership(w.ctx, w.plain, padmin, domain.RoleProjectAdmin, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	other := phoneUser(t, w.st, w.ctx, "lee@example.com") // a project admin of ANOTHER project
-	if _, err := w.st.CreateProjectMembership(w.ctx, w.withBlk, other, domain.RoleProjectAdmin); err != nil {
+	if _, err := w.st.CreateProjectMembership(w.ctx, w.withBlk, other, domain.RoleProjectAdmin, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	claim := func() []domain.PhoneQuotaWarning {
@@ -929,5 +929,94 @@ func claimAllPhoneQuotaWarnings(st *Store, ctx context.Context) ([]domain.PhoneQ
 			return out, err
 		}
 		out = append(out, w)
+	}
+}
+
+// iter-0232 round 2 (defect 13): a claim nobody received is given back — `warned` returns to what it
+// held before the claim, and the next claim hands out the same warning — but only while the counter
+// still holds the claimed level: a verdict reached since (a later claim, a limit judged anew) stands.
+// A claim comes with its recipients, read in its own transaction, and one whose context ended before
+// its commit is not claimed.
+func TestPhoneQuotaWarningReleaseGivesTheClaimBack(t *testing.T) {
+	w := newQuotaWorld(t)
+	gadmin := phoneUser(t, w.st, w.ctx, "root@example.com")
+	if _, err := w.st.pool.Exec(w.ctx, `UPDATE users SET is_global_admin = true WHERE id = $1`, gadmin); err != nil {
+		t.Fatal(err)
+	}
+	w.limits(t, qn(10), nil, nil, nil)
+	w.preset(t, qI, "", qSMS, 8)
+	claimOne := func() domain.PhoneQuotaWarning {
+		t.Helper()
+		c, ok, err := w.st.ClaimPhoneQuotaWarning(w.ctx)
+		if err != nil || !ok {
+			t.Fatalf("claim: ok %v, err %v", ok, err)
+		}
+		return c
+	}
+	release := func(c domain.PhoneQuotaWarning) bool {
+		t.Helper()
+		ok, err := w.st.ReleasePhoneQuotaWarning(w.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+
+	c := claimOne()
+	if c.Level != 80 || c.Prior != 0 || len(c.Recipients) != 1 || c.Recipients[0] != "root@example.com" {
+		t.Fatalf("claimed %+v", c)
+	}
+	if !release(c) {
+		t.Fatal("a claim nobody changed was not given back")
+	}
+	if r := w.counter(t, qI, "", qSMS); r.warned != nil {
+		t.Fatalf("warned = %v after the claim was given back; want none", *r.warned)
+	}
+	if again := claimOne(); again.Level != 80 || again.Prior != 0 {
+		t.Fatalf("after a give-back the claim handed out %+v; want the 80 %% warning again", again)
+	}
+
+	// The 100 % warning over a sent 80 %: given back to 80.
+	w.preset(t, qI, "", qSMS, 10)
+	c100 := claimOne()
+	if c100.Level != 100 || c100.Prior != 80 {
+		t.Fatalf("claimed %+v; want 100 over 80", c100)
+	}
+	if !release(c100) {
+		t.Fatal("the 100 % claim was not given back")
+	}
+	if r := w.counter(t, qI, "", qSMS); r.warned == nil || *r.warned != 80 {
+		t.Fatalf("warned = %v after the 100 %% claim was given back; want 80", r.warned)
+	}
+
+	// A verdict reached since the claim stands: the 80 % claim's give-back does not undo a 100.
+	w.preset(t, qI, "", qSMS, 8)
+	if _, err := w.st.pool.Exec(w.ctx, `UPDATE phone_quota_usage SET warned = NULL WHERE scope_kind = 'instance'`); err != nil {
+		t.Fatal(err)
+	}
+	c80 := claimOne()
+	if _, err := w.st.pool.Exec(w.ctx, `UPDATE phone_quota_usage SET warned = 100 WHERE scope_kind = 'instance'`); err != nil {
+		t.Fatal(err)
+	}
+	if release(c80) {
+		t.Fatal("a give-back undid the 100 % verdict reached after its claim")
+	}
+	if r := w.counter(t, qI, "", qSMS); r.warned == nil || *r.warned != 100 {
+		t.Fatalf("warned = %v; want the 100 that came after the claim", r.warned)
+	}
+
+	// A claim whose context ended before its commit is not claimed.
+	if _, err := w.st.pool.Exec(w.ctx, `UPDATE phone_quota_usage SET warned = NULL WHERE scope_kind = 'instance'`); err != nil {
+		t.Fatal(err)
+	}
+	stopped, stop := context.WithCancel(w.ctx)
+	phoneQuotaClaimBeforeCommit = func(context.Context) { stop() }
+	t.Cleanup(func() { phoneQuotaClaimBeforeCommit = nil })
+	if _, ok, err := w.st.ClaimPhoneQuotaWarning(stopped); err == nil || ok {
+		t.Fatalf("a claim stopped before its commit: ok %v, err %v; want an error and no claim", ok, err)
+	}
+	phoneQuotaClaimBeforeCommit = nil
+	if r := w.counter(t, qI, "", qSMS); r.warned != nil {
+		t.Fatalf("warned = %v after a claim stopped before its commit; want none", *r.warned)
 	}
 }

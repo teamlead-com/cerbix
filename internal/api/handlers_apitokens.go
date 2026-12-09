@@ -65,7 +65,7 @@ func (h *Handler) listApiTokens(w http.ResponseWriter, r *http.Request) {
 	for i := range tokens {
 		tokens[i].CreatedByEmail = emails[tokens[i].CreatedBy]
 	}
-	writeJSON(w, http.StatusOK, tokens)
+	writeJSON(w, http.StatusOK, emptyIfNil(tokens))
 }
 
 // refuseTokenPrincipal answers 403 to any principal authenticated by a token — a cbx_ token or an
@@ -106,7 +106,7 @@ func (h *Handler) createApiToken(w http.ResponseWriter, r *http.Request) {
 		// inside authz.Can. Immutable after create: there is no route that changes it.
 		Actions []string `json:"actions"`
 	}
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || !h.optionalIDs(w, &body.ProjectID) {
 		return
 	}
 	if !textWithin(w, domain.TextFieldName, body.Name, domain.TokenNameMax) { // FR-046, stored as sent
@@ -141,18 +141,25 @@ func (h *Handler) createApiToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	plaintext := generateTokenSecret()
-	created, err := h.store.CreateApiToken(r.Context(), tok, store.HashToken(plaintext))
+	created, err := h.store.CreateApiToken(r.Context(), tok, store.HashToken(plaintext), h.requestActor(r))
 	var changeErr *domain.ChangeError
 	if errors.As(err, &changeErr) {
 		// The store's own catalogue check (`action_unknown`), the second line behind the one above.
 		writeError(w, http.StatusBadRequest, changeErr.Error())
 		return
 	}
+	if errors.Is(err, store.ErrProjectNotInOrganization) { // deleted since the check above (round 7, step 9)
+		writeError(w, http.StatusBadRequest, "project is not in this organization")
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) { // the organization: a global admin names any
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	if err != nil {
 		h.serverError(w, "create_api_token", err)
 		return
 	}
-	h.audit(r, orgID, "token.create", tokenAuditTarget(created))
 	h.logEvent(r, "api_token_issued", "token_id", created.ID, "name", created.Name, "org_id", orgID)
 	// The only response that ever carries the secret.
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -184,11 +191,13 @@ func (h *Handler) deleteApiToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
-	if err := h.store.DeleteApiToken(r.Context(), tok.ID); err != nil {
+	if err := h.store.DeleteApiToken(r.Context(), tok.ID, h.requestActor(r)); err != nil {
+		if targetGone(w, err) { // deleted after the access check (iter-0232 round 7)
+			return
+		}
 		h.serverError(w, "delete_api_token", err)
 		return
 	}
-	h.audit(r, tok.OrgID, "token.delete", tok.Name)
 	h.logEvent(r, "api_token_revoked", "token_id", tok.ID, "name", tok.Name, "org_id", tok.OrgID)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -219,19 +228,6 @@ func validateTokenActions(tok domain.ApiToken) error {
 
 // tokenErrActionNotGranted refuses an allow-list entry the token's role does not grant.
 const tokenErrActionNotGranted = "action_not_granted"
-
-// tokenAuditTarget is the `token.create` audit row's target text: `<role> · <name>`, plus the
-// allow-list when one was given (D12: the list is visible in the audit row).
-func tokenAuditTarget(t domain.ApiToken) string {
-	target := string(t.Role) + " · " + t.Name
-	if t.Actions != nil {
-		target += " · actions: " + strings.Join(t.Actions, ",")
-		if len(t.Actions) == 0 {
-			target += "(none)"
-		}
-	}
-	return target
-}
 
 // generateTokenSecret returns a new bearer secret with a recognizable prefix.
 func generateTokenSecret() string {

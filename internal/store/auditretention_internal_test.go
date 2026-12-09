@@ -23,7 +23,7 @@ func TestAuditRetentionPostgreSQLMatrix(t *testing.T) {
 		resetAuditRetentionTestData(t, st, ctx)
 		orgID := insertAuditRetentionOrg(t, st, ctx)
 
-		session, acquired, err := st.TryBecomeLeaderSession(ctx, AuditRetentionMaintenanceLockKey)
+		session, acquired, err := st.TryBecomeLeaderSession(ctx, st.lockKeys.auditRetention)
 		if err != nil || !acquired {
 			t.Fatalf("acquire retention owner: acquired=%v err=%v", acquired, err)
 		}
@@ -147,7 +147,7 @@ func TestAuditRetentionPostgreSQLMatrix(t *testing.T) {
 		}
 		defer other.Close()
 
-		owner, acquired, err := leaderSessionForTest(t, st, ctx, AuditRetentionMaintenanceLockKey)
+		owner, acquired, err := leaderSessionForTest(t, st, ctx, st.lockKeys.auditRetention)
 		if err != nil || !acquired {
 			t.Fatalf("first node acquire: acquired=%v err=%v", acquired, err)
 		}
@@ -173,7 +173,7 @@ func TestAuditRetentionPostgreSQLMatrix(t *testing.T) {
 		}
 		defer other.Close()
 
-		owner, acquired, err := leaderSessionForTest(t, st, ctx, AuditRetentionMaintenanceLockKey)
+		owner, acquired, err := leaderSessionForTest(t, st, ctx, st.lockKeys.auditRetention)
 		if err != nil || !acquired {
 			t.Fatalf("first node acquire: acquired=%v err=%v", acquired, err)
 		}

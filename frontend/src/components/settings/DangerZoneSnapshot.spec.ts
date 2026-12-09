@@ -177,6 +177,8 @@ describe("DangerZonePanel · the dialog's snapshot (iter-0220 review)", () => {
     expect(dialog(w).text()).toContain("Delete project “Project A”?");
   });
 
+  // iter-0232 round 4, item 13: the failure is said in the panel's own sentence, never the thrown error's
+  // text (a rejected request's is the browser's words).
   it("a deletion that throws ends Deleting… and shows the failure", async () => {
     const w = mount(DangerZonePanel);
     const del = deferred<string>();
@@ -188,7 +190,8 @@ describe("DangerZonePanel · the dialog's snapshot (iter-0220 review)", () => {
     del.reject(new Error("network down"));
     await flushPromises();
     expect(vm(w).busy, "never stuck on Deleting…").toBe(false);
-    expect(w.text()).toContain("network down");
+    expect(w.text()).toContain("Could not delete the project.");
+    expect(w.text(), "never the error's own text").not.toContain("network down");
     expect(buttonOf(w, "Delete project")!.element.disabled, "it can be tried again").toBe(false);
   });
 

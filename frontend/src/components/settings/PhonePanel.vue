@@ -40,6 +40,7 @@
 //   "Not saved:" (2q), and a 5xx or no answer the SPA's own line.
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { api } from "@/api/client";
+import { refused } from "@/lib/apiResult";
 import {
   CODE_SEND_FAILED as SEND_FAILED,
   CODE_SEND_LIMITED as SEND_LIMITED,
@@ -203,7 +204,7 @@ async function sendCode(via: CodeVia) {
   try {
     const body = via === "voice" ? { number: typed.value, via } : { number: typed.value };
     const res = await api.PUT("/api/v1/me/phone", { body });
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       await sendRefused(res.error, via);
       return;
     }
@@ -233,7 +234,7 @@ async function resendCode(via: CodeVia) {
       via === "voice"
         ? await api.POST("/api/v1/me/phone/verify/send", { body: { via } })
         : await api.POST("/api/v1/me/phone/verify/send");
-    if (res.error || !res.response.ok) {
+    if (refused(res)) {
       await sendRefused(res.error, via);
       return;
     }
@@ -255,7 +256,7 @@ async function verify() {
   clearLines();
   try {
     const res = await api.POST("/api/v1/me/phone/verify", { body: { code: code.value.trim() } });
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       const answer = codeAnswer(phoneErrorReason(res.error), runningVia.value);
       if (answer) {
         codeError.value = answer.line;
@@ -302,7 +303,7 @@ async function removeNumber() {
   removeError.value = "";
   try {
     const res = await api.DELETE("/api/v1/me/phone");
-    if (res.error || !res.response.ok) {
+    if (refused(res)) {
       removeError.value = phoneErrorMessage(res.error, REMOVE_FAILED);
       return;
     }
@@ -331,7 +332,7 @@ async function saveLanguage() {
   languageError.value = "";
   try {
     const res = await api.PATCH("/api/v1/me/phone/preferences", { body: { language: chosen } });
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       languageError.value = phoneErrorMessage(res.error, LANGUAGE_FAILED);
       language.value = session.phone?.language ?? "";
       return;
@@ -400,7 +401,7 @@ async function writeQuiet(body: { tz: string; start: string; end: string } | nul
   quietSaved.value = false;
   try {
     const res = await api.PATCH("/api/v1/me/phone/preferences", { body: { quiet_hours: body } });
-    if (res.error || !res.data) {
+    if (refused(res) || !res.data) {
       // The form keeps what was typed; the stored window is unchanged (2q).
       quietError.value = quietHoursSaveError(res.error);
       if (res.response?.status === 404) await session.fetchMe();

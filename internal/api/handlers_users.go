@@ -2,7 +2,6 @@ package api
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -17,10 +16,18 @@ func (h *Handler) listAllUsers(w http.ResponseWriter, r *http.Request) {
 	if !h.requireGlobalAdmin(w, r) {
 		return
 	}
-	users, err := h.store.ListAllUsers(r.Context(), strings.TrimSpace(r.URL.Query().Get("q")))
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if unstorableText(q) { // refused here, not by the database (iter-0232 round 5)
+		writeError(w, http.StatusBadRequest, unstorableTextSentence)
+		return
+	}
+	users, err := h.store.ListAllUsers(r.Context(), q)
 	if err != nil {
 		h.serverError(w, "list_users", err)
 		return
+	}
+	if users == nil {
+		users = []domain.AdminUser{} // a search nobody matches: [], never null (iter-0232 round 4)
 	}
 	writeJSON(w, http.StatusOK, users)
 }
@@ -73,7 +80,7 @@ func (h *Handler) updateAdminUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := h.store.SetGlobalAdmin(r.Context(), userID, *body.IsGlobalAdmin); err != nil {
+	if err := h.store.SetGlobalAdminByPrincipal(r.Context(), userID, *body.IsGlobalAdmin, h.requestActor(r)); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not found")
 			return
@@ -81,7 +88,6 @@ func (h *Handler) updateAdminUser(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "set_global_admin", err)
 		return
 	}
-	h.audit(r, "", "user.global_admin", fmt.Sprintf("%s · user %s → %v", u.Email, userID, *body.IsGlobalAdmin))
 	h.logEvent(r, "user_global_admin_changed", "target_user_id", userID, "email", u.Email, "is_global_admin", *body.IsGlobalAdmin)
 	u.IsGlobalAdmin = *body.IsGlobalAdmin
 	writeJSON(w, http.StatusOK, u)
@@ -128,7 +134,7 @@ func (h *Handler) deleteAdminUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := h.store.DeleteUser(r.Context(), userID); err != nil {
+	if err := h.store.DeleteUser(r.Context(), userID, h.requestActor(r)); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not found")
 			return
@@ -136,7 +142,6 @@ func (h *Handler) deleteAdminUser(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "delete_user", err)
 		return
 	}
-	h.audit(r, "", "user.delete", u.Email+" · user "+userID)
 	h.logEvent(r, "user_deleted", "target_user_id", userID, "email", u.Email)
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -18,7 +18,7 @@ func TestApiTokenActionsRoundTripAndAreValidatedOnCreate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	plain, err := st.CreateApiToken(ctx, domain.ApiToken{OrgID: org.ID, Name: "plain", Role: domain.RoleEditor}, HashToken("s1"))
+	plain, err := st.CreateApiToken(ctx, domain.ApiToken{OrgID: org.ID, Name: "plain", Role: domain.RoleEditor}, HashToken("s1"), fixtureActor)
 	if err != nil {
 		t.Fatalf("create listless token: %v", err)
 	}
@@ -27,7 +27,7 @@ func TestApiTokenActionsRoundTripAndAreValidatedOnCreate(t *testing.T) {
 	}
 
 	ci, err := st.CreateApiToken(ctx, domain.ApiToken{OrgID: org.ID, Name: "ci", Role: domain.RoleEditor,
-		Actions: []string{"gate:evaluate", "change:record"}}, HashToken("s2"))
+		Actions: []string{"gate:evaluate", "change:record"}}, HashToken("s2"), fixtureActor)
 	if err != nil {
 		t.Fatalf("create CI token: %v", err)
 	}
@@ -60,7 +60,7 @@ func TestApiTokenActionsRoundTripAndAreValidatedOnCreate(t *testing.T) {
 
 	// An unknown action is refused by name, and nothing is written.
 	_, err = st.CreateApiToken(ctx, domain.ApiToken{OrgID: org.ID, Name: "bad", Role: domain.RoleEditor,
-		Actions: []string{"gate:evaluate", "not:an:action"}}, HashToken("s3"))
+		Actions: []string{"gate:evaluate", "not:an:action"}}, HashToken("s3"), fixtureActor)
 	var ce *domain.ChangeError
 	if !errors.As(err, &ce) || ce.Code != domain.ChangeErrActionUnknown || ce.Field != "actions" {
 		t.Fatalf("unknown action: got %v, want action_unknown on actions", err)

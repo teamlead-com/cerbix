@@ -298,11 +298,19 @@ func (s *Store) ListDeadOutbox(ctx context.Context, limit int) ([]domain.OutboxE
 //
 // It is bounded in time (D-0293): see inBoundedOutboxReplayTx. ErrOutboxReplayTimeout when a bound
 // ended it, having changed no row.
-func (s *Store) ReplayDeadOutbox(ctx context.Context, id string) (int, error) {
+//
+// Its `outbox.replay` audit row (instance-level) is written in its transaction, naming the actor and
+// what the replay did (iter-0232 round 7, step 13). A replay that finds no dead event writes nothing.
+func (s *Store) ReplayDeadOutbox(ctx context.Context, id string, actor AuditActor) (int, error) {
+	if err := actor.valid(); err != nil {
+		return 0, err
+	}
 	var n int64
 	err := s.inBoundedOutboxReplayTx(ctx, "replay dead outbox", func(tctx context.Context, tx pgx.Tx) (err error) {
-		n, err = replayDeadOutboxTx(tctx, tx, id)
-		return err
+		if n, err = s.replayDeadOutboxTx(tctx, tx, id, actor); err != nil || n == 0 {
+			return err
+		}
+		return insertAuditTx(tctx, tx, "", actor, "outbox.replay", OutboxReplayAuditTarget(id, int(n)))
 	})
 	if err != nil {
 		return 0, err
@@ -315,9 +323,12 @@ func (s *Store) ReplayDeadOutbox(ctx context.Context, id string) (int, error) {
 
 // replayDeadOutboxTx is ReplayDeadOutbox's work inside tx: the replay lock, then the one statement.
 // It returns the number of rows set pending.
-func replayDeadOutboxTx(ctx context.Context, tx pgx.Tx, id string) (int64, error) {
-	if err := lockOutboxReplay(ctx, tx, false); err != nil {
+func (s *Store) replayDeadOutboxTx(ctx context.Context, tx pgx.Tx, id string, actor AuditActor) (int64, error) {
+	if err := s.lockOutboxReplay(ctx, tx, false); err != nil {
 		return 0, fmt.Errorf("store: replay dead outbox: %w", err)
+	}
+	if err := keyShareActorTx(ctx, tx, actor); err != nil {
+		return 0, err
 	}
 	// The claimable class is restored from the IMMUTABLE fenced column — a fenced
 	// row replays as 'pending_fenced', never legacy 'pending' (the demotion CHECK
@@ -352,11 +363,19 @@ func replayDeadOutboxTx(ctx context.Context, tx pgx.Tx, id string) (int64, error
 // settling is parking dead right now is in the set this replay releases.
 //
 // It is bounded in time as ReplayDeadOutbox is (D-0293): see inBoundedOutboxReplayTx.
-func (s *Store) ReplayAllDeadOutbox(ctx context.Context) (int, error) {
+//
+// Its `outbox.replay_all` audit row (instance-level) is written in its transaction, naming the actor
+// and the count, zero included (iter-0232 round 7, step 13).
+func (s *Store) ReplayAllDeadOutbox(ctx context.Context, actor AuditActor) (int, error) {
+	if err := actor.valid(); err != nil {
+		return 0, err
+	}
 	var n int64
 	err := s.inBoundedOutboxReplayTx(ctx, "replay all dead outbox", func(tctx context.Context, tx pgx.Tx) (err error) {
-		n, err = replayAllDeadOutboxTx(tctx, tx)
-		return err
+		if n, err = s.replayAllDeadOutboxTx(tctx, tx, actor); err != nil {
+			return err
+		}
+		return insertAuditTx(tctx, tx, "", actor, "outbox.replay_all", OutboxReplayAllAuditTarget(int(n)))
 	})
 	if err != nil {
 		return 0, err
@@ -365,9 +384,12 @@ func (s *Store) ReplayAllDeadOutbox(ctx context.Context) (int, error) {
 }
 
 // replayAllDeadOutboxTx is ReplayAllDeadOutbox's work inside tx: the replay lock, then the statement.
-func replayAllDeadOutboxTx(ctx context.Context, tx pgx.Tx) (int64, error) {
-	if err := lockOutboxReplay(ctx, tx, false); err != nil {
+func (s *Store) replayAllDeadOutboxTx(ctx context.Context, tx pgx.Tx, actor AuditActor) (int64, error) {
+	if err := s.lockOutboxReplay(ctx, tx, false); err != nil {
 		return 0, fmt.Errorf("store: replay all dead outbox: %w", err)
+	}
+	if err := keyShareActorTx(ctx, tx, actor); err != nil {
+		return 0, err
 	}
 	// Same class restoration as ReplayDeadOutbox, for every dead row at once.
 	tag, err := tx.Exec(ctx, `
@@ -553,7 +575,7 @@ func (s *Store) SettleHeldOutbox(ctx context.Context, id, claimToken string, hel
 		return domain.HeldSettlement{}, fmt.Errorf("store: settle held outbox: begin: %w", err)
 	}
 	defer rollbackDetached(ctx, tx)
-	out, err := settleHeldOutboxTx(ctx, tx, id, claimToken, heldTargets, holdingIDs)
+	out, err := s.settleHeldOutboxTx(ctx, tx, id, claimToken, heldTargets, holdingIDs)
 	if err != nil {
 		return domain.HeldSettlement{}, err
 	}
@@ -565,8 +587,8 @@ func (s *Store) SettleHeldOutbox(ctx context.Context, id, claimToken string, hel
 
 // settleHeldOutboxTx is SettleHeldOutbox's work inside tx: the replay lock, shared, then the one
 // statement that settles.
-func settleHeldOutboxTx(ctx context.Context, tx pgx.Tx, id, claimToken string, heldTargets int, holdingIDs []string) (domain.HeldSettlement, error) {
-	if err := lockOutboxReplay(ctx, tx, true); err != nil {
+func (s *Store) settleHeldOutboxTx(ctx context.Context, tx pgx.Tx, id, claimToken string, heldTargets int, holdingIDs []string) (domain.HeldSettlement, error) {
+	if err := s.lockOutboxReplay(ctx, tx, true); err != nil {
 		return domain.HeldSettlement{}, fmt.Errorf("store: settle held outbox: %w", err)
 	}
 	if holdingIDs == nil {
@@ -674,17 +696,14 @@ var outboxReplayBeforeCommit func(ctx context.Context, tx pgx.Tx)
 // A bound that ends it — lock_timeout (55P03), statement_timeout (57014) or the client net — answers
 // ErrOutboxReplayTimeout. A caller whose context has ended gets its own error, never the sentinel, and
 // no commit is sent for it: the context check before the commit closes the window BEFORE the commit,
-// so a replay whose request is gone by then changes no row (and the handler writes no audit row). AFTER
-// the commit the handler writes the audit row on a context of its own (api's audit helper: detached
-// from the request's cancellation, bounded by auditWriteTimeout), so a request that leaves right after
-// the commit is still audited. The act and its audit row are two transactions, not one: a failure of
-// the audit write itself — the database gone, the bound reached — still leaves a committed replay
-// without its row, logged as audit_record_failed. The rollback runs on a context of its own
+// so a replay whose request is gone by then changes no row. The replay's audit row is one of fn's
+// statements (iter-0232 round 7, step 13): the replay and its row commit together or not at all, and
+// the row's insert is bounded like the replay's statement. The rollback runs on a context of its own
 // (rollbackDetached), so it is sent even then.
 func (s *Store) inBoundedOutboxReplayTx(ctx context.Context, op string, fn func(context.Context, pgx.Tx) error) error {
 	tctx, cancel := context.WithTimeout(ctx, outboxReplayClientNet)
 	defer cancel()
-	tx, err := s.pool.BeginTx(tctx, outboxReplayTxOptions)
+	tx, err := beginTxUnder(tctx, s.pool, outboxReplayTxOptions)
 	if err != nil {
 		return outboxReplayTimeoutOr(ctx, tctx, fmt.Errorf("store: %s: begin: %w", op, err))
 	}
@@ -763,12 +782,12 @@ var outboxReplayTxOptions = pgx.TxOptions{IsoLevel: pgx.ReadCommitted}
 // transaction's first statement's, which is the lock statement itself, taken BEFORE the wait; the
 // statement after the lock would then decide by the state from before the other side committed, and
 // the strand above reopens (TestTheReplayLockHoldsUnderARepeatableReadDefault).
-func lockOutboxReplay(ctx context.Context, tx pgx.Tx, shared bool) error {
+func (s *Store) lockOutboxReplay(ctx context.Context, tx pgx.Tx, shared bool) error {
 	q := `SELECT pg_advisory_xact_lock($1)`
 	if shared {
 		q = `SELECT pg_advisory_xact_lock_shared($1)`
 	}
-	if _, err := tx.Exec(ctx, q, outboxReplayLockKey); err != nil {
+	if _, err := tx.Exec(ctx, q, s.lockKeys.outboxReplay); err != nil {
 		return fmt.Errorf("outbox replay lock: %w", err)
 	}
 	return nil

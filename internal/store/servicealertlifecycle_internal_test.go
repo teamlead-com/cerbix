@@ -54,7 +54,7 @@ func TestDeletingAFiringServiceClosesItsAnnouncementOnce(t *testing.T) {
 		t.Fatalf("expected exactly one onset, got %+v", onset)
 	}
 
-	if err := st.DeleteService(ctx, f.projectID, f.serviceID); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, f.serviceID, fixtureActor); err != nil {
 		t.Fatalf("delete service: %v", err)
 	}
 
@@ -130,7 +130,7 @@ func TestDeletingAQuietServiceAnnouncesNothing(t *testing.T) {
 	if got := burnEvalOnce(t, st, ctx); got.Onsets != 0 {
 		t.Fatalf("onsets = %d, want a quiet service", got.Onsets)
 	}
-	if err := st.DeleteService(ctx, f.projectID, f.serviceID); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, f.serviceID, fixtureActor); err != nil {
 		t.Fatalf("delete service: %v", err)
 	}
 	if events := allServiceAlerts(t, st, ctx); len(events) != 0 {
@@ -153,21 +153,12 @@ func TestAFailedDeletionAnnouncesNothing(t *testing.T) {
 
 	// A trigger that refuses the DELETE. It stands in for every way the removal can fail after the
 	// close is staged — a RESTRICT reference, a serialization failure, a lost connection.
-	if _, err := st.pool.Exec(ctx, `
-		CREATE OR REPLACE FUNCTION refuse_service_delete() RETURNS trigger AS $$
-		BEGIN RAISE EXCEPTION 'refused by test'; END; $$ LANGUAGE plpgsql;
-		CREATE TRIGGER refuse_service_delete_trg BEFORE DELETE ON services
-		    FOR EACH ROW EXECUTE FUNCTION refuse_service_delete();`); err != nil {
-		t.Fatalf("install refusing trigger: %v", err)
-	}
-	defer func() {
-		if _, err := st.pool.Exec(ctx,
-			`DROP TRIGGER IF EXISTS refuse_service_delete_trg ON services`); err != nil {
-			t.Fatalf("drop trigger: %v", err)
-		}
-	}()
+	// The trigger is this test's own and refuses the deletion of this test's service alone
+	// (testtrigger_internal_test.go).
+	plantTrigger(t, st, ctx, "test_refuse_service_delete", "BEFORE DELETE", "services",
+		"OLD.id = "+sqlLiteral(f.serviceID)+"::uuid", "RAISE EXCEPTION 'refused by test'")
 
-	if err := st.DeleteService(ctx, f.projectID, f.serviceID); err == nil {
+	if err := st.DeleteService(ctx, f.projectID, f.serviceID, fixtureActor); err == nil {
 		t.Fatal("the refused deletion reported success")
 	}
 
@@ -202,7 +193,7 @@ func TestAnOldWorkerNeitherClaimsNorBurnsAServiceAlert(t *testing.T) {
 	if got := burnEvalOnce(t, st, ctx); got.Onsets != 1 {
 		t.Fatalf("onsets = %d, want the rule to fire", got.Onsets)
 	}
-	if err := st.DeleteService(ctx, f.projectID, f.serviceID); err != nil {
+	if err := st.DeleteService(ctx, f.projectID, f.serviceID, fixtureActor); err != nil {
 		t.Fatalf("delete service: %v", err)
 	}
 	if events := allServiceAlerts(t, st, ctx); len(events) != 2 {

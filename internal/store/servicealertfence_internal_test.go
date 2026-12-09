@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // FR-021 §16.7 / invariant 85, as FR-049 builds the fence (I4): the evaluators are FENCED by the
@@ -20,15 +22,23 @@ import (
 // evaluation's transaction — opened in the old epoch, holding the epoch row FOR SHARE — is open, so
 // that transaction ends before the successor leads; and the deposed leader's NEXT evaluation is
 // refused. No transaction of the old epoch commits after the successor's acquisition returned.
+//
+// The old leader runs on a store of its own whose every statement is recorded with the instant
+// before it was sent (iter-0232): the end of the old epoch's transaction is the instant its COMMIT
+// was sent, not the instant the evaluation's goroutine heard the answer. The successor wakes when the
+// server commits, which is before that goroutine hears it, so an instant taken after the evaluation
+// returned raced the successor's own clock read by construction.
 func TestADeposedLeaderCannotCommitAnEvaluation(t *testing.T) {
 	st, ctx := serviceSchemaStore(t)
 	f := burnAlertService(t, st, ctx, oneBurnRule)
 	plantBurn(t, st, ctx, f, 5, minute/60) // over the threshold: this pass WOULD fire
+	rec := &stmtRecorder{}
+	old := tracedStore(t, ctx, fenceTestDSN(t), rec, 0)
 
 	// A unique key per run: a fixed one leaks across runs when a test process is killed while a
 	// connection still holds the session-scoped advisory lock.
-	key := time.Now().UnixNano()
-	session, ok, err := st.TryBecomeLongLivedLeader(ctx, key, LeaderHolderScheduler)
+	key := testdb.LockKey()
+	session, ok, err := old.TryBecomeLongLivedLeader(ctx, key, LeaderHolderScheduler)
 	if err != nil || !ok {
 		t.Fatalf("elect: %v ok=%v", err, ok)
 	}
@@ -60,14 +70,11 @@ func TestADeposedLeaderCannotCommitAnEvaluation(t *testing.T) {
 		t.Fatalf("blocker pid: %v", err)
 	}
 
-	type ended struct {
-		err error
-		at  time.Time
-	}
-	done := make(chan ended, 1)
+	rec.start()
+	done := make(chan error, 1)
 	go func() {
 		_, err := session.EvaluateServiceBurnAlerts(ctx, burnCadence)
-		done <- ended{err, time.Now()}
+		done <- err
 	}()
 
 	// The evaluation waits on the blocker's row — on a work connection, not on the lock's.
@@ -98,23 +105,44 @@ func TestADeposedLeaderCannotCommitAnEvaluation(t *testing.T) {
 		t.Fatalf("terminate the lock connection: %v", err)
 	}
 	succ := contendInBackground(t, st, ctx, key, LeaderHolderScheduler, 15*time.Second)
-	waitForQueryLockWait(t, ctx, st, "INSERT INTO leader_epochs")
+	waitForQueryLockWait(t, ctx, st, waiterPID, "INSERT INTO leader_epochs")
+	// The evaluation stays open a while with the successor parked behind it: a successor that stops
+	// waiting returns inside this window, before the old epoch's transaction can end.
+	time.Sleep(successorHold)
 	if err := blocker.Rollback(ctx); err != nil {
 		t.Fatalf("rollback blocker: %v", err)
 	}
 
-	var ev ended
+	var evErr error
 	select {
-	case ev = <-done:
+	case evErr = <-done:
 	case <-time.After(15 * time.Second):
 		t.Fatal("the evaluation neither committed nor failed")
 	}
 	r := <-succ
+	recs := rec.stop()
 	if !r.ok {
 		t.Fatalf("the successor did not lead: %v", r.err)
 	}
-	if r.at.Before(ev.at) {
-		t.Fatalf("the successor's acquisition returned at %s, before the old epoch's evaluation ended at %s", r.at, ev.at)
+	// Every transaction the old epoch ran ended — its COMMIT or ROLLBACK was sent — before the
+	// successor's acquisition returned. The server cannot end a transaction before its end is sent,
+	// so a successor that waited returns after that instant on every schedule; one that returned
+	// before it returned while the old epoch's transaction was certainly open.
+	txs, _ := transactions(recs)
+	sawWaiter := false
+	for _, tx := range txs {
+		if tx.end == nil {
+			t.Fatalf("the old epoch's transaction on backend %d has no COMMIT or ROLLBACK (the evaluation answered %v)", tx.pid, evErr)
+		}
+		if int(tx.pid) == waiterPID {
+			sawWaiter = true
+		}
+		if r.at.Before(tx.end.at) {
+			t.Fatalf("the successor's acquisition returned at %s, before the old epoch's transaction on backend %d sent its %s at %s", r.at, tx.pid, tx.end.sql, tx.end.at)
+		}
+	}
+	if !sawWaiter {
+		t.Fatalf("no transaction was recorded on the evaluation's backend %d: the comparison saw nothing (%d transactions)", waiterPID, len(txs))
 	}
 
 	// The deposed leader's next evaluation is refused, and publishes nothing.
@@ -133,7 +161,7 @@ func TestADeposedLeaderCannotCommitAnEvaluation(t *testing.T) {
 		t.Fatalf("successor evaluation: %v", err)
 	}
 	if n := len(allServiceAlerts(t, st, ctx)); n != 1 {
-		t.Fatalf("%d service alerts published for one edge, want exactly one (the old epoch's evaluation answered %v)", n, ev.err)
+		t.Fatalf("%d service alerts published for one edge, want exactly one (the old epoch's evaluation answered %v)", n, evErr)
 	}
 }
 

@@ -428,10 +428,41 @@ func (s *Store) RecordSuppression(
 	if err := keyShareTenantTx(ctx, tx, projectID); err != nil {
 		return err
 	}
+	// Then the monitor (step 4 of "Rows of monitors") and the owners, FOR KEY SHARE in ONE pass in id
+	// order (lock_order.go, "Rows of services") — the locks each row's foreign keys take at its insert.
+	// At the inserts, in the owners' slug order, the services came out of id order and closed a cycle
+	// with every path that takes them in id order; and a monitor or an owner deleted since the verdict
+	// met the foreign key (23503). Now a monitor gone is ErrNotFound, an owner gone is left out, and
+	// no owner left is ErrNotFound (iter-0232 round 7).
+	if lockedMonitor, err := lockMonitorRowsTx(ctx, tx, projectID, nil, []string{monitorID}); err != nil {
+		return err
+	} else if len(lockedMonitor) == 0 {
+		return ErrNotFound
+	}
+	locks := serviceLocks{}
+	for _, o := range owners {
+		locks.add(serviceKeyShare, o.ServiceID)
+	}
+	locked, err := lockServiceRowsTx(ctx, tx, projectID, locks)
+	if err != nil {
+		return err
+	}
+	live := make([]DelegationOwner, 0, len(owners))
+	for _, o := range owners {
+		if locked[strings.ToLower(o.ServiceID)] {
+			live = append(live, o)
+		}
+	}
+	if len(live) == 0 {
+		return ErrNotFound
+	}
+	owners = live
 
 	names := make([]string, 0, len(owners))
 	for _, o := range owners {
 		names = append(names, o.Name)
+		// lock-order: the owners' services, held FOR KEY SHARE by this transaction's pass of "Rows of services"
+		// (lockServiceRowsTx) before the first insert.
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO alert_suppressions (outbox_event_id, monitor_id, project_id, service_id, topic, reason)
 			VALUES ($1,$2,$3,$4,$5,$6)

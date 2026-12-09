@@ -29,6 +29,7 @@ import (
 	"github.com/teamlead-com/cerbix/internal/secret"
 	"github.com/teamlead-com/cerbix/internal/store"
 	"github.com/teamlead-com/cerbix/internal/telephony"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 type phoneDB struct {
@@ -194,9 +195,9 @@ func (p *phoneDB) slack() string {
 
 func (p *phoneDB) monitor(name string, autoIncident bool, seq int64, channels ...string) domain.Monitor {
 	p.t.Helper()
-	m, err := p.st.CreateMonitorByPrincipal(p.ctx, domain.Monitor{ProjectID: p.project, Name: name, Type: domain.MonitorTCP,
+	m, err := p.st.CreateMonitorWithLinksByPrincipal(p.ctx, domain.Monitor{ProjectID: p.project, Name: name, Type: domain.MonitorTCP,
 		Target: "10.0.0.1:80", IntervalSeconds: 60, TimeoutSeconds: 5, FailureThreshold: 1, RecoveryThreshold: 1,
-		Enabled: true, AutoIncident: autoIncident}, p.actor)
+		Enabled: true, AutoIncident: autoIncident}, store.MonitorLinks{}, p.actor)
 	if err != nil {
 		p.t.Fatalf("monitor: %v", err)
 	}
@@ -377,7 +378,7 @@ func TestPhoneDeliveryOnPostgresTrace(t *testing.T) {
 	p := newPhoneDB(t)
 	duty := p.dutySMS("+447700900123")
 	m := p.monitor("api", true, 1)
-	inc, err := p.st.CreateIncidentBySystem(p.ctx, domain.Incident{ProjectID: p.project, MonitorID: m.ID,
+	inc, err := testdb.OpenAutoIncident(p.ctx, p.conn, p.st, domain.Incident{ProjectID: p.project, MonitorID: m.ID,
 		Title: "api down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "system")
 	if err != nil {
 		t.Fatal(err)
@@ -388,7 +389,7 @@ func TestPhoneDeliveryOnPostgresTrace(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := p.st.CreateProjectMembership(p.ctx, p.project, u.ID, domain.RoleViewer); err != nil {
+		if _, err := p.st.CreateProjectMembership(p.ctx, p.project, u.ID, domain.RoleViewer, fixtureAuditActor); err != nil {
 			t.Fatal(err)
 		}
 		return u.ID
@@ -400,11 +401,11 @@ func TestPhoneDeliveryOnPostgresTrace(t *testing.T) {
 		t.Fatal(err)
 	}
 	alice := user("alice@example.com")
-	_, code, err := p.st.SetUserPhone(p.ctx, alice, "+905551110001")
+	_, code, err := p.st.SetUserPhone(p.ctx, alice, "+905551110001", fixtureAuditActor)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.st.VerifyUserPhone(p.ctx, alice, code); err != nil {
+	if _, err := p.st.VerifyUserPhone(p.ctx, alice, code, fixtureAuditActor); err != nil {
 		t.Fatal(err)
 	}
 	aliceVoice, err := p.st.CreatePhoneChannel(p.ctx, domain.NotificationChannel{ProjectID: p.project, Type: domain.ChannelVoice,
@@ -560,7 +561,7 @@ func TestPhoneDeliveryOnPostgresMonitorRace(t *testing.T) {
 		t.Fatal("the stored payload changed (P14)")
 	}
 
-	inc, err := p.st.CreateIncidentBySystem(p.ctx, domain.Incident{ProjectID: p.project, MonitorID: m.ID,
+	inc, err := testdb.OpenAutoIncident(p.ctx, p.conn, p.st, domain.Incident{ProjectID: p.project, MonitorID: m.ID,
 		Title: "api down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "system")
 	if err != nil {
 		t.Fatal(err)
@@ -629,7 +630,7 @@ func TestPhoneDeliveryOnPostgresUndecryptableTextChannel(t *testing.T) {
 	broken := p.slack()
 	p.exec(`UPDATE notification_channels SET config = '{"url":"enc:v1:!!not-a-ciphertext"}' WHERE id = $1`, broken)
 	m := p.monitor("api", false, 2, broken, duty)
-	inc, err := p.st.CreateIncidentBySystem(p.ctx, domain.Incident{ProjectID: p.project, MonitorID: m.ID,
+	inc, err := testdb.OpenAutoIncident(p.ctx, p.conn, p.st, domain.Incident{ProjectID: p.project, MonitorID: m.ID,
 		Title: "api down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto}, "down", "system")
 	if err != nil {
 		t.Fatal(err)

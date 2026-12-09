@@ -9,8 +9,14 @@ import (
 
 func TestInsertHeartbeatsBulkIdempotent(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "m", Type: domain.MonitorHTTP, Target: "https://x",
@@ -50,8 +56,14 @@ func TestInsertHeartbeatsBulkIdempotent(t *testing.T) {
 func TestRecordHistoricalResultsBounds(t *testing.T) {
 	st, ctx := outboxTestStore(t)
 	st.WithResultPolicy(5*time.Minute, 30*time.Minute)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	proj, _ := st.CreateProject(ctx, org.ID, "api", "API")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	proj, err := st.CreateProject(ctx, org.ID, "api", "API")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	mon, err := st.CreateMonitor(ctx, domain.Monitor{
 		RecoveryThreshold: 1,
 		ProjectID:         proj.ID, Name: "m", Type: domain.MonitorHTTP, Target: "https://x",
@@ -71,7 +83,9 @@ func TestRecordHistoricalResultsBounds(t *testing.T) {
 		t.Fatalf("bounds: inserted=%d skipped=%d err=%v, want 1/3", inserted, skipped, err)
 	}
 	// Live state untouched (SLA-only): status stays pending, no future row exists.
-	if got, _ := st.GetMonitor(ctx, mon.ID); got.Status == domain.StatusUp || got.Status == domain.StatusDown {
+	if got, err := st.GetMonitor(ctx, mon.ID); err != nil {
+		t.Fatalf("GetMonitor: %v", err)
+	} else if got.Status == domain.StatusUp || got.Status == domain.StatusDown {
 		t.Fatalf("backfill must not change live status: %v", got.Status)
 	}
 	var maxTs time.Time
@@ -80,7 +94,9 @@ func TestRecordHistoricalResultsBounds(t *testing.T) {
 		t.Fatalf("a future-dated row leaked into heartbeats: max ts %v > now %v", maxTs, now)
 	}
 	// Idempotent replay.
-	if ins2, _, _ := st.RecordHistoricalResults(ctx, []domain.Heartbeat{{MonitorID: mon.ID, Ts: now.Add(-10 * time.Minute), Up: true}}); ins2 != 0 {
+	if ins2, _, err := st.RecordHistoricalResults(ctx, []domain.Heartbeat{{MonitorID: mon.ID, Ts: now.Add(-10 * time.Minute), Up: true}}); err != nil {
+		t.Fatalf("RecordHistoricalResults: %v", err)
+	} else if ins2 != 0 {
 		t.Fatalf("replay inserted %d, want 0 (idempotent)", ins2)
 	}
 }

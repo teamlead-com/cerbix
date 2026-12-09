@@ -53,11 +53,7 @@ func blockOrderStore(t *testing.T) (*Store, context.Context) {
 	if err := Migrate(ctx, u.String()); err != nil {
 		t.Fatalf("migrate private database: %v", err)
 	}
-	st, err := Open(ctx, u.String())
-	if err != nil {
-		t.Fatalf("open private database: %v", err)
-	}
-	t.Cleanup(st.Close) // runs before the drop: Cleanup is last-in first-out
+	st := openOwnedStore(t, ctx, u.String()) // its Close runs before the drop: Cleanup is last-in first-out
 	c, err := secret.New(randKey(t))
 	if err != nil {
 		t.Fatal(err)
@@ -149,7 +145,7 @@ func newBlockOrderWorld(t *testing.T, st *Store, ctx context.Context, slug strin
 		t.Fatal(err)
 	}
 	admin := phoneUser(t, st, ctx, slug+"-admin@example.com")
-	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: admin, OrgID: org.ID, Role: domain.RoleOrgAdmin}); err != nil {
+	if _, err := st.CreateMembership(ctx, domain.Membership{UserID: admin, OrgID: org.ID, Role: domain.RoleOrgAdmin}, fixtureActor); err != nil {
 		t.Fatal(err)
 	}
 	actor := AuditActor{ActorUserID: admin, Label: slug + "-admin@example.com"}
@@ -171,14 +167,13 @@ func (w blockOrderWorld) charge() *domain.PhoneQuotaCharge {
 	return &domain.PhoneQuotaCharge{ProjectID: w.project, Kind: domain.PhoneQuotaSMSSegments, Amount: 1}
 }
 
-// waitForAnyLockWaiter polls until a backend of the store's (private) database other than the
-// poller's own waits on a lock; false when none did within ten seconds.
+// waitForAnyLockWaiter polls until a backend of the store's own pool waits on a lock another backend
+// of its pool holds (lockWaitersInStore); false when none did within lockWaitWithin.
 func waitForAnyLockWaiter(st *Store, ctx context.Context) (bool, error) {
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(lockWaitWithin)
 	for {
-		var n int
-		if err := st.pool.QueryRow(ctx, `SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-			 WHERE NOT l.granted AND a.datname = current_database() AND l.pid <> pg_backend_pid()`).Scan(&n); err != nil {
+		n, err := lockWaitersInStore(ctx, st, "true")
+		if err != nil {
 			return false, err
 		}
 		if n > 0 {
@@ -248,8 +243,8 @@ func TestChannelCodeSendDoesNotDeadlockWithProjectDeletion(t *testing.T) {
 		name   string
 		delete func(w blockOrderWorld) error
 	}{
-		{"DeleteProject", func(w blockOrderWorld) error { return w.st.deleteProjectOnce(w.ctx, w.org, w.project) }},
-		{"DeleteOrganization", func(w blockOrderWorld) error { return w.st.deleteOrganizationOnce(w.ctx, w.org) }},
+		{"DeleteProject", func(w blockOrderWorld) error { return w.st.deleteProjectOnce(w.ctx, w.org, w.project, fixtureActor) }},
+		{"DeleteOrganization", func(w blockOrderWorld) error { return w.st.deleteOrganizationOnce(w.ctx, w.org, fixtureActor) }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := newBlockOrderWorld(t, st, ctx, c.name)

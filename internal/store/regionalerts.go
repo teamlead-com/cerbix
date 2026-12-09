@@ -64,6 +64,7 @@ func (s *Store) EvaluateRegionWorkerAlerts(ctx context.Context, live map[string]
 	stateRows, err := tx.Query(ctx,
 		`SELECT region, notified_at IS NOT NULL, (now() - since) >= make_interval(secs => $1)
 		   FROM region_worker_alerts
+		  ORDER BY region
 		  FOR UPDATE`, graceSeconds)
 	if err != nil {
 		return 0, 0, fmt.Errorf("store: select region state: %w", err)

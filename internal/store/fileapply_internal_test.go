@@ -18,7 +18,7 @@ func applyBundle(t *testing.T, st *Store, ctx context.Context, y string, grace t
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	res, err := st.ApplyFileManagedBundle(ctx, "platform", dp, "acme-payments.yaml", grace, 0, true)
+	res, err := st.ApplyFileManagedBundleForTest(ctx, "platform", dp, "acme-payments.yaml", grace, 0, true)
 	if err != nil {
 		t.Fatalf("apply: %v", err)
 	}
@@ -202,7 +202,7 @@ monitors:
 	}
 
 	// --- Tenant not found: no mutation, typed error ---
-	if _, terr := st.ApplyFileManagedBundle(ctx, "platform", mustDecodeStore(t, "format: 1\norganization: ghost\nproject: nope\nmonitors: {}\n"), "x.yaml", 0, 0, true); terr == nil {
+	if _, terr := st.ApplyFileManagedBundleForTest(ctx, "platform", mustDecodeStore(t, "format: 1\norganization: ghost\nproject: nope\nmonitors: {}\n"), "x.yaml", 0, 0, true); terr == nil {
 		t.Fatal("missing tenant must reject")
 	}
 }
@@ -221,21 +221,30 @@ func mustDecodeStore(t *testing.T, y string) *fileprovider.DesiredProject {
 // the quota is counted under the provider-wide serialization lock.
 func TestApplyBundleMaxManagedMonitors(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	_, _ = st.CreateProject(ctx, org.ID, "payments", "Payments")
-	_, _ = st.CreateProject(ctx, org.ID, "billing", "Billing")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	_, err = st.CreateProject(ctx, org.ID, "payments", "Payments")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	_, err = st.CreateProject(ctx, org.ID, "billing", "Billing")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	twoMon := func(project string) string {
 		return "format: 1\norganization: acme\nproject: " + project + "\nmonitors:\n" +
 			"  a: {name: A, type: http, target: https://a}\n  b: {name: B, type: http, target: https://b}\n"
 	}
 	// payments: 2 monitors, cap 2 → fits.
-	if _, err := st.ApplyFileManagedBundle(ctx, "platform", mustDecodeStore(t, twoMon("payments")), "p.yaml", 0, 2, true); err != nil {
+	if _, err := st.ApplyFileManagedBundleForTest(ctx, "platform", mustDecodeStore(t, twoMon("payments")), "p.yaml", 0, 2, true); err != nil {
 		t.Fatalf("payments within quota should apply: %v", err)
 	}
 	// billing: 1 monitor would make 3 > cap 2 → rejected whole, LKG (no monitors created).
 	oneMon := "format: 1\norganization: acme\nproject: billing\nmonitors:\n  a: {name: A, type: http, target: https://a}\n"
-	_, err := st.ApplyFileManagedBundle(ctx, "platform", mustDecodeStore(t, oneMon), "b.yaml", 0, 2, true)
+	_, err = st.ApplyFileManagedBundleForTest(ctx, "platform", mustDecodeStore(t, oneMon), "b.yaml", 0, 2, true)
 	var be *fileprovider.BundleError
 	if err == nil || !errors.As(err, &be) || be.Reason != fileprovider.ReasonQuotaExceeded {
 		t.Fatalf("over-quota bundle must reject with max_managed_monitors, got %v", err)
@@ -251,10 +260,16 @@ func TestApplyBundleMaxManagedMonitors(t *testing.T) {
 // in the SAME transaction as the monitor writes.
 func TestApplyWritesAudit(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	_, _ = st.CreateProject(ctx, org.ID, "payments", "Payments")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	_, err = st.CreateProject(ctx, org.ID, "payments", "Payments")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	b := "format: 1\norganization: acme\nproject: payments\nmonitors:\n  a: {name: A, type: http, target: https://a}\n"
-	if _, err := st.ApplyFileManagedBundle(ctx, "platform", mustDecodeStore(t, b), "p.yaml", 0, 0, true); err != nil {
+	if _, err := st.ApplyFileManagedBundleForTest(ctx, "platform", mustDecodeStore(t, b), "p.yaml", 0, 0, true); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 	var n int
@@ -263,7 +278,10 @@ func TestApplyWritesAudit(t *testing.T) {
 		t.Fatalf("expected 1 file_provider.apply audit row, got %d", n)
 	}
 	// A no-op re-apply writes NO new audit row (nothing changed).
-	_, _ = st.ApplyFileManagedBundle(ctx, "platform", mustDecodeStore(t, b), "p.yaml", 0, 0, true)
+	_, err = st.ApplyFileManagedBundleForTest(ctx, "platform", mustDecodeStore(t, b), "p.yaml", 0, 0, true)
+	if err != nil {
+		t.Fatalf("ApplyFileManagedBundle: %v", err)
+	}
 	_ = st.pool.QueryRow(ctx, `SELECT count(*) FROM audit_logs WHERE org_id=$1 AND action='file_provider.apply'`, org.ID).Scan(&n)
 	if n != 1 {
 		t.Fatalf("no-op apply must not audit: got %d rows", n)
@@ -275,8 +293,14 @@ func TestApplyWritesAudit(t *testing.T) {
 // unresolvable tenant is a no-op.
 func TestRecordBundleAttempt(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	_, _ = st.CreateProject(ctx, org.ID, "payments", "Payments")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	_, err = st.CreateProject(ctx, org.ID, "payments", "Payments")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 
 	if err := st.RecordBundleAttempt(ctx, "platform", "acme", "payments", "p.yaml", "rejected", "max_managed_monitors"); err != nil {
 		t.Fatalf("record attempt: %v", err)
@@ -293,7 +317,9 @@ func TestRecordBundleAttempt(t *testing.T) {
 	if err := st.RecordBundleAttempt(ctx, "platform", "ghost", "nope", "x.yaml", "error", "boom"); err != nil {
 		t.Fatalf("unresolvable tenant must be a no-op: %v", err)
 	}
-	if diags, _ := st.FileProviderDiagnostics(ctx, ""); len(diags) != 1 {
+	if diags, err := st.FileProviderDiagnostics(ctx, ""); err != nil {
+		t.Fatalf("FileProviderDiagnostics: %v", err)
+	} else if len(diags) != 1 {
 		t.Fatalf("unresolvable tenant must not create a row, got %d", len(diags))
 	}
 }
@@ -303,8 +329,14 @@ func TestRecordBundleAttempt(t *testing.T) {
 // NOT bump execution_revision, reset the scheduler watermark, notify, or audit.
 func TestApplyRestoreNoConfigChangeNoRevisionBump(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	_, _ = st.CreateProject(ctx, org.ID, "payments", "Payments")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	_, err = st.CreateProject(ctx, org.ID, "payments", "Payments")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	one := "format: 1\norganization: acme\nproject: payments\nmonitors:\n  a: {name: A, type: http, target: https://a, interval: 30s, timeout: 5s}\n"
 	empty := "format: 1\norganization: acme\nproject: payments\nmonitors: {}\n"
 
@@ -314,7 +346,7 @@ func TestApplyRestoreNoConfigChangeNoRevisionBump(t *testing.T) {
 		t.Fatal("A must start enabled")
 	}
 	// Mark absence with a LARGE grace so A is orphaned but NOT disabled (still enabled).
-	if _, err := st.ApplyFileManagedBundle(ctx, "platform", mustDecodeStore(t, empty), "p.yaml", time.Hour, 0, true); err != nil {
+	if _, err := st.ApplyFileManagedBundleForTest(ctx, "platform", mustDecodeStore(t, empty), "p.yaml", time.Hour, 0, true); err != nil {
 		t.Fatalf("orphan-mark apply: %v", err)
 	}
 	if en, orph := uidState(t, st, ctx, "a"); !en || !orph {
@@ -322,7 +354,7 @@ func TestApplyRestoreNoConfigChangeNoRevisionBump(t *testing.T) {
 	}
 	auditBefore := auditCount(t, st, ctx)
 	// Restore with UNCHANGED config while still enabled → pure un-orphan.
-	res, err := st.ApplyFileManagedBundle(ctx, "platform", mustDecodeStore(t, one), "p.yaml", 0, 0, true)
+	res, err := st.ApplyFileManagedBundleForTest(ctx, "platform", mustDecodeStore(t, one), "p.yaml", 0, 0, true)
 	if err != nil {
 		t.Fatalf("restore apply: %v", err)
 	}
@@ -352,8 +384,14 @@ func TestApplyRestoreNoConfigChangeNoRevisionBump(t *testing.T) {
 //   - a desired `enabled: true` monitor that was grace-disabled → re-enable, with a revision bump.
 func TestApplyRestoreEnabledSemantics(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	_, _ = st.CreateProject(ctx, org.ID, "payments", "Payments")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	_, err = st.CreateProject(ctx, org.ID, "payments", "Payments")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	empty := "format: 1\norganization: acme\nproject: payments\nmonitors: {}\n"
 
 	// --- Case A: declarative enabled:false, reappears unchanged → no revision bump ---
@@ -365,7 +403,7 @@ func TestApplyRestoreEnabledSemantics(t *testing.T) {
 		t.Fatal("A must start disabled (declarative enabled:false)")
 	}
 	// Orphan-mark with a large grace so it stays as-is (disabled), then restore unchanged.
-	if _, err := st.ApplyFileManagedBundle(ctx, "platform", mustDecodeStore(t, empty), "p.yaml", time.Hour, 0, true); err != nil {
+	if _, err := st.ApplyFileManagedBundleForTest(ctx, "platform", mustDecodeStore(t, empty), "p.yaml", time.Hour, 0, true); err != nil {
 		t.Fatalf("orphan-mark A: %v", err)
 	}
 	res := applyBundle(t, st, ctx, offBundle, 0)
@@ -389,10 +427,10 @@ func TestApplyRestoreEnabledSemantics(t *testing.T) {
 		t.Fatal("B must start enabled")
 	}
 	// Two trusted empty applies with grace 0: first marks orphaned, second grace-disables B.
-	if _, err := st.ApplyFileManagedBundle(ctx, "platform", mustDecodeStore(t, empty), "p.yaml", 0, 0, true); err != nil {
+	if _, err := st.ApplyFileManagedBundleForTest(ctx, "platform", mustDecodeStore(t, empty), "p.yaml", 0, 0, true); err != nil {
 		t.Fatalf("orphan-mark B: %v", err)
 	}
-	if _, err := st.ApplyFileManagedBundle(ctx, "platform", mustDecodeStore(t, empty), "p.yaml", 0, 0, true); err != nil {
+	if _, err := st.ApplyFileManagedBundleForTest(ctx, "platform", mustDecodeStore(t, empty), "p.yaml", 0, 0, true); err != nil {
 		t.Fatalf("grace-disable B: %v", err)
 	}
 	if en, _ := uidState(t, st, ctx, "b"); en {
@@ -415,8 +453,14 @@ func TestApplyRestoreEnabledSemantics(t *testing.T) {
 // declarative graph and MUST be audited (even though it does not bump execution_revision).
 func TestApplyDependencyChangeAudited(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	_, _ = st.CreateProject(ctx, org.ID, "payments", "Payments")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	_, err = st.CreateProject(ctx, org.ID, "payments", "Payments")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	withDep := "format: 1\norganization: acme\nproject: payments\nmonitors:\n" +
 		"  a: {name: A, type: http, target: https://a, interval: 30s, timeout: 5s, depends_on: [b]}\n" +
 		"  b: {name: B, type: http, target: https://b, interval: 30s, timeout: 5s}\n"
@@ -445,8 +489,14 @@ func TestApplyDependencyChangeAudited(t *testing.T) {
 // path marks that bundle row rejected (without a generation bump); an unknown path is a no-op.
 func TestRecordBundleAttemptByPath(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	_, _ = st.CreateProject(ctx, org.ID, "payments", "Payments")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	_, err = st.CreateProject(ctx, org.ID, "payments", "Payments")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	one := "format: 1\norganization: acme\nproject: payments\nmonitors:\n  a: {name: A, type: http, target: https://a, interval: 30s, timeout: 5s}\n"
 	applyBundle(t, st, ctx, one, 0) // bundle row source_path = "acme-payments.yaml", applied, gen 1
 
@@ -495,9 +545,18 @@ func bundleRow(t *testing.T, st *Store, ctx context.Context, projSlug string) (s
 // a rename of an empty/all-orphaned bundle still refreshes source_path.
 func TestApplyBundleDiagnosticsLifecycle(t *testing.T) {
 	st, ctx := outboxTestStore(t)
-	org, _ := st.CreateOrganization(ctx, "acme", "Acme")
-	_, _ = st.CreateProject(ctx, org.ID, "payments", "Payments")
-	_, _ = st.CreateProject(ctx, org.ID, "billing", "Billing")
+	org, err := st.CreateOrganization(ctx, "acme", "Acme")
+	if err != nil {
+		t.Fatalf("CreateOrganization: %v", err)
+	}
+	_, err = st.CreateProject(ctx, org.ID, "payments", "Payments")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	_, err = st.CreateProject(ctx, org.ID, "billing", "Billing")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
 	one := "format: 1\norganization: acme\nproject: payments\nmonitors:\n  a: {name: A, type: http, target: https://a, interval: 30s, timeout: 5s}\n"
 
 	// --- Stale rejected status cleared by a clean NO-OP, no generation bump ---
@@ -541,7 +600,7 @@ func TestApplyBundleDiagnosticsLifecycle(t *testing.T) {
 // applyBundle2 is applyBundle with an explicit source path (for rename/diagnostics tests).
 func applyBundle2(t *testing.T, st *Store, ctx context.Context, y, sourcePath string, grace time.Duration) ApplyResult {
 	t.Helper()
-	res, err := st.ApplyFileManagedBundle(ctx, "platform", mustDecodeStore(t, y), sourcePath, grace, 0, true)
+	res, err := st.ApplyFileManagedBundleForTest(ctx, "platform", mustDecodeStore(t, y), sourcePath, grace, 0, true)
 	if err != nil {
 		t.Fatalf("apply %q: %v", sourcePath, err)
 	}
@@ -598,14 +657,14 @@ func TestApplyBundleAbsenceGuard(t *testing.T) {
 
 	// Ambiguous scan: apply {A} with allowAbsence=FALSE, grace=0. B is absent from a PRESENT
 	// project, but the guard must keep it enabled AND unmarked (no orphaned_at).
-	if _, err := st.ApplyFileManagedBundle(ctx, "platform", mustDecodeStore(t, onlyA), "p.yaml", 0, 0, false); err != nil {
+	if _, err := st.ApplyFileManagedBundleForTest(ctx, "platform", mustDecodeStore(t, onlyA), "p.yaml", 0, 0, false); err != nil {
 		t.Fatalf("apply {A} allowAbsence=false: %v", err)
 	}
 	if en, orph := uidState(t, st, ctx, "b"); !en || orph {
 		t.Fatalf("allowAbsence=false must NOT orphan/disable a present-project UID (en=%v orph=%v)", en, orph)
 	}
 	// A second ambiguous scan must still not disable B (grace-disable also suppressed).
-	if _, err := st.ApplyFileManagedBundle(ctx, "platform", mustDecodeStore(t, onlyA), "p.yaml", 0, 0, false); err != nil {
+	if _, err := st.ApplyFileManagedBundleForTest(ctx, "platform", mustDecodeStore(t, onlyA), "p.yaml", 0, 0, false); err != nil {
 		t.Fatalf("second apply {A} allowAbsence=false: %v", err)
 	}
 	if en, orph := uidState(t, st, ctx, "b"); !en || orph {
@@ -614,7 +673,7 @@ func TestApplyBundleAbsenceGuard(t *testing.T) {
 
 	// A TRUSTED scan marks the first absence (orphaned_at set) but does NOT disable in the same
 	// pass — the mark and the grace-disable are separate reconciles by design (§10).
-	if _, err := st.ApplyFileManagedBundle(ctx, "platform", mustDecodeStore(t, onlyA), "p.yaml", 0, 0, true); err != nil {
+	if _, err := st.ApplyFileManagedBundleForTest(ctx, "platform", mustDecodeStore(t, onlyA), "p.yaml", 0, 0, true); err != nil {
 		t.Fatalf("first trusted apply {A}: %v", err)
 	}
 	if en, orph := uidState(t, st, ctx, "b"); !en || !orph {
@@ -622,7 +681,7 @@ func TestApplyBundleAbsenceGuard(t *testing.T) {
 	}
 	// The NEXT trusted scan (grace=0, B already orphaned at tx start) disables B — proving the
 	// guard, not a missing plan entry, was protecting it earlier.
-	if _, err := st.ApplyFileManagedBundle(ctx, "platform", mustDecodeStore(t, onlyA), "p.yaml", 0, 0, true); err != nil {
+	if _, err := st.ApplyFileManagedBundleForTest(ctx, "platform", mustDecodeStore(t, onlyA), "p.yaml", 0, 0, true); err != nil {
 		t.Fatalf("second trusted apply {A}: %v", err)
 	}
 	if en, orph := uidState(t, st, ctx, "b"); en || !orph {
@@ -700,7 +759,7 @@ monitors:
 			applyDone <- derr
 			return
 		}
-		_, aerr := st.ApplyFileManagedBundle(ctx, "platform", dp, "acme-payments.yaml", time.Hour, 0, true)
+		_, aerr := st.ApplyFileManagedBundleForTest(ctx, "platform", dp, "acme-payments.yaml", time.Hour, 0, true)
 		applyDone <- aerr
 	}()
 

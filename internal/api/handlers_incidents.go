@@ -58,7 +58,7 @@ func (h *Handler) listIncidents(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, items)
 		return
 	}
-	writeJSON(w, http.StatusOK, incidents)
+	writeJSON(w, http.StatusOK, emptyIfNil(incidents))
 }
 
 // incidentListItem is one row of the authenticated incident list: the incident and its short
@@ -85,7 +85,7 @@ func (h *Handler) createIncident(w http.ResponseWriter, r *http.Request) {
 		Body      string `json:"body"`
 		MonitorID string `json:"monitor_id"`
 	}
-	if !decodeJSON(w, r, &body) {
+	if !decodeJSON(w, r, &body) || !h.optionalIDs(w, &body.MonitorID) {
 		return
 	}
 	if body.Status == "" {
@@ -128,6 +128,16 @@ func (h *Handler) createIncident(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	created, err := h.store.CreateIncidentByPrincipal(r.Context(), inc, domain.ImpactBasisManual, body.Body, p.UserID, auditActor(p))
+	if errors.Is(err, store.ErrIncidentMonitorNotInProject) {
+		// Deleted after the check above (iter-0232 round 6, item 10): that check's own answer.
+		writeError(w, http.StatusBadRequest, "monitor is not in this project")
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		// The project, deleted after projectAccess found it: that check's own answer.
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	if err != nil {
 		h.serverError(w, "create_incident", err)
 		return
@@ -243,6 +253,9 @@ func (h *Handler) listIncidentUpdates(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w, "list_incident_updates", err)
 		return
 	}
+	if updates == nil {
+		updates = []domain.IncidentUpdate{} // a timeline with no update: [], never null (iter-0232 round 4)
+	}
 	writeJSON(w, http.StatusOK, updates)
 }
 
@@ -291,7 +304,7 @@ func (h *Handler) addIncidentUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(err, store.ErrStatusRegression) {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, http.StatusBadRequest, refusalText(err, store.ErrStatusRegression))
 		return
 	}
 	if errors.Is(err, store.ErrNotFound) {
@@ -363,6 +376,9 @@ func (h *Handler) putPostmortem(w http.ResponseWriter, r *http.Request) {
 	}
 	pm, err := h.store.UpsertPostmortemByPrincipal(r.Context(), inc.ID, text, p.UserID, auditActor(p))
 	if err != nil {
+		if targetGone(w, err) { // deleted after the access check (iter-0232 round 7)
+			return
+		}
 		h.serverError(w, "upsert_postmortem", err)
 		return
 	}

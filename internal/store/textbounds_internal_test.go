@@ -45,7 +45,7 @@ func decodeBounds(t *testing.T, y string) *fileprovider.DesiredProject {
 }
 
 func applyBounds(st *Store, ctx context.Context, dp *fileprovider.DesiredProject) (ApplyResult, error) {
-	return st.ApplyFileManagedBundle(ctx, "platform", dp, "acme-payments.yaml", time.Hour, 0, true)
+	return st.ApplyFileManagedBundleForTest(ctx, "platform", dp, "acme-payments.yaml", time.Hour, 0, true)
 }
 
 // wantBundleRefusal asserts the existing bundle error shape, `domain_invalid [<uid>]: …`, naming D2's
@@ -243,9 +243,9 @@ func TestFR044SystemIncidentDoorCuts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inc, err := st.CreateIncidentBySystem(ctx, domain.Incident{ProjectID: projID, MonitorID: mon.ID,
+	inc, err := st.OpenAutoIncidentOfTransition(ctx, domain.Incident{ProjectID: projID, MonitorID: mon.ID,
 		Title: "  " + mon.Name + " is down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto},
-		"Automatically opened: "+strings.Repeat("x", 30000), "system")
+		"Automatically opened: "+strings.Repeat("x", 30000), "system", owedTransition(t, st, ctx, st.pool, mon.ID, domain.StatusDown))
 	if err != nil {
 		t.Fatalf("a system incident with a long title was not opened: %v", err)
 	}
@@ -259,12 +259,17 @@ func TestFR044SystemIncidentDoorCuts(t *testing.T) {
 	if n := utf8.RuneCountInString(opening); n != alerttext.BodyMax || !strings.HasPrefix(opening, "Automatically opened: ") {
 		t.Fatalf("opening body = %d characters, want %d", n, alerttext.BodyMax)
 	}
-	upd, err := st.AddIncidentUpdateBySystem(ctx, domain.IncidentUpdate{IncidentID: inc.ID, Status: domain.IncidentResolved,
-		Body: "Monitor recovered — " + strings.Repeat("r", 20000), Author: "system"})
-	if err != nil {
-		t.Fatalf("a long system update was not written: %v", err)
+	resolved, err := st.ResolveAutoIncidentOfTransition(ctx, mon.ID, owedTransition(t, st, ctx, st.pool, mon.ID, domain.StatusUp),
+		"Monitor recovered — "+strings.Repeat("r", 20000), "system")
+	if err != nil || resolved != inc.ID {
+		t.Fatalf("a long system update was not written: resolved %q, err %v", resolved, err)
 	}
-	if n := utf8.RuneCountInString(upd.Body); n != alerttext.BodyMax {
+	var closing string
+	if err := st.pool.QueryRow(ctx, `SELECT body FROM incident_updates WHERE incident_id = $1 AND status = 'resolved'`,
+		inc.ID).Scan(&closing); err != nil {
+		t.Fatal(err)
+	}
+	if n := utf8.RuneCountInString(closing); n != alerttext.BodyMax {
 		t.Fatalf("system update body = %d characters, want %d", n, alerttext.BodyMax)
 	}
 
@@ -274,9 +279,9 @@ func TestFR044SystemIncidentDoorCuts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inc2, err := st.CreateIncidentBySystem(ctx, domain.Incident{ProjectID: projID, MonitorID: mon2.ID,
+	inc2, err := st.OpenAutoIncidentOfTransition(ctx, domain.Incident{ProjectID: projID, MonitorID: mon2.ID,
 		Title: " api  is down", Status: domain.IncidentInvestigating, Source: domain.SourceAuto},
-		"Automatically opened: timeout", "system")
+		"Automatically opened: timeout", "system", owedTransition(t, st, ctx, st.pool, mon2.ID, domain.StatusDown))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,6 +347,9 @@ var fr044LaterMigrations = map[int64]string{
 	123: "outbox_deliveries", // FR-045 (iter-0224)
 	124: "status_pages",      // iter-0229 (D-0294): one constraint, status_pages_project_org_fkey
 	125: "leader_epochs",     // FR-049 (iter-0231, D-0296): the epoch fence of the long-lived leaders
+	126: "audit_logs",        // iter-0232 (D-0297): rewrites old webhook.toggle rows, adds no schema line
+	127: "monitors",          // iter-0232 round 2 (D-0297): incident_due_seq, incident_due_at and their index
+	128: "monitors",          // iter-0232 round 5: rewrites composites' config.children, adds no schema line
 }
 
 // fr044LineOfTable reports whether a schemaFingerprint line is one of table's own: its column

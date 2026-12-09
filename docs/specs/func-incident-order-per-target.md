@@ -486,11 +486,10 @@ The approved text above is kept as reviewed. The build and the three rounds of i
 4. **A chain replay is audited with its count.** `ReplayDeadOutbox` returns how many rows it
    set pending; the `outbox.replay` audit row reads `event <id>` for one row and
    `event <id> (+N of its incident)` for more. The answer stays 204.
-5. **An act committed before the client left is still audited.** The API's shared audit helper
-   writes its row on a context detached from the request's cancellation and bounded by 3 s, for
-   every audited action, not the replays alone. The act and its audit row remain two
-   transactions: a failed audit write leaves the act without its row, logged as
-   `audit_record_failed`.
+5. **An act committed before the client left is still audited.** Since iter-0232 round 7 the
+   replay's audit row is written in the replay's own transaction, as every audited action's is: the
+   act and its row commit together, before the client's leaving can reach either, and a row that
+   cannot be written rolls the act back.
 6. **Mixed versions.** During a rolling upgrade an `api` of the release before replays the
    named row alone and without the lock; `docs/runbook.md` says to replay from an upgraded
    instance, or to use "Replay all", until every `api` and `all` runs this release.

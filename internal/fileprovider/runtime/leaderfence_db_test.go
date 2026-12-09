@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/teamlead-com/cerbix/internal/store"
+	"github.com/teamlead-com/cerbix/internal/testdb"
 )
 
 // fenceProbeDatabase creates a database of this test's own beside the one the gate names and
@@ -84,7 +85,7 @@ func TestAFileProviderWhoseEpochTableIsDroppedStepsDownAndFreesTheLock(t *testin
 	logs := &lockedLog{}
 	p := testProvider(t.TempDir(), NewStoreApplier(st)) // empty: the provider makes no fenced call
 	p.name = fmt.Sprintf("fence-d7-%d", time.Now().UnixNano())
-	p.leaderKey = leaderKeyFor(p.name)
+	p.leaderKey = testdb.LockKey()
 	p.logger = slog.New(slog.NewJSONHandler(logs, nil)).With("provider", p.name)
 	p.leaderCheckEvery = 500 * time.Millisecond
 	p.pollEvery = 50 * time.Millisecond

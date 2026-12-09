@@ -22,12 +22,31 @@ import (
 // They may use ONLY what the product uses: the declaration write the HTTP handler calls, the
 // result-recording the ingest pipeline calls, and the leader slice the scheduler calls.
 
+// leaderSliceWithin is the caller's deadline of one leaderSliceFor slice.
+const leaderSliceWithin = 2 * time.Minute
+
 // leaderSliceFor drives the service queue exactly as the scheduler's sub-tick does — on a
 // real lock-owning session, not through the pool. Every slice opens with a repair claim under
 // lifecycleWriteBound (100 ms of host clock), on an empty queue too; a slice refused for its budget
 // on a host too slow is run again on a fresh session with the queue re-armed (budgetLeader).
-func leaderSliceFor(t *testing.T, st *Store, ctx context.Context, rounds int) {
+//
+// A slice is given leaderSliceWithin, the caller's deadline the scheduler would pass. The forward pass
+// walks buckets until only its 60 ms commit reserve is left and persists inside it, so a slice whose
+// walk the deadline ends persists in 60 ms; at the gate's density a bucket took over 100 ms and the
+// persistence more than the reserve, so a 2 s slice was refused on almost every attempt and lost its
+// walk (iter-0232 round 6 gates); at the worst moments of that density 30 s did not cover a walk of
+// 120 buckets either (`service slice 0: store: write bucket …: timeout: context deadline exceeded`,
+// one run in twenty spent its ten minutes so). With two minutes — a second per bucket — the walk ends
+// at its own bound first and the persistence runs with the rest: the same product path, on a host
+// that is slow.
+//
+// The slices run on a context that only stops a hang, not on the caller's: the store's 60 s test
+// context bounded a loop whose wall time is the host's, and at the gate's density its siblings ran
+// out there (`repair slice: re-elect: store: leader keepalive tcp_keepalives_interval: timeout:
+// context deadline exceeded`, iter-0232 round 6 gates).
+func leaderSliceFor(t *testing.T, st *Store, _ context.Context, rounds int) {
 	t.Helper()
+	ctx := sliceLoopContext(t)
 	leader := electBudgetLeader(t, st, ctx)
 	defer func() {
 		if leader.ls != nil {
@@ -36,7 +55,7 @@ func leaderSliceFor(t *testing.T, st *Store, ctx context.Context, rounds int) {
 		}
 	}()
 	for i := 0; i < rounds; i++ {
-		worked, err := leader.serviceSlice(ctx, 2*time.Second, anyRefusal, nil)
+		worked, err := leader.serviceSlice(ctx, leaderSliceWithin, anyRefusal, nil)
 		if err != nil {
 			t.Fatalf("service slice %d: %v", i, err)
 		}
@@ -50,7 +69,8 @@ func leaderSliceFor(t *testing.T, st *Store, ctx context.Context, rounds int) {
 // write path, record ordinary heartbeats, run the ordinary leader slice, and require FACTS
 // and a MOVING WATERMARK. Nothing here touches materialization by name.
 func TestDeclaringAServiceMakesItMaterializeWithoutAnyoneAskingTwice(t *testing.T) {
-	st, ctx := declStore(t)
+	st, _ := declStore(t)
+	ctx := sliceLoopContext(t) // the slices and the reads after them: their wall time is the host's
 	f := seedDeclaration(t, st, ctx)
 
 	// Adopt a short stretch of history so the buckets under test are already past their
@@ -58,7 +78,7 @@ func TestDeclaringAServiceMakesItMaterializeWithoutAnyoneAskingTwice(t *testing.
 	from := time.Now().UTC().Add(-30 * time.Minute)
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: from}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: from}, fixtureActor); err != nil {
 		t.Fatalf("declare: %v", err)
 	}
 
@@ -129,13 +149,14 @@ func TestDeclaringAServiceMakesItMaterializeWithoutAnyoneAskingTwice(t *testing.
 // watermark stops at the gap, the cursor walks on. Conflating them either invents a sealed
 // window over unmeasured time or wedges the driver on the same bucket forever.
 func TestProgressWalksPastAGapTheWatermarkRefusesToCross(t *testing.T) {
-	st, ctx := declStore(t)
+	st, _ := declStore(t)
+	ctx := sliceLoopContext(t) // the slices and the reads after them: their wall time is the host's
 	f := seedDeclaration(t, st, ctx)
 
 	from := time.Now().UTC().Add(-30 * time.Minute)
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: from}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: from}, fixtureActor); err != nil {
 		t.Fatalf("declare: %v", err)
 	}
 
@@ -166,7 +187,7 @@ func TestAServiceWithNoInputsIsNotOnTheDriversList(t *testing.T) {
 
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: nil,
-	}, 0, DeclarationOptions{CreatedBy: "op"}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 		t.Fatalf("declare: %v", err)
 	}
 	var rows int
@@ -181,7 +202,7 @@ func TestAServiceWithNoInputsIsNotOnTheDriversList(t *testing.T) {
 	// …and declaring inputs later DOES put it on the list.
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: []string{f.http},
-	}, 1, DeclarationOptions{CreatedBy: "op"}); err != nil {
+	}, 1, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 		t.Fatalf("second declaration: %v", err)
 	}
 	if err := st.pool.QueryRow(ctx,
@@ -202,7 +223,7 @@ func TestMaterializationStartIsFixedByTheFirstDeclarationThatHasInputs(t *testin
 	from := time.Now().UTC().Add(-2 * time.Hour)
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: from}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: from}, fixtureActor); err != nil {
 		t.Fatalf("declare: %v", err)
 	}
 	var first time.Time
@@ -214,7 +235,7 @@ func TestMaterializationStartIsFixedByTheFirstDeclarationThatHasInputs(t *testin
 
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http, f.redis}, SLI: []string{f.http, f.redis},
-	}, 1, DeclarationOptions{CreatedBy: "op"}); err != nil {
+	}, 1, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 		t.Fatalf("second declaration: %v", err)
 	}
 	var second time.Time
@@ -271,7 +292,8 @@ func TestHistoricalBackfillGoesThroughTheSealHandshake(t *testing.T) {
 // fix it — ordinary materialization refuses to touch a sealed bucket and the driver has
 // already walked past — so the correction has to be queued with the heartbeat that caused it.
 func TestLateDataBehindTheWatermarkQueuesItsOwnRepair(t *testing.T) {
-	st, ctx := declStore(t)
+	st, _ := declStore(t)
+	ctx := sliceLoopContext(t) // the slices and the reads after them: their wall time is the host's
 	f := adoptedService(t, st, ctx)
 
 	// Seal a stretch through the product path.
@@ -321,7 +343,8 @@ func TestLateDataBehindTheWatermarkQueuesItsOwnRepair(t *testing.T) {
 // scoped to the arrival's own bucket leaves the later ones stating UNKNOWN for time the product
 // now knows was GOOD (iter-0198, finding 5).
 func TestLateDataRepairCoversEveryBucketTheObservationHoldsInto(t *testing.T) {
-	st, ctx := declStore(t)
+	st, _ := declStore(t)
+	ctx := sliceLoopContext(t) // the slices and the reads after them: their wall time is the host's
 	f := adoptedService(t, st, ctx)
 
 	// No observation at all: the adopted stretch seals UNKNOWN.
@@ -371,7 +394,8 @@ func TestLateDataRepairCoversEveryBucketTheObservationHoldsInto(t *testing.T) {
 // the product path (an interval change); its effective instant is moved into the past by SQL only to
 // model time having passed since that change.
 func TestLateDataRepairReachesALaterEpochThatRefreshesTheObservation(t *testing.T) {
-	st, ctx := declStore(t)
+	st, _ := declStore(t)
+	ctx := sliceLoopContext(t) // the slices and the reads after them: their wall time is the host's
 	f := adoptedService(t, st, ctx)
 
 	base := domain.FloorToBucket(time.Now().UTC().Add(-20 * time.Minute))
@@ -421,7 +445,12 @@ func TestLateDataRepairReachesALaterEpochThatRefreshesTheObservation(t *testing.
 // `no_observation` but `stale`, and that reason is what survives raw retention (§10.3). Durations do
 // not move, so a duration-only range misses it (iter-0198 review, Important 2).
 func TestLateDataRepairRewritesTheUnknownReasonPastTheDeadline(t *testing.T) {
-	st, ctx := declStore(t)
+	// On a context that only stops a hang: the store's 60 s test context bounded sixty slices of
+	// materialization and a repair drain, work that scales with the host, and at the gate's density
+	// it ran out in the slices (`service slice 0: timeout: context deadline exceeded`, `re-elect:
+	// store: acquire leader conn: context deadline exceeded`, iter-0232 round 6 gates).
+	st, _ := declStore(t)
+	ctx := sliceLoopContext(t)
 	f := adoptedService(t, st, ctx)
 
 	leaderSliceFor(t, st, ctx, 60)
@@ -478,7 +507,7 @@ func TestExceedingTheFanOutCapIsRefusedAtTheDeclarationNotAtIngest(t *testing.T)
 		}
 		if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, svc.ID, domain.ServiceDeclaration{
 			Monitors: []string{f.http}, SLI: []string{f.http},
-		}, 0, DeclarationOptions{CreatedBy: "op"}); err != nil {
+		}, 0, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 			t.Fatalf("declare %d: %v", i, err)
 		}
 	}
@@ -490,7 +519,7 @@ func TestExceedingTheFanOutCapIsRefusedAtTheDeclarationNotAtIngest(t *testing.T)
 	}
 	_, _, err = st.PutServiceDeclaration(ctx, f.projectID, over.ID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "op"})
+	}, 0, DeclarationOptions{CreatedBy: "op"}, fixtureActor)
 	if !errors.Is(err, ErrMonitorInTooManyServices) {
 		t.Fatalf("got %v, want ErrMonitorInTooManyServices", err)
 	}
@@ -519,7 +548,7 @@ func TestAnOversizedDeclarationIsRefused(t *testing.T) {
 	}
 	_, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: huge, SLI: nil,
-	}, 0, DeclarationOptions{CreatedBy: "op"})
+	}, 0, DeclarationOptions{CreatedBy: "op"}, fixtureActor)
 	if !errors.Is(err, ErrTooManyMembers) {
 		t.Fatalf("got %v, want ErrTooManyMembers", err)
 	}
@@ -629,7 +658,7 @@ func TestForwardMaterializationHonoursItsDeadlineWhileBlocked(t *testing.T) {
 	from := time.Now().UTC().Add(-30 * time.Minute)
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: from}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: from}, fixtureActor); err != nil {
 		t.Fatalf("declare: %v", err)
 	}
 
@@ -676,13 +705,14 @@ func TestForwardMaterializationHonoursItsDeadlineWhileBlocked(t *testing.T) {
 // anchor at a timestamp from before it. Invariant 34 covers an always-empty service; this is
 // the nonempty → empty → nonempty transition.
 func TestAServiceThatDeclaredSilenceCanReportAgain(t *testing.T) {
-	st, ctx := declStore(t)
+	st, _ := declStore(t)
+	ctx := sliceLoopContext(t) // the slices and the reads after them: their wall time is the host's
 	f := seedDeclaration(t, st, ctx)
 
 	from := time.Now().UTC().Add(-40 * time.Minute)
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: []string{f.http},
-	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: from}); err != nil {
+	}, 0, DeclarationOptions{CreatedBy: "op", BackfillFrom: from}, fixtureActor); err != nil {
 		t.Fatalf("first declaration: %v", err)
 	}
 	early := domain.FloorToBucket(time.Now().UTC().Add(-35 * time.Minute))
@@ -697,7 +727,7 @@ func TestAServiceThatDeclaredSilenceCanReportAgain(t *testing.T) {
 	// Declare silence…
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: nil,
-	}, 1, DeclarationOptions{CreatedBy: "op"}); err != nil {
+	}, 1, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 		t.Fatalf("empty declaration: %v", err)
 	}
 	leaderSliceFor(t, st, ctx, 80)
@@ -705,7 +735,7 @@ func TestAServiceThatDeclaredSilenceCanReportAgain(t *testing.T) {
 	// …and come back.
 	if _, _, err := st.PutServiceDeclaration(ctx, f.projectID, f.serviceID, domain.ServiceDeclaration{
 		Monitors: []string{f.http}, SLI: []string{f.http},
-	}, 2, DeclarationOptions{CreatedBy: "op"}); err != nil {
+	}, 2, DeclarationOptions{CreatedBy: "op"}, fixtureActor); err != nil {
 		t.Fatalf("third declaration: %v", err)
 	}
 

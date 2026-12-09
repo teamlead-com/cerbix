@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -51,9 +52,15 @@ func validateApiTokenActions(actions []string) error {
 // `Actions` list is validated against the action catalogue (`action_unknown`) and stored as the
 // token's immutable allow-list (FR-025 D12); nil is stored as NULL. There is deliberately no
 // update path for the list: a different list is a new token.
-func (s *Store) CreateApiToken(ctx context.Context, t domain.ApiToken, hash string) (domain.ApiToken, error) {
+//
+// Its `token.create` audit row is written in its transaction, naming the actor (iter-0232 round 7,
+// step 13).
+func (s *Store) CreateApiToken(ctx context.Context, t domain.ApiToken, hash string, actor AuditActor) (domain.ApiToken, error) {
 	if err := t.Validate(); err != nil {
 		return domain.ApiToken{}, fmt.Errorf("store: invalid api token: %w", err)
+	}
+	if err := actor.valid(); err != nil {
+		return domain.ApiToken{}, err
 	}
 	if err := validateApiTokenActions(t.Actions); err != nil {
 		return domain.ApiToken{}, err
@@ -66,13 +73,30 @@ func (s *Store) CreateApiToken(ctx context.Context, t domain.ApiToken, hash stri
 	// organization and the project in one statement.
 	var created domain.ApiToken
 	err := s.insertUnderOrgTx(ctx, t.OrgID, "", func(tx pgx.Tx) error {
+		if t.ProjectID != "" {
+			if err := keyShareProjectOfOrgTx(ctx, tx, t.OrgID, t.ProjectID); err != nil {
+				return err
+			}
+		}
+		if err := keyShareActorTx(ctx, tx, actor); err != nil {
+			return err
+		}
 		var err error
 		created, err = scanApiToken(tx.QueryRow(ctx,
 			`INSERT INTO api_tokens (org_id, project_id, name, role, token_hash, created_by, actions)
 			 VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING `+apiTokenColumns,
 			t.OrgID, projID, t.Name, t.Role, hash, t.CreatedBy, t.Actions))
-		return err
+		if err != nil {
+			return err
+		}
+		return insertAuditTx(ctx, tx, created.OrgID, actor, "token.create", TokenAuditTarget(created))
 	})
+	if errors.Is(err, ErrProjectNotInOrganization) {
+		return domain.ApiToken{}, err
+	}
+	if isOrgFKViolation(err, "api_tokens") {
+		return domain.ApiToken{}, ErrNotFound
+	}
 	if err != nil {
 		return domain.ApiToken{}, fmt.Errorf("store: create api token: %w", err)
 	}
@@ -137,14 +161,43 @@ func (s *Store) GetApiToken(ctx context.Context, id string) (domain.ApiToken, er
 	return t, nil
 }
 
-// DeleteApiToken revokes a token.
-func (s *Store) DeleteApiToken(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM api_tokens WHERE id = $1`, id)
+// DeleteApiToken revokes a token, or answers ErrNotFound. Its `token.delete` audit row (the token's
+// name) is written in its transaction, naming the actor (iter-0232 round 7, step 13): the token's
+// organization (read unlocked: a token never changes its organization), then the actor, then the row
+// (lock_order.go).
+func (s *Store) DeleteApiToken(ctx context.Context, id string, actor AuditActor) error {
+	if err := actor.valid(); err != nil {
+		return err
+	}
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var orgID string
+		if pgUUIDText(id) {
+			err := tx.QueryRow(ctx, `SELECT org_id::text FROM api_tokens WHERE id = $1`, id).Scan(&orgID)
+			if err != nil && !noRows(err) {
+				return fmt.Errorf("read the token's organization: %w", err)
+			}
+		}
+		if err := keyShareOrgTx(ctx, tx, orgID); err != nil {
+			return err
+		}
+		if err := keyShareActorTx(ctx, tx, actor); err != nil {
+			return err
+		}
+		var name string
+		err := tx.QueryRow(ctx, `DELETE FROM api_tokens WHERE id = $1 RETURNING org_id, name`, id).Scan(&orgID, &name)
+		if noRows(err) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		return insertAuditTx(ctx, tx, orgID, actor, "token.delete", name)
+	})
+	if errors.Is(err, ErrNotFound) {
+		return ErrNotFound
+	}
 	if err != nil {
 		return fmt.Errorf("store: delete api token: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
 	}
 	return nil
 }

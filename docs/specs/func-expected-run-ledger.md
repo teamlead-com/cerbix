@@ -210,7 +210,7 @@ run unfinished. That was rejected as a P0 at party [218], and the reasoning is w
 
 - **One mutable row cannot hold two outstanding runs.** A following dispatch overwrites the single
   job identity, and the older run's terminal event then has no durable row to land on.
-- **Overlap is not an edge case, it is a supported configuration.** `internal/domain/monitor.go:294`
+- **Overlap is not an edge case, it is a supported configuration.** `internal/domain/monitor.go:319-328`
   scopes the `interval_seconds >= timeout_seconds` rule to `async_canary` **only**, and the comment
   says why: *"an ordinary http monitor with a 30 s interval and a 60 s timeout is legal today and
   common, so writing this as a general rule would refuse configurations nobody meant it to."* A
@@ -873,8 +873,8 @@ are **not** `terminal_at`. That keeps coverage a single unambiguous test (`termi
 instead of a compound condition a later reader could get wrong.
 
 **The refusal statement, which revision 6 invented the columns for and never wrote** (reviewer P0 at
-[239]). It runs on the REJECT path, inside the transaction `commitOutcome`
-(`internal/store/monitors.go:1482`) is about to commit:
+[239]). It runs on the REJECT path, inside the transaction the function
+`Store.commitOutcome` of `internal/store/monitors.go` is about to commit:
 
 ```sql
 UPDATE expected_runs
@@ -1017,7 +1017,7 @@ unobservable, which is most of the point.
 
 ### 8.5 The AMQP loss this makes visible for the first time
 
-`internal/dispatch/amqp.go:191-194` states the policy plainly: *"a delivery is acked once handed to
+`internal/dispatch/amqp.go:201-204` states the policy plainly: *"a delivery is acked once handed to
 the in-process channel. Losing a single check on a hard crash is acceptable — the scheduler re-emits
 on the next interval."*
 
@@ -1466,7 +1466,7 @@ invalid configuration". So the contract is versioned and explicit:
 **Ownership is named so it cannot drift into a role-local branch or an environment read.** The value
 is a field of the config struct, validated by `(*Config).Validate`, and reaches the leader through
 the scheduler construction path — `scheduler.New(...)` in `internal/cli/cli.go` (`case "all"`)
-and `:1100` (`case "scheduler"`), the only two roles that build one. Not `os.Getenv`, not a check
+and `:945` (`case "scheduler"`), the only two roles that build one. Not `os.Getenv`, not a check
 inside `lead()`, and not a different answer per role: a gate that each role decides for itself is a
 gate that a mixed deployment disagrees about, which is the failure §16.1 exists to describe.
 
@@ -1683,7 +1683,7 @@ GET /api/v1/projects/{projectID}/monitors/{monitorID}/expected-runs
 **Authorization.** Mounted behind the session-auth middleware like every project route — never on
 `PublicRouter`, never on `AgentRouter`. Project membership is checked exactly as
 `internal/api/handlers_monitors.go` does it, and a monitor outside the caller's tenancy is **404
-hidden**, not 403, matching that file's stated contract at `:15` ("writes 404 (hidden) or 403"). A
+hidden**, not 403, matching that file's stated contract at `:18` ("writes 404 (hidden) or 403"). A
 `projectID`/`monitorID` pair that does not belong together is also 404: the pair is validated, not
 just each half.
 
@@ -1708,7 +1708,7 @@ are no rows there to return; inventing placeholders would be the read-time deriv
 to avoid.
 
 **Pagination**, specified to the convention this repository already publishes for the gate decision
-ledger (`openapi.yaml:1470-1495`) rather than left as "opaque cursor" — reviewer P1-2 at [244], and
+ledger (`openapi.yaml:1992-2017`) rather than left as "opaque cursor" — reviewer P1-2 at [244], and
 it caught that my `limit=<1..1000>` contradicted the established bound:
 
 | Element | Contract |
@@ -1850,7 +1850,7 @@ and this document still does not claim that benefit, because nothing has been an
 ## 15. Non-goals
 
 - **No new role and no new deployment topology.** §4a settled this.
-- **No ack concept at the `Dispatcher` seam.** `amqp.go:191-194` keeps its policy; the ledger
+- **No ack concept at the `Dispatcher` seam.** `amqp.go:201-204` keeps its policy; the ledger
   observes the consequence rather than changing the transport contract.
 - **Not a job queue.** `expected_runs` is evidence; nothing reads it to decide what to probe.
 - **No change to any monitor's probe instant.** This is the property the owner selected the model
@@ -1860,7 +1860,7 @@ and this document still does not claim that benefit, because nothing has been an
 - **Push monitors are excluded — the owner's ruling of 2026-09-04**, and the reason is the lesson
   this design learned seven times: *"a push that did not arrive"* is already **detected** and already
   **recorded as a fact**. `dueForDispatch` never dispatches them and `checkStalePush`
-  (`:1780-1805`) owns their staleness, synthesising a DOWN that lands as a heartbeat. A ledger window
+  (`internal/scheduler/scheduler.go:2459-2486`) owns their staleness, synthesising a DOWN that lands as a heartbeat. A ledger window
   for push would be a **second mechanism for one obligation**, and two mechanisms sharing an
   obligation diverge on it — [225], [229] and [241] are all that defect. If push coverage is wanted
   later it should be a requirement that **REPLACES** `checkStalePush`'s synthesis, not one that sits
@@ -1997,7 +1997,7 @@ Discharged as a SET in `docs/traceability.md`.
     dispatched has no carrier, which is a different fact from an old one.
 11. `worker` and `agent` hold no database handle: neither package imports a store package, before
     or after this change. **And the `dispatch.Dispatcher` INTERFACE gains no ack method** — which is
-    what §4a and `amqp.go:191-194` actually require ("this keeps the transport seam free of an ack
+    what §4a and `amqp.go:201-204` actually require ("this keeps the transport seam free of an ack
     concept the Dispatcher interface does not expose").
 11a. The unqualified claim "no ack concept" was FALSE about the tree and is withdrawn. The pull
     agent has had a lease-ack since it existed: `Agent.poll` in `internal/agent/agent.go` acks only the jobs it
@@ -2011,7 +2011,8 @@ Discharged as a SET in `docs/traceability.md`.
     read from the revision timeline, never from the monitor's current fields.
 13a. The revision timeline is COMPLETE and self-describing: **no site can create a GENERATION**
     without writing the matching `monitor_execution_revisions` row in the SAME transaction. A
-    generation is created by bumping the fence — four sites, not one — **and by CREATING a monitor**,
+    generation is created by bumping the fence — four sites, not one; migration 00128 raises it
+    too, with a copy of the fence frozen at schema 128 (iter-0232 round 8) — **and by CREATING a monitor**,
     which initializes generation 1 and never touches the fence. The first draft said "bump", and
     creation is not a bump: reviewer P0 at [304] found a freshly created monitor's initial
     generation indescribable until its first update (§17.3); the migration's backfill writes exactly one row per monitor; and every row
@@ -2456,9 +2457,14 @@ the other.
 
 **There are FOUR revision-bump sites, not one.** `revisionFenceSetSQL` — the D-0142 fence — appears
 in `internal/store/monitors.go` (inside `updateMonitorTx`), `internal/store/monitorretire.go`
-(retire: `retired_at`, `enabled = false`), `:219` (restore: `retired_at` cleared, `enabled = true`)
+(retire: `retired_at`, `enabled = false`), `:257` (restore: `retired_at` cleared, `enabled = true`)
 and `internal/store/secrets.go` (a secret rotation changes what the monitor executes). All four
-are legitimate generation changes.
+are legitimate generation changes. **Migration 00128 raises the generation too, and is not a
+fifth site:** a Go migration (`internal/store/migration00128.go`), it revises every composite whose
+meaning it changes as a PATCH does, with its own copies of the fence, the timeline row and the
+schedule sync frozen at schema 128 (iter-0232 round 8) — it calls no statement of the store, so a
+later schema cannot break an upgrade through it. `TestTheRevisionFenceSitesAreTheFourWeKnowAbout`
+lists four sites; the migration's own tests hold its pairing.
 
 **The fourth is a BULK bump, which the other three are not.** `fenceSecretMonitors` in `secrets.go` is the rotation fence:
 `UPDATE monitors SET <fence> WHERE id = ANY($1::uuid[]) AND project_id = $2` — it bumps every monitor
@@ -2469,7 +2475,7 @@ secret referenced by **three**.
 
 **Seven occurrences of the identifier, four of them real uses**, and the difference is why the guard
 must parse rather than grep: in `monitors.go` the identifier appears in its own doc comment and in the `const` definition,
-and **`:874` is the identifier appearing inside a raw SQL string as an SQL comment**
+and **`:1225` is the identifier appearing inside a raw SQL string as an SQL comment**
 (`-- fence (see revisionFenceSetSQL)`). A text scan counts that as a fifth use; a `go/ast` scan sees
 a `BasicLit` and does not. The guard counts identifier REFERENCES in expressions, which is exactly
 four today.
@@ -2552,9 +2558,9 @@ instead of a test shaped to fit finished code.
 **Invariant 11, corrected before it could be implemented.** The import half is true today and needs
 pinning: `internal/worker` and `internal/agent` import only `dispatch` and `domain`, no store
 package. The "no ack concept" half was **false** — `Agent.poll` in `internal/agent/agent.go` acks only the jobs
-it processed and `:329` deliberately does not ack so leases lapse and jobs are re-delivered. That
+it processed and `:319-322` deliberately does not ack so leases lapse and jobs are re-delivered. That
 lease-ack is the pull transport's delivery guarantee, predates this requirement, and is out of
-scope. What §4a and `amqp.go:191-194` actually require is that the **`Dispatcher` interface** expose
+scope. What §4a and `amqp.go:201-204` actually require is that the **`Dispatcher` interface** expose
 no ack, and it has exactly five methods today: `PublishJob`, `Jobs`, `PublishResult`, `Results`,
 `Close`.
 

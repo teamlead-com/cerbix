@@ -51,7 +51,15 @@ func gateMaintStore(t *testing.T) (*Store, context.Context) {
 		t.Fatalf("truncate: %v", err)
 	}
 	resetGateLedger(t, st, ctx)
-	t.Cleanup(func() { resetGateLedger(t, st, ctx) })
+	// The reset at the end runs on a context of its own: a test that builds a world per attempt
+	// (untilTheHostKeepsUp) runs every attempt's cleanup when the test ends, and an early attempt's
+	// 5 min context had expired by then at the gate's density (`reset ledger: context deadline
+	// exceeded`, iter-0232 round 6 gates).
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		resetGateLedger(t, st, cctx)
+	})
 	return st, ctx
 }
 
@@ -946,8 +954,7 @@ func TestGateMaintGaugesComeFromRelidAndSurviveARename(t *testing.T) {
 // migration key and the gate key; the scheduler's key is 0x…0001 and is asserted against both
 // in internal/scheduler (TestGateAdvisoryKeysDistinctFromSchedulerLeadership).
 func TestGateAdvisoryKeysPairwiseDistinct(t *testing.T) {
-	const schedulerLockKeyLiteral int64 = 0x6365726269780001 // internal/scheduler advisoryLockKey
-	keys := map[string]int64{"scheduler": schedulerLockKeyLiteral, "migrate": migrateLockKey, "gate": GateMaintenanceLockKey}
+	keys := map[string]int64{"scheduler": SchedulerLeaderLockKey, "migrate": MigrateLockKey, "gate": GateMaintenanceLockKey}
 	for a, ka := range keys {
 		for b, kb := range keys {
 			if a < b && ka == kb {
@@ -955,8 +962,8 @@ func TestGateAdvisoryKeysPairwiseDistinct(t *testing.T) {
 			}
 		}
 	}
-	if GateMaintenanceLockKey>>16 != migrateLockKey>>16 || GateMaintenanceLockKey&0xffff != 3 {
-		t.Fatalf("gate key %#x is not slot 3 of the namespace %#x", GateMaintenanceLockKey, migrateLockKey>>16)
+	if GateMaintenanceLockKey>>16 != MigrateLockKey>>16 || GateMaintenanceLockKey&0xffff != 3 {
+		t.Fatalf("gate key %#x is not slot 3 of the namespace %#x", GateMaintenanceLockKey, MigrateLockKey>>16)
 	}
 }
 
@@ -995,7 +1002,8 @@ func gateLockHeldBy(t *testing.T, st *Store, ctx context.Context) int {
 	var pid *int
 	if err := st.pool.QueryRow(ctx, `
 		SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1
-		   AND ((classid::bigint << 32) | objid::bigint) = $1 LIMIT 1`, GateMaintenanceLockKey).Scan(&pid); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+		   AND ((classid::bigint << 32) | objid::bigint) = $1 LIMIT 1`, st.lockKeys.gateMaintenance).Scan(&pid); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatal(err)
 	}
 	if pid == nil {

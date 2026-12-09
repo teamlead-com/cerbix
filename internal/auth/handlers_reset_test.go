@@ -1,7 +1,10 @@
 package auth
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -161,5 +164,42 @@ func TestResetConfirmUsesLivePolicyMinLength(t *testing.T) {
 		strings.NewReader(`{"token":"`+tok+`","new_password":"pw1234567890"}`)))
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("policy-length password = %d, want 204 (body: %s)", rec.Code, rec.Body.String())
+	}
+}
+
+// TestResetRequestForAPersonDeletedMeanwhileIsNoError (iter-0232 round 7, round-6 open defect 3): the
+// person whose address asks for a reset is deleted between the credential read and the token's
+// insert, which the store answers ErrNotFound (its foreign key on the user). The answer is the
+// designed 200 {"ok":true}, and the log says it at INFO — reset_user_deleted_meanwhile with the
+// user's id — never the ERROR reset_token_store_failed, which stays for a real store failure.
+func TestResetRequestForAPersonDeletedMeanwhileIsNoError(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantLine string
+		noLine   string
+	}{
+		{"deleted meanwhile", store.ErrNotFound, "level=INFO msg=reset_user_deleted_meanwhile user_id=", "level=ERROR"},
+		{"store failure", errors.New("store: create password reset token: connection reset"),
+			"level=ERROR msg=reset_token_store_failed ", "reset_user_deleted_meanwhile"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newFakeStore()
+			if _, err := fs.CreateLocalUser(context.Background(), "user@x", "User", "x", false); err != nil {
+				t.Fatal(err)
+			}
+			a := resetAuthenticator(t, fs, true)
+			var logs bytes.Buffer
+			a.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			fs.fail = map[string]error{"CreatePasswordResetToken": tc.err}
+			rec := httptest.NewRecorder()
+			a.ResetRequestHandler(rec, jsonPost("/auth/local/reset/request", strings.NewReader(`{"email":"user@x"}`)))
+			if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"ok":true}` {
+				t.Fatalf("answer = %d %s, want 200 {\"ok\":true}", rec.Code, rec.Body.String())
+			}
+			if strings.Count(logs.String(), tc.wantLine) != 1 || strings.Contains(logs.String(), tc.noLine) {
+				t.Fatalf("the log does not hold %q once without %q:\n%s", tc.wantLine, tc.noLine, logs.String())
+			}
+		})
 	}
 }

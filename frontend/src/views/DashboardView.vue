@@ -9,6 +9,7 @@ import {
 } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api } from "@/api/client";
+import { refused, sayOf, unread, UserFacingError } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
 import Kpi from "@/components/Kpi.vue";
@@ -147,36 +148,61 @@ const timelineUptime = computed(() => {
   return `${(vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(2)}% uptime`;
 });
 
+// The body of a read, or undefined when the read was refused: a rejection (null), any non-2xx —
+// openapi-fetch gives `error: undefined` for a refusal without a body — or a 2xx without a body.
+// A JSON `null` is a body: the server encodes an empty Go slice that way (a new project's
+// availability), so a list read answers it as an empty list (iter-0232 round 2).
+function bodyOf<D>(
+  r: { data?: D | null; error?: unknown; response?: { ok?: boolean } } | null,
+): D | null | undefined {
+  if (r === null || unread(r)) return undefined;
+  return r.data;
+}
+
 function errorMessage(error: unknown, fallback: string): string {
   if (
     error &&
     typeof error === "object" &&
     "error" in error &&
-    typeof error.error === "string"
+    typeof error.error === "string" &&
+    error.error !== ""
   )
     return error.error;
   return fallback;
 }
 
+// iter-0232 round 3, item 22: each read is judged — a refusal with or without a body, a 2xx without a
+// body, a rejected request (`null`) — and a refused read is never taken for an empty one: no heartbeat
+// read is "no result yet" (which opened the new-project guide over a live project), no SLA read is
+// "no SLO" (which said "no SLO set" of monitors with targets), and a rejection never rejects the
+// whole Dashboard read with the browser's words.
 async function loadMonitorExtras(m: Monitor): Promise<{
   card: Card;
   heartbeat: Heartbeat | null;
   heartbeatError: string;
   sloConfigured: boolean;
+  slaUnread: boolean;
 }> {
   const [slaRes, hbRes] = await Promise.all([
     // The card reads the 30d window only; computing the other three cost the pilot ~70% of this
     // request (iter-0204).
-    api.GET("/api/v1/monitors/{monitorID}/sla", {
-      params: { path: { monitorID: m.id! }, query: { window: ["30d"] } },
-    }),
-    api.GET("/api/v1/monitors/{monitorID}/heartbeats", {
-      params: { path: { monitorID: m.id! }, query: { limit: 48 } },
-    }),
+    api
+      .GET("/api/v1/monitors/{monitorID}/sla", {
+        params: { path: { monitorID: m.id! }, query: { window: ["30d"] } },
+      })
+      .catch(() => null),
+    api
+      .GET("/api/v1/monitors/{monitorID}/heartbeats", {
+        params: { path: { monitorID: m.id! }, query: { limit: 48 } },
+      })
+      .catch(() => null),
   ]);
-  const w30 = slaRes.data?.windows?.find((w: WindowSLA) => w.window === "30d");
-  const newestHeartbeat = hbRes.data?.[0] ?? null;
-  const hbs = (hbRes.data ?? []).slice().reverse();
+  const slaBody = bodyOf(slaRes);
+  const hbBody = bodyOf(hbRes);
+  const hbUnread = hbBody === undefined;
+  const w30 = slaBody?.windows?.find((w: WindowSLA) => w.window === "30d");
+  const newestHeartbeat = hbBody?.[0] ?? null;
+  const hbs = (hbBody ?? []).slice().reverse();
   const segments: Seg[] = hbs.map((h) => (h.up ? "up" : "down"));
   const spark = hbs.map((h) => h.latency_ms ?? 0).filter((v) => v > 0);
   const hasEvidence = hasSlaEvidence(w30);
@@ -198,12 +224,13 @@ async function loadMonitorExtras(m: Monitor): Promise<{
       budgetMet: eb?.met ?? true,
     },
     heartbeat: newestHeartbeat,
-    heartbeatError: hbRes.error
-      ? errorMessage(hbRes.error, "Could not load recent heartbeats.")
+    heartbeatError: hbUnread
+      ? errorMessage(hbRes?.error, "Could not load recent heartbeats.")
       : "",
     sloConfigured:
       w30?.error_budget !== undefined ||
       (w30?.objective !== undefined && w30.objective !== null),
+    slaUnread: slaBody === undefined || slaBody === null,
   };
 }
 
@@ -212,8 +239,9 @@ async function readRegion(
 ): Promise<boolean | undefined> {
   if (!candidate || candidate.type === "push" || candidate.type === "composite")
     return undefined;
-  const res = await api.GET("/api/v1/regions");
-  if (res.error || !res.data?.regions) return undefined;
+  // A refused or rejected read says nothing of the region: undefined, never "no worker".
+  const res = await api.GET("/api/v1/regions").catch(() => null);
+  if (res === null || refused(res) || !res.data?.regions) return undefined;
   const region = candidate.region || "core";
   return res.data.regions.find((item) => item.name === region)?.live;
 }
@@ -291,34 +319,45 @@ async function load(forceWorkspace = false, allowAutoOpen = true) {
       return;
     }
 
+    // iter-0232 round 2 (defect 1): a refused read — any non-2xx, with or without a body, a 2xx
+    // without the body the Dashboard needs, a rejected request — is a read error, never an empty
+    // project. A rejection becomes `null`, so the read it belongs to names itself.
     const [monitorRes, projectSla, avail] = await Promise.all([
-      api.GET("/api/v1/projects/{projectID}/monitors", {
-        params: { path: { projectID } },
-      }),
-      api.GET("/api/v1/projects/{projectID}/sla", {
-        params: { path: { projectID }, query: { window: ["30d"] } },
-      }),
-      api.GET("/api/v1/projects/{projectID}/availability", {
-        params: { path: { projectID }, query: { days: 90 } },
-      }),
+      api
+        .GET("/api/v1/projects/{projectID}/monitors", {
+          params: { path: { projectID } },
+        })
+        .catch(() => null),
+      api
+        .GET("/api/v1/projects/{projectID}/sla", {
+          params: { path: { projectID }, query: { window: ["30d"] } },
+        })
+        .catch(() => null),
+      api
+        .GET("/api/v1/projects/{projectID}/availability", {
+          params: { path: { projectID }, query: { days: 90 } },
+        })
+        .catch(() => null),
     ]);
     if (!current()) return;
-    if (monitorRes.error)
-      throw new Error(
-        errorMessage(monitorRes.error, "Could not load monitors."),
+    const list = bodyOf(monitorRes);
+    if (list === undefined)
+      throw new UserFacingError(
+        errorMessage(monitorRes?.error, "Could not load monitors."),
       );
-    if (projectSla.error)
-      throw new Error(
-        errorMessage(projectSla.error, "Could not load project SLA."),
+    const slaBody = bodyOf(projectSla);
+    if (slaBody === undefined || slaBody === null)
+      throw new UserFacingError(
+        errorMessage(projectSla?.error, "Could not load project SLA."),
       );
-    if (avail.error)
-      throw new Error(
-        errorMessage(avail.error, "Could not load project availability."),
+    const availBody = bodyOf(avail);
+    if (availBody === undefined)
+      throw new UserFacingError(
+        errorMessage(avail?.error, "Could not load project availability."),
       );
-    timeline.value = buildTimeline(avail.data ?? []);
-    const list = monitorRes.data ?? [];
-    const monitorList = list as Monitor[];
-    const w30 = projectSla.data?.windows?.find(
+    timeline.value = buildTimeline(availBody ?? []);
+    const monitorList = (list ?? []) as Monitor[];
+    const w30 = slaBody.windows?.find(
       (w: WindowSLA) => w.window === "30d",
     );
     const projectHasEvidence = hasSlaEvidence(w30);
@@ -341,6 +380,9 @@ async function load(forceWorkspace = false, allowAutoOpen = true) {
     }));
     onboardingReadError.value =
       loaded.find((item) => item.heartbeatError)?.heartbeatError ?? "";
+    // A refused heartbeats read says the guide could not verify — when it is opened — but never opens
+    // it by itself: the project may well be live.
+    const heartbeatsUnread = onboardingReadError.value !== "";
     const candidate =
       evidence.value.find(
         (item) => item.monitor.id === onboardingCandidateId.value,
@@ -351,10 +393,11 @@ async function load(forceWorkspace = false, allowAutoOpen = true) {
     const regionLive = await readRegion(candidate);
     if (!current()) return;
     onboardingRegionLive.value = regionLive;
-    recomputeOnboarding(allowAutoOpen);
+    recomputeOnboarding(allowAutoOpen && !heartbeatsUnread);
 
     // Project error budget = mean of the monitors that have an SLO target.
     const configuredSloCount = loaded.filter((item) => item.sloConfigured).length;
+    const slaUnread = loaded.some((item) => item.slaUnread);
     const budgets = cards.value.filter((c) => c.budgetLeft !== null);
     const meanBudget = budgets.length
       ? budgets.reduce((a, c) => a + (c.budgetLeft as number), 0) /
@@ -411,9 +454,11 @@ async function load(forceWorkspace = false, allowAutoOpen = true) {
       budget: meanBudget !== null ? `${Math.round(meanBudget)}%` : "—",
       budgetSub: budgets.length
         ? `across ${budgets.length} SLO${budgets.length > 1 ? "s" : ""}`
-        : configuredSloCount
-          ? "no measured SLO evidence"
-          : "no SLO set",
+        : slaUnread
+          ? "SLO data could not be read"
+          : configuredSloCount
+            ? "no measured SLO evidence"
+            : "no SLO set",
       budgetMet: budgets.every((c) => c.budgetMet),
       p95:
         projectHasEvidence && w30?.p95_latency_ms
@@ -425,10 +470,9 @@ async function load(forceWorkspace = false, allowAutoOpen = true) {
     renderState.value = "loaded";
   } catch (error) {
     if (!current()) return;
-    onboardingReadError.value =
-      error instanceof Error
-        ? error.message
-        : "Could not verify the selected workspace.";
+    // iter-0232 round 4, item 13: a sentence this page or the workspace store wrote, never the
+    // browser's words of a rejected request (a failed `ws.init()` threw them before).
+    onboardingReadError.value = sayOf(error, "Could not verify the selected workspace.");
     recomputeOnboarding(false);
     empty.value = onboardingReadError.value;
     emptyKind.value = "error";
@@ -482,13 +526,18 @@ async function pollOnboarding() {
   const generation = loadGeneration;
   const candidate = onboarding.value.candidate;
   if (!guideOpen.value || !candidate?.id) return;
-  const res = await api.GET("/api/v1/monitors/{monitorID}/heartbeats", {
-    params: { path: { monitorID: candidate.id }, query: { limit: 1 } },
-  });
+  // iter-0232 round 3, item 22: a refusal without a body, a 2xx without one and a rejected poll are
+  // failed reads too — said in the guide, never "still waiting", never an unhandled rejection.
+  const res = await api
+    .GET("/api/v1/monitors/{monitorID}/heartbeats", {
+      params: { path: { monitorID: candidate.id }, query: { limit: 1 } },
+    })
+    .catch(() => null);
   if (generation !== loadGeneration) return;
-  if (res.error) {
+  const polled = bodyOf(res);
+  if (polled === undefined) {
     onboardingReadError.value = errorMessage(
-      res.error,
+      res?.error,
       "Could not load recent heartbeats.",
     );
     recomputeOnboarding(false);
@@ -497,7 +546,7 @@ async function pollOnboarding() {
   const item = evidence.value.find(
     (entry) => entry.monitor.id === candidate.id,
   );
-  if (item) item.heartbeat = res.data?.[0] ?? null;
+  if (item) item.heartbeat = polled?.[0] ?? null;
   if (item?.heartbeat) {
     onboardingJourneyActive.value = true;
     await load(false, false);

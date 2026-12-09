@@ -14,6 +14,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 
 import { api } from "@/api/client";
+import { refused } from "@/lib/apiResult";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
 import {
@@ -26,7 +27,7 @@ import {
   transportFailure,
 } from "@/lib/gateLedger";
 import { sealedLabel } from "@/lib/services";
-import { useWorkspace } from "@/stores/workspace";
+import { useWorkspace, workspaceFailure } from "@/stores/workspace";
 
 type Detail = components["schemas"]["ServiceDetail"];
 type OverrideRecord = components["schemas"]["GateOverrideRecord"];
@@ -65,7 +66,16 @@ async function load() {
   service.value = null;
   items.value = [];
   try {
-    await ws.init();
+    // iter-0232 round 4, item 13: a failed workspace read is the store's sentence — the catch below
+    // spelled it as a transport failure, in the browser's words.
+    try {
+      await ws.init();
+    } catch (e) {
+      if (stale(mine)) return;
+      error.value = workspaceFailure(e);
+      errorStatus.value = 0;
+      return;
+    }
     if (stale(mine)) return;
     if (!ws.projectId || !serviceId.value) return;
     const path = { projectID: ws.projectId, serviceID: serviceId.value };
@@ -74,7 +84,7 @@ async function load() {
       api.GET("/api/v1/projects/{projectID}/services/{serviceID}/gate/overrides", { params: { path }, signal: controller.signal }),
     ]);
     if (stale(mine)) return;
-    if (svc.error || !svc.data) {
+    if (refused(svc) || !svc.data) {
       // The service itself is the subject; without it the history has no header to sit under.
       const f = failureOf(svc);
       error.value = describeFailure(f, { notFound: SERVICE_GONE, denied: "You cannot see this service." });
@@ -82,7 +92,7 @@ async function load() {
       return;
     }
     service.value = svc.data;
-    if (ovr.error || !ovr.data) {
+    if (refused(ovr) || !ovr.data) {
       const f = failureOf(ovr);
       error.value = describeFailure(f, { notFound: SERVICE_GONE, denied: "You cannot see this service's overrides." });
       errorStatus.value = f.status;

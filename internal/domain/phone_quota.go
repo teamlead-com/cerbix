@@ -174,6 +174,9 @@ type PhoneQuotaWarning struct {
 	Limit       int64
 	Month       time.Time
 	Recipients  []string
+	// Prior is the level the counter's `warned` held before this warning was claimed, 0 for none:
+	// what giving the claim back restores (iter-0232 round 2, defect 13).
+	Prior int
 }
 
 // PhoneQuotaFigure writes a quota figure as the messages print it: a comma between each group of three

@@ -6,6 +6,7 @@ import { api } from "@/api/client";
 import type { components } from "@/api/schema";
 import AppShell from "@/components/AppShell.vue";
 import { useWorkspace } from "@/stores/workspace";
+import { refused, unread } from "@/lib/apiResult";
 import { sealedLabel } from "@/lib/services";
 import { isoInstant } from "@/lib/datekeys";
 import { localInputZoneHint } from "@/lib/wallclock";
@@ -66,14 +67,29 @@ async function load() {
         params: { path: { projectID, serviceID } },
         signal: controller.signal,
       }),
-      api.GET("/api/v1/projects/{projectID}/monitors", {
-        params: { path: { projectID } },
-        signal: controller.signal,
-      }),
+      // A rejected monitors read is that read's failure, not the service's; an abort stays an abort.
+      api
+        .GET("/api/v1/projects/{projectID}/monitors", {
+          params: { path: { projectID } },
+          signal: controller.signal,
+        })
+        .catch((e: unknown) => {
+          if (isAbort(e)) throw e;
+          return null;
+        }),
     ]);
     if (stale(mine)) return;
-    if (svc.error || !svc.data) {
-      error.value = "This service does not exist, or you cannot see it.";
+    if (refused(svc) || !svc.data) {
+      // iter-0232 item 12: "cannot see it" answers a 404 (also the server's answer for another
+      // tenant's service) or a 403; any other refusal could not read the service.
+      const status = svc.response?.status;
+      error.value = status === 404 || status === 403 ? "This service does not exist, or you cannot see it." : "Could not load the service.";
+      return;
+    }
+    if (mons === null || unread(mons)) {
+      // iter-0232 round 2 (defect 2): a refused monitors read is not an empty project — the editor
+      // would offer no monitor to choose and say the project has none.
+      error.value = "Could not load the project's monitors.";
       return;
     }
     detail.value = svc.data;
@@ -182,8 +198,10 @@ async function save() {
     });
     if (!isCurrentTenant(scope)) return;
     saving.value = false;
-    if (res.error) {
-      const code = (res.error as { error?: string })?.error || "";
+    // iter-0232 round 3, item 8: an empty 502 or 503 is a refusal too, and a 200 without the saved
+    // revision is no saved declaration.
+    if (refused(res) || !res.data) {
+      const code = (res.error as { error?: string } | undefined)?.error || "";
       saveError.value =
         code === "revision_conflict"
           ? "Someone else changed this declaration while you were editing. Reload to see their revision — the two statements about what availability means are not merged."

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -626,8 +627,6 @@ func TestPhoneChannelWriteRefusals(t *testing.T) {
 			http.StatusBadRequest, "recipient_fixed"},
 		{"number on a user channel", nil, http.MethodPatch, "/api/v1/notification-channels/ch-ed", `{"number":"+905321116869"}`,
 			http.StatusBadRequest, "recipient_fixed"},
-		{"retarget to nobody", nil, http.MethodPatch, "/api/v1/notification-channels/ch-ed", `{"recipient_user_id":""}`,
-			http.StatusBadRequest, "recipient_not_eligible"},
 		{"enable with telephony off", func(fs *fakeStore) {
 			fs.telephonyOn = false
 			c := fs.channels["ch-ed"]
@@ -661,6 +660,21 @@ func TestPhoneChannelWriteRefusals(t *testing.T) {
 			t.Fatalf("%s: status = %d, want 400 (%s)", tc.name, rec.Code, rec.Body.String())
 		}
 		assertNoNumber(t, rec.Body.String())
+	}
+	// A recipient of white space is a malformed id under the one rule, judged as sent (iter-0232 round
+	// 6; round 5 answered it recipient_not_eligible); "" is the field left out (round 5), the empty
+	// PATCH's 400.
+	for _, v := range []string{" ", " u-ed "} {
+		fs, _, h := phoneChannelFixture()
+		seedPhoneChannel(fs, "ch-ed", domain.ChannelSMS, domain.PhoneRecipientUser, "u-ed", "", false)
+		wantError(t, "retarget to "+strconv.Quote(v), do(h, pcProjAdmin, http.MethodPatch, "/api/v1/notification-channels/ch-ed",
+			`{"recipient_user_id":`+strconv.Quote(v)+`}`), http.StatusBadRequest, "an id in the request is not a UUID")
+		wantError(t, "create for "+strconv.Quote(v), do(h, pcProjAdmin, http.MethodPost, projectChannelsPath,
+			`{"type":"sms","name":"x","recipient":"user","recipient_user_id":`+strconv.Quote(v)+`}`),
+			http.StatusBadRequest, "an id in the request is not a UUID")
+		if got := fs.channels["ch-ed"].RecipientUserID; got != "u-ed" {
+			t.Fatalf("a refused retarget to %q changed the recipient to %q", v, got)
+		}
 	}
 }
 
@@ -880,9 +894,11 @@ func TestManageOnlyTokenManagesANumberChannel(t *testing.T) {
 }
 
 // FR-041a review P2-9, the reviewer's three edge cases of the channel writes: a field of the other
-// recipient mode is refused as recipient_fixed before its value is looked at, even empty; and a PATCH
+// recipient mode is refused as recipient_fixed before its value is looked at, even blank; and a PATCH
 // that names nothing to change — `recipient` repeating the mode is no change — is refused, with no
-// write and no audit row.
+// write and no audit row. Since iter-0232 round 5 an optional id sent "" is the field left out on
+// every route, so an empty recipient_user_id is no field of the other mode: on a number channel's
+// PATCH it is the empty PATCH (white space still recipient_fixed).
 func TestPhoneChannelWriteEdgeCases(t *testing.T) {
 	cases := []struct {
 		name, method, path, body string
@@ -891,8 +907,10 @@ func TestPhoneChannelWriteEdgeCases(t *testing.T) {
 	}{
 		{"PATCH recipient=user on a user channel is no change", http.MethodPatch, "/api/v1/notification-channels/ch-ed",
 			`{"recipient":"user"}`, http.StatusBadRequest, ""},
-		{"PATCH an empty recipient_user_id on a number channel", http.MethodPatch, "/api/v1/notification-channels/ch-num",
-			`{"recipient_user_id":""}`, http.StatusBadRequest, "recipient_fixed"},
+		{"PATCH an empty recipient_user_id on a number channel is no change", http.MethodPatch, "/api/v1/notification-channels/ch-num",
+			`{"recipient_user_id":""}`, http.StatusBadRequest, ""},
+		{"PATCH a blank recipient_user_id on a number channel", http.MethodPatch, "/api/v1/notification-channels/ch-num",
+			`{"recipient_user_id":" "}`, http.StatusBadRequest, "recipient_fixed"},
 		{"PATCH a recipient_user_id on a number channel", http.MethodPatch, "/api/v1/notification-channels/ch-num",
 			`{"recipient_user_id":"u-ed"}`, http.StatusBadRequest, "recipient_fixed"},
 		{"PATCH an empty number on a user channel", http.MethodPatch, "/api/v1/notification-channels/ch-ed",
@@ -900,7 +918,7 @@ func TestPhoneChannelWriteEdgeCases(t *testing.T) {
 		{"POST a user channel with an empty number", http.MethodPost, projectChannelsPath,
 			`{"type":"sms","name":"x","recipient":"user","recipient_user_id":"u-ed","number":""}`, http.StatusBadRequest, "recipient_fixed"},
 		{"POST a number channel with a recipient_user_id", http.MethodPost, projectChannelsPath,
-			`{"type":"sms","name":"x","recipient":"number","number":"+905321116869","recipient_user_id":""}`, http.StatusBadRequest, "recipient_fixed"},
+			`{"type":"sms","name":"x","recipient":"number","number":"+905321116869","recipient_user_id":" "}`, http.StatusBadRequest, "recipient_fixed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

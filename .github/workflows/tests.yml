@@ -46,6 +46,11 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The whole history, not the default single commit: `make docs-check` reads each line
+          # citation pinned with (at `<sha>`) from that commit, and a shallow clone has none of
+          # those commits (iter-0234).
+          fetch-depth: 0
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod

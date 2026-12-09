@@ -1621,10 +1621,159 @@ class PinnedLineCitationsAreReadAtTheirCommit(unittest.TestCase):
         self.assertEqual(self.run_guard("| x | `internal/store/sample.go:3` (at `SHA`) |\n", git=False), [])
 
 
+class AShallowCloneIsOneFindingNotOnePerPin(unittest.TestCase):
+    """In a shallow clone a pin to an older commit cannot be read (iter-0234).
+
+    CI's default checkout is one commit deep, and the guard reported each of 32 pinned citations as
+    "pinned to <sha>, which has no such commit or file" — 32 false leads into the documents for one
+    cause in the checkout. There the unreadable pins are one finding that names the cause and the
+    remedy; the check still FAILS, since nothing was checked. In a full clone a pin to a commit that
+    does not exist is still reported per citation.
+    """
+
+    CODE = "package store\n\nfunc Thing() {\n\treturn\n}\n"
+    MOVED = "package store\n\n\n\nfunc Thing() {\n\treturn\n}\n"
+
+    def run_guard(self, doc_text, depth):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = pathlib.Path(tmp) / "origin"
+            code = origin / "internal" / "store" / "sample.go"
+            code.parent.mkdir(parents=True)
+            git = lambda cwd, *a: subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a],
+                cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+            git(origin, "init", "-q")
+            code.write_text(self.CODE, encoding="utf-8")
+            git(origin, "add", ".")
+            git(origin, "commit", "-q", "-m", "old")
+            old = git(origin, "rev-parse", "--short=7", "HEAD")
+            old_full = git(origin, "rev-parse", "HEAD")
+            code.write_text(self.MOVED, encoding="utf-8")
+            git(origin, "commit", "-q", "-am", "new")
+            new = git(origin, "rev-parse", "--short=7", "HEAD")
+            clone = pathlib.Path(tmp) / "clone"
+            depth_args = ["--depth", str(depth)] if depth else []
+            git(tmp, "clone", "-q", *depth_args, origin.resolve().as_uri(), str(clone))
+            (clone / "docs").mkdir()
+            (clone / "docs" / "runbook.md").write_text(
+                doc_text.replace("OLDFULL", old_full).replace("OLD", old).replace("NEW", new),
+                encoding="utf-8")
+            cwd, living = os.getcwd(), cdr.LIVING
+            try:
+                os.chdir(clone)
+                cdr.LIVING = ["docs/runbook.md"]
+                return cdr.check_line_citations()
+            finally:
+                cdr.LIVING = living
+                os.chdir(cwd)
+
+    TWO_OLD_PINS = ("| x | `internal/store/sample.go:3` (at `OLD`) |\n"
+                    "| y | `internal/store/sample.go:4` (at `OLD`) |\n")
+
+    def test_in_a_shallow_clone_the_missing_pins_are_one_finding_naming_the_cause(self):
+        found = self.run_guard(self.TWO_OLD_PINS, depth=1)
+        self.assertEqual(len(found), 1, found)
+        kind, msg = found[0][2], found[0][3]
+        self.assertEqual(kind, "shallow-clone")
+        self.assertIn("shallow clone", msg)
+        self.assertIn("2 line citation(s)", msg)
+        self.assertIn("git fetch --unshallow", msg)
+        self.assertIn("fetch-depth: 0", msg)
+        self.assertNotIn("no such commit", msg)
+
+    def test_one_commit_spelled_short_and_full_is_counted_once(self):
+        # The re-pinned specs cite c089ceea both ways (iter-0234 round 2): one commit, not two.
+        found = self.run_guard("| x | `internal/store/sample.go:3` (at `OLD`) |\n"
+                               "| y | `internal/store/sample.go:4` (at `OLDFULL`) |\n", depth=1)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("2 line citation(s)", found[0][3])
+        self.assertIn("pinned to 1 commit(s)", found[0][3])
+
+    def test_in_a_shallow_clone_a_pin_it_has_is_still_read(self):
+        # Line 5 of the NEW commit is `func Thing() {`: read, and it passes.
+        self.assertEqual(self.run_guard("| x | `internal/store/sample.go:5` (at `NEW`) |\n", depth=1), [])
+        # Line 3 of the NEW commit is blank: still flagged as drift, not as a shallow clone.
+        found = self.run_guard("| x | `internal/store/sample.go:3` (at `NEW`) |\n", depth=1)
+        self.assertEqual([f[2] for f in found], ["line-cite"], found)
+        self.assertIn("bare delimiter", found[0][3])
+
+    def test_in_a_full_clone_the_same_pins_are_read(self):
+        self.assertEqual(self.run_guard(self.TWO_OLD_PINS, depth=0), [])
+
+    def test_in_a_full_clone_each_missing_pin_is_still_reported(self):
+        found = self.run_guard("| x | `internal/store/sample.go:3` (at `abcdef1`) |\n"
+                               "| y | `internal/store/sample.go:4` (at `abcdef2`) |\n", depth=0)
+        self.assertEqual(len(found), 2, found)
+        for f in found:
+            self.assertEqual(f[2], "line-cite")
+            self.assertIn("no such commit", f[3])
+
+
+class APinMustBeInTheBranchHistory(unittest.TestCase):
+    """A pin to a commit the object store has but HEAD's history does not is refused (iter-0234).
+
+    Twelve citations were pinned to `f848602`, a commit of a branch that reached main squashed: the
+    check passed in the one checkout that still held the loose object and failed in every clone,
+    CI's included. A clone is only sure to have HEAD's ancestors, so a pin must name one.
+    """
+
+    CODE = "package store\n\nfunc Thing() {\n\treturn\n}\n"
+
+    def run_guard(self, doc_text):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            git = lambda *a: subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a],
+                cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+            code = root / "internal" / "store" / "sample.go"
+            code.parent.mkdir(parents=True)
+            git("init", "-q", "-b", "main")
+            code.write_text(self.CODE, encoding="utf-8")
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+            base = git("rev-parse", "--short=7", "HEAD")
+            git("checkout", "-q", "-b", "side")
+            code.write_text(self.CODE + "\nfunc Side() {}\n", encoding="utf-8")
+            git("commit", "-q", "-am", "side")
+            side = git("rev-parse", "--short=7", "HEAD")
+            git("checkout", "-q", "main")
+            git("branch", "-q", "-D", "side")  # the side commit stays in the object store only
+            code.write_text(self.CODE + "\nfunc Main() {}\n", encoding="utf-8")
+            git("commit", "-q", "-am", "main")
+            (root / "docs").mkdir()
+            (root / "docs" / "runbook.md").write_text(
+                doc_text.replace("BASE", base).replace("SIDE", side), encoding="utf-8")
+            cwd, living = os.getcwd(), cdr.LIVING
+            try:
+                os.chdir(root)
+                cdr.LIVING = ["docs/runbook.md"]
+                return cdr.check_line_citations()
+            finally:
+                cdr.LIVING = living
+                os.chdir(cwd)
+
+    def test_a_pin_to_an_ancestor_of_head_passes(self):
+        self.assertEqual(self.run_guard("| x | `internal/store/sample.go:3` (at `BASE`) |\n"), [])
+
+    def test_a_pin_to_a_commit_outside_the_branch_history_is_refused(self):
+        # Line 3 of the side commit is `func Thing() {`: the line is fine, the commit is not.
+        found = self.run_guard("| x | `internal/store/sample.go:3` (at `SIDE`) |\n")
+        self.assertEqual(len(found), 1, found)
+        self.assertEqual(found[0][2], "line-cite")
+        self.assertIn("not in the current branch's history", found[0][3])
+        self.assertIn("re-pin", found[0][3])
+
+
 class TheLivingSpecCitesNoDeadLine(unittest.TestCase):
     """The guard applied to the tree, so a future edit that reintroduces the drift fails here."""
 
     def test_every_line_citation_in_the_living_documents_resolves(self):
+        if cdr._git_available() and cdr._shallow_clone():
+            # The pinned citations cannot be read here; check-docs-references.py, which
+            # `make docs-check` runs next, fails with the one finding that names the cause.
+            self.skipTest("shallow clone: the pinned citations need the full history")
         self.assertEqual([m for (_, _, _, m) in cdr.check_line_citations()], [])
 
 

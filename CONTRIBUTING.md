@@ -102,7 +102,7 @@ cerbix is structured as a Go + Vue 3 monorepo:
 
 ### Prerequisites
 
-- **Go**: Version 1.26.10 or higher
+- **Go**: Version 1.26.11 or higher
 - **Node.js**: Version 20 or higher & `npm`
 - **Docker & Docker Compose**: For running PostgreSQL and RabbitMQ
 - **PostgreSQL**: Version 16 or higher

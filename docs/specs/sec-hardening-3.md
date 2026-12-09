@@ -57,7 +57,7 @@
 | T-1c | P1 | On a body-bound job (envelope v2), deleting `sslmode` (postgres) or `tls` (mysql, redis, rabbitmq management) keeps the envelope valid. The digest binds the absent key as its canonical default, but the prober reads absence as "no TLS" (`prefer` for postgres). A carrier writer downgrades the probe and the credential goes out in plaintext | `internal/domain/credsettings.go:573-580`, `internal/dispatch/execbinding.go:63-66`, `internal/prober/mysql.go:79`, `internal/prober/redis.go:39`, `internal/domain/targets.go:165` |
 | T-1d | P2 | A partial monitor update that carries no `config` still re-validates and rewrites the stored one. A row with no `sslmode` is silently written `require`; a row with `prefer` or a beta-era value answers 500 | `internal/store/monitors.go:766-775` (at `7744e95`) |
 | T-5 | P2 | A partial update of a synthetic monitor is refused with 400 `synthetic: config.scenario is required`: the handler validates the monitor it read without the writer-only scenario. The SPA's Pause/Resume button hits it. A correctness defect, found while checking T-1d | `internal/api/handlers_monitors.go:45`, `:846` |
-| T-2 | P2 | Alert delivery follows redirects with the library's policy. On 307/308 it sends the incident body and its HMAC signature to another host. On any redirect it sends the previous URL, token included, in `Referer`. A 301/302/303 counts as delivered although the body was dropped. The pull agent's client does the same with its `Authorization` header | `internal/prober/guard.go:167-181` (at `7744e95`), `internal/notify/notify.go:46-49` (at `7744e95`), `internal/notify/notify.go:255-272` (at `f848602`), `webhook.New` (`internal/webhook/webhook.go`), `webhook.Dispatcher.post` (`internal/webhook/webhook.go`), `internal/agent/agent.go:97` (at `7744e95`) |
+| T-2 | P2 | Alert delivery follows redirects with the library's policy. On 307/308 it sends the incident body and its HMAC signature to another host. On any redirect it sends the previous URL, token included, in `Referer`. A 301/302/303 counts as delivered although the body was dropped. The pull agent's client does the same with its `Authorization` header | `internal/prober/guard.go:167-181` (at `7744e95`), `internal/notify/notify.go:46-49` (at `7744e95`), `internal/notify/notify.go:255-272` (at `c089ceea10eedd96955a9006b6bd92196589db8a`), `webhook.New` (`internal/webhook/webhook.go`), `webhook.Dispatcher.post` (`internal/webhook/webhook.go`), `internal/agent/agent.go:97` (at `7744e95`) |
 | T-3 | P2 | A mail subject is written into the message as is. Any name or title that reaches it with CR/LF adds headers or replaces the body: a monitor, service or project name, an incident title (an Alertmanager `summary` among them) or a status-page title. The mail goes from the instance's own sender to channel recipients and public status-page subscribers. Every scheduled SLA report already puts its raw line breaks into the subject | `notify.Dispatcher.sendMail` (before iter-0213), `internal/mailer/mailer.go:249-254` (at `7744e95`) |
 | T-4 | P2 | A delivery that fails before a response quotes its full URL in the error text: a Telegram bot token, a Slack webhook path, a tokened webhook URL. The API treats those values as write-only, yet the text is stored in the outbox's `last_error`, written to the log, and served by the dead-letter API | `internal/notify/notify.go:239` (at `7744e95`), `:244`, `internal/webhook/webhook.go:80`, `:87` (these four at `7744e95`), `internal/outbox/outbox.go:369-390` |
 
@@ -131,7 +131,7 @@ The same holds on macOS (`/private/tmp`) and on any Linux host. A correct client
 - `e2e/tests/probers.spec.ts:49-56` (at `7744e95`) test-connects a postgres monitor to the dev stack's Postgres
   without an `sslmode`.
 - The test-connection handler normalizes the missing value to `require`
-  (`internal/api/handlers_monitors.go:269` (at `f848602`), through `domain.PrepareCredentialSettings` and the schema
+  (`internal/api/handlers_monitors.go:269` (at `c089ceea10eedd96955a9006b6bd92196589db8a`), through `domain.PrepareCredentialSettings` and the schema
   default at `internal/domain/credsettings.go:203`).
 - The dev Postgres runs with `ssl = off`.
 - The test asserts `up: true` and passes, which is possible only because no TLS is asked for.
@@ -171,7 +171,7 @@ The values that can be stored:
 
 | Source | Values | Checked by |
 | --- | --- | --- |
-| API create, test-connection and update with a `config` | `disable`, `require`, `verify-ca`, `verify-full`; absent → `require` | `domain.PrepareCredentialSettings` (`internal/domain/credsettings.go`), from `internal/api/handlers_monitors.go:269` (at `f848602`), `:435` (at `f848602`), `:701` (at `f848602`) and the store's own writers `internal/store/monitors.go:479`, `:694` |
+| API create, test-connection and update with a `config` | `disable`, `require`, `verify-ca`, `verify-full`; absent → `require` | `domain.PrepareCredentialSettings` (`internal/domain/credsettings.go`), from `internal/api/handlers_monitors.go:269` (at `c089ceea10eedd96955a9006b6bd92196589db8a`), `:435` (at `c089ceea10eedd96955a9006b6bd92196589db8a`), `:701` (at `c089ceea10eedd96955a9006b6bd92196589db8a`) and the store's own writers `internal/store/monitors.go:479`, `:694` |
 | API update **without** a `config` (T-1d) | the stored value, re-validated anyway: absent → `require` is written; `prefer` or a beta value → 500 | `internal/store/monitors.go:768-775` (at `7744e95`) |
 | Monitoring-as-code files | the same four | `domain.PrepareTypedSettings` → `PrepareCredentialSettings` (`internal/fileprovider/parse.go:468`) |
 | Rows written by v0.1.0-beta.1 … beta.5, before `a724df8` | **any string** (the API took a free-form map). The beta UI offered `disable`, `prefer` (its default), `require` and `verify-full` | nothing. No migration rewrote them. An update that carries a `config` re-validates, so a row keeps its value until someone edits its settings |
@@ -633,7 +633,7 @@ This is the visible proof of S15 on a live stack. The old assertion encoded the 
 | Deliverer | Channel | URL | What it sends |
 | --- | --- | --- | --- |
 | `webhook.Dispatcher.post` (`webhook.Dispatcher.post` (`internal/webhook/webhook.go`)) | org/project webhook | `Webhook.URL`, any http(s) (`internal/domain/webhook.go:25-37`) | POST JSON `IncidentEvent`: incident id, project id, monitor/service ids, title, status, impact, timestamps, acknowledger's id and name, and the update text. Headers `X-Cerbix-Event` and `X-Cerbix-Signature` (HMAC-SHA256 of the body under the hook's secret) |
-| `notify.Dispatcher.post` (`internal/notify/notify.go:255-272` (at `f848602`)) | `webhook` channel | `config.url`, any http(s) (`internal/domain/notification.go:151-158`). The domain says these URLs "embed the auth token in the path" (`:77`) | POST JSON: monitor transition, alert text or SLA report (event, monitor id and name, project id, text) |
+| `notify.Dispatcher.post` (`internal/notify/notify.go:255-272` (at `c089ceea10eedd96955a9006b6bd92196589db8a`)) | `webhook` channel | `config.url`, any http(s) (`internal/domain/notification.go:151-158`). The domain says these URLs "embed the auth token in the path" (`:77`) | POST JSON: monitor transition, alert text or SLA report (event, monitor id and name, project id, text) |
 | the same | `slack` channel | `config.url` (an incoming-webhook URL whose path is the secret) | POST JSON `{"text": …}` |
 | the same | `telegram` channel | `https://api.telegram.org/bot<bot_token>/sendMessage` (`internal/notify/notify.go:240`, `:383`, `:409`, `:433`): **the token is in the URL path** | POST JSON `{"chat_id", "text"}` |
 | `notify.Dispatcher.sendMail` | `email` channel | SMTP through `EgressDialContext`: no HTTP, no redirect | — |
@@ -709,7 +709,7 @@ front of it.
   is retried with backoff and dead-letters; nothing is lost silently. The fix is to set the URL to its
   `Location`.
 - **Re-delivery to healthy channels.** A delivery fails as a whole when any one of its channels fails
-  (`notify.Dispatcher.Deliver`, `internal/notify/notify.go:56-65` (at `f848602`)), and the outbox retries the whole
+  (`notify.Dispatcher.Deliver`, `internal/notify/notify.go:56-65` (at `c089ceea10eedd96955a9006b6bd92196589db8a`)), and the outbox retries the whole
   event.
   - So while one channel of a monitor answers a redirect, every other channel of that monitor
     receives the same alert again on each attempt, up to 10 (`maxAttempts`,
@@ -791,7 +791,7 @@ build request: parse "https://hooks.example/x?token=SECRET\x7f": net/url: invali
 
 | Place | Where | Who reads it |
 | --- | --- | --- |
-| the deliverers' return value, joined per channel or hook as `channel <id>: …` / `webhook <id>: …` | `internal/notify/notify.go:56-185` (at `f848602`), `internal/webhook/webhook.go:70-95` | the outbox worker |
+| the deliverers' return value, joined per channel or hook as `channel <id>: …` / `webhook <id>: …` | `internal/notify/notify.go:56-185` (at `c089ceea10eedd96955a9006b6bd92196589db8a`), `internal/webhook/webhook.go:70-95` | the outbox worker |
 | `outbox_events.last_error` | `FailOutbox` (`internal/outbox/outbox.go:369`, `internal/store/outbox.go:422`); `SettleHeldOutbox` (`internal/outbox/outbox.go:401`, `internal/store/outbox.go:629`) replaces it with its own held sentence (the count of waiting targets and the holding event's id and `seq`, no deliverer text), or empties it when the event is released. Kept until the event is delivered, replayed or settled as held (`internal/store/outbox.go:223`, `:349`, `:398`, `:629`) | anyone who reads the database |
 | the log lines `outbox_delivery_retry` and `outbox_dead` | `internal/outbox/outbox.go:349` (at `c089ceea`), `:338` (at `c089ceea`) | anyone who reads the process log, outside the database's access control |
 | `GET /api/v1/admin/outbox/dead`, shown in Admin → Outbox | `internal/api/handlers_outbox.go:25-41` returns `ListDeadOutbox` rows unchanged | global admins |
@@ -812,7 +812,7 @@ URL with a token in its path or query leaks the same way.
   - A password in the `--server` URL's userinfo is masked by the library *(run:
     `https://user:***@core.invalid/…`)*.
 - **Mail.** Not affected by URLs.
-  - `notify.sendMail` (`smtp: %w`, `internal/notify/notify.go:250` (at `f848602`)) and `internal/mailer` return
+  - `notify.sendMail` (`smtp: %w`, `internal/notify/notify.go:250` (at `c089ceea10eedd96955a9006b6bd92196589db8a`)) and `internal/mailer` return
     SMTP errors that name the server's host and port and quote the server's reply.
   - `net/smtp` never puts the password into an error.
   - A reply can quote a recipient address. That is personal data, not a credential (§7).
@@ -902,7 +902,7 @@ The channel alert texts, each delivered as the whole subject of a channel mail:
 
 | Text | Rendered by | Delivered at | Values from the database | Who writes them, and what is checked |
 | --- | --- | --- | --- | --- |
-| Monitor transition and reminder: `🔴 <name> is DOWN.` / recovery | `notify.Message` (`internal/notify/notify.go:275` (at `f848602`)) | `notify.Deliver` | `Monitor.Name` | project editors (API, UI, monitoring-as-code): non-blank only (`internal/domain/monitor.go:231`) |
+| Monitor transition and reminder: `🔴 <name> is DOWN.` / recovery | `notify.Message` (`internal/notify/notify.go:275` (at `c089ceea10eedd96955a9006b6bd92196589db8a`)) | `notify.Deliver` | `Monitor.Name` | project editors (API, UI, monitoring-as-code): non-blank only (`internal/domain/monitor.go:231`) |
 | Escalation step | `domain.EscalationStepAlert.Message` (`internal/domain/outbox.go:327`) | `internal/outbox/outbox.go:1056` | the monitor's or service's name (`Subject()`) | project editors: monitor name as above; no service-name rule refuses a control byte either |
 | Service alert (live and burn) | `domain.ServiceAlert.Message` (`internal/domain/servicealert.go:371`) | `internal/outbox/outbox.go:916` | `ServiceName` | project editors (API, monitoring-as-code); no rule refuses a control byte |
 | **SLA report**: `📊 Weekly SLA report — <project>` then one line per window | `domain.SLAReport.Message` (`internal/domain/outbox.go:356`) | `internal/outbox/outbox.go:1001` | `Project.Name` | org admins: non-blank only (`internal/api/handlers.go:241-244`). **And the text is multi-line by construction**: every scheduled report puts raw line breaks into the subject, with no attacker involved |
@@ -987,7 +987,7 @@ One message builder in `internal/mailer` serves both senders, so neither concate
 
     | Address | At write | At send today |
     | --- | --- | --- |
-    | subscriber | trimmed before `Validate` and stored trimmed (`internal/api/handlers_subscribe.go:50` (at `f848602`)) | the stored, trimmed value |
+    | subscriber | trimmed before `Validate` and stored trimmed (`internal/api/handlers_subscribe.go:50` (at `c089ceea10eedd96955a9006b6bd92196589db8a`)) | the stored, trimmed value |
     | Settings → Mail `from` | trimmed before `Validate` and stored trimmed (`internal/api/handlers_settings.go:231`) | the stored, trimmed value |
     | email channel `to` elements | split at commas, each element trimmed | each element trimmed (`internal/notify/notify.go:272-276`) |
     | email channel `from` | trimmed for the rule | **sent as stored, untrimmed** (`internal/notify/notify.go:212` (at `7744e95`)) |

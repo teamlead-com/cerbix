@@ -40,8 +40,8 @@
 | --- | --- | --- | --- | --- |
 | H-1 | P0 | A bearer JWT minted by the realm for ANY client authenticates as the human whose `sub` it carries | `internal/auth/auth.go:242`, `internal/auth/middleware.go` (pre-iter-0209 `principalFromJWT`, now `internal/auth/machine.go`), `internal/store/users.go:35-67` (at `b21b45c`) | D-0034 |
 | H-2 | P0 | The WebSocket prober writes an unvalidated target into a raw socket and accepts any TLS certificate; the RabbitMQ management URL is built by concatenation from `config.path` | pre-iter-0210 `wsTarget` and the concatenated handshake in `internal/prober/websocket.go`, `rabbitMgmtURL` in `internal/prober/rabbitmq.go`; the userinfo check at `internal/domain/monitor.go:391`; the parsers are now in `internal/domain/targets.go` | — |
-| H-3 | P1 | Reads gated by `InOrg` alone ignore a token's action allow-list and return `unlisted_token` to every reader | `internal/api/handlers_statuspage.go:58-69` (at `f848602`), `internal/api/handlers_feed.go:19-25`, `internal/authz/authz.go:273-283`, `internal/api/handlers.go:62-100` | D-0139 preamble |
-| H-4 | P1 | No request-forgery defence beyond `SameSite=Lax`; a state-changing `GET /auth/logout` | `internal/auth/auth.go:380-390`, `internal/api/handlers.go:643-668` (at `f848602`), `internal/auth/handlers.go:32-42` | — |
+| H-3 | P1 | Reads gated by `InOrg` alone ignore a token's action allow-list and return `unlisted_token` to every reader | `internal/api/handlers_statuspage.go:58-69` (at `c089ceea10eedd96955a9006b6bd92196589db8a`), `internal/api/handlers_feed.go:19-25`, `internal/authz/authz.go:273-283`, `internal/api/handlers.go:62-100` | D-0139 preamble |
+| H-4 | P1 | No request-forgery defence beyond `SameSite=Lax`; a state-changing `GET /auth/logout` | `internal/auth/auth.go:380-390`, `internal/api/handlers.go:643-668` (at `c089ceea10eedd96955a9006b6bd92196589db8a`), `internal/auth/handlers.go:32-42` | — |
 | H-5 | P1 | A password reset does not revoke the account's sessions | `internal/store/users_reset.go`, `internal/auth/handlers_reset.go:89-138` | D-0139 item 3 |
 | H-6 | P1 | Unbounded bodies and passwords reach Argon2id; `reset/confirm` hashes before any limiter or token check | `internal/auth/local.go:72-74`, `internal/auth/handlers_reset.go:91-123`, `internal/auth/ratelimit.go` | — |
 | H-13 | P1 | A credential header follows a redirect to another host: always for the shared prober client (synthetic `{{secret:…}}` headers), and on any two-hop chain for the canary prober, whose guard compares with the previous hop while `net/http` restores headers from the first | `internal/prober/prober.go:63-68`, `internal/prober/synthetic.go:68-72`, `internal/prober/canary.go:196-208` (at `24d0823`) | D-0218 (D3c1: three points, listed in H-13) |
@@ -609,7 +609,7 @@ for 1, 2 and 4 (each carries a migration); `make spa-snapshot` after any fronten
 - A **shared** login limiter across replicas.
 - Rotating `unlisted_token` on membership change; changing the `?token=` URL contract.
 - The non-atomic `depends_on` write in `createMonitor`/`updateMonitor`
-  (`internal/api/handlers_monitors.go:480-487` (at `f848602`)): verified, a consistency defect, belongs to an
+  (`internal/api/handlers_monitors.go:480-487` (at `c089ceea10eedd96955a9006b6bd92196589db8a`)): verified, a consistency defect, belongs to an
   audit-gap package.
 
 ## 7. Parked, with the review's ruling

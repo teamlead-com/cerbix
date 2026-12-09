@@ -34,7 +34,7 @@ type Obj = Record<string, any>; // eslint-disable-line @typescript-eslint/no-exp
 
 const PID = "6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b";
 const BASE = "https://cerbix.example.com/api/v1/telephony/";
-const KEY = "Hp4Rz8VbN2xKc7WqT5mJ9d";
+const KEY = "fake-key-aaaaaaaa";
 // Built from parts: no literal SID in the tree.
 const SID = "AC" + "7f3e0c1b".repeat(4);
 
@@ -700,7 +700,7 @@ describe("answers for a project the panel no longer shows", () => {
     await tid(w, "telephony-inbound-confirm-go").trigger("click");
     await flushPromises();
 
-    const KEY_B = "Bq7Lm2Xc9Vr4Tn8Kd3Wz5H";
+    const KEY_B = "fake-key-bbbbbbbb";
     telRead = withBlock({
       inbound: { state: "active", sms_url: `${BASE}${KEY_B}/sms`, gather_url: `${BASE}${KEY_B}/voice/gather`, status_url: `${BASE}${KEY_B}/status` },
     });

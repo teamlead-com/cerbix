@@ -1,0 +1,22 @@
+# gitleaks findings that are not credentials, each pinned by its exact fingerprint
+# (<commit>:<path>:<rule>:<line>), so an entry covers that one line of that one commit and nothing
+# else: the same text anywhere else, or a new secret in the same file, is still reported. gitleaks
+# reads this file from the scanned source root (`detect --source /repo` in
+# .github/workflows/security.yml). iter-0234, D-0299.
+
+# A Go doc comment, not a value: "APIRouter is Router with the default request-body cap (apiMaxBody,
+# sec-hardening-2 H-6): what". generic-api-key reads "sec-hardening-2" after the word "apiMaxBody"
+# as an assigned key. The line is a comment in this commit and never held a credential.
+181afdefea24d3647e09b86de75a5443dc8ced8f:internal/api/api.go:generic-api-key:595
+
+# Fabricated inbound route keys of the telephony vitest specs, as committed in these two commits:
+# 22-character strings under https://cerbix.example.com, the same ones the approved UI mocks show
+# (docs/design/mock-phone-alerts-b.html, docs/design/mock-phone-alerts-c.html). No server ever issued
+# them; a real route key is generated per instance at runtime and never committed. The specs now use
+# low-entropy "fake-key-…" values instead (iter-0234), so these entries cover history only.
+76c680c9c31c7612a4a657f1c405079d3ae80768:frontend/src/components/settings/ProjectTelephonyPanel.spec.ts:generic-api-key:37
+76c680c9c31c7612a4a657f1c405079d3ae80768:frontend/src/components/settings/ProjectTelephonyPanel.spec.ts:generic-api-key:703
+860487a89e92d2fe9608bea77c541428d4a8c442:frontend/src/components/settings/TelephonyPanel.spec.ts:generic-api-key:751
+860487a89e92d2fe9608bea77c541428d4a8c442:frontend/src/components/settings/TelephonyPanel.spec.ts:generic-api-key:752
+860487a89e92d2fe9608bea77c541428d4a8c442:frontend/src/components/settings/TelephonyInboundCard.spec.ts:generic-api-key:23
+860487a89e92d2fe9608bea77c541428d4a8c442:frontend/src/components/settings/TelephonyInboundCard.spec.ts:generic-api-key:24

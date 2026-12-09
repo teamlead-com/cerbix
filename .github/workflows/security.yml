@@ -22,7 +22,7 @@ jobs:
           cache-dependency-path: go.sum
       # Pinned, not @latest: this workflow builds with the go.mod toolchain (GOTOOLCHAIN=local), and
       # an @latest scanner that needs a newer Go fails to install and leaves the nightly gate red
-      # without scanning anything (iter-0200). v1.9.0 runs on the go.mod floor (Go 1.26.10, iter-0208);
+      # without scanning anything (iter-0200). v1.9.0 runs on the go.mod floor (Go 1.26.11, iter-0234);
       # bump it together with the Go toolchain. The vulnerability DATABASE is still fetched live, so
       # a pinned scanner keeps seeing new advisories.
       - run: go install golang.org/x/vuln/cmd/govulncheck@v1.9.0

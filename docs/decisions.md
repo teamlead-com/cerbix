@@ -12493,3 +12493,47 @@ red lines, the round's defaults and what the tracks found beyond the scope are i
 - A sign-out that lost a deadlock answers 503 and keeps the session; the sign-in doors answer 503 and 409 in plain text;
   the doors that keep their own answer log a conflict as WARN `api_deadlock` / `api_reference_gone`, not ERROR with
   the database's text.
+
+## D-0299 — the Go floor moves to 1.26.11 and the image builds on Go 1.27.4; secret-scan false positives are excused by their fingerprints; the docs check needs the full history, says so in one finding, and refuses a pin outside HEAD's history (iter-0234, 2026-12-09)
+
+**Context.** The Security workflow was red on `main` before release 0.4.0. `govulncheck` v1.9.0 on the
+go.mod toolchain (Go 1.26.10) reported GO-2026-6859 (CVE-2026-97054, an HTTP/1 server crash from a
+`MaxBytesReader` header race in `net/http`), called from cerbix's code and fixed in Go 1.26.11 and 1.27.4;
+the image's toolchain, `golang:1.27.3-bookworm`, has it as well. The secret scan reported, among others,
+`generic-api-key` on a Go doc comment, `internal/api/api.go` line 595 of commit `181afdef`, where
+"sec-hardening-2" follows the word "apiMaxBody". Separately, the Tests workflow's `make docs-check` failed in
+CI: `actions/checkout` fetches one commit, and the 32 line citations pinned with (at `<sha>`) to older
+commits were each reported as "pinned to <sha>, which has no such commit or file" — 32 false leads into the
+documents for one cause in the checkout.
+
+**Decision.**
+1. `go.mod` declares `go 1.26.11`, the lowest release of the line that fixes GO-2026-6859, and the Docker
+   build stage uses `golang:1.27.4-bookworm`. The two pins stay different, as under D-0275. `go mod tidy`
+   changes nothing; `govulncheck` v1.9.0 installs and runs on 1.26.11, so its pin stays.
+2. The secret scan's false positive is excused by its exact fingerprint in a new `.gitleaksignore` at the
+   repository root (gitleaks reads it from the scanned source), with a comment saying what the line is. No
+   regex or path allowlist is added: a fingerprint covers one line of one commit, and the same text anywhere
+   else is still reported.
+3. The Tests workflow's backend job — the only job that runs `make docs-check` — checks out the whole
+   history (`fetch-depth: 0`). In a shallow clone `scripts/check-docs-references.py` turns the pinned
+   citations it cannot read into ONE finding that names the cause and the remedy (`git fetch --unshallow`,
+   or `fetch-depth: 0`) and still fails, because nothing was checked; a pin it can read is checked as
+   before, and in a full clone a pin to a commit or file that does not exist is still reported per
+   citation.
+
+4. *(round 2, the owner's word of 2026-12-09)* The six `generic-api-key` findings of the telephony vitest specs
+   (commits `76c680c9`, `860487a8`) are fabricated route keys: their exact fingerprints join `.gitleaksignore`, and
+   the specs' constants become low-entropy `fake-key-…` values, so the tree no longer carries them.
+5. *(round 2)* A line citation is pinned only to a commit of HEAD's history. The twelve citations pinned to
+   `f848602` — a commit of the FR-044 branch, which reached `main` squashed, so no branch or tag contains it — are
+   re-pinned to `c089ceea`, an ancestor of `main` in which every cited line is identical. `check_line_citations`
+   refuses a pin to a commit that exists but is not an ancestor of HEAD (`git merge-base --is-ancestor`), naming
+   the cause and telling the reader to re-pin; such a pin had passed in the one checkout that kept the loose object
+   and failed in every clone. The shallow-clone decision is taken first: a pin a shallow clone cannot read is
+   reported by the one shallow-clone finding, never asked for its ancestry.
+
+**Consequences.** Building from source needs Go 1.26.11 or later (with the default `GOTOOLCHAIN=auto`, an
+older local Go downloads it); CI binaries build on 1.26.11, the image on 1.27.4. A full clone of the branch passes
+the Security workflow's gitleaks command and `make docs-check` (iter-0234, round 2). A pin to a commit outside
+HEAD's history now fails locally too, where it used to pass. GO-2026-5932 (`golang.org/x/crypto`, uncalled, fixed
+only in an untagged revision) stays open as under D-0275.

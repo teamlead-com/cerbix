@@ -2129,7 +2129,13 @@ _EMPTY_ANCHOR = {'', '}', ')', '{', '})', '},', '),', ');', '`', '`,', '],', ']'
 # tree (code review P2-5 — a cell-wide pin silently moved four live citations off HEAD).
 # Such a citation is checked against the file in that commit. Without git history (a non-git
 # checkout) there is nothing to check it against, so it is skipped; in a git checkout a pin to a
-# commit or path that does not exist is reported.
+# commit or path that does not exist is reported. A SHALLOW clone (CI's default checkout) has the
+# history cut off, so every pin to an older commit would be reported as a missing commit — one
+# false lead per citation; there the unreadable pins become ONE finding naming the cause, and the
+# check still fails, because nothing was checked (iter-0234). A pin to a commit that is in the object
+# store but not an ancestor of HEAD is refused too: a clone never fetches it, so the citation reads
+# here and fails everywhere else (iter-0234: twelve citations pinned to `f848602`, a commit of a
+# branch that reached main squashed, passed locally on a loose object and failed in every clone).
 PIN_AT_RE = re.compile(r'`?\s*\(at `([0-9a-f]{7,40})`\)')
 _GIT_CACHE = {}
 
@@ -2143,6 +2149,29 @@ def _git_available():
             _GIT_CACHE[key] = r.returncode == 0 and r.stdout.strip() == 'true'
         except OSError:
             _GIT_CACHE[key] = False
+    return _GIT_CACHE[key]
+
+
+def _shallow_clone():
+    """True when the checkout's history is cut off (`git clone --depth N`, CI's default checkout)."""
+    key = ('shallow', os.getcwd())
+    if key not in _GIT_CACHE:
+        try:
+            r = subprocess.run(['git', 'rev-parse', '--is-shallow-repository'],
+                               capture_output=True, text=True)
+            _GIT_CACHE[key] = r.returncode == 0 and r.stdout.strip() == 'true'
+        except OSError:
+            _GIT_CACHE[key] = False
+    return _GIT_CACHE[key]
+
+
+def _is_ancestor(sha):
+    """True when commit sha is in HEAD's history, the only commits a clone is sure to have."""
+    key = ('ancestor', os.getcwd(), sha)
+    if key not in _GIT_CACHE:
+        r = subprocess.run(['git', 'merge-base', '--is-ancestor', sha, 'HEAD'],
+                           capture_output=True, text=True)
+        _GIT_CACHE[key] = r.returncode == 0
     return _GIT_CACHE[key]
 
 
@@ -2177,6 +2206,7 @@ def check_line_citations():
     past end-of-file is caught too, which no amount of drift makes acceptable.
     """
     bad = []
+    unreadable = []  # (finding, doc, pin) of each pinned citation whose commit or file is absent
     for doc in LIVING:
         if not os.path.exists(doc):
             continue
@@ -2189,8 +2219,16 @@ def check_line_citations():
                         continue  # no history to check a pinned citation against
                     lines = _lines_at(pin, path)
                     if lines is None:
+                        finding = (doc, n, 'line-cite',
+                                   '%s is pinned to %s, which has no such commit or file' % (path, pin))
+                        bad.append(finding)
+                        unreadable.append((finding, doc, pin))
+                        continue
+                    if not _is_ancestor(pin):
                         bad.append((doc, n, 'line-cite',
-                                    '%s is pinned to %s, which has no such commit or file' % (path, pin)))
+                                    '%s is pinned to %s, which is not in the current branch\'s history '
+                                    '(not an ancestor of HEAD), so no clone has it — re-pin the citation '
+                                    'to a commit from that history' % (path, pin)))
                         continue
                     where = '%s:%s (at %s)' % (path, num, pin)
                 else:
@@ -2208,6 +2246,20 @@ def check_line_citations():
                     bad.append((doc, n, 'line-cite',
                                 '%s is blank or a bare delimiter — the code it named has moved'
                                 % (where or '%s:%d' % (path, num))))
+    if unreadable and _shallow_clone():
+        # Not N defects in the documents but one in the checkout: say that, once.
+        gone = {id(f) for (f, _, _) in unreadable}
+        bad = [f for f in bad if id(f) not in gone]
+        pins = sorted({p for (_, _, p) in unreadable})
+        # One commit cited by an abbreviated and by a full sha is one commit: keep the shortest spelling.
+        pins = [p for p in pins if not any(q != p and p.startswith(q) for q in pins)]
+        docs = sorted({d for (_, d, _) in unreadable})
+        bad.insert(0, ('(checkout)', 0, 'shallow-clone',
+                    'this is a shallow clone: %d line citation(s) in %d living document(s) are pinned '
+                    'to %d commit(s) its history does not contain (%s), so none of them was checked. '
+                    'Fetch the full history — `git fetch --unshallow`, or actions/checkout with '
+                    '`fetch-depth: 0` — and run again.'
+                    % (len(unreadable), len(docs), len(pins), ', '.join(pins))))
     return bad
 
 
@@ -2274,8 +2326,9 @@ def main():
         return 0
     print(f'docs references: {len(bad)} unresolved citation(s) in living documents\n')
     for doc, n, kind, tok in bad:
-        print(f'  {doc}:{n}  [{kind}]  {tok}')
-    print('\nEach is a claim a reader cannot follow: fix the citation, or add it to ALLOWED with a reason.')
+        print(f'  {doc}:{n}  [{kind}]  {tok}' if n else f'  {doc}  [{kind}]  {tok}')
+    if any(kind != 'shallow-clone' for (_, _, kind, _) in bad):
+        print('\nEach is a claim a reader cannot follow: fix the citation, or add it to ALLOWED with a reason.')
     return 1
 
 if __name__ == '__main__':

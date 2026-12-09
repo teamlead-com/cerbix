@@ -20,8 +20,8 @@ type Inbound = {
 };
 
 const BASE = "https://cerbix.example.com/api/v1/telephony/";
-const KEY = "q7Xf2Kc9LmW4tRb8NzJ3aV";
-const NEW_KEY = "Tn5wRb2Yx8KdQe3MvL9cHs";
+const KEY = "fake-key-cccccccc";
+const NEW_KEY = "fake-key-dddddddd";
 
 function urls(key: string) {
   return { sms_url: `${BASE}${key}/sms`, gather_url: `${BASE}${key}/voice/gather`, status_url: `${BASE}${key}/status` };

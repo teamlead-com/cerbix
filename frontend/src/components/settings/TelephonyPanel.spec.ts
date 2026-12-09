@@ -775,8 +775,8 @@ describe("TelephonyPanel · after a save", () => {
 // save's answer redraws it, and the Public base URL's words in part (b).
 describe("TelephonyPanel · part (b) replies and keypresses", () => {
   const BASE = "https://cerbix.example.com/api/v1/telephony/";
-  const KEY = "q7Xf2Kc9LmW4tRb8NzJ3aV";
-  const NEW_KEY = "Tn5wRb2Yx8KdQe3MvL9cHs";
+  const KEY = "fake-key-cccccccc";
+  const NEW_KEY = "fake-key-dddddddd";
   const inbound = (state: string, key: string | null) => ({
     state,
     sms_url: key ? `${BASE}${key}/sms` : null,

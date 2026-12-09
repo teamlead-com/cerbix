@@ -706,12 +706,12 @@ are intentional policy:
 
 | Context | Verified source and pin |
 |---|---|
-| Go module/source floor and CI binaries | [`go.mod`](../go.mod) declares Go 1.26.10; the build, test and security workflows use `go-version-file: go.mod`. |
+| Go module/source floor and CI binaries | [`go.mod`](../go.mod) declares Go 1.26.11; the build, test and security workflows use `go-version-file: go.mod`. |
 | Local/CI SPA snapshot and frontend tooling | [`Makefile`](../Makefile) and [`frontend/Makefile`](../frontend/Makefile) run Node 22 in Docker locally; the frontend/security CI jobs use Node 22 through `actions/setup-node` on hosted runners. |
-| Docker release image | [`docker/Dockerfile`](../docker/Dockerfile) uses `node:26-alpine` for the SPA and `golang:1.27.3-bookworm` for the backend stage; [`image.yml`](../.github/workflows/image.yml) builds that root-context file. |
+| Docker release image | [`docker/Dockerfile`](../docker/Dockerfile) uses `node:26-alpine` for the SPA and `golang:1.27.4-bookworm` for the backend stage; [`image.yml`](../.github/workflows/image.yml) builds that root-context file. |
 | Canonical supported workflow | Run `make spa-snapshot` after frontend changes, then `make build` or an image target. Host Node.js is not required. |
 
-Formal alignment of the Go 1.26.10/1.27.3 and Node 22/26 pins is a documented follow-up, not an
+Formal alignment of the Go 1.26.11/1.27.4 and Node 22/26 pins is a documented follow-up, not an
 assumption about intent.
 
 The shipped shell and branding contract uses **Sealed C** by default, gives a configured custom logo

@@ -3,7 +3,14 @@
 Statuses: `TODO`, `IN_PROGRESS`, `DONE`. `DEFERRED` is not permitted. Every `DONE` links to code,
 tests, and metrics.
 
-## Latest closed iteration (iter-0232 — small defects found outside the tasks, fourth round, eight rounds on one branch: a store conflict is never a 500 (a lost deadlock is 503 with `Retry-After`, a reference deleted meanwhile 409, on every route), every multi-row lock has one order, an audited act and its audit row commit together, and migrations 00126–00128; OPENED 2026-12-03, CLOSED 2026-12-09 by the owner after the external code review (seven passes; pass 6 CHANGES REQUIRED 0/0/4/1 at `fc69ff12`, pass 7 APPROVED 0/0/0/0 at `9fc1b7d2`); D-0297 (decisions 1–100); migrations 00126, 00127 and 00128 (a Go migration); unreleased, CHANGELOG `[v0.4.0]`; see [iter-0232](iterations/iter-0232.md))
+## Latest closed iteration (iter-0234 — the Security and Tests workflows green before 0.4.0: Go floor 1.26.11 and image Go 1.27.4 (GO-2026-6859), the secret scan's seven false positives excused by exact fingerprint, the docs check's citations pinned to commits of `main`'s history and refused otherwise, full history fetched in CI; no spec (no behavior change) and no mock; OPENED and CLOSED 2026-12-09 by the owner after the external code review (APPROVED 0/0/0/1 at `cfb6a21d`, the note answered at closure); D-0299; no migration; CHANGELOG `[v0.4.0]`; see [iter-0234](iterations/iter-0234.md))
+
+| ID | Acceptance criterion | Status | Evidence |
+| --- | --- | --- | --- |
+| AC-0234-1 | `govulncheck` finds no GO-2026-6859 in cerbix's code or the image's toolchain, and the workflow's secret scan over the whole history finds no leak. | DONE | [`iter-0234.md`](iterations/iter-0234.md), proofs a–c and "Round 2 proofs on the final commit"; `.gitleaksignore`; D-0299. |
+| AC-0234-2 | `make docs-check` passes in a full clone, names the cause once in a shallow clone, and refuses a citation pinned to a commit outside the branch's history. | DONE | `scripts/check_docs_references_test.py` (221 tests); [`iter-0234.md`](iterations/iter-0234.md), "Round 2 proofs on the final commit" and "Closure"; D-0299. |
+
+## Previous closed iteration (iter-0232 — small defects found outside the tasks, fourth round, eight rounds on one branch: a store conflict is never a 500 (a lost deadlock is 503 with `Retry-After`, a reference deleted meanwhile 409, on every route), every multi-row lock has one order, an audited act and its audit row commit together, and migrations 00126–00128; OPENED 2026-12-03, CLOSED 2026-12-09 by the owner after the external code review (seven passes; pass 6 CHANGES REQUIRED 0/0/4/1 at `fc69ff12`, pass 7 APPROVED 0/0/0/0 at `9fc1b7d2`); D-0297 (decisions 1–100); migrations 00126, 00127 and 00128 (a Go migration); unreleased, CHANGELOG `[v0.4.0]`; see [iter-0232](iterations/iter-0232.md))
 
 | ID | Acceptance criterion | Status | Evidence |
 | --- | --- | --- | --- |

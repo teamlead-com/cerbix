@@ -4,7 +4,7 @@ All notable changes to **cerbix** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [v0.4.0] - Unreleased
+## [v0.4.0] - 2026-12-09
 
 ### ⚠️ Read before upgrading
 
@@ -351,6 +351,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - **Deleting an escalation policy or an on-call schedule no longer deadlocks with a push result, a file provider's apply or a monitor's edit (D-0297).** A deletion takes the monitors and services that name the policy or schedule before the policy or schedule itself, and a monitor's edit takes its services before it sets a policy.
 - **A sign-out that lost a deadlock no longer says you signed out (D-0297).** `POST /auth/logout` whose session could not be deleted because PostgreSQL ended the delete to break a deadlock answers `503` with `Retry-After: 1` and keeps the cookie, since the session is still valid; send it again. Any other failure still answers 200 and clears the cookie.
 - **Convert-to-service names a quorum out of range in its own words (D-0297):** `a quorum composite's quorum must be between 1 and the number of children chosen as reliability inputs: quorum M is outside 1..n`; it spoke of regions the composite did not span.
+
+### Known limitations
+
+Found while this release was reviewed and not fixed in it; each is rare, none loses data, and a repeated request succeeds. They are planned for 0.4.1 (the "Closure" section of `docs/iterations/iter-0232.md` has the list).
+
+- **Deleting an escalation policy, an on-call schedule or a person can answer `500 internal error`** when a row that refers to it stays locked by another request through five attempts (about 200 ms). Repeat the request.
+- **While the database is unreachable,** a second-factor code is counted as a wrong code, and an agent's token is answered `401` instead of a server error.
+- **A request racing the deletion of what it refers to can answer a neighbouring refusal code** — `404` where the general rule says `409` (a project secret, a project membership), or `400` where `404` is meant (a status page of an organization deleted meanwhile). The request is refused either way.
+- **A service's epoch can be recorded a fraction of a second after the minute it takes effect at,** when a monitor's edit commits across a minute boundary.
 
 ### Upgrade notes
 
